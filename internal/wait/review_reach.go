@@ -52,14 +52,14 @@ var reviewReachHeading2RE = regexp.MustCompile(`^ {0,3}##([ \t].*)?$`)
 // missing one warns once per report, through the review-reach-warned wait
 // file, exactly as the finding-marks warning does. It never changes status,
 // exit or counts.
-func checkReviewReach(sd, agent, report, text string, header *reportscan.ReviewHeaderResult) {
+func checkReviewReach(sd, agent, report, text string, header *reportscan.ReviewHeaderResult, cwd string) {
 	// Without a review header the report is not a review, whatever P2 lines
 	// it quotes; the caller already required one, and the guard keeps the
 	// check independent of its caller.
 	if text == "" || header == nil {
 		return
 	}
-	if reviewReachSilenced(sd, report) {
+	if reviewReachSilenced(sd, report, cwd) {
 		return
 	}
 	missing := reviewReachP2WithoutNormalPath(text)
@@ -92,15 +92,20 @@ func reviewReachWarning(agent string, numbers []int) string {
 // SOHO_REVIEW_REACH environment variable first, then the configuration
 // layers); checkFindingMarks carries no config context, so the layers load
 // from the worker's recorded root, and a report without an absolute
-// recorded root reads the wait's own working directory — the root the other
-// wait config keys use when there is no sidecar, which core.LoadConfig
-// resolves from the empty root — and only then falls back to on.
-func reviewReachSilenced(sd, report string) bool {
+// recorded root reads the wait's own working directory — the cwd passed to
+// WaitFor, the root the other wait config keys use when there is no sidecar,
+// never the process cwd (SOH-845) — and only then falls back to on.
+func reviewReachSilenced(sd, report, cwd string) bool {
 	env := platform.EnvFromOS()
 	if value := env.Get("SOHO_REVIEW_REACH"); value != "" {
 		return value == "off"
 	}
 	root := gittree.GitTree(sd, report)
+	if root == "" {
+		// The wait's own cwd, not the process cwd (SOH-845): a library
+		// caller's WaitFor cwd can differ from os.Getwd.
+		root = cwd
+	}
 	ctx := core.LoadConfig(env, root)
 	if entry, ok := ctx.Entries["review_reach"]; ok {
 		return entry.Value == "off"

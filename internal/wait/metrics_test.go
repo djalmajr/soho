@@ -38,6 +38,8 @@ type metricsFixture struct {
 	env    platform.Env
 	base   string
 	report string
+	// cwd is the wait cwd passed to WaitFor; empty keeps the historic "".
+	cwd string
 }
 
 func newMetricsFixture(t *testing.T, metricsValue, roster, reportBody, brief, sidecar string) *metricsFixture {
@@ -79,7 +81,7 @@ func (m *metricsFixture) run(t *testing.T) (string, string, int) {
 	var stdout, stderr bytes.Buffer
 	oldOut, oldErr := platform.Stdout, platform.Stderr
 	platform.Stdout, platform.Stderr = &stdout, &stderr
-	code := WaitFor([]string{"worker"}, m.sd, m.ctx, m.env, 5000, false, "")
+	code := WaitFor([]string{"worker"}, m.sd, m.ctx, m.env, 5000, false, m.cwd)
 	platform.Stdout, platform.Stderr = oldOut, oldErr
 	return stdout.String(), stderr.String(), code
 }
