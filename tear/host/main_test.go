@@ -144,18 +144,17 @@ func TestCloseUnverifiedSupervisorNotSignalled(t *testing.T) {
 // the handler path the roster trial runs, always in the closing form — that
 // exits nonzero is a plain named assertion, never an OK reply, with the one
 // input the product genuinely answers differently: a name this trial never
-// spawned while no session state directory stands dies in the worker
-// lifecycle lock before any roster read (exit 4, internal/cli/release.go:
-// 295-298), so exactly 4 is the expected answer there — the not-in-roster
-// refusal is unreachable before the lock, and no other code (the vacuous 0
-// included) passes. Once a spawn has created the session directory the same
+// spawned while no session state directory stands is refused before the
+// worker lifecycle lock (exit 3, internal/cli/release.go:297-303, SOH-854),
+// so exactly 3 is the expected answer there, and no other code (the old
+// lock failure 4 and the vacuous 0 included) passes. Once a spawn has created the session directory the same
 // never-spawned release reaches the product's not-in-roster refusal (exit 3,
 // internal/cli/release.go:306-312), and the working refusal of the closing
 // form (exit 3) stays expected for a rostered name, whose successful release
 // (exit 0) records it. The suppression mutant (accept any nonzero again)
 // turns the failing replies OK and this test fails; the over-strict mutants
 // (refuse the exit the product gives in either state) fail the expected
-// cases; the state-blind mutant (expect 4 with or without the session state)
+// cases; the state-blind mutant (expect exactly 3 with or without the session state)
 // fails the in-state refusal cases.
 func TestRosterReleaseFailureIsPlainAssertion(t *testing.T) {
 	// Fresh trial: no spawn ever ran and no session state directory stands —
@@ -164,8 +163,8 @@ func TestRosterReleaseFailureIsPlainAssertion(t *testing.T) {
 		code   int
 		assert string // the named assertion the reply must carry ("" = OK)
 	}{
-		{4, ""},
-		{3, "act-release-failed"},
+		{3, ""},
+		{4, "act-release-failed"},
 		{25, "act-release-failed"},
 		{0, "act-release-failed"},
 	} {
