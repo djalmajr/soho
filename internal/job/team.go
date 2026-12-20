@@ -151,10 +151,22 @@ func validatePair(key, value string, env platform.Env, cwd string) error {
 	if value == "" {
 		return exitErr(2, "team: empty value for "+key)
 	}
+	// SOH-870: a worker.env key spelled outside the family's own spelling is
+	// refused with the spawn's fixed message, ahead of the key gate, so it
+	// never falls through to an "unknown key" message; the message names the
+	// key, never a value.
+	if refusal := core.WorkerEnvSpellingRefusal(key); refusal != "" {
+		return exitErr(2, "team: "+refusal)
+	}
 	if !core.ConfigKeyOk(key) {
 		return exitErr(2, "team: unknown key '"+key+"'")
 	}
 	if !core.ConfigValueOk(key, value, env, cwd) {
+		// SOH-870: the family's refusals carry no value, so an invalid value
+		// under a worker.env key names the key only.
+		if _, family := core.WorkerEnvNameFromKey(key); family {
+			return exitErr(2, "team: invalid value for "+key)
+		}
 		return exitErr(2, "team: invalid value '"+value+"' for "+key)
 	}
 	return nil

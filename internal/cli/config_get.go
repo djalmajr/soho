@@ -43,6 +43,12 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 		platform.Die("usage: config get <key>", 2)
 	}
 	raw := argv[0]
+	// SOH-870: a worker.env key spelled outside the family's own spelling is
+	// refused with the spawn's fixed message before the key gate, so the
+	// value layer is never read for it and the message names the key only.
+	if refusal := core.WorkerEnvSpellingRefusal(raw); refusal != "" {
+		platform.Die("config get: "+refusal, 2)
+	}
 	if !configGetKeyOk(raw) {
 		platform.Die("config get: unknown key '"+raw+"'", 2)
 	}
