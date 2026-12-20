@@ -85,6 +85,22 @@ func soh848CloseReader(in io.Reader) {
 	}
 }
 
+// soh848Handed keeps the pipe ends whose descriptor numbers a test hands to
+// openChannel through TEAR_CHANNEL_FDS. openChannel wraps those numbers in its
+// own *os.File, so two files would own one descriptor: whichever closes second,
+// directly or through a GC finalizer, closes a number that a later test may
+// already reuse. The channel's files own the descriptors; the original pipe
+// ends stay referenced here so they are never closed or finalized.
+var soh848Handed []*os.File
+
+func soh848Hand(files ...*os.File) { soh848Handed = append(soh848Handed, files...) }
+
+func soh848CloseWriter(out io.Writer) {
+	if closer, ok := out.(io.Closer); ok {
+		_ = closer.Close()
+	}
+}
+
 func soh848ReadReply(t *testing.T, input io.Reader) map[string]any {
 	t.Helper()
 	line, err := bufio.NewReader(input).ReadString('\n')
@@ -319,19 +335,20 @@ func TestChannelFdsRules(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		defer requestR.Close()
 		defer requestW.Close()
 		replyR, replyW, err := os.Pipe()
 		if err != nil {
+			requestR.Close()
 			t.Fatal(err)
 		}
 		defer replyR.Close()
-		defer replyW.Close()
+		soh848Hand(requestR, replyW)
 		t.Setenv("TEAR_CHANNEL_FDS", fmt.Sprintf(" %d , %d ", requestR.Fd(), replyW.Fd()))
 		in, out, err := openChannel()
 		if err != nil {
 			t.Fatalf("openChannel with padded FDS: %v", err)
 		}
+		defer soh848CloseWriter(out)
 		inFile, ok := in.(*os.File)
 		if !ok {
 			t.Fatalf("padded FDS reader is %T, want *os.File", in)
@@ -568,15 +585,15 @@ func TestChannelPrecedence(t *testing.T) {
 			requestW.Close()
 			t.Fatal(err)
 		}
-		defer requestR.Close()
 		defer requestW.Close()
 		defer replyR.Close()
-		defer replyW.Close()
+		soh848Hand(requestR, replyW)
 		t.Setenv("TEAR_CHANNEL_FDS", fmt.Sprintf("%d,%d", requestR.Fd(), replyW.Fd()))
 		in, out, err := openChannel()
 		if err != nil {
 			t.Fatalf("openChannel with FDS: %v", err)
 		}
+		defer soh848CloseWriter(out)
 		if _, ok := in.(*os.File); !ok {
 			t.Fatalf("FDS did not win over ADDR/SOCKET: reader is %T, want *os.File", in)
 		}
