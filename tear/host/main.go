@@ -207,6 +207,7 @@ func main() {
 		os.Exit(3)
 	}
 	serveErr := serve(in, out, h.handle)
+	closeChannel(in)
 	// The reference's serveSystemOn closes the trial in its finally on every
 	// exit path; mirror it, so an abrupt stop (an id-less decode failure,
 	// tear hanging up) cannot leave held processes behind.
@@ -1077,7 +1078,9 @@ func (t *trial) env() []string {
 		name, _, _ := strings.Cut(kv, "=")
 		if testenv.IsSessionVar(name) || isFakehcVar(name) || strings.EqualFold(name, "TMPDIR") ||
 			strings.EqualFold(name, "XDG_CONFIG_HOME") || strings.EqualFold(name, "XDG_CACHE_HOME") ||
-			strings.EqualFold(name, "XDG_STATE_HOME") || strings.EqualFold(name, "XDG_DATA_HOME") {
+			strings.EqualFold(name, "XDG_STATE_HOME") || strings.EqualFold(name, "XDG_DATA_HOME") ||
+			strings.EqualFold(name, "LOCALAPPDATA") || strings.EqualFold(name, "USERPROFILE") ||
+			strings.EqualFold(name, "APPDATA") {
 			continue
 		}
 		out = append(out, kv)
@@ -1089,6 +1092,12 @@ func (t *trial) env() []string {
 	set("XDG_CACHE_HOME=" + filepath.Join(t.dir, "xdg", "cache"))
 	set("XDG_STATE_HOME=" + filepath.Join(t.dir, "xdg", "state"))
 	set("XDG_DATA_HOME=" + filepath.Join(t.dir, "xdg", "data"))
+	// Windows home/cache roots must not inherit the real user's paths. Keep
+	// the same AppData layout below the trial's home, which is already under
+	// the trial directory.
+	set("LOCALAPPDATA=" + filepath.Join(t.homeDir, "AppData", "Local"))
+	set("USERPROFILE=" + t.homeDir)
+	set("APPDATA=" + filepath.Join(t.homeDir, "AppData", "Roaming"))
 	set("TMPDIR=" + t.tmpHome)
 	set("SOHO_TRANSPORT=hc")
 	set("SOHO_STATE_DIR=" + t.stateDir)

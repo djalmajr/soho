@@ -15,6 +15,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"slices"
+	"strings"
 	"testing"
 )
 
@@ -261,6 +262,58 @@ func TestRosterReleaseFailureIsPlainAssertion(t *testing.T) {
 			t.Fatalf("check after in-state release %s exit %d: %+v", tc.name, tc.code, reply)
 		}
 		h.closeTrial()
+	}
+}
+
+// TestTrialEnvScrubsWindowsHomeAndCacheRoots holds F3 through trial.env:
+// the parent's Windows home/cache roots, including different casing, never
+// reach a child; each root is replaced by a path below the trial directory.
+func TestTrialEnvScrubsWindowsHomeAndCacheRoots(t *testing.T) {
+	root := t.TempDir()
+	previous := theHost
+	theHost = &host{root: root, tmp: filepath.Join(root, ".tmp", "soh823")}
+	defer func() { theHost = previous }()
+	dir := filepath.Join(root, "state-fixture")
+	tr := &trial{
+		dir: dir, stateDir: filepath.Join(dir, "state"), coreDir: filepath.Join(dir, "fakecore"),
+		homeDir: filepath.Join(dir, "home"), tmpHome: filepath.Join(dir, "tmp"), projDir: filepath.Join(dir, "proj"),
+	}
+	parentValues := map[string]string{}
+	for _, name := range []string{"LOCALAPPDATA", "USERPROFILE", "APPDATA"} {
+		parent := filepath.Join(root, "parent-"+name)
+		parentValues[name] = parent
+		t.Setenv(name, parent)
+		t.Setenv(strings.ToLower(name), parent+"-lower")
+	}
+	env := tr.env()
+	wantValues := map[string]string{
+		"LOCALAPPDATA": filepath.Join(tr.homeDir, "AppData", "Local"),
+		"USERPROFILE":  tr.homeDir,
+		"APPDATA":      filepath.Join(tr.homeDir, "AppData", "Roaming"),
+	}
+	for _, name := range []string{"LOCALAPPDATA", "USERPROFILE", "APPDATA"} {
+		var values []string
+		for _, kv := range env {
+			key, value, _ := strings.Cut(kv, "=")
+			if strings.EqualFold(key, name) {
+				values = append(values, value)
+			}
+		}
+		if len(values) != 1 {
+			t.Fatalf("trial env holds %d %s entries, want one replacement: %v", len(values), name, values)
+		}
+		if values[0] != wantValues[name] {
+			t.Fatalf("trial env %s=%q, want exact %q", name, values[0], wantValues[name])
+		}
+		rel, err := filepath.Rel(dir, values[0])
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
+			t.Fatalf("trial env %s=%q is not under %s (rel %q, err %v)", name, values[0], dir, rel, err)
+		}
+		for _, parent := range []string{parentValues[name], parentValues[name] + "-lower"} {
+			if values[0] == parent {
+				t.Fatalf("trial env retained parent %s=%q", name, parent)
+			}
+		}
 	}
 }
 
