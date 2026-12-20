@@ -1076,8 +1076,9 @@ func TestCloseEndsLiveWakeChildren(t *testing.T) {
 // through the production path — the choices handler over the model state: an
 // unwatched, unreported agent takes --add (the product arms it without
 // stopping or carrying anything), an agent only the other caller watches
-// takes a plain arm (the product leaves the other wake alone and answers
-// already-armed when the wake name is taken by it), and the --add over the
+// takes a plain arm (the product leaves the other wake alone and takes the
+// next free suffix for this caller's child when the wake name is taken by
+// the other's live child — SOH-852), and the --add over the
 // caller's own watched agent stays.
 func TestWakeChoicesOfferAddForUnwatchedAndCrossCallerArm(t *testing.T) {
 	h := &host{tmp: t.TempDir()}
@@ -1597,4 +1598,164 @@ func TestFakehcLaunchEnvDropsInheritedKnobs(t *testing.T) {
 			t.Fatalf("the deliberate knob did not take effect: stdout %q record %v", stdout, registered(core))
 		}
 	})
+}
+
+// ---------------------------------------------------------------------------------------------
+// SOH-872 and SOH-876: the gone end's attribution and the free-suffix name.
+
+// TestWakeInvariantGoneEndAttribution is SOH-872's invariant-level
+// reproduction: a wake child ended on a watched agent's gone observation —
+// the closing release of a released worker — holds a finished record with no
+// report behind it. The child's own captured output carries the gone status
+// it observed; the check attributes the end to it and holds. Without the
+// gone line the finished child has no known end and the failure stands (the
+// pre-fix reading, which failed the system trial whenever a bounded end wait
+// gave up and the end landed between the observe and the check).
+func TestWakeInvariantGoneEndAttribution(t *testing.T) {
+	// The gone end: the child's output records the observation.
+	b := newWakeFacts(t)
+	b.wake("wake-w0", "w0")
+	b.child(t, "wake-w0", "finished", callerTerminal, []string{"w0"}, true)
+	if err := os.WriteFile(filepath.Join(b.dir, "terminals", "wake-w0.out"), []byte("{\"agent\":\"w0\",\"status\":\"gone\",\"report\":\"\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertWakePasses(t, b)
+	// No gone line and no report: the end has no known reason — refused.
+	b = newWakeFacts(t)
+	b.wake("wake-w0", "w0")
+	b.child(t, "wake-w0", "finished", callerTerminal, []string{"w0"}, true)
+	if err := os.WriteFile(filepath.Join(b.dir, "terminals", "wake-w0.out"), []byte("{\"agent\":\"w0\",\"status\":\"working\"}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertWakeFails(t, b, "child-ends-when-settled")
+	// No captured output at all: proves nothing — refused.
+	b = newWakeFacts(t)
+	b.wake("wake-w0", "w0")
+	b.child(t, "wake-w0", "finished", callerTerminal, []string{"w0"}, true)
+	assertWakeFails(t, b, "child-ends-when-settled")
+}
+
+// TestWakeInvariantArmedNameAccurate holds the SOH-852 name obligation of
+// checkWake: an armed child landed on the name the model expected from the
+// core's live records before the run — the first free name of the suffix
+// walk. Landing on a taken name fails; the expected free suffix passes; an
+// event carrying no expectation (no armed name computed) leaves the name
+// unheld.
+func TestWakeInvariantArmedNameAccurate(t *testing.T) {
+	// The child landed on the base name although another caller holds it:
+	// refused.
+	b := newWakeFacts(t)
+	b.wake("wake-w0-2", "w0")
+	b.child(t, "wake-w0-2", "live", callerTerminal, []string{"w0"}, false)
+	b.facts.Events = []armEvent{{
+		Owner: callerTerminal, Requested: []string{"w0"}, Kind: "armed",
+		Name: "wake-w0", Agents: []string{"w0"}, ExpectName: "wake-w0-2",
+		ReportedAtArm: map[string]bool{},
+	}}
+	assertWakeFails(t, b, "armed-name-accurate")
+	// The child landed on the expected free suffix: held.
+	b = newWakeFacts(t)
+	b.wake("wake-w0-2", "w0")
+	b.child(t, "wake-w0-2", "live", callerTerminal, []string{"w0"}, false)
+	b.facts.Events = []armEvent{{
+		Owner: callerTerminal, Requested: []string{"w0"}, Kind: "armed",
+		Name: "wake-w0-2", Agents: []string{"w0"}, ExpectName: "wake-w0-2",
+		ReportedAtArm: map[string]bool{},
+	}}
+	assertWakePasses(t, b)
+	// No expectation computed: the name stays unheld.
+	b = newWakeFacts(t)
+	b.wake("wake-w0", "w0")
+	b.child(t, "wake-w0", "live", callerTerminal, []string{"w0"}, false)
+	b.facts.Events = []armEvent{{
+		Owner: callerTerminal, Requested: []string{"w0"}, Kind: "armed",
+		Name: "wake-w0", Agents: []string{"w0"},
+		ReportedAtArm: map[string]bool{},
+	}}
+	assertWakePasses(t, b)
+}
+
+// writeCoreRecParented writes one fake core record carrying its parent and
+// address — the shape the transport's listing maps (a record without an
+// address is refused: "hc ls returned a terminal without an address").
+func writeCoreRecParented(t *testing.T, coreDir, name, state, parent string) {
+	t.Helper()
+	data, _ := json.Marshal(map[string]any{"address": name, "name": name, "state": state, "parent": parent, "pid": 4242})
+	if err := os.WriteFile(filepath.Join(coreDir, "terminals", name+".json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// TestWakeNameExpectationSuffixWalk holds the SOH-876 expectation through the
+// real expectation function: the arm lands on the first name of the suffix
+// walk no other caller's live child holds — the derived name when free,
+// `wake-<agent>-2` when the other caller holds the base, the next suffix when
+// the suffix is held too. The caller's own live child is stopped by its plain
+// arm before the run and never blocks; a finished record never holds a name;
+// the multi-agent set's hashed base takes the suffixes the same way.
+func TestWakeNameExpectationSuffixWalk(t *testing.T) {
+	tr, _ := systemTrial(t)
+	base := wakeBaseName([]string{names[0]})
+	if base != "wake-"+names[0] {
+		t.Fatalf("the single-agent base = %q, want wake-%s", base, names[0])
+	}
+	// Free: the derived name itself.
+	if got := tr.wakeNameExpectation(callerTerminal, base); got != base {
+		t.Fatalf("the free base expectation = %q, want %q", got, base)
+	}
+	// Another caller's live child holds the base: the next free suffix —
+	// the SOH-876 named expectation, armed on wake-<agent>-2.
+	writeCoreRecParented(t, tr.coreDir, base, "live", wakeOtherCaller)
+	if got := tr.wakeNameExpectation(callerTerminal, base); got != base+"-2" {
+		t.Fatalf("the held-base expectation = %q, want %q", got, base+"-2")
+	}
+	// The suffix held too: the walk continues.
+	writeCoreRecParented(t, tr.coreDir, base+"-2", "live", wakeOtherCaller)
+	if got := tr.wakeNameExpectation(callerTerminal, base); got != base+"-3" {
+		t.Fatalf("the held-suffix expectation = %q, want %q", got, base+"-3")
+	}
+	// The caller's own live child: stopped by its plain arm before the run —
+	// not a blocker.
+	writeCoreRecParented(t, tr.coreDir, base+"-3", "live", callerTerminal)
+	if got := tr.wakeNameExpectation(callerTerminal, base); got != base+"-3" {
+		t.Fatalf("the own-live expectation = %q, want %q", got, base+"-3")
+	}
+	// A finished record never holds a name (the product removes its own
+	// finished child first).
+	writeCoreRecParented(t, tr.coreDir, base+"-4", "finished", wakeOtherCaller)
+	if got := tr.wakeNameExpectation(callerTerminal, base+"-4"); got != base+"-4" {
+		t.Fatalf("the finished-record expectation = %q, want %q", got, base+"-4")
+	}
+	// The multi-agent set: the hashed base, suffixes riding the same walk.
+	hashed := wakeBaseName([]string{names[0], names[1]})
+	if len(hashed) != len("wake-")+8 || !strings.HasPrefix(hashed, "wake-") {
+		t.Fatalf("the multi-agent base = %q, want wake- plus 8 hex digits", hashed)
+	}
+	writeCoreRecParented(t, tr.coreDir, hashed, "live", wakeOtherCaller)
+	if got := tr.wakeNameExpectation(callerTerminal, hashed); got != hashed+"-2" {
+		t.Fatalf("the held hashed base expectation = %q, want %q", got, hashed+"-2")
+	}
+}
+
+// TestWaitWakeNameFreeSettlesHolder holds the arm's quiescence of the derived
+// name: with nothing held it answers at once; with another caller's live
+// holder it returns when the record stops being live — the end landing — so
+// the expectation and the product's suffix walk read the same settled state.
+func TestWaitWakeNameFreeSettlesHolder(t *testing.T) {
+	tr, _ := systemTrial(t)
+	base := wakeBaseName([]string{names[0]})
+	start := time.Now()
+	tr.waitWakeNameFree(base, callerTerminal)
+	if time.Since(start) > time.Second {
+		t.Fatalf("waitWakeNameFree waited %v with nothing held", time.Since(start))
+	}
+	writeCoreRecParented(t, tr.coreDir, base, "live", wakeOtherCaller)
+	go func() {
+		time.Sleep(300 * time.Millisecond)
+		writeCoreRecParented(t, tr.coreDir, base, "finished", wakeOtherCaller)
+	}()
+	tr.waitWakeNameFree(base, callerTerminal)
+	if rec, ok := coreRecordOf(tr.coreDir, base); !ok || rec.State != "finished" {
+		t.Fatalf("waitWakeNameFree returned with the holder still live: %+v ok=%v", rec, ok)
+	}
 }
