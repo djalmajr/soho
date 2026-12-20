@@ -4,12 +4,15 @@
 // One wake trial arms wake children, re-arms them (`replaced` stops only the
 // caller's own recorded live wakes; `carried` re-watches the agents they
 // still watched that remain in the roster), adds to a wake (`--add` skips
-// covered agents), meets `already-armed` when a live child of the name is
-// another caller's, `already-complete` when the requested report is already
-// complete, and watches the wake child end once every watched agent settled
-// (or, with `--any`, once one did). The semantics live in internal/wait
-// (cmdWake, stopPreviousWakes, uncoveredWakeAgents, unwatchedWakeAgents);
-// this file models their observable outcomes and never copies their guards.
+// covered agents), takes the next free suffix when a live child of the
+// derived name is another caller's (SOH-852: `already-armed` stays the answer
+// of the caller's own recorded live wake), meets `already-complete` when the
+// requested report is already complete, and watches the wake child end once
+// every watched agent settled (or, with `--any`, once one did) or once one
+// watched agent's closing release left it gone. The semantics live in
+// internal/wait (cmdWake, stopPreviousWakes, uncoveredWakeAgents,
+// unwatchedWakeAgents, wakeChildArm); this file models their observable
+// outcomes and never copies their guards.
 //
 // The planted bug "drop-carry": the observe (settle) loses one carried agent
 // from the wake records it reports, so the carried/carry invariants fail and
@@ -17,6 +20,8 @@
 package main
 
 import (
+	"crypto/sha256"
+	"encoding/hex"
 	"encoding/json"
 	"fmt"
 	"maps"
@@ -49,22 +54,24 @@ const (
 	// wakeOtherCaller is the second orchestrator's terminal identity: wakes
 	// it arms are another caller's and are never replaced by this trial's.
 	wakeOtherCaller = "tear-host-terminal-2"
-	// wakeChildExitWait bounds the report action's wait for the wake children
-	// its settlement should end (the same 10 s answer budget, with margin);
-	// the poll below is the fake core's record.
-	wakeChildExitWait = 8 * time.Second
-	wakeChildPoll     = 150 * time.Millisecond
+	wakeChildPoll   = 150 * time.Millisecond
 )
 
 // wakeRec is one wake the model armed: the terminal name, the agents it
-// watches in arm order, whose caller owns it, whether it was armed --any, and
-// the agents carried into it at arm time.
+// watches in arm order, whose caller owns it, whether it was armed --any, the
+// agents carried into it at arm time, and the generation's act stamp.
 type wakeRec struct {
 	Name    string
 	Agents  []string
 	Owner   string
 	Any     bool
 	Carried []string
+	// Gen stamps the act number of the arm that created this wake generation
+	// (the system model's act count; 0 in the wake trial's single session,
+	// whose guards never read it). The gone attribution binds the close
+	// guards to it: a close of an earlier generation never justifies this
+	// generation's end (SOH-855's rule, the stale-generation fix's).
+	Gen int
 }
 
 // armEvent is one arming run the model recorded: what it asked for, what the
@@ -83,6 +90,10 @@ type armEvent struct {
 	// model's own wakes and roster: the check holds the answer to these.
 	ExpectReplaced []string
 	ExpectCarried  []string
+	// ExpectName is the name the arm must land on, computed before the run
+	// from the core's live records: the first free name of the suffix walk
+	// over the final armed set (SOH-852). Empty when the run arms no child.
+	ExpectName string
 	// ReportedAtArm is the model's report-pointer set when the run started —
 	// the set soho's already-complete check reads: an agent already complete
 	// then is never armed, whatever the run answered.
@@ -366,15 +377,24 @@ func (t *trial) wakeAct(id int, a wakeAction) (*Reply, error) {
 	// at that moment: the report counts the choices from it (the choices
 	// handler records what was offered the same way).
 	t.logTrialEvent("act", map[string]any{"action": a, "wakes": t.wake.wakes})
+	// Quiescence: a wake child's end lands after the act that triggered it
+	// (the child's poll, then the supervisor's record write), and a bounded
+	// end wait that gave up leaves the end pending — a later act would read
+	// the child mid-transition. Wait, bounded, for every justified end to
+	// hold its finished record before this act reads or changes anything.
+	// Every bounded wait the act runs shares the one act-wide deadline, so
+	// their stack stays under Tear's 10 s answer bound.
+	deadline := time.Now().Add(wakeActWaitBudget)
+	t.waitWakeEndsQuiescent(deadline)
 	switch a.Op {
 	case "spawn":
 		return t.actSpawn(id, a.Name)
 	case "release":
 		return t.actRelease(id, a.Name)
 	case "arm":
-		return t.wakeArm(id, a)
+		return t.wakeArm(id, a, deadline)
 	case "report":
-		return t.wakeReport(id, a.Name)
+		return t.wakeReport(id, a.Name, deadline)
 	case "settle":
 		return t.wakeSettle(id, a.Name)
 	default:
@@ -386,7 +406,7 @@ func (t *trial) wakeAct(id int, a wakeAction) (*Reply, error) {
 // records what it answered. The expectations the check holds — the replaced
 // terminals and the carried agents — are computed from the model's own state
 // before the run.
-func (t *trial) wakeArm(id int, a wakeAction) (*Reply, error) {
+func (t *trial) wakeArm(id int, a wakeAction, deadline time.Time) (*Reply, error) {
 	m := t.wake
 	if len(a.Names) == 0 {
 		return newReply(id, nil).failDefect("arm action names no agent"), nil
@@ -406,6 +426,14 @@ func (t *trial) wakeArm(id int, a wakeAction) (*Reply, error) {
 	rosterBefore := slices.Clone(t.live)
 	sort.Strings(rosterBefore)
 	expectReplaced, expectCarried := t.wakeArmExpectations(a, ownerWakes, rosterBefore, m.pointered, t.wakesDirOrder())
+	// SOH-852: settle the final set's derived name's other-caller holder
+	// before the expectation reads it — the handoff window a closing release
+	// leaves, while the old child's gone end is still landing — so the
+	// expectation and the product's suffix walk read the same settled state.
+	if final := t.wakeArmFinalAgents(a, m.pointered, expectCarried, ownerWakes); len(final) > 0 {
+		t.waitWakeNameFree(wakeBaseName(final), owner, deadline)
+	}
+	expectName := t.wakeArmNameExpectation(owner, a, m.pointered, expectCarried, ownerWakes)
 	args := append([]string{"wait"}, a.Names...)
 	args = append(args, "--wake")
 	if a.Any {
@@ -440,6 +468,7 @@ func (t *trial) wakeArm(id int, a wakeAction) (*Reply, error) {
 		Owner: owner, Requested: slices.Clone(a.Names), Kind: kind, Name: name,
 		Agents: agents, Replaced: replaced, Carried: carried,
 		ExpectReplaced: expectReplaced, ExpectCarried: expectCarried,
+		ExpectName:    expectName,
 		ReportedAtArm: maps.Clone(m.pointered),
 	}
 	m.events = append(m.events, event)
@@ -538,7 +567,7 @@ func stringList(v any) []string {
 // wakeReport writes one worker's report the way a worker does — the report
 // file under the state dir's reports tree and the last-report pointer — and
 // then waits, bounded, for the wake children its settlement should end.
-func (t *trial) wakeReport(id int, name string) (*Reply, error) {
+func (t *trial) wakeReport(id int, name string, deadline time.Time) (*Reply, error) {
 	if !t.wake.pointered[name] {
 		sess, err := t.sessDir()
 		if err != nil {
@@ -562,7 +591,7 @@ func (t *trial) wakeReport(id int, name string) (*Reply, error) {
 		t.wake.reported[name] = true
 		t.wake.pointered[name] = true
 	}
-	t.waitWakeChildrenEnd()
+	t.waitWakeChildrenEnd(deadline)
 	return newReply(id, []string{nodeName}).okResult(map[string]any{"reported": name}), nil
 }
 
@@ -571,12 +600,24 @@ func (t *trial) wakeReport(id int, name string) (*Reply, error) {
 // them. The set handed in is the model's current pointers: a released agent
 // has none, however its report ended earlier.
 func wakeShouldExit(w wakeRec, reported map[string]bool) bool {
+	return wakeEndJustified(w, func(agent string) bool { return reported[agent] })
+}
+
+// wakeEndJustified reports whether the product's termination rule ends one
+// wake's child given which of its watched agents are settled: an `--any` wake
+// ends on the first settled agent, every other wake only when all of them are
+// (internal/wait/wait.go — `--any` answers the pass on the first settled
+// agent; the plain pass ends only when no worker is pending). This is the one
+// rule the model's end waits and the check's gone attribution both read: a
+// gone line for one agent of a plain multi-agent wake ends nothing while the
+// rest still work.
+func wakeEndJustified(w wakeRec, settled func(agent string) bool) bool {
 	if len(w.Agents) == 0 {
 		return false
 	}
 	answered := 0
 	for _, agent := range w.Agents {
-		if reported[agent] {
+		if settled(agent) {
 			answered++
 		}
 	}
@@ -586,24 +627,18 @@ func wakeShouldExit(w wakeRec, reported map[string]bool) bool {
 	return answered == len(w.Agents)
 }
 
-// waitWakeChildrenEnd blocks, bounded, until every wake whose agents settled
-// holds a finished record in the fake core; the check then reads the same
-// records, so a child that never ends fails the child invariant instead of
-// leaving the snapshot to chance.
-func (t *trial) waitWakeChildrenEnd() {
-	deadline := time.Now().Add(wakeChildExitWait)
+// waitWakeChildrenEnd blocks until every justified wake end holds a finished
+// record in the fake core — the one justified-end predicate wakeEndPending
+// reads, so a gone-justified end (the product's termination rule over the
+// owner's current-generation close) waits like a report end — and the check
+// then reads the same records, so a child that never ends fails the child
+// invariant instead of leaving the snapshot to chance. The deadline is the
+// act-wide one every bounded wait of the act shares.
+func (t *trial) waitWakeChildrenEnd(deadline time.Time) {
 	for {
 		pending := false
 		for _, w := range t.wake.wakes {
-			view := map[string]bool{}
-			for _, agent := range w.Agents {
-				view[agent] = t.pointeredFor(w.Owner, agent)
-			}
-			if !wakeShouldExit(w, view) {
-				continue
-			}
-			rec, ok := coreRecordOf(t.coreDir, w.Name)
-			if !ok || rec.State != "finished" {
+			if t.wakeEndPending(w) {
 				pending = true
 			}
 		}
@@ -622,6 +657,274 @@ func (t *trial) pointeredFor(owner, agent string) bool {
 		return t.system.pointeredOf(owner, agent)
 	}
 	return t.wake.pointered[agent]
+}
+
+// wakeActWaitBudget is the one deadline every bounded wait one act runs
+// shares — the start-of-act quiescence, the arm's name-free settle, the
+// close release's gone ends and the report's child ends — so their stack
+// stays under Tear's 10 s act answer bound with a second of margin (the act
+// also runs the soho command itself). A wait that gives up at the deadline
+// leaves the end landing after the act — the case the next act's
+// quiescence settles. The individual bounds below clamp each wait within
+// the budget; none is raised.
+const wakeActWaitBudget = 9 * time.Second
+
+// wakeQuiescentBound bounds the start-of-act quiescence wait within the
+// act-wide budget: shorter than the acts' own end waits, because it only
+// ever finds an end a bounded wait gave up on — the end itself lands within
+// the child's poll — so the quiescence answers at once in the common case
+// and never eats the budget the act's other waits need.
+const wakeQuiescentBound = 3 * time.Second
+
+// waitWakeEndsQuiescent waits, bounded, for every wake child end the model
+// can justify to hold its finished record: a wake whose watched agents
+// settled (the owner's pointers are in place) or whose owner closed-released
+// a watched agent (the gone end the guards justify). An end a bounded wait
+// gave up on lands after the act that triggered it returned, so a later act
+// would read the child mid-transition — its guard window open on a name that
+// vanishes on its own, the check reading a finished record no report explains.
+// This wait settles those ends before the act reads or changes anything; with
+// nothing pending it answers at once.
+func (t *trial) waitWakeEndsQuiescent(deadline time.Time) {
+	if t.wake == nil {
+		return
+	}
+	// The quiescence keeps its own shorter bound within the act-wide
+	// deadline: it only ever finds an end a bounded wait gave up on, and it
+	// never eats the budget the act's other waits need.
+	bound := time.Now().Add(wakeQuiescentBound)
+	if bound.After(deadline) {
+		bound = deadline
+	}
+	for {
+		pending := false
+		for _, w := range t.wake.wakes {
+			if t.wakeEndPending(w) {
+				pending = true
+			}
+		}
+		if !pending || time.Now().After(bound) {
+			return
+		}
+		time.Sleep(wakeChildPoll)
+	}
+}
+
+// wakeEndPending reports whether one wake's justified end has not landed yet:
+// the child should have ended (the owner's pointers cover it, `--any`
+// included), or the product's termination rule justifies the gone end of the
+// owner's current-generation closing release (a non-`--any` wake with a
+// watched agent still working is not pending-to-end — the product keeps that
+// child live and no act waits for an end that cannot land), and the core
+// record is not finished.
+func (t *trial) wakeEndPending(w wakeRec) bool {
+	view := map[string]bool{}
+	for _, agent := range w.Agents {
+		view[agent] = t.pointeredFor(w.Owner, agent)
+	}
+	should := wakeShouldExit(w, view)
+	if !should && t.system != nil {
+		should = t.system.goneEndJustified(w, view)
+	}
+	if !should {
+		return false
+	}
+	rec, ok := coreRecordOf(t.coreDir, w.Name)
+	return !ok || rec.State != "finished"
+}
+
+// waitGoneEnds blocks until every wake watching one agent holds a finished
+// record in the fake core: the gone end is the child's wait observing the
+// removed worker, and the record turns finished a poll later. A non-`--any`
+// wake whose other watched agents are not settled yet keeps its child live
+// under the product's termination rule — it is skipped, never waited for,
+// or the act burns its whole budget on an end that cannot land. The deadline
+// is the act-wide one every bounded wait of the act shares.
+//
+// The system release act calls it — the wake trial's spawns stay stateless
+// (no registration knob), so its children never see the gone observation.
+func (t *trial) waitGoneEnds(agent string, deadline time.Time) {
+	for {
+		pending := false
+		for _, w := range t.wake.wakes {
+			if !slices.Contains(w.Agents, agent) {
+				continue
+			}
+			if !w.Any {
+				blocked := false
+				for _, other := range w.Agents {
+					if other != agent && !t.goneSettled(w, other) {
+						blocked = true
+					}
+				}
+				if blocked {
+					continue
+				}
+			}
+			rec, ok := coreRecordOf(t.coreDir, w.Name)
+			if !ok || rec.State != "finished" {
+				pending = true
+			}
+		}
+		if !pending || time.Now().After(deadline) {
+			return
+		}
+		time.Sleep(wakeChildPoll)
+	}
+}
+
+// goneSettled reports whether one watched agent already reached a terminal
+// state without the close now running: its report pointer is in place, or an
+// earlier current-generation closing release already ended it gone.
+func (t *trial) goneSettled(w wakeRec, agent string) bool {
+	if t.pointeredFor(w.Owner, agent) {
+		return true
+	}
+	if t.system == nil {
+		return false
+	}
+	return t.system.closedAgents(w)[agent]
+}
+
+// wakeBaseName is the derived name the product arms `wait <agents> --wake`
+// under, by the naming rule the product documents (skills/soho/references/
+// feature-map.md: `wake-<agent>`, or `wake-` and eight hex digits for several
+// agents): a single agent whose name fits the native terminal name rule takes
+// `wake-<agent>`; every other set takes `wake-` plus the first 8 hex digits
+// of the SHA-256 of the sorted agent names joined by ",". The model mirrors
+// the documented convention so the suffix walk has its base; where the child
+// lands is read from the core's live records, never from the arm's answer.
+func wakeBaseName(agents []string) string {
+	if len(agents) == 1 {
+		if name := "wake-" + agents[0]; wakeNameFits(name) {
+			return name
+		}
+	}
+	sorted := slices.Clone(agents)
+	slices.Sort(sorted)
+	sum := sha256.Sum256([]byte(strings.Join(sorted, ",")))
+	return "wake-" + hex.EncodeToString(sum[:])[:8]
+}
+
+// wakeNameFits reports whether one name satisfies the native terminal name
+// rule (internal/transport/contracts.go:1035: 1 to 32 characters of lowercase
+// letters, digits, hyphen and underscore) — the bound that ends the product's
+// suffix walk too.
+func wakeNameFits(name string) bool {
+	if len(name) < 1 || len(name) > 32 {
+		return false
+	}
+	for _, r := range name {
+		switch {
+		case r >= 'a' && r <= 'z', r >= '0' && r <= '9', r == '-', r == '_':
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// wakeNameCandidate is the try-th name of the suffix walk: the derived name
+// itself for try 0, then `<name>-2`, `<name>-3`, … — the documented free
+// suffix rule the product's arm search walks (the spawn collision's rename
+// uses the same shape). It reports false once the candidate stops satisfying
+// the native terminal name rule.
+func wakeNameCandidate(base string, try int) (string, bool) {
+	name := base
+	if try > 0 {
+		name = fmt.Sprintf("%s-%d", base, try+1)
+	}
+	if !wakeNameFits(name) {
+		return "", false
+	}
+	return name, true
+}
+
+// wakeNameExpectation names the child the arm lands on, read from the core's
+// live records before the run: the first name of the suffix walk that no live
+// terminal of another caller holds (SOH-852 — another caller's live child
+// never blocks the arm and the arm never lands on a taken name). The
+// caller's own live wake is stopped by its plain arm before the run, and a
+// finished record never holds a name (the product removes its own finished
+// child first), so neither blocks. No trial state reaches the walk's name-rule
+// bound; the base answers should it ever.
+func (t *trial) wakeNameExpectation(owner, base string) string {
+	for try := 0; ; try++ {
+		candidate, ok := wakeNameCandidate(base, try)
+		if !ok {
+			return base
+		}
+		if !t.nameHeldLive(candidate, owner) {
+			return candidate
+		}
+	}
+}
+
+// wakeArmFinalAgents names the agents the product arms for one arm request:
+// the requested agents minus the already-complete ones (the pointers in
+// place at arm time — soho excludes them before anything is stopped or
+// armed), plus the carried agents the expectations named (the plain arm;
+// they exclude the complete). --add keeps the older reconciliation instead:
+// it drops the agents the caller's own live wakes cover and carries nothing.
+// An empty set arms nothing (not-armed, or the covered answer) and no name
+// is derived for it.
+func (t *trial) wakeArmFinalAgents(a wakeAction, pointered map[string]bool, expectCarried []string, ownerWakes []wakeRec) []string {
+	out := []string{}
+	if a.Add {
+		covered := map[string]bool{}
+		for _, w := range ownerWakes {
+			if rec, ok := coreRecordOf(t.coreDir, w.Name); ok && rec.State == "live" {
+				for _, agent := range w.Agents {
+					covered[agent] = true
+				}
+			}
+		}
+		for _, n := range a.Names {
+			if !covered[n] && !pointered[n] {
+				out = append(out, n)
+			}
+		}
+		return out
+	}
+	for _, n := range a.Names {
+		if !pointered[n] {
+			out = append(out, n)
+		}
+	}
+	return append(out, expectCarried...)
+}
+
+// wakeArmNameExpectation names the child the arm lands on: the product
+// derives the name from the final armed set — not the bare request — and
+// walks the suffixes until a live record leaves one free (SOH-852). An empty
+// final set arms nothing and carries no expectation.
+func (t *trial) wakeArmNameExpectation(owner string, a wakeAction, pointered map[string]bool, expectCarried []string, ownerWakes []wakeRec) string {
+	final := t.wakeArmFinalAgents(a, pointered, expectCarried, ownerWakes)
+	if len(final) == 0 {
+		return ""
+	}
+	return t.wakeNameExpectation(owner, wakeBaseName(final))
+}
+
+// nameHeldLive reports whether a live core record of the name belongs to
+// another caller.
+func (t *trial) nameHeldLive(name, owner string) bool {
+	rec, ok := coreRecordOf(t.coreDir, name)
+	return ok && rec.State == "live" && rec.Parent != owner
+}
+
+// waitWakeNameFree waits, bounded, for the derived name's other-caller live
+// holder to stop being live: the handoff window a closing release leaves,
+// while the old child's gone end is still landing. The expectation must read
+// the state the product's suffix walk reads moments later, or the two read
+// different sides of the end. The only holder this walk meets is one the end
+// lands on (a plain-released agent's orphan child sits under a renamed
+// spawn's name, never this base); nothing held answers at once. The deadline
+// is the act-wide one every bounded wait of the act shares.
+func (t *trial) waitWakeNameFree(base, owner string, deadline time.Time) {
+	for t.nameHeldLive(base, owner) && time.Now().Before(deadline) {
+		time.Sleep(wakeChildPoll)
+	}
 }
 
 // wakeSettle runs the foreground `soho wait <name>` that settles the agent
@@ -664,9 +967,9 @@ func (t *trial) wakeSettle(id int, name string) (*Reply, error) {
 // the reconciliation must answer get their arms too: an unwatched agent takes
 // --add (the product arms it without stopping or carrying anything), and an
 // agent only the other caller watches takes a plain arm (the product leaves
-// the other wake alone and answers already-armed when the wake name is
-// taken by it). The order is the name pool's, so the same quiet state always
-// offers the same choices.
+// the other wake alone and takes the next free suffix for this caller's child
+// when the wake name is taken by the other's live child — SOH-852). The order
+// is the name pool's, so the same quiet state always offers the same choices.
 func (t *trial) wakeChoices() []any {
 	m := t.wake
 	choices := []any{}
@@ -706,8 +1009,9 @@ func (t *trial) wakeChoices() []any {
 				choices = append(choices, map[string]any{"weight": 1, "action": map[string]any{"op": "arm", "names": []string{n}, "other": true}})
 			case !callerWatches:
 				// The arm of an agent only the other caller watches (F3.2):
-				// the product stops nothing of the other caller's and the run
-				// answers already-armed when the wake name is taken by it.
+				// the product stops nothing of the other caller's and takes
+				// the next free suffix for this caller's child when the wake
+				// name is taken by its live child (SOH-852).
 				choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "arm", "names": []string{n}}})
 			}
 			choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "report", "name": n}})
@@ -870,6 +1174,12 @@ type wakeFacts struct {
 	// dirs); nil falls back to the flat maps — the wake model's one session.
 	PointerOf  func(owner, agent string) bool
 	ReportedOf func(owner, agent string) bool
+	// Guards are the system trial's guard events: the gone attribution binds
+	// them to the wake's generation — a close guard after the wake's arm
+	// stamp closed a watched agent the child observed gone. Nil in the wake
+	// trial, whose stateless spawns never see a real gone observation and
+	// whose model holds exactly the current generation.
+	Guards []systemGuardEvent
 }
 
 // checkWake runs the wake invariants over the facts and reports the first
@@ -966,6 +1276,15 @@ func checkWake(f wakeFacts) (name, message string, expected, observed any) {
 		if !slices.Equal(ev.Carried, ev.ExpectCarried) {
 			return "carried-accurate", fmt.Sprintf("the arm for %v carried %v, want exactly %v", ev.Requested, ev.Carried, ev.ExpectCarried), ev.ExpectCarried, ev.Carried
 		}
+		// armed-name-accurate (SOH-852): the child landed on the name the
+		// model expected from the core's live records before the run — the
+		// first free name of the suffix walk. Another caller's live child of
+		// the derived name never blocks the arm, and the arm never lands on
+		// a taken name; the old already-armed answer belongs to this
+		// caller's own recorded live wake, which a plain arm stops first.
+		if ev.ExpectName != "" && ev.Name != ev.ExpectName {
+			return "armed-name-accurate", fmt.Sprintf("the arm for %v landed on %s, want the free suffix name %s", ev.Requested, ev.Name, ev.ExpectName), ev.ExpectName, ev.Name
+		}
 	}
 	// no-arm-when-complete: an agent whose report was already complete when
 	// an arming ran is never armed by it — not requested, not carried — and
@@ -1016,18 +1335,50 @@ func checkWake(f wakeFacts) (name, message string, expected, observed any) {
 			if !noteExists(f.CoreDir, w.Name) {
 				return "child-ends-when-settled", "the finished wake " + w.Name + " left no exit note", "a note", nil
 			}
-			settledAny := false
-			for _, agent := range w.Agents {
+			reportedOf := func(agent string) bool {
 				reported := f.Reported[agent]
 				if f.ReportedOf != nil {
 					reported = f.ReportedOf(w.Owner, agent)
 				}
-				if reported {
+				return reported
+			}
+			settledAny := false
+			for _, agent := range w.Agents {
+				if reportedOf(agent) {
 					settledAny = true
 				}
 			}
+			// The gone end: a closing release of a watched agent ends the
+			// child on the gone observation exactly as a settled report ends
+			// it, and the child's own captured output records the status it
+			// observed. The end holds only under the product's own termination
+			// rule — an `--any` wake on the first settled watched agent, every
+			// other wake only when each watched agent is settled (report or
+			// gone) — and the observations belong to the child's current
+			// generation: the system trial's guards bind a close guard after
+			// the wake's arm stamp to a watched agent the child observed gone.
+			// A finished child with none of these ended for a reason the model
+			// does not know — the failure stands.
 			if !settledAny {
-				return "child-ends-when-settled", fmt.Sprintf("the wake %s ended although no watched agent ever carried a complete report", w.Name), "a settled agent", w.Agents
+				gone := wakeGoneObservations(f.CoreDir, w)
+				justified := len(gone) > 0 && wakeEndJustified(w, func(agent string) bool {
+					return reportedOf(agent) || gone[agent]
+				})
+				if justified && f.Guards != nil {
+					justified = false
+					for _, g := range f.Guards {
+						if g.Op != "release" || !g.Close || g.Exit != 0 || g.Owner != w.Owner || g.At <= w.Gen {
+							continue
+						}
+						if slices.Contains(w.Agents, g.Name) && gone[g.Name] {
+							justified = true
+							break
+						}
+					}
+				}
+				if !justified {
+					return "child-ends-when-settled", fmt.Sprintf("the wake %s ended although no watched agent ever carried a complete report", w.Name), "a settled agent", w.Agents
+				}
 			}
 		}
 	}
@@ -1039,6 +1390,40 @@ func checkWake(f wakeFacts) (name, message string, expected, observed any) {
 		}
 	}
 	return "", "", nil, nil
+}
+
+// wakeGoneObservations names the watched agents the wake child's own captured
+// output records gone: the fake core captures the child's output under the
+// trial's core directory (terminals/<name>.out), and the child's wait prints
+// the status it observed per poll — a closing release of a watched agent ends
+// the wait on `gone` exactly as a settled report ends it on `done`. Every
+// line is parsed as that JSON (never a substring match): a line that does not
+// parse proves nothing, and an agent the wake does not watch never counts — a
+// gone line for another caller's worker is not this child's end. An unreadable
+// output proves nothing and answers empty: the failure stands.
+func wakeGoneObservations(coreDir string, w wakeRec) map[string]bool {
+	data, err := os.ReadFile(filepath.Join(coreDir, "terminals", w.Name+".out"))
+	if err != nil {
+		return nil
+	}
+	gone := map[string]bool{}
+	for _, line := range strings.Split(string(data), "\n") {
+		line = strings.TrimSpace(line)
+		if !strings.HasPrefix(line, "{") {
+			continue
+		}
+		var obs struct {
+			Agent  string `json:"agent"`
+			Status string `json:"status"`
+		}
+		if err := json.Unmarshal([]byte(line), &obs); err != nil {
+			continue
+		}
+		if obs.Status == "gone" && slices.Contains(w.Agents, obs.Agent) {
+			gone[obs.Agent] = true
+		}
+	}
+	return gone
 }
 
 func slicesEqualUnordered(a, b []string) bool {
