@@ -93,6 +93,18 @@ func TestRequestStrOrNullSurrogateEscape(t *testing.T) {
 	}
 }
 
+func TestRequestStrSurrogateEscape(t *testing.T) {
+	req := Request{Raw: map[string]json.RawMessage{"test": json.RawMessage(`"\ud800"`)}}
+	if _, ok := req.str("test"); ok {
+		t.Fatal("Request.str accepted a lone surrogate escape")
+	}
+	req.Raw["test"] = json.RawMessage(`"\ud83d\ude00"`)
+	got, ok := req.str("test")
+	if !ok || got != "😀" {
+		t.Errorf("Request.str(valid pair) = %q, %v; want 😀, true", got, ok)
+	}
+}
+
 func TestParseRequestSurrogateEscapesRefuseCollapseBeforeDuplicateCheck(t *testing.T) {
 	line := `{"v":4,"id":1,"op":"check","nowNs":"1","calls":[{"id":"\ud800","service":"s","method":"m","path":"/","headers":{},"body":null,"started":true},{"id":"\udfff","service":"s","method":"m","path":"/","headers":{},"body":null,"started":true}]}`
 	_, err := parseRequest(line)
