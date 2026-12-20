@@ -1,16 +1,12 @@
 package core
 
-// consumerConfigDefaults is the SOH-844 table of scalar config keys whose
-// consumers default to a value: when no layer sets the key (environment,
-// user file, project file and session file all silent), `soho config get`
-// prints the fallback each consumer reads, so the command and the consumer
-// never disagree on an unset key. The table carries exactly the keys the
-// card names: update_check (doctor), reuse_workers and multi_role (roster,
-// spawn, env, doctor), auto_approve (roster, wait), test_strength (dispatch,
-// wait) and review_reach (the wait's settled-report advisory). The keys stay
-// out of ConfigScalarKeys, so `soho config` keeps the frozen listing order
-// and its defaults-layer values, and a key missing here keeps printing the
-// listing's VALUE column.
+// consumerConfigDefaults is the table of scalar config keys whose consumers
+// have one fixed fallback when no layer sets the key (environment, user file,
+// project file and session file all silent), `soho config get` prints that
+// fallback. Keys with kind-, role-, layer- or transport-dependent defaults
+// stay out. The keys stay out of ConfigScalarKeys, so `soho config` keeps the
+// frozen listing order and its defaults-layer values, and a key missing here
+// keeps printing the listing's VALUE column.
 //
 // The consumers keep their own literals: making them read this table would
 // touch packages outside the card's Owned files, so
@@ -23,6 +19,13 @@ var consumerConfigDefaults = map[string]string{
 	"review_reach":  "on",
 	"auto_approve":  "off",
 	"test_strength": "on",
+	"regrid":        "on",
+	"trust_cwd":     "on",
+	"lanes":         "on",
+	"layout":        "split",
+	"brief_lint":    "warn",
+	"panes":         "4",
+	"hooks_review":  "trust",
 }
 
 // ConfigDefaultFor reports the fallback the key's consumer reads when no

@@ -160,19 +160,63 @@ func TestConfigGetTestStrengthPrintsTheConsumerDefault(t *testing.T) {
 	}
 }
 
+func assertConfigGetConsumerDefault(t *testing.T, key, fallback, projectValue, envValue, envName string) {
+	t.Helper()
+	env, cwd := configDefaultsFixture(t)
+	check := func(phase, want string) {
+		t.Helper()
+		code, out, errOut := runIn(t, []string{"config", "get", key}, env, cwd)
+		if code != 0 || out != want+"\n" || errOut != "" {
+			t.Fatalf("%s %s: code=%d out=%q err=%q, want %q", key, phase, code, out, errOut, want+"\n")
+		}
+	}
+	check("unset", fallback)
+	writeConfigFile(t, filepath.Join(cwd, ".agents", "soho.conf"), key+"="+projectValue+"\n")
+	check("project", projectValue)
+	env[envName] = envValue
+	check("environment", envValue)
+}
+
+func TestConfigGetRegridPrintsTheConsumerDefault(t *testing.T) {
+	assertConfigGetConsumerDefault(t, "regrid", "on", "off", "on", "SOHO_REGRID")
+}
+
+func TestConfigGetTrustCwdPrintsTheConsumerDefault(t *testing.T) {
+	assertConfigGetConsumerDefault(t, "trust_cwd", "on", "off", "on", "SOHO_TRUST_CWD")
+}
+
+func TestConfigGetLanesPrintsTheConsumerDefault(t *testing.T) {
+	assertConfigGetConsumerDefault(t, "lanes", "on", "off", "on", "SOHO_LANES")
+}
+
+func TestConfigGetLayoutPrintsTheConsumerDefault(t *testing.T) {
+	assertConfigGetConsumerDefault(t, "layout", "split", "tab", "split", "SOHO_LAYOUT")
+}
+
+func TestConfigGetBriefLintPrintsTheConsumerDefault(t *testing.T) {
+	assertConfigGetConsumerDefault(t, "brief_lint", "warn", "off", "strict", "SOHO_BRIEF_LINT")
+}
+
+func TestConfigGetPanesPrintsTheConsumerDefault(t *testing.T) {
+	assertConfigGetConsumerDefault(t, "panes", "4", "2", "3", "SOHO_PANES")
+}
+
+func TestConfigGetHooksReviewPrintsTheConsumerDefault(t *testing.T) {
+	assertConfigGetConsumerDefault(t, "hooks_review", "trust", "block", "trust", "SOHO_HOOKS_REVIEW")
+}
+
 // TestConfigGetKeysOutsideTheTableKeepTheListingValue pins that the table
-// carries only its keys: layout has no entry, so with no layer setting it
-// `config get` keeps printing the listing's VALUE column (empty) instead of
-// a consumer fallback.
+// carries only its keys: approvals has no entry because its role/lane
+// resolution is not a single scalar fallback.
 func TestConfigGetKeysOutsideTheTableKeepTheListingValue(t *testing.T) {
 	env, cwd := configDefaultsFixture(t)
-	code, out, errOut := runIn(t, []string{"config", "get", "layout"}, env, cwd)
+	code, out, errOut := runIn(t, []string{"config", "get", "approvals"}, env, cwd)
 	if code != 0 || out != "\n" || errOut != "" {
-		t.Fatalf("layout unset outside the table: code=%d out=%q err=%q, want the empty listing value", code, out, errOut)
+		t.Fatalf("approvals unset outside the table: code=%d out=%q err=%q, want the empty listing value", code, out, errOut)
 	}
-	writeConfigFile(t, filepath.Join(cwd, ".agents", "soho.conf"), "layout=tab\n")
-	code, out, errOut = runIn(t, []string{"config", "get", "layout"}, env, cwd)
-	if code != 0 || out != "tab\n" || errOut != "" {
-		t.Fatalf("layout project tab: code=%d out=%q err=%q, want tab", code, out, errOut)
+	writeConfigFile(t, filepath.Join(cwd, ".agents", "soho.conf"), "approvals=ask\n")
+	code, out, errOut = runIn(t, []string{"config", "get", "approvals"}, env, cwd)
+	if code != 0 || out != "ask\n" || errOut != "" {
+		t.Fatalf("approvals project ask: code=%d out=%q err=%q, want ask", code, out, errOut)
 	}
 }
