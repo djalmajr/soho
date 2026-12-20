@@ -12,10 +12,10 @@ import (
 // bound a caller's post-check work (SOH-869) refuse to run without the OS
 // start instant rather than fall back to a noisy timestamp, and every other
 // caller sees the zero time from ReadCallProcStarts.
-func procStart() (time.Time, error) {
-	return time.Time{}, errors.New("fakecli: process start time is not available on " + runtime.GOOS)
+func procStart() (time.Time, time.Duration, error) {
+	return time.Time{}, 0, errors.New("fakecli: process start time is not available on " + runtime.GOOS)
 }
 
-// ProcStartResolution is how far the creation instant procStart reports can
-// sit from the true one: no start instant is read off the shipped platforms (SOH-881).
+// ProcStartResolution is the minimum margin of the creation instant procStart
+// reports: no start instant is read off the shipped platforms (SOH-881).
 const ProcStartResolution = 0

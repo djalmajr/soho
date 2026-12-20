@@ -59,6 +59,13 @@ const (
 // sqliteFloorPattern reads the launch-time floor of the session query.
 var sqliteFloorPattern = regexp.MustCompile(`time_created >= ([0-9]+)`)
 
+// sqliteLaunchSkewExceeded applies the launch reading's margin to the skew
+// bound. Keeping the comparison here also makes the uncertainty direction
+// explicit: a larger reading margin widens the accepted interval.
+func sqliteLaunchSkewExceeded(launch, floor time.Time, margin time.Duration) bool {
+	return launch.Sub(floor) >= sqliteLaunchSkew+margin
+}
+
 // newSQLiteSubprocessFixture is the existing legacy Herdr fresh-spawn fixture
 // with the fixture role, an isolated bin and data root, a fake sqlite3 child
 // and the finite delay of the start event. The child accepts only -readonly
@@ -99,7 +106,7 @@ func newSQLiteSubprocessFixture(t *testing.T, holdMS int, row string, herdrRules
 type sqliteSubprocessRecords struct {
 	calls        []fakecli.Call
 	starts       []time.Time
-	creation     []time.Time
+	creation     []fakecli.ProcStartRecord
 	sqlite       []fakecli.Call
 	sqliteStarts []time.Time
 }
@@ -128,7 +135,7 @@ func readSQLiteSubprocessRecords(t *testing.T, bin string) sqliteSubprocessRecor
 	var r sqliteSubprocessRecords
 	herdrLog := filepath.Join(bin, "herdr.calls.jsonl")
 	r.calls, r.starts = read("herdr")
-	creation, err := fakecli.ReadCallProcStarts(herdrLog)
+	creation, err := fakecli.ReadCallProcStartsWithMargin(herdrLog)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -163,22 +170,24 @@ func (r sqliteSubprocessRecords) indexOf(want ...string) int {
 // sqliteSubprocessMeasurement is what one fixture spawn recorded about the
 // SQLite child's allowance, all read from the fake logs and the spawn return.
 type sqliteSubprocessMeasurement struct {
-	launch   time.Time // the agent start child's own start, the launch record
-	floor    time.Time // the launch-time floor embedded in the SQL query
-	deadline time.Time // floor + the caller startup budget
-	sqliteAt time.Time // the sqlite3 child's own start
+	launch       time.Time     // the agent start child's own start, the launch record
+	launchMargin time.Duration // the margin of the launch reading
+	floor        time.Time     // the launch-time floor embedded in the SQL query
+	deadline     time.Time     // floor + the caller startup budget
+	sqliteAt     time.Time     // the sqlite3 child's own start
 	// checkEnded is the start of the first Herdr call after the SQLite child
 	// that is not a screen read: the spawn's layout work, which runs only
 	// once the model check has returned. checkEndedOS is the same call's OS
 	// creation instant — the fork stamp the parent set — so it anchors the
 	// caller's post-check bound without the fake child's exec time.
-	checkEnded   time.Time
-	checkEndedOS time.Time
-	returned     time.Time     // when the spawn returned
-	overrun      time.Duration // checkEnded past the deadline
-	overrunOS    time.Duration // checkEndedOS past the deadline
-	held         time.Duration
-	sqliteArgv   []string
+	checkEnded       time.Time
+	checkEndedOS     time.Time
+	checkEndedMargin time.Duration
+	returned         time.Time     // when the spawn returned
+	overrun          time.Duration // checkEnded past the deadline
+	overrunOS        time.Duration // checkEndedOS past the deadline
+	held             time.Duration
+	sqliteArgv       []string
 	// readinessReads are the screen reads before the database query (the
 	// start window's, carrying --lines); verificationReads are the model
 	// check's footer reads after it (carrying no --lines).
@@ -216,9 +225,13 @@ func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int,
 	// SOH-881: the launch is the start child's OS creation instant, stamped
 	// at fork by the parent, not its Main time, which adds the re-executed
 	// test binary's exec and runtime init (347–462 ms under load).
-	m.launch = records.creation[startIdx]
+	m.launch = records.creation[startIdx].At
+	m.launchMargin = records.creation[startIdx].Margin
 	if m.launch.IsZero() {
 		t.Fatalf("the agent start call recorded no OS creation instant: %v", records.creation)
+	}
+	if m.launchMargin <= 0 {
+		t.Fatalf("the agent start call recorded no OS creation margin: %v", records.creation[startIdx])
 	}
 	if len(records.sqlite) != 1 || len(records.sqliteStarts) != 1 {
 		t.Fatalf("sqlite3 calls=%v starts=%v, want the one database query", records.sqlite, records.sqliteStarts)
@@ -243,12 +256,14 @@ func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int,
 	}
 	// The floor is the launch instant truncated to a millisecond, taken
 	// before the start child forks: it cannot be after the recorded launch
-	// beyond the platform's creation resolution.
-	if m.floor.After(m.launch.Add(fakecli.ProcStartResolution)) {
-		t.Fatalf("the SQL time floor %s is after the recorded launch %s (resolution %s)", m.floor, m.launch, fakecli.ProcStartResolution)
+	// beyond the margin of that launch reading.
+	if m.floor.After(m.launch.Add(m.launchMargin)) {
+		t.Fatalf("the SQL time floor %s is after the recorded launch %s (margin %s)", m.floor, m.launch, m.launchMargin)
 	}
-	if gap := m.launch.Sub(m.floor); gap >= sqliteLaunchSkew {
-		t.Fatalf("the SQL time floor %s is %s before the recorded launch %s, want under %s", m.floor, gap, m.launch, sqliteLaunchSkew)
+	// Use the earliest launch allowed by the reading when checking the
+	// launch-skew bound: the margin widens the accepted interval.
+	if gap := m.launch.Sub(m.floor); sqliteLaunchSkewExceeded(m.launch, m.floor, m.launchMargin) {
+		t.Fatalf("the SQL time floor %s is %s before the recorded launch %s, want under %s (margin %s)", m.floor, gap, m.launch, sqliteLaunchSkew, m.launchMargin)
 	}
 	// Classify every screen read by what ran it: the readiness read (with
 	// --lines) precedes the database query, the verification footer read
@@ -257,7 +272,8 @@ func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int,
 		if len(c.Argv) < 2 || c.Argv[0] != "agent" || c.Argv[1] != "read" {
 			if m.checkEnded.IsZero() && records.starts[i].After(m.sqliteAt) {
 				m.checkEnded = records.starts[i]
-				m.checkEndedOS = records.creation[i]
+				m.checkEndedOS = records.creation[i].At
+				m.checkEndedMargin = records.creation[i].Margin
 			}
 			continue
 		}
@@ -287,6 +303,9 @@ func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int,
 	if m.checkEndedOS.IsZero() {
 		t.Fatalf("the first Herdr call after the model check recorded no creation instant, so the post-check bound has no anchor: %v", records.calls)
 	}
+	if m.checkEndedMargin <= 0 {
+		t.Fatalf("the first Herdr call after the model check recorded no creation margin: %v", records.creation)
+	}
 	for _, at := range m.verificationReads {
 		if at.After(m.checkEnded) {
 			t.Fatalf("a verification footer read started at %s, after the model check ended at %s", at, m.checkEnded)
@@ -295,7 +314,9 @@ func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int,
 			t.Fatalf("a verification footer read started at %s, after the startup deadline %s", at, m.deadline)
 		}
 	}
-	readiness := m.sqliteAt.Sub(m.launch)
+	// The earliest launch allowed by the reading gives the conservative
+	// readiness interval; its margin widens the accepted lower bound.
+	readiness := m.sqliteAt.Sub(m.launch) + m.launchMargin
 	m.held = m.returned.Sub(m.sqliteAt)
 	m.overrun = m.checkEnded.Sub(m.deadline)
 	m.overrunOS = m.checkEndedOS.Sub(m.deadline)
@@ -315,8 +336,8 @@ func runSQLiteSubprocess(t *testing.T, f spawnFixture, dbPath string) (code int,
 	// a loaded host stretches past any product bound (SOH-869). The expiry
 	// subtest asserts the lower end (the check did not end before the
 	// deadline) and bounds the caller's post-check work on the same call's
-	// creation instant; expiry-return-at-deadline measures the return
-	// itself.
+	// creation instant; its recorded margin widens the accepted bound, and
+	// expiry-return-at-deadline measures the return itself.
 	if m.held >= time.Duration(sqliteChildHoldMS)*time.Millisecond {
 		t.Fatalf("the SQLite child held the spawn %s, consuming the fixture's %dms fail-safe", m.held, sqliteChildHoldMS)
 	}
@@ -342,6 +363,19 @@ func assertSQLiteWorkerKept(t *testing.T, f spawnFixture) {
 		if len(c.Argv) >= 2 && c.Argv[0] == "pane" && c.Argv[1] == "close" {
 			t.Fatalf("the worker was closed: %v", c.Argv)
 		}
+	}
+}
+
+// TestSQLiteLaunchSkewUsesRecordedMargin checks both sides of the margin-aware
+// launch-skew comparison with a synthetic timestamp pair.
+func TestSQLiteLaunchSkewUsesRecordedMargin(t *testing.T) {
+	launch := time.Unix(1_800_000_000, 0)
+	floor := launch.Add(-300 * time.Millisecond)
+	if sqliteLaunchSkewExceeded(launch, floor, 100*time.Millisecond) {
+		t.Fatal("the recorded margin did not widen the launch-skew bound")
+	}
+	if !sqliteLaunchSkewExceeded(launch, floor, 0) {
+		t.Fatal("the zero-margin control did not retain the original bound")
 	}
 }
 
@@ -379,8 +413,8 @@ func TestOpenCodeSQLiteSubprocess(t *testing.T) {
 		// instant — set at fork by the parent — so a wait or retry between
 		// the check's return and the next action crosses the bound, while
 		// the next fake child's exec time never does.
-		if m.overrunOS >= sqliteReturnSlack {
-			t.Fatalf("the spawn's first action after the model check started %s after the startup deadline %s, want under %s: the caller spent that long between the check's return and its next action", m.overrunOS, m.deadline.Format(time.RFC3339Nano), sqliteReturnSlack)
+		if m.overrunOS >= sqliteReturnSlack+m.checkEndedMargin {
+			t.Fatalf("the spawn's first action after the model check started %s after the startup deadline %s, want under %s (margin %s): the caller spent that long between the check's return and its next action", m.overrunOS, m.deadline.Format(time.RFC3339Nano), sqliteReturnSlack, m.checkEndedMargin)
 		}
 		if code != 0 {
 			t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
