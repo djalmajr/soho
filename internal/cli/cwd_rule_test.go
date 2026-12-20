@@ -113,3 +113,41 @@ func TestCwdRuleCompactExistingState(t *testing.T) {
 		t.Fatalf("compact existing state: code=%d stdout=%q stderr=%q; want %q", code, stdout, stderr, want)
 	}
 }
+
+// TestCwdRuleExistingLegacyStateStillInitialized pins the legacy Run branch
+// that skips state creation for dispatch and compact: a state dir that exists
+// but was never initialized still goes through core.StateDir before the
+// handler, as on the baseline (SOH-877 review F1).
+func TestCwdRuleExistingLegacyStateStillInitialized(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		args func(brief string) []string
+	}{
+		{"dispatch", func(b string) []string { return []string{"dispatch", "absent", b, "--no-wait"} }},
+		{"compact", func(string) []string { return []string{"compact", "absent"} }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
+			root := filepath.Join(t.TempDir(), "state")
+			sd := filepath.Join(root, "ws")
+			if err := os.MkdirAll(sd, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(sd, "session.conf"), []byte("lane.build.kind=pi\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			env := f.env.Clone()
+			env["SOHO_DIR"] = root
+			t.Chdir(f.root)
+			code, _, stderr := runCwdRuleCommand(t, env, tc.args(f.brief)...)
+			if code != 3 {
+				t.Fatalf("code=%d stderr=%q", code, stderr)
+			}
+			for _, name := range []string{"briefs", "reports", "wait", "agents.tsv"} {
+				if _, err := os.Stat(filepath.Join(sd, name)); err != nil {
+					t.Errorf("%s: existing state dir not initialised, %s missing (%v)", tc.name, name, err)
+				}
+			}
+		})
+	}
+}
