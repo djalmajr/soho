@@ -108,11 +108,13 @@ func soh769FoldRootPaths(line string, variants []string) string {
 	b.Grow(len(line))
 	inString := false
 	path := false // inside a string, past a replaced root: fold its separators
+	start := -1   // index of the current string's first byte
 	for i := 0; i < len(line); {
 		c := line[i]
 		if !inString {
 			if c == '"' {
 				inString = true
+				start = i + 1
 			}
 			b.WriteByte(c)
 			i++
@@ -138,11 +140,15 @@ func soh769FoldRootPaths(line string, variants []string) string {
 				if next < len(line) && line[next] != '/' && line[next] != '\\' && line[next] != '"' {
 					continue // a sibling continues the root's name
 				}
-				// A root-only match consumes one trailing separator (SOH-843):
-				// "<root>/" and "<root>" fold alike whether the fixture root
-				// was spelled with a trailing separator or not, POSIX and
-				// drive roots included.
-				if next+1 < len(line) && line[next] == '/' && line[next+1] == '"' {
+				// A root-only match — the whole string is the root and at
+				// most one trailing separator — consumes that separator
+				// (SOH-843): "<root>/" and "<root>" fold alike whether the
+				// fixture root was spelled with a trailing separator or not,
+				// POSIX and drive roots included. A match after a prefix
+				// keeps the baseline fold (review F1).
+				if i != start {
+					// not a root-only string: no consumption
+				} else if next+1 < len(line) && line[next] == '/' && line[next+1] == '"' {
 					next++
 				} else if next+2 < len(line) && line[next] == '\\' && line[next+1] == '\\' && line[next+2] == '"' {
 					next += 2
@@ -441,6 +447,8 @@ func TestSoh769NormalizeRootTrailingSeparator(t *testing.T) {
 		{"slash drive root alone, separator", "C:/", `{"r":"C:/"}`, `{"r":"$ROOT"}`},
 		{"slash drive root alone, no separator", "C:/", `{"r":"C:"}`, `{"r":"$ROOT"}`},
 		{"drive child path", `C:\`, `{"r":"C:\\a\\b.md"}`, `{"r":"$ROOT/a/b.md"}`},
+		{"prefixed posix match keeps its separator", "/tmp/root", `{"r":"/prefix/tmp/root/"}`, `{"r":"/prefix$ROOT/"}`},
+		{"prefixed drive match keeps its separator", "C:/", `{"r":"x/C:/"}`, `{"r":"x/$ROOT/"}`},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			if got := soh769FoldRootPaths(tc.in, soh769RootVariants(tc.root)); got != tc.want {
