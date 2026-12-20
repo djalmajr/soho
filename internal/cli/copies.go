@@ -257,6 +257,30 @@ func removeCopy(resolved string, parentInfo fs.FileInfo) error {
 	return removeVerifiedCopy(resolved, parentInfo)
 }
 
+// nestedKeepError is the removal error of a copy the post-check recheck
+// kept: a nested copy with a live core reached the registry after the
+// check that ran before the removal, and the recursive removal must not
+// delete it with the parent (SOH-865 review round 2 F1). cause is the
+// nested kept line.
+type nestedKeepError struct{ cause string }
+
+func (e *nestedKeepError) Error() string { return e.cause }
+
+// removeCopyRechecked is removeCopy for the removals whose nested check
+// must hold until the recursive removal runs: after the hook — the window
+// a concurrent registration lands in — recheck runs, and its kept line
+// stops the removal before removeVerifiedCopy deletes the nested core with
+// the parent.
+func removeCopyRechecked(resolved string, parentInfo fs.FileInfo, recheck func() string) error {
+	if removeCopyHook != nil {
+		removeCopyHook(resolved)
+	}
+	if cause := recheck(); cause != "" {
+		return &nestedKeepError{cause: cause}
+	}
+	return removeVerifiedCopy(resolved, parentInfo)
+}
+
 // removeVerifiedCopy deletes the copy directory relative to a descriptor of
 // its parent (os.OpenRoot + Root.RemoveAll), which a parent swapped for a
 // symlink cannot redirect. Before the removal it proves the opened parent
@@ -1777,9 +1801,13 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		if err != nil {
 			return nil
 		}
+		parentCanonical, parentOK := canonicalCopyPath(parent)
 		var paths []string
 		for _, other := range candidates {
-			if other.missing || other.path == parent || !inside(parent, other.path) || copyAncestorGuard(other.path, env, cwd) != "" {
+			// Containment by filesystem identity, as the nested live-core
+			// check runs it (SOH-865 review round 2 F1): an alias- or
+			// case-spelled child leaves the registry with its parent.
+			if other.missing || other.path == parent || !nestedCopyInside(parent, parentCanonical, parentOK, other.path) || copyAncestorGuard(other.path, env, cwd) != "" {
 				continue
 			}
 			leaf, err := os.Lstat(other.path)
@@ -1838,7 +1866,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 				keptCount++
 				continue
 			}
-			if cause := liveNestedCoreKept(cand.path, rows, nil); cause != "" {
+			if cause := liveNestedCoreKeptFresh(cand.path, sd, rows, nil); cause != "" {
 				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, cause)
 				keptCount++
 				continue
@@ -1876,12 +1904,20 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, scan.keptLine(cand.path))
 			continue
 		}
-		if cause := liveNestedCoreKept(cand.path, rows, nil); cause != "" {
+		if cause := liveNestedCoreKeptFresh(cand.path, sd, rows, nil); cause != "" {
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, cause)
 			continue
 		}
 		children := descendants(cand.path)
-		if err := removeCopy(resolved, parentInfo); err != nil {
+		if err := removeCopyRechecked(resolved, parentInfo, func() string {
+			return liveNestedCoreKeptFresh(cand.path, sd, rows, nil)
+		}); err != nil {
+			var nested *nestedKeepError
+			if errors.As(err, &nested) {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, nested.cause)
+				keptCount++
+				continue
+			}
 			keptCopyError(cand.path, err)
 			keptCount++
 			continue
@@ -1958,11 +1994,19 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, scan.keptLine(entry.path))
 					continue
 				}
-				if cause := liveNestedCoreKept(entry.path, rows, nil); cause != "" {
+				if cause := liveNestedCoreKeptFresh(entry.path, sd, rows, nil); cause != "" {
 					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, cause)
 					continue
 				}
-				if err := removeCopy(resolved, parentInfo); err != nil {
+				if err := removeCopyRechecked(resolved, parentInfo, func() string {
+					return liveNestedCoreKeptFresh(entry.path, sd, rows, nil)
+				}); err != nil {
+					var nested *nestedKeepError
+					if errors.As(err, &nested) {
+						_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, nested.cause)
+						keptCount++
+						continue
+					}
 					keptCopyError(entry.path, err)
 					keptCount++
 					continue

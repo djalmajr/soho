@@ -998,7 +998,9 @@ func releaseCopies(sd, agent string, keepCopies bool, env platform.Env, cwd stri
 		}
 		// A registered copy nested under this one hosts its own core: the
 		// recursive removal would delete it with the parent (SOH-865 F3).
-		if cause := liveNestedCoreKept(row.Path, rows, nil); cause != "" {
+		// The read is fresh at removal time and the containment runs by
+		// filesystem identity (SOH-865 review round 2 F1).
+		if cause := liveNestedCoreKeptFresh(row.Path, sd, rows, nil); cause != "" {
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, cause)
 			continue
 		}
@@ -1109,7 +1111,9 @@ func releaseUnregisteredCopies(sd, agent string, env platform.Env, cwd string, s
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, scan.keptLine(copyResolved))
 			return true
 		}
-		if cause := liveNestedCoreKept(copyResolved, rows, nil); cause != "" {
+		// Fresh at removal time, identity containment as the registered
+		// removals run (SOH-865 review round 2 F1).
+		if cause := liveNestedCoreKeptFresh(copyResolved, sd, rows, nil); cause != "" {
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, cause)
 			return true
 		}

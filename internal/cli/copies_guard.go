@@ -6,6 +6,7 @@ import (
 	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"time"
 
@@ -301,9 +302,16 @@ func pathInsideCleanRoot(root, path string) bool {
 // the line names the child. remap, when not nil, translates a registered
 // child path to its current spelling — the copies release phase two renames
 // the whole tree to a discard name before removing it.
+//
+// Containment is by filesystem identity, not by spelling (SOH-865 review
+// round 2 F1): a child registered through a symlink alias, the macOS
+// /tmp → /private/tmp system alias or a case alias is nested too, and the
+// lexical compare that missed it let the parent's removal delete its live
+// core.
 func liveNestedCoreKept(parent string, rows []core.CopyRow, remap func(string) string) string {
+	parentCanonical, parentOK := canonicalCopyPath(parent)
 	for _, row := range rows {
-		if row.Path == parent || !inside(parent, row.Path) {
+		if row.Path == parent || !nestedCopyInside(parent, parentCanonical, parentOK, row.Path) {
 			continue
 		}
 		child := row.Path
@@ -315,6 +323,53 @@ func liveNestedCoreKept(parent string, rows []core.CopyRow, remap func(string) s
 		}
 	}
 	return ""
+}
+
+// liveNestedCoreKeptFresh runs liveNestedCoreKept on a registry read taken
+// at removal time, so a child registered after the run's first snapshot
+// still keeps its parent (SOH-865 review round 2 F1). The lock discipline
+// is the caller's: a path that holds the registry lock reads under it, and
+// the others read the way they read elsewhere at removal time
+// (copyDeletionGuard). When the fresh read fails the caller's snapshot rows
+// stay: the check runs on the best registry the run can read.
+func liveNestedCoreKeptFresh(parent, sd string, snapshot []core.CopyRow, remap func(string) string) string {
+	rows, err := core.ReadCopies(sd)
+	if err != nil {
+		rows = snapshot
+	}
+	return liveNestedCoreKept(parent, rows, remap)
+}
+
+// nestedCopyInside reports whether the registered copy candidate sits under
+// parent by filesystem identity: the canonical spellings of both —
+// canonicalCopyPath, the resolution copies add and release already apply,
+// so a row spelled through a symlink alias or the macOS /tmp → /private/tmp
+// system alias compares as the path it names — and, when a canonical form
+// is unavailable, the spellings themselves.
+func nestedCopyInside(parent, parentCanonical string, parentOK bool, candidate string) bool {
+	if copyPathSpelledInside(parent, candidate) {
+		return true
+	}
+	if !parentOK {
+		return false
+	}
+	childCanonical, ok := canonicalCopyPath(candidate)
+	if !ok {
+		return false
+	}
+	return copyPathSpelledInside(parentCanonical, childCanonical)
+}
+
+// copyPathSpelledInside is inside with the case folding of
+// mutationPathContains: darwin and Windows compare case-insensitively,
+// because EvalSymlinks keeps the case a macOS volume reports and a
+// case-alias row would stay invisible to a lexical compare (SOH-865
+// review round 2 F1).
+func copyPathSpelledInside(parent, candidate string) bool {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return inside(strings.ToLower(parent), strings.ToLower(candidate))
+	}
+	return inside(parent, candidate)
 }
 
 // liveHerdrCoreKept is the kept-line cause of a copy hosting a live core:

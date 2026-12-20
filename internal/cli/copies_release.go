@@ -174,6 +174,10 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 			reason = "owned by another agent"
 		}
 		if reason == "" {
+			// Left lexical on purpose: the identity guard below (copyDeletionGuard
+			// → copyIdentityInside) already refuses an alias- or case-spelled
+			// foreign child with its own line, and the refusal text stays as it is
+			// (SOH-865 review round 2 F1 sweep).
 			for _, nested := range rows {
 				if nested.Path != path && inside(path, nested.Path) && nested.Owner != row.Owner {
 					reason = "contains a copy owned by another agent"
@@ -230,8 +234,9 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 	failed := false
 	for _, path := range outer {
 		children := []string{}
+		pathCanonical, pathOK := canonicalCopyPath(path)
 		for _, row := range rows {
-			if row.Path != path && inside(path, row.Path) {
+			if row.Path != path && nestedCopyInside(path, pathCanonical, pathOK, row.Path) {
 				children = append(children, row.Path)
 			}
 		}
@@ -265,8 +270,11 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 		// recursive removal would delete it with the parent (SOH-865
 		// F3). The parent is kept and the line names the child; the run
 		// continues with the other requests (a nested keep is a kept
-		// line, not a failed run, as the review probe settles).
-		if cause := liveNestedCoreKept(resolved, rows, nil); cause != "" {
+		// line, not a failed run, as the review probe settles). The read
+		// is fresh at removal time and the containment runs by filesystem
+		// identity (SOH-865 review round 2 F1), under the lock this path
+		// already holds.
+		if cause := liveNestedCoreKeptFresh(resolved, sd, rows, nil); cause != "" {
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, cause)
 			continue
 		}
@@ -328,12 +336,14 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 			// a core started in between reads here, at the resolved
 			// discard, and keeps the copy (SOH-865 F5). Nested children
 			// moved with the tree, so their registered paths are remapped
-			// into the discard before the scan (SOH-865 F3).
+			// into the discard before the scan (SOH-865 F3). The read is
+			// fresh at removal time and the containment runs by filesystem
+			// identity (SOH-865 review round 2 F1).
 			if scan := liveHerdrCoreScan(resolved); scan.kept() {
 				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; the copy stays at %s\n", r.path, scan.keptLine(resolved), r.discard)
 				continue
 			}
-			if cause := liveNestedCoreKept(r.path, rows, func(p string) string { return r.discard + strings.TrimPrefix(p, r.path) }); cause != "" {
+			if cause := liveNestedCoreKeptFresh(r.path, sd, rows, func(p string) string { return r.discard + strings.TrimPrefix(p, r.path) }); cause != "" {
 				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; the copy stays at %s\n", r.path, cause, r.discard)
 				continue
 			}

@@ -714,6 +714,309 @@ func TestCopiesLiveCoreNestedGcKeepsParent(t *testing.T) {
 	}
 }
 
+// --- SOH-865 review round 2 F1: nested copies by filesystem identity and
+// a fresh registry read at removal. The four review probes (symlink alias
+// on release, copies release and gc, the case alias, and the registration
+// race) plus the phase-two registration arm live here.
+
+// newNestedAliasLiveCoreFixture is the round-2 F1 fixture: the F3 nested
+// shape with the child registered through a symlink alias of the parent
+// (alias/n instead of p/n). ghostOwned picks the gc shape (old ghost
+// lines, the candidates gc offers); the owned shape belongs to worker
+// with a release report, the rows soho release and copies release act on.
+func newNestedAliasLiveCoreFixture(t *testing.T, ghostOwned bool) (*copiesFixture, string, string, string, string) {
+	t.Helper()
+	var f *copiesFixture
+	owner := "worker"
+	created := "2020-01-01T00:00:00Z"
+	if ghostOwned {
+		f = gcEmptyFixture(t)
+		owner = "ghost"
+		created = core.FrictionISO(platform.Now().Add(-3 * time.Hour))
+	} else {
+		f = newCopiesFixture(t, []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stdout: agentIdleJSON}})
+		f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
+		addReleaseReport(t, f.stateDir(t), "worker", false)
+	}
+	base := newLiveCoreRoot(t)
+	parent := filepath.Join(base, "p")
+	child := filepath.Join(parent, "n")
+	if err := os.MkdirAll(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	childSocket := makeLiveCoreSocket(t, child, true)
+	alias := filepath.Join(base, "alias")
+	if err := os.Symlink(parent, alias); err != nil {
+		t.Fatal(err)
+	}
+	aliasedChild := filepath.Join(alias, "n")
+	f.writeCopies(t, []core.CopyRow{
+		{Path: parent, Owner: owner, Pane: "p-worker", Created: created, Source: "-", Origin: "mutation-copy"},
+		{Path: aliasedChild, Owner: owner, Pane: "p-worker", Created: created, Source: "-", Origin: "mutation-copy"},
+	})
+	return f, parent, child, childSocket, aliasedChild
+}
+
+// TestCopiesLiveCoreNestedAliasReleaseKeepsParent is round-2 F1 on
+// soho release: a child registered through a symlink alias is nested by
+// filesystem identity, so the parent stays and the line names the child.
+func TestCopiesLiveCoreNestedAliasReleaseKeepsParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f, parent, child, childSocket, aliasedChild := newNestedAliasLiveCoreFixture(t, false)
+	code, out, errOut := f.run(t, f.env, "release", "worker")
+	if code != 0 {
+		t.Fatalf("release failed: code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	for _, path := range []string{parent, child} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("%s was removed with the alias-nested child: %v (stderr=%q)", path, err, errOut)
+		}
+	}
+	if got := liveHerdrCoreSocket(child); got != childSocket {
+		t.Fatalf("nested listener is not live after release: got %q want %q", got, childSocket)
+	}
+	if !strings.Contains(errOut, "nested copy "+aliasedChild+": live Herdr Core control socket") {
+		t.Fatalf("stderr=%q; want the kept line naming the alias-nested child %s", errOut, aliasedChild)
+	}
+	if strings.Contains(out, "removed copy "+parent) {
+		t.Fatalf("stdout=%q; the alias-nested parent was removed", out)
+	}
+}
+
+// TestCopiesLiveCoreNestedAliasCopiesReleaseKeepsParent is round-2 F1 on
+// copies release: the alias-nested live core keeps the parent with the
+// kept line, and the run exits 0 (a kept line, not a failed run).
+func TestCopiesLiveCoreNestedAliasCopiesReleaseKeepsParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f, parent, child, childSocket, aliasedChild := newNestedAliasLiveCoreFixture(t, false)
+	f.env["SOHO_AGENT"] = "worker"
+	code, out, errOut := f.run(t, f.env, "copies", "release", parent)
+	if code != 0 {
+		t.Fatalf("code=%d out=%q stderr=%q; want 0: the nested keep is a kept line", code, out, errOut)
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Fatalf("the alias-nested live core was removed by copies release: %v (stderr=%q)", err, errOut)
+	}
+	if got := liveHerdrCoreSocket(child); got != childSocket {
+		t.Fatalf("nested listener is not live after copies release: got %q want %q", got, childSocket)
+	}
+	if !strings.Contains(errOut, "nested copy "+aliasedChild+": live Herdr Core control socket") {
+		t.Fatalf("stderr=%q; want the kept line naming the alias-nested child %s", errOut, aliasedChild)
+	}
+}
+
+// TestCopiesLiveCoreNestedAliasGcKeepsParent is round-2 F1 on gc: the
+// alias-nested live core keeps the parent, and the child is never removed
+// as "with" the parent.
+func TestCopiesLiveCoreNestedAliasGcKeepsParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f, parent, child, childSocket, aliasedChild := newNestedAliasLiveCoreFixture(t, true)
+	code, out, errOut := f.run(t, f.env, "gc", "--yes")
+	if code != 0 {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Fatalf("the alias-nested live core was removed by gc: %v (stderr=%q)", err, errOut)
+	}
+	if got := liveHerdrCoreSocket(child); got != childSocket {
+		t.Fatalf("nested listener is not live after gc: got %q want %q", got, childSocket)
+	}
+	if _, err := os.Stat(parent); err != nil {
+		t.Fatalf("the parent was removed: %v (stderr=%q)", err, errOut)
+	}
+	if !strings.Contains(errOut, "nested copy "+aliasedChild+": live Herdr Core control socket") {
+		t.Fatalf("stderr=%q; want the kept line naming the alias-nested child %s", errOut, aliasedChild)
+	}
+}
+
+// TestCopiesLiveCoreNestedCaseAliasReleaseKeepsParent is round-2 F1's
+// case arm on soho release: on a case-insensitive filesystem a child
+// registered under the parent's case alias (P/n for p) is nested too —
+// EvalSymlinks keeps the case a macOS volume reports, so the compare folds
+// on darwin and Windows the way mutationPathContains folds.
+func TestCopiesLiveCoreNestedCaseAliasReleaseKeepsParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f := newCopiesFixture(t, []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stdout: agentIdleJSON}})
+	f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
+	addReleaseReport(t, f.stateDir(t), "worker", false)
+	base := newLiveCoreRoot(t)
+	parent := filepath.Join(base, "p")
+	child := filepath.Join(parent, "n")
+	if err := os.MkdirAll(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	childSocket := makeLiveCoreSocket(t, child, true)
+	upperParent := filepath.Join(filepath.Dir(parent), strings.ToUpper(filepath.Base(parent)))
+	parentInfo, err := os.Stat(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	upperInfo, err := os.Stat(upperParent)
+	if os.IsNotExist(err) {
+		t.Skip("fixture requires a case-insensitive filesystem")
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	if !os.SameFile(parentInfo, upperInfo) {
+		t.Skip("fixture requires a case-insensitive filesystem")
+	}
+	aliasedChild := filepath.Join(upperParent, "n")
+	f.writeCopies(t, []core.CopyRow{
+		{Path: parent, Owner: "worker", Pane: "p-worker", Created: "2020-01-01T00:00:00Z", Source: "-", Origin: "mutation-copy"},
+		{Path: aliasedChild, Owner: "worker", Pane: "p-worker", Created: "2020-01-01T00:00:00Z", Source: "-", Origin: "mutation-copy"},
+	})
+	code, out, errOut := f.run(t, f.env, "release", "worker")
+	if code != 0 {
+		t.Fatalf("release failed: code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	for _, path := range []string{parent, child} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("%s was removed with the case-alias-nested child: %v (stderr=%q)", path, err, errOut)
+		}
+	}
+	if got := liveHerdrCoreSocket(child); got != childSocket {
+		t.Fatalf("nested listener is not live after release: got %q want %q", got, childSocket)
+	}
+	if !strings.Contains(errOut, "nested copy "+aliasedChild+": live Herdr Core control socket") {
+		t.Fatalf("stderr=%q; want the kept line naming the case-alias-nested child %s", errOut, aliasedChild)
+	}
+}
+
+// TestCopiesLiveCoreNestedRegistrationRaceKeepsParent is round-2 F1's
+// registration race on gc: a child registered after the run's snapshot,
+// inside the removal window the hook stands in for, keeps the parent —
+// the fresh registry read at removal runs after the hook, before the
+// recursive removal.
+func TestCopiesLiveCoreNestedRegistrationRaceKeepsParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f := gcEmptyFixture(t)
+	base := newLiveCoreRoot(t)
+	parent := filepath.Join(base, "p")
+	if err := os.MkdirAll(parent, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeFileAt(t, filepath.Join(parent, "a.txt"), "0123456789", platform.Now().Add(-3*time.Hour))
+	old := core.FrictionISO(platform.Now().Add(-3 * time.Hour))
+	f.writeCopies(t, []core.CopyRow{{Path: parent, Owner: "ghost", Pane: "-", Created: old, Source: "-", Origin: "mutation-copy"}})
+	child := filepath.Join(parent, "n")
+	var childSocket string
+	original := removeCopyHook
+	registered := false
+	removeCopyHook = func(path string) {
+		if path != parent || registered {
+			return
+		}
+		registered = true
+		if err := os.MkdirAll(child, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		childSocket = makeLiveCoreSocket(t, child, true)
+		rows := f.copiesRows(t)
+		rows = append(rows, core.CopyRow{Path: child, Owner: "ghost", Pane: "-", Created: old, Source: "-", Origin: "mutation-copy"})
+		f.writeCopies(t, rows)
+	}
+	t.Cleanup(func() { removeCopyHook = original })
+	code, out, errOut := f.run(t, f.env, "gc", "--yes")
+	if code != 0 {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if !registered {
+		t.Fatal("the probe did not register the nested copy in the removal window")
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Fatalf("a nested copy registered during gc was removed with its parent: %v (stderr=%q)", err, errOut)
+	}
+	if got := liveHerdrCoreSocket(child); got != childSocket {
+		t.Fatalf("the nested listener registered during gc is not live: got %q want %q", got, childSocket)
+	}
+	if !strings.Contains(errOut, "nested copy "+child+": live Herdr Core control socket") {
+		t.Fatalf("stderr=%q; want the kept line naming the nested child %s", errOut, child)
+	}
+}
+
+// TestCopiesLiveCoreNestedCopiesReleaseSecondPhaseRegistrationKeepsParent
+// is the phase-two arm of round-2 F1's fresh read: a child row registered
+// after the phase-one check — the drop hook stands in for the window — is
+// seen by the removal-time read, remapped into the discard and keeps the
+// copy with the nested line. The hook places the child's live core under
+// the discard: the shape the remap scans, a child whose files moved with
+// the tree while its row still spells the pre-move path (SOH-865 F3).
+func TestCopiesLiveCoreNestedCopiesReleaseSecondPhaseRegistrationKeepsParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f := newCopiesFixture(t, []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stdout: agentIdleJSON}})
+	f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
+	addReleaseReport(t, f.stateDir(t), "worker", false)
+	base := newLiveCoreRoot(t)
+	host := filepath.Join(base, "host")
+	if err := os.MkdirAll(host, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	child := filepath.Join(host, "n")
+	f.writeCopies(t, []core.CopyRow{
+		{Path: host, Owner: "worker", Pane: "p-worker", Created: "2020-01-01T00:00:00Z", Source: "-", Origin: "mutation-copy"},
+	})
+	original := copiesReleaseDrop
+	var discard, childSocket string
+	copiesReleaseDrop = func(sd string, removed map[string]bool) error {
+		entries, err := os.ReadDir(filepath.Dir(host))
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "host.soho-gc-") {
+				discard = filepath.Join(filepath.Dir(host), entry.Name())
+				childInDiscard := filepath.Join(discard, "n")
+				if err := os.MkdirAll(childInDiscard, 0o700); err != nil {
+					return err
+				}
+				childSocket = makeLiveCoreSocket(t, childInDiscard, true)
+				rows := f.copiesRows(t)
+				rows = append(rows, core.CopyRow{Path: child, Owner: "worker", Pane: "p-worker", Created: "2020-01-01T00:00:00Z", Source: "-", Origin: "mutation-copy"})
+				f.writeCopies(t, rows)
+				break
+			}
+		}
+		if discard == "" {
+			t.Fatal("the discard was not created")
+		}
+		return original(sd, removed)
+	}
+	t.Cleanup(func() { copiesReleaseDrop = original })
+	f.env["SOHO_AGENT"] = "worker"
+	code, out, errOut := f.run(t, f.env, "copies", "release", host)
+	if code != 0 {
+		t.Fatalf("code=%d out=%q stderr=%q; want 0: the nested keep is a kept line", code, out, errOut)
+	}
+	if discard == "" {
+		t.Fatal("the phase-two probe did not create a discard")
+	}
+	if _, err := os.Stat(filepath.Join(discard, "n")); err != nil {
+		t.Fatalf("the nested copy registered in the window was removed with the discard: %v (stderr=%q)", err, errOut)
+	}
+	if got := liveHerdrCoreSocket(filepath.Join(discard, "n")); got != childSocket {
+		t.Fatalf("the nested listener registered in the window is not live: got %q want %q", got, childSocket)
+	}
+	if !strings.Contains(errOut, "nested copy "+child+": live Herdr Core control socket") {
+		t.Fatalf("stderr=%q; want the kept line naming the nested child %s", errOut, child)
+	}
+	if !strings.Contains(errOut, "the copy stays at "+discard) {
+		t.Fatalf("stderr=%q; want the discard location named", errOut)
+	}
+}
+
 // TestCopiesLiveCoreGcPreviewKeepsCopy is F4: the dry run reports the same
 // keep the destructive run does — an idle-owner live copy, an orphan live
 // copy and a live unregistered entry — and promises no removal.

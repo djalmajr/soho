@@ -27,6 +27,15 @@ PATH=/usr/bin:/bin:/usr/sbin:/sbin
 
 here=$(cd "$(dirname "$0")/.." && pwd -P)
 root=$(cd "$here/.." && pwd -P)
+# soho renames a copy it removes to <name>.soho-gc-<pid>-<n> and deletes it
+# after a last check for a live core; a run started from inside that tree
+# would bind a core there in the window before the removal (SOH-865).
+case "${root##*/}" in
+  *.soho-gc-*)
+    echo "run: $root is a copy soho is removing; run the suite from a live checkout" >&2
+    exit 2
+    ;;
+esac
 sandbox="$root/.tmp/e2e"
 home_dir="$sandbox/home"
 tmp="$sandbox/tmp"
