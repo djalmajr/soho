@@ -77,19 +77,16 @@ const (
 	// invariants check (the name stays live, the task as it was).
 	releaseWorkingRefusalExit = 3
 	// releaseStateMissingExit is the exit the product gives a release while
-	// no session state directory exists yet: the worker lifecycle lock cannot
-	// open its lock file under the missing session directory
-	// (internal/cli/release.go:295-298 -> core.LockWorkerLifecycle,
-	// internal/core/worker_lifecycle.go:131 -> syscall.Open ENOENT,
-	// internal/core/worker_lifecycle_unix.go:12), before any roster read. The
+	// no session state directory exists yet: since SOH-854 the release
+	// refuses before the worker lifecycle lock and any transport call, with
+	// the not-in-roster code (internal/cli/release.go:297-303, DieFriction
+	// code 3), naming the state dir it looked for and the cwd rule. The
 	// product never initializes state for an unknown name, so a release that
 	// runs before the session's first spawn — the roster trial's fresh state,
-	// where the model releases a name nobody spawned — dies here with exit 4.
-	// That is the product's genuine answer for the input, the same under a
-	// real core; once a spawn has created the session directory the same
-	// release reaches the not-in-roster refusal (exit 3,
-	// internal/cli/release.go:306-312), which stays the expected answer then.
-	releaseStateMissingExit = 4
+	// where the model releases a name nobody spawned — exits 3 here, the same
+	// code the not-in-roster refusal gives once a spawn has created the
+	// session directory.
+	releaseStateMissingExit = 3
 	// laneFullRefusalExit is the exit a spawn into a full lane dies with
 	// (internal/spawn/spawn.go busyLane: platform.Die("", 10) after its
 	// {"status":"busy",…} line): the one nonzero spawn exit the models
@@ -564,9 +561,9 @@ func (t *trial) actRelease(id int, name string) (*Reply, error) {
 	// (exit 25 and its kind) — is unexpected and fails the trial, never
 	// passes it vacuously. The one input the product answers differently is
 	// a name this trial never spawned while no session state directory
-	// exists: the lifecycle lock refuses before any roster read (exit 4,
-	// internal/cli/release.go:295-298), so exactly 4 is the expected answer
-	// there and the roster refusal — unreachable before the lock — is not.
+	// exists: the release refuses before the lifecycle lock (exit 3,
+	// internal/cli/release.go:297-303, SOH-854), so exactly 3 is the
+	// expected answer there and no other code is.
 	missingState := !t.spawnedEver(name) && !sessionStateExists(t.stateDir)
 	assertName := actReleaseVerdict(true, code)
 	if missingState {

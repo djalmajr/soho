@@ -152,7 +152,7 @@ func (t *trial) reopenAct(id int, a reopenAction) (*Reply, error) {
 		// freshly spawned worker — with exit 3 (internal/cli/release.go:358-
 		// 364), the expected reply the model keeps, and every other nonzero
 		// is the plain assertion. The roster trial's missing-state answer
-		// (exit 4 before any session state exists, main.go actRelease) cannot
+		// (exit 3 before any session state exists, main.go actRelease) cannot
 		// occur here: a release rides a spawn, so the session state stands.
 		if assertName := actReleaseVerdict(true, code); assertName != "" {
 			return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("release", a.Name, code, out), 0, code), nil
