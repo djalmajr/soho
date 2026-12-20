@@ -1,53 +1,82 @@
 package core
 
 import (
+	"go/ast"
+	"go/parser"
+	"go/token"
+	"io/fs"
+	"path/filepath"
+	"strconv"
+	"strings"
 	"testing"
-
-	"github.com/djalmajr/soho/internal/platform"
 )
 
 // TestConsumerDefaultsMatchTheConsumerReads pins the SOH-844 defaults table
-// to the fallback each consumer reads when no layer sets the key. The
-// literals are the consumers' own, cited at their call sites; the production
-// read (Cfg over an empty config and an empty environment, the read every
-// consumer makes) must return the consumer's literal for every key, and the
-// table must carry the same literal, so `config get` cannot drift from what
-// the consumer uses on an unset key.
+// to the fallback every consumer passes when it reads the key (review F1): it
+// parses the production sources under internal/ and finds each
+// Cfg(<ctx>, "<key>", "<fallback>", <env>) call for a table key, so a
+// consumer whose literal changes (or a new consumer with another literal)
+// fails here without anyone updating a copied list. Every table key but
+// review_reach (read through ctx.Entries, absent = on; pinned by its own
+// tests in internal/wait) must have at least one such call.
 func TestConsumerDefaultsMatchTheConsumerReads(t *testing.T) {
-	cases := []struct {
-		key     string
-		literal string
-		site    string
-	}{
-		{"update_check", "on", "internal/doctor/doctor.go:783"},
-		{"reuse_workers", "on", "internal/cli/roster.go:227, internal/spawn/spawn.go:1730"},
-		{"multi_role", "on", "internal/cli/roster.go:228, internal/spawn/spawn.go:790"},
-		{"review_reach", "on", "internal/wait/review_reach.go:100-110: only \"off\" silences the advisory, absent keeps it on"},
-		{"auto_approve", "off", "internal/cli/roster.go:229, internal/wait/wait.go:448"},
-		{"test_strength", "on", "internal/dispatch/dispatch.go:93, internal/wait/test_strength.go:80"},
-	}
-	for _, tc := range cases {
-		t.Run(tc.key, func(t *testing.T) {
-			def, ok := ConfigDefaultFor(tc.key)
-			if !ok {
-				t.Fatalf("%s: key missing from the defaults table (consumer reads %q, %s)", tc.key, tc.literal, tc.site)
+	root := filepath.Join("..")
+	fset := token.NewFileSet()
+	seen := map[string]int{}
+	err := filepath.WalkDir(root, func(path string, d fs.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if d.IsDir() || !strings.HasSuffix(path, ".go") || strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		file, err := parser.ParseFile(fset, path, nil, 0)
+		if err != nil {
+			return err
+		}
+		ast.Inspect(file, func(n ast.Node) bool {
+			call, ok := n.(*ast.CallExpr)
+			if !ok || len(call.Args) != 4 {
+				return true
 			}
-			if def != tc.literal {
-				t.Errorf("%s: table default %q, consumer reads %q (%s)", tc.key, def, tc.literal, tc.site)
+			switch fn := call.Fun.(type) {
+			case *ast.Ident:
+				if fn.Name != "Cfg" {
+					return true
+				}
+			case *ast.SelectorExpr:
+				if fn.Sel.Name != "Cfg" {
+					return true
+				}
+			default:
+				return true
 			}
-			// The production read over an empty config returns the
-			// fallback the consumer passes: the table's entry, and nothing
-			// else.
-			if got := Cfg(&Config{}, tc.key, def, platform.Env{}); got != tc.literal {
-				t.Errorf("%s: Cfg over empty config = %q, want the consumer's %q", tc.key, got, tc.literal)
+			keyLit, ok1 := call.Args[1].(*ast.BasicLit)
+			defLit, ok2 := call.Args[2].(*ast.BasicLit)
+			if !ok1 || !ok2 || keyLit.Kind != token.STRING || defLit.Kind != token.STRING {
+				return true
 			}
-			// An empty entry is no value: the read falls through to the
-			// fallback, exactly as the consumers' Cfg calls do.
-			empty := &Config{Entries: map[string]ConfigEntry{tc.key: {Value: ""}}}
-			if got := Cfg(empty, tc.key, def, platform.Env{}); got != tc.literal {
-				t.Errorf("%s: Cfg over an empty entry = %q, want the consumer's %q", tc.key, got, tc.literal)
+			key, _ := strconv.Unquote(keyLit.Value)
+			fallback, _ := strconv.Unquote(defLit.Value)
+			def, inTable := ConfigDefaultFor(key)
+			if !inTable {
+				return true
 			}
+			seen[key]++
+			if fallback != def {
+				t.Errorf("%s: consumer reads %s with fallback %q, the table says %q", fset.Position(call.Pos()), key, fallback, def)
+			}
+			return true
 		})
+		return nil
+	})
+	if err != nil {
+		t.Fatalf("walk: %v", err)
+	}
+	for _, key := range []string{"update_check", "reuse_workers", "multi_role", "auto_approve", "test_strength"} {
+		if seen[key] == 0 {
+			t.Errorf("%s: no Cfg consumer found under internal/; the scan no longer sees its reads", key)
+		}
 	}
 }
 
