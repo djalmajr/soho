@@ -3,9 +3,11 @@ package cli
 import (
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
@@ -164,4 +166,39 @@ func copyDeletionGuardsMode(path, owner, sd string, env platform.Env, cwd string
 		}
 	}
 	return blockers, nil
+}
+
+// liveHerdrCoreDialBound bounds the liveness dial: a core that does not
+// answer within it reads as gone, like a socket file no listener holds.
+const liveHerdrCoreDialBound = 500 * time.Millisecond
+
+// liveHerdrCoreSocket returns the control socket of a Herdr Core still
+// listening under the copy root, or "" when none is. The scan is the fixed
+// e2e layout — <copy>/.tmp/e2e/home/.local/state/herdr-core/<profile>/*.sock
+// (e2e/scripts/run.sh:39), one profile directory deep, never a recursive
+// walk of the copy. A socket counts as live only when a unix dial to it
+// succeeds within liveHerdrCoreDialBound, so a stale socket file reads as
+// none and never blocks a removal.
+func liveHerdrCoreSocket(copyRoot string) string {
+	matches, err := filepath.Glob(filepath.Join(copyRoot, ".tmp", "e2e", "home", ".local", "state", "herdr-core", "*", "*.sock"))
+	if err != nil {
+		return ""
+	}
+	for _, match := range matches {
+		conn, err := net.DialTimeout("unix", match, liveHerdrCoreDialBound)
+		if err != nil {
+			continue
+		}
+		_ = conn.Close()
+		return match
+	}
+	return ""
+}
+
+// liveHerdrCoreKept is the kept-line cause of a copy hosting a live core:
+// the socket and the command that stops the core under the fake home the
+// e2e suite started it in. soho never runs the command itself.
+func liveHerdrCoreKept(copyRoot, socket string) string {
+	return fmt.Sprintf("live Herdr Core control socket %s; stop it with: env -i HOME=%s PATH=/usr/bin:/bin:/usr/sbin:/sbin hc server stop",
+		socket, filepath.Join(copyRoot, ".tmp", "e2e", "home"))
 }

@@ -256,6 +256,11 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 			failed = true
 			continue
 		}
+		if socket := liveHerdrCoreSocket(resolved); socket != "" {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, liveHerdrCoreKept(resolved, socket))
+			failed = true
+			continue
+		}
 		discard, err := renameToDiscard(resolved, parent)
 		if err != nil {
 			keptCopyError(path, err)

@@ -980,6 +980,10 @@ func releaseCopies(sd, agent string, keepCopies bool, env platform.Env, cwd stri
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, held)
 			continue
 		}
+		if socket := liveHerdrCoreSocket(resolved); socket != "" {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, liveHerdrCoreKept(resolved, socket))
+			continue
+		}
 		if err := removeCopy(resolved, parentInfo); err != nil {
 			if errors.Is(err, errCopyChanged) {
 				_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (changed after the check)\n", row.Path)
@@ -1081,6 +1085,10 @@ func releaseUnregisteredCopies(sd, agent string, env platform.Env, cwd string, s
 		}
 		if held != "" {
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, held)
+			return true
+		}
+		if socket := liveHerdrCoreSocket(copyResolved); socket != "" {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, liveHerdrCoreKept(copyResolved, socket))
 			return true
 		}
 		if err := removeCopy(copyResolved, parentInfo); err != nil {

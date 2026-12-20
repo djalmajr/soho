@@ -1798,6 +1798,14 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			}
 		}
 		if cand.idle != nil {
+			// A live Herdr Core in the copy (its e2e fake home still
+			// listens) keeps it, as a guard-kept copy does: the copy and
+			// its line stay, the rest of the run proceeds.
+			if socket := liveHerdrCoreSocket(cand.path); socket != "" {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, liveHerdrCoreKept(cand.path, socket))
+				keptCount++
+				continue
+			}
 			children := descendants(cand.path)
 			// The line's drop runs in a short section under the registry
 			// lock, apart from the batch below.
@@ -1825,6 +1833,10 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		}
 		if held != "" {
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, held)
+			continue
+		}
+		if socket := liveHerdrCoreSocket(cand.path); socket != "" {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, liveHerdrCoreKept(cand.path, socket))
 			continue
 		}
 		children := descendants(cand.path)
@@ -1899,6 +1911,10 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 				}
 				if held != "" {
 					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, held)
+					continue
+				}
+				if socket := liveHerdrCoreSocket(entry.path); socket != "" {
+					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, liveHerdrCoreKept(entry.path, socket))
 					continue
 				}
 				if err := removeCopy(resolved, parentInfo); err != nil {
