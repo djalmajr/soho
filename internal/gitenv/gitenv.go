@@ -55,16 +55,22 @@ var discoveryEnvVars = []string{
 // traceEnvVars are the Git trace environment variables whose value names an
 // output target: an inherited entry makes Git write trace output to the
 // caller's file instead of leaving the probe silent (SOH-879). Every name
-// is verified against `git help git` of git 2.56.1 on this host. The
-// family's remaining variables (GIT_TRACE2_PARENT_PID, GIT_TRACE_REDACT,
-// GIT_TRACE_CURL_NO_DATA, ...) are kept: they do not redirect a probe and
-// choose no output file of their own.
+// is verified against `git help git` of git 2.56.1 on this host, whose
+// documented trace family is exactly the entries below plus the three
+// modifiers kept out: GIT_TRACE_CURL_NO_DATA and GIT_TRACE_REDACT only
+// change what an already-enabled trace prints (the selectors they modify,
+// GIT_TRACE_CURL and the trace family itself, are scrubbed, so a stray
+// modifier on its own emits nothing), and GIT_TRACE2_PARENT_PID is the
+// internal parent marker trace2 passes to its children. None of the three
+// chooses an output file of their own.
 var traceEnvVars = []string{
 	"GIT_TRACE",
+	"GIT_TRACE_FSMONITOR",
 	"GIT_TRACE2",
 	"GIT_TRACE2_EVENT",
 	"GIT_TRACE2_PERF",
 	"GIT_TRACE_PACKET",
+	"GIT_TRACE_PACKFILE",
 	"GIT_TRACE_PERFORMANCE",
 	"GIT_TRACE_SETUP",
 	"GIT_TRACE_SHALLOW",

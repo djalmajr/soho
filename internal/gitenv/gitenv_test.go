@@ -193,3 +193,114 @@ func TestScrubNilAndEmptyInputs(t *testing.T) {
 		t.Errorf("ScrubList(nil) = %v, want an empty slice", got)
 	}
 }
+
+// documentedTraceSelectors are the trace output selectors git(1) documents
+// on this host (git 2.56.1, `git help git`, ENVIRONMENT section; the
+// de-rendered extraction is the soh879-impl-20261220T033255.git-help-trace-extract.log
+// evidence). The oracle comes from the manual, never from traceEnvVars:
+// a key the list lost fails here even though the list-driven table test
+// above still passes. GIT_TRACE_CURL_NO_DATA and GIT_TRACE_REDACT are
+// modifiers that only change what an already-enabled trace prints and
+// GIT_TRACE2_PARENT_PID is the internal parent marker: none chooses an
+// output file, so the scrub keeps them (asserted below).
+var documentedTraceSelectors = []string{
+	"GIT_TRACE",
+	"GIT_TRACE_FSMONITOR",
+	"GIT_TRACE_PACKET",
+	"GIT_TRACE_PACK_ACCESS",
+	"GIT_TRACE_PACKFILE",
+	"GIT_TRACE_PERFORMANCE",
+	"GIT_TRACE_REFS",
+	"GIT_TRACE_SETUP",
+	"GIT_TRACE_SHALLOW",
+	"GIT_TRACE_CURL",
+	"GIT_TRACE2",
+	"GIT_TRACE2_EVENT",
+	"GIT_TRACE2_PERF",
+}
+
+// TestScrubRemovesEveryDocumentedTraceOutputSelector: every trace output
+// selector the host git manual documents is removed from both Scrub forms
+// in any case spelling, and the three kept modifiers survive untouched.
+func TestScrubRemovesEveryDocumentedTraceOutputSelector(t *testing.T) {
+	keep := map[string]string{
+		"GIT_TRACE_CURL_NO_DATA": "1",
+		"GIT_TRACE_REDACT":       "false",
+		"GIT_TRACE2_PARENT_PID":  "4242",
+		"PATH":                   "/keep/bin",
+	}
+	env := map[string]string{}
+	for key, value := range keep {
+		env[key] = value
+	}
+	list := []string{}
+	for _, key := range documentedTraceSelectors {
+		for _, spelling := range caseSpelling(key) {
+			env[spelling] = "/hostile/trace"
+			list = append(list, spelling+"=/hostile/trace")
+		}
+		list = append(list, key+"=/hostile/trace")
+	}
+	for key, value := range keep {
+		list = append(list, key+"="+value)
+	}
+	clean := Scrub(env)
+	for key := range env {
+		if want, isKept := keep[key]; isKept {
+			if got := clean[key]; got != want {
+				t.Errorf("the scrub dropped or changed the kept modifier %s = %q, want %q", key, got, want)
+			}
+			continue
+		}
+		if value, ok := clean[key]; ok {
+			t.Errorf("the documented trace selector %s survived the scrub with %q", key, value)
+		}
+	}
+	cleanList := ScrubList(list)
+	for _, entry := range list {
+		key, _, _ := strings.Cut(entry, "=")
+		if _, isKept := keep[key]; isKept {
+			if !slices.Contains(cleanList, entry) {
+				t.Errorf("ScrubList dropped the kept entry %s", entry)
+			}
+			continue
+		}
+		if slices.Contains(cleanList, entry) {
+			t.Errorf("the documented trace selector entry %s survived ScrubList", entry)
+		}
+	}
+}
+
+// TestScrubListKeepsDuplicateEntriesInOrder: a KEY=VALUE environment can
+// carry the same key more than once (a hook or a tool appending its own
+// PATH entry), in mixed case spellings. ScrubList keeps every non-scrubbed
+// entry exactly once, in order — a case-insensitive deduplicating
+// implementation drops the later duplicates — and removes every
+// duplicate scrubbed entry.
+func TestScrubListKeepsDuplicateEntriesInOrder(t *testing.T) {
+	env := []string{
+		"PATH=/one",
+		"GIT_DIR=/hostile/.git",
+		"Path=/two",
+		"git_dir=/hostile/other.git",
+		"PATH=/three",
+		"GIT_TRACE=/hostile/trace.log",
+		"HOME=/keep/home",
+		"path=/four",
+		"GIT_CONFIG_KEY_1=core.worktree",
+		"NO_EQUALS_ENTRY",
+		"PATH=/five",
+	}
+	want := []string{
+		"PATH=/one", "Path=/two", "PATH=/three",
+		"HOME=/keep/home", "path=/four", "NO_EQUALS_ENTRY", "PATH=/five",
+	}
+	inputCopy := append([]string{}, env...)
+	got := ScrubList(env)
+	if !reflect.DeepEqual(got, want) {
+		t.Errorf("ScrubList() = %v, want the kept entries in order %v", got, want)
+	}
+	if !reflect.DeepEqual(env, inputCopy) {
+		t.Fatal("ScrubList modified the caller's environment slice")
+	}
+}
