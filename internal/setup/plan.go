@@ -324,10 +324,22 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 			}
 			k, v := args[i+1], args[i+2]
 			i += 2
+			// SOH-870: a worker.env key spelled outside the family's own
+			// spelling is refused with the spawn's fixed message, ahead of the
+			// key gate, so it never falls through to an "unknown key"
+			// message; the message names the key, never a value.
+			if refusal := core.WorkerEnvSpellingRefusal(k); refusal != "" {
+				platform.DieFriction("setup --plan: "+refusal, 2)
+			}
 			if !core.ConfigKeyOk(k) {
 				platform.DieFriction(fmt.Sprintf("setup --plan: unknown key '%s'", k), 2)
 			}
 			if !core.ConfigValueOk(k, v, env, cwd) {
+				// SOH-870: the family's refusals carry no value, so an
+				// invalid value under a worker.env key names the key only.
+				if _, family := core.WorkerEnvNameFromKey(k); family {
+					platform.DieFriction(fmt.Sprintf("setup --plan: invalid value for %s", k), 2)
+				}
 				platform.DieFriction(fmt.Sprintf("setup --plan: invalid value '%s' for %s", v, k), 2)
 			}
 			switch a {

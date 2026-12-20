@@ -569,6 +569,32 @@ func WorkerEnvKeyRefusal(rawKey string) string {
 	return rawKey + " is not a worker.env key; the family is spelled worker.env.<NAME>"
 }
 
+// WorkerEnvSpellingRefusal returns the fixed one-line reason a raw config key
+// belongs to the worker.env family while spelled outside the family's own
+// spelling — NormalizeKey folds it to a key starting with worker_env_ while
+// the raw key does not start with worker.env. — or "" for any other key; an
+// empty key has no spelling to judge and passes, like WorkerEnvKeyRefusal.
+// The message names the key and never a value. The spawn and the doctor
+// apply the family rule to the stored entries; the config gate (config set,
+// session set, config get, team validation, setup --plan) applies it to the
+// raw argument ahead of the key gate, so one key is refused the same way
+// everywhere and never falls through to an "unknown key" message (SOH-870).
+func WorkerEnvSpellingRefusal(rawKey string) string {
+	if rawKey == "" || strings.HasPrefix(rawKey, workerEnvKeyPrefix) {
+		return ""
+	}
+	// The stored spelling (worker_env_<NAME>) and any other separator that
+	// folds into the family (worker-env.<NAME>) resolve here: NormalizeKey
+	// is the one folding rule, the same the loader applies to file keys.
+	// Case is folded too (SOH-870 review F1): WORKER_ENV_FOO is no family
+	// member for the loader, but whoever types it means the family, and the
+	// refusal that names the spelling also keeps its value out of the JSON.
+	if !strings.HasPrefix(strings.ToLower(NormalizeKey(rawKey)), "worker_env_") {
+		return ""
+	}
+	return WorkerEnvKeyRefusal(rawKey)
+}
+
 // TransportValueOk reports whether a transport value is one of the two the
 // key accepts (herdr, hc).
 func TransportValueOk(value string) bool {
@@ -2257,6 +2283,16 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 		}
 		return fail("config set: empty value")
 	}
+	// SOH-870: a key that resolves into the worker.env family but is spelled
+	// outside the family's own spelling is refused with the spawn's fixed
+	// message, ahead of the name rule and the key gate, so it never falls
+	// through to an "unknown key" message; the refused plan drops the value,
+	// so the JSON error object stays value-free like the text form.
+	if refusal := WorkerEnvSpellingRefusal(key); refusal != "" {
+		refused, message := fail("config set: " + refusal)
+		refused.Value = ""
+		return refused, message
+	}
 	// SOH-860: the worker.env family's own rule speaks with its fixed
 	// message, ahead of the key gate, so a malformed NAME and a reserved
 	// name are told apart from an unknown key and from an invalid value;
@@ -2529,6 +2565,9 @@ func CmdConfigUnset(argv []string, env platform.Env, cwd string) {
 	}
 	if key == "" {
 		platform.Die("usage: config unset <key> [--project|--user] (default --project)", 2)
+	}
+	if refusal := WorkerEnvSpellingRefusal(key); refusal != "" {
+		platform.Die("config unset: "+refusal, 2)
 	}
 	if !ConfigKeyOk(key) {
 		platform.Die("config unset: unknown key '"+key+"'", 2)

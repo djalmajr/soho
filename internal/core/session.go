@@ -141,6 +141,13 @@ func CmdSessionSet(argv []string, ctx *Config, env platform.Env, cwd string) {
 		}
 		platform.Die("session set: empty value", 2)
 	}
+	// SOH-870: a worker.env key spelled outside the family's own spelling is
+	// refused with the spawn's fixed message, ahead of the name rule and the
+	// key gate, so it never falls through to an "unknown key" message; the
+	// message names the key, never the supplied value.
+	if refusal := WorkerEnvSpellingRefusal(key); refusal != "" {
+		platform.Die("session set: "+refusal, 2)
+	}
 	// SOH-860 (F3): the family's own rule speaks before the key gate, so
 	// the refusal names the key and never the supplied value.
 	if name, ok := WorkerEnvNameFromKey(key); ok {
@@ -216,6 +223,9 @@ func CmdSessionClear(argv []string, ctx *Config, env platform.Env, cwd string) {
 			platform.Die(fmt.Sprintf("session clear: could not clear %s (file left untouched)", sessionFile), 4)
 		}
 		return
+	}
+	if refusal := WorkerEnvSpellingRefusal(key); refusal != "" {
+		platform.Die("session clear: "+refusal, 2)
 	}
 	if !ConfigKeyOk(key) {
 		platform.Die("session clear: unknown key '"+key+"'", 2)
