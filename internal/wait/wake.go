@@ -58,7 +58,8 @@ func ParentRosterHint(command, agent string, env platform.Env) string {
 // terminal name rule; every other set (several agents, or a name that does
 // not fit) is `wake-` and the first 8 hex digits of the SHA-256 of the
 // sorted agent names joined by ",". The name is deterministic, so a second
-// arming for the same agents meets the live child's name_taken answer.
+// arming for the same agents meets the live child's name_taken answer, which
+// stays already-armed only for this caller's own recorded wake (SOH-852).
 func WakeName(agents []string) string {
 	if len(agents) == 1 {
 		if name := "wake-" + agents[0]; transport.ValidTerminalName(name) {
@@ -255,21 +256,20 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 		agents = append(agents, carried...)
 	}
 	ms := int64(timeoutMs)
-	name := WakeName(agents)
-	runCtx := context.Background()
-	// A finished child of this name still holds it until its record is
-	// removed. A removal that fails changes nothing: the run answers
-	// name_taken if the name is still held, and that is reported as is.
-	_ = runner.RemoveFinishedChild(runCtx, name, transport.Call{})
-	rep := runner.RunChild(runCtx, transport.ChildRun{
-		Name:          name,
+	// SOH-852: terminal names are global on Core, so a wake another
+	// orchestrator armed under the same derived name must not block this one:
+	// the child goes under the next free suffix when Core holds that name with
+	// a live terminal that is not one of this caller's own recorded wakes.
+	// The caller's own recorded live wake, and any name the listing cannot
+	// place, keep answering name_taken as already-armed on that name.
+	name, rep := wakeChildArm(runner, svc, storage, caller, WakeName(agents), transport.ChildRun{
 		Program:       platform.LauncherPath(env),
 		Args:          wakeChildArgs(agents, ms, anyDone, w.format),
 		Cwd:           cwd,
 		NotifyCaller:  true,
 		OutliveCaller: false,
 		StateDir:      stateDir,
-	}, transport.Call{})
+	})
 	if rep.Err != nil {
 		if rep.Err.Kind == transport.FailureConflict {
 			w.event(jsonjs.O("wake", "already-armed", "agents", stringsAny(agents), "name", name))
@@ -922,4 +922,95 @@ func unwatchedWakeAgents(recorded, armed []string, sd string) []string {
 		unwatched = append(unwatched, agent)
 	}
 	return unwatched
+}
+
+// wakeChildArm starts the wake child under the derived name and returns the
+// name it landed on with the run's reply (SOH-852). A finished child of the
+// derived name still holds it until its record is removed, so that name gets
+// the removal step first; a failed removal changes nothing. When Core answers
+// name_taken and reports the name held by a live terminal that is not one of
+// the caller's own recorded wakes, the run moves to the next free suffix and
+// tries again — bounded, and never touching the other terminal. The caller's
+// own recorded live wake, a name the listing cannot place and a name no
+// suffix fits keep the baseline answer: the conflict is returned as it is and
+// reported as already-armed.
+func wakeChildArm(runner transport.ChildRunner, svc transport.Services, dir *os.Root, caller, base string, run transport.ChildRun) (string, transport.Reply[string]) {
+	runCtx := context.Background()
+	name := base
+	for try := 0; ; try++ {
+		if try == 0 {
+			_ = runner.RemoveFinishedChild(runCtx, name, transport.Call{})
+		}
+		run.Name = name
+		rep := runner.RunChild(runCtx, run, transport.Call{})
+		next, ok := wakeNameAt(base, try+1)
+		if rep.Err == nil || rep.Err.Kind != transport.FailureConflict || !ok ||
+			!wakeNameHeldByOther(svc, dir, caller, name) {
+			return name, rep
+		}
+		name = next
+	}
+}
+
+// wakeNameAt is the (try+1)-th name of the wake child's name search: the
+// derived name itself for try 0, then `<name>-2`, `<name>-3`, … — the same
+// next-free-suffix rule the worker spawn collision path uses. It reports false
+// once wakeNameTries candidates are used or a suffix stops satisfying the
+// native terminal name rule, and the caller then answers name_taken as
+// already-armed with the last name it tried.
+func wakeNameAt(base string, try int) (string, bool) {
+	if try >= wakeNameTries {
+		return "", false
+	}
+	if try == 0 {
+		return base, transport.ValidTerminalName(base)
+	}
+	name := fmt.Sprintf("%s-%d", base, try+1)
+	if !transport.ValidTerminalName(name) {
+		return "", false
+	}
+	return name, true
+}
+
+// wakeNameTries bounds the wake child name search: the derived name and the
+// next free suffixes after it. Like the worker spawn collision path, the
+// search gives up instead of chasing a live name table that keeps changing.
+const wakeNameTries = 10
+
+// wakeNameHeldByOther reports whether the name is held by a live terminal
+// that is not one of the caller's own recorded wakes (SOH-852): the live
+// listing must name a terminal of that name whose address is not this caller's
+// wake record of a terminal Core reports live and parented by the caller.
+// Ownership comes from the caller's own records and its own live children,
+// never from the name. A listing that fails, or a name it does not report
+// live, proves nothing and answers false, so the run keeps answering
+// name_taken as already-armed exactly as before; with the record store
+// unavailable the parent proof stands alone, so the caller's own unrecordable
+// wake still reads as its own. The probe reads the listing and one record: it
+// never stops, reads or writes the other caller's terminal.
+func wakeNameHeldByOther(svc transport.Services, dir *os.Root, caller, name string) bool {
+	rep := svc.Runtime.List(context.Background(), transport.Scope{All: true}, transport.Call{})
+	if rep.Err != nil || !rep.Valid {
+		return false
+	}
+	address, own := "", false
+	for _, term := range rep.Value {
+		if term.Name != name || term.NativeState != "live" {
+			continue
+		}
+		address = term.Target.ID
+		own = term.ParentKnown && term.Parent == caller
+		break
+	}
+	if address == "" {
+		return false
+	}
+	if !own || !validWakeAddress(address) {
+		return true
+	}
+	if dir == nil {
+		return false
+	}
+	info, err := dir.Lstat(address)
+	return err != nil || !info.Mode().IsRegular()
 }
