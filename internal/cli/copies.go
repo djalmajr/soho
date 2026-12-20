@@ -959,6 +959,13 @@ func gcRemoveIdleOwnerCopy(cand gcCandidate, sd string, env platform.Env, svc tr
 		_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", discard, held)
 		return false
 	}
+	// The copy moved to its discard name after the first check (the
+	// registry section above): a core started in between reads here and
+	// keeps the copy, left at the discard (SOH-865 F5).
+	if scan := liveHerdrCoreScan(resolved); scan.kept() {
+		gcDiscardLeft(discard, scan.keptLine(resolved), env, cwd)
+		return false
+	}
 	if err := removeCopy(resolved, parentInfo); err != nil {
 		gcDiscardLeft(discard, copyErrorCause(err), env, cwd)
 		return false
@@ -1627,6 +1634,19 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 						keptCount++
 						return
 					}
+					// The same live-core checks the removal phase runs
+					// (SOH-865 F4): the preview promises nothing --yes
+					// keeps.
+					if scan := liveHerdrCoreScan(cand.path); scan.kept() {
+						_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", cand.path, scan.keptLine(cand.path))
+						keptCount++
+						return
+					}
+					if cause := liveNestedCoreKept(cand.path, rows, nil); cause != "" {
+						_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", cand.path, cause)
+						keptCount++
+						return
+					}
 				} else {
 					dropLines++
 					plannedRemovals = append(plannedRemovals, cand.path)
@@ -1684,6 +1704,16 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 							_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s)\n", entry.path, gcDependsCause)
 							return
 						}
+					}
+					// The same live-core checks the removal phase runs
+					// (SOH-865 F4).
+					if scan := liveHerdrCoreScan(entry.path); scan.kept() {
+						_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", entry.path, scan.keptLine(entry.path))
+						return
+					}
+					if cause := liveNestedCoreKept(entry.path, rows, nil); cause != "" {
+						_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", entry.path, cause)
+						return
 					}
 					eligible = true
 					plannedRemovals = append(plannedRemovals, entry.path)
@@ -1800,9 +1830,16 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		if cand.idle != nil {
 			// A live Herdr Core in the copy (its e2e fake home still
 			// listens) keeps it, as a guard-kept copy does: the copy and
-			// its line stay, the rest of the run proceeds.
-			if socket := liveHerdrCoreSocket(cand.path); socket != "" {
-				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, liveHerdrCoreKept(cand.path, socket))
+			// its line stay, the rest of the run proceeds. A registered
+			// copy nested under it is checked too: the recursive removal
+			// would delete that core with the parent (SOH-865 F3).
+			if scan := liveHerdrCoreScan(cand.path); scan.kept() {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, scan.keptLine(cand.path))
+				keptCount++
+				continue
+			}
+			if cause := liveNestedCoreKept(cand.path, rows, nil); cause != "" {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, cause)
 				keptCount++
 				continue
 			}
@@ -1835,8 +1872,12 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, held)
 			continue
 		}
-		if socket := liveHerdrCoreSocket(cand.path); socket != "" {
-			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, liveHerdrCoreKept(cand.path, socket))
+		if scan := liveHerdrCoreScan(cand.path); scan.kept() {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, scan.keptLine(cand.path))
+			continue
+		}
+		if cause := liveNestedCoreKept(cand.path, rows, nil); cause != "" {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, cause)
 			continue
 		}
 		children := descendants(cand.path)
@@ -1913,8 +1954,12 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, held)
 					continue
 				}
-				if socket := liveHerdrCoreSocket(entry.path); socket != "" {
-					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, liveHerdrCoreKept(entry.path, socket))
+				if scan := liveHerdrCoreScan(entry.path); scan.kept() {
+					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, scan.keptLine(entry.path))
+					continue
+				}
+				if cause := liveNestedCoreKept(entry.path, rows, nil); cause != "" {
+					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, cause)
 					continue
 				}
 				if err := removeCopy(resolved, parentInfo); err != nil {

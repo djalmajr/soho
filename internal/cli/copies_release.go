@@ -256,9 +256,18 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 			failed = true
 			continue
 		}
-		if socket := liveHerdrCoreSocket(resolved); socket != "" {
-			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, liveHerdrCoreKept(resolved, socket))
+		if scan := liveHerdrCoreScan(resolved); scan.kept() {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, scan.keptLine(resolved))
 			failed = true
+			continue
+		}
+		// A registered copy nested under this one hosts its own core: the
+		// recursive removal would delete it with the parent (SOH-865
+		// F3). The parent is kept and the line names the child; the run
+		// continues with the other requests (a nested keep is a kept
+		// line, not a failed run, as the review probe settles).
+		if cause := liveNestedCoreKept(resolved, rows, nil); cause != "" {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, cause)
 			continue
 		}
 		discard, err := renameToDiscard(resolved, parent)
@@ -313,6 +322,19 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 			if held != "" {
 				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", r.discard, held)
 				failed = true
+				continue
+			}
+			// The tree moved to its discard name after the first check:
+			// a core started in between reads here, at the resolved
+			// discard, and keeps the copy (SOH-865 F5). Nested children
+			// moved with the tree, so their registered paths are remapped
+			// into the discard before the scan (SOH-865 F3).
+			if scan := liveHerdrCoreScan(resolved); scan.kept() {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; the copy stays at %s\n", r.path, scan.keptLine(resolved), r.discard)
+				continue
+			}
+			if cause := liveNestedCoreKept(r.path, rows, func(p string) string { return r.discard + strings.TrimPrefix(p, r.path) }); cause != "" {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; the copy stays at %s\n", r.path, cause, r.discard)
 				continue
 			}
 			size = copyDirSize(resolved)

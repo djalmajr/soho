@@ -391,12 +391,24 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 			if row.Owner != agent {
 				continue
 			}
-			if _, _, cause := checkedCopy(row.Path, env, cwd); cause != "" {
+			resolved, _, cause := checkedCopy(row.Path, env, cwd)
+			if cause != "" {
 				continue
 			}
 			if _, err := copyDeletionGuard(row.Path, agent, sd, env, cwd); err != nil {
 				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %v\n", row.Path, err)
 				return 4
+			}
+			// The same live-core checks the removal phase below runs
+			// (SOH-865 F4): the preflight reports the same keep the
+			// destructive run will, instead of staying silent.
+			if scan := liveHerdrCoreScan(resolved); scan.kept() {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, scan.keptLine(resolved))
+				continue
+			}
+			if cause := liveNestedCoreKept(row.Path, rows, nil); cause != "" {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, cause)
+				continue
 			}
 		}
 	}
@@ -980,8 +992,14 @@ func releaseCopies(sd, agent string, keepCopies bool, env platform.Env, cwd stri
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, held)
 			continue
 		}
-		if socket := liveHerdrCoreSocket(resolved); socket != "" {
-			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, liveHerdrCoreKept(resolved, socket))
+		if scan := liveHerdrCoreScan(resolved); scan.kept() {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, scan.keptLine(resolved))
+			continue
+		}
+		// A registered copy nested under this one hosts its own core: the
+		// recursive removal would delete it with the parent (SOH-865 F3).
+		if cause := liveNestedCoreKept(row.Path, rows, nil); cause != "" {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, cause)
 			continue
 		}
 		if err := removeCopy(resolved, parentInfo); err != nil {
@@ -1087,8 +1105,12 @@ func releaseUnregisteredCopies(sd, agent string, env platform.Env, cwd string, s
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, held)
 			return true
 		}
-		if socket := liveHerdrCoreSocket(copyResolved); socket != "" {
-			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, liveHerdrCoreKept(copyResolved, socket))
+		if scan := liveHerdrCoreScan(copyResolved); scan.kept() {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, scan.keptLine(copyResolved))
+			return true
+		}
+		if cause := liveNestedCoreKept(copyResolved, rows, nil); cause != "" {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, cause)
 			return true
 		}
 		if err := removeCopy(copyResolved, parentInfo); err != nil {

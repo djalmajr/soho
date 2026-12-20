@@ -35,7 +35,7 @@ var liveCoreRootSeq int32
 
 func newLiveCoreRoot(t *testing.T) string {
 	t.Helper()
-	base := filepath.Join("/tmp", fmt.Sprintf("lc-%d-%d", os.Getpid(), atomic.AddInt32(&liveCoreRootSeq, 1)))
+	base := filepath.Join("/tmp", fmt.Sprintf("%d-%d", os.Getpid(), atomic.AddInt32(&liveCoreRootSeq, 1)))
 	if err := os.Mkdir(base, 0o700); err != nil {
 		t.Fatal(err)
 	}
@@ -98,7 +98,7 @@ func makeLiveCoreSocket(t *testing.T, copyRoot string, listen bool) string {
 // the fake home inside the copy.
 func wantLiveCoreKeptLine(copy, socket string) string {
 	return copy + ": kept: live Herdr Core control socket " + socket +
-		"; stop it with: env -i HOME=" + filepath.Join(copy, ".tmp", "e2e", "home") +
+		"; stop it with: env -i HOME=" + reopenShellQuote(filepath.Join(copy, ".tmp", "e2e", "home")) +
 		" PATH=/usr/bin:/bin:/usr/sbin:/sbin hc server stop"
 }
 
@@ -453,5 +453,505 @@ func TestCopiesLiveCoreReleaseSweepKeepsCopy(t *testing.T) {
 	}
 	if !strings.Contains(out, "removed copy "+stale) {
 		t.Fatalf("stdout=%q; want the stale-socket copy removed in the same run", out)
+	}
+}
+
+// --- SOH-865 review round: symlink confinement, literal scan, nested
+// copies, previews, second-phase rechecks and the quoted stop command.
+
+// newSymlinkEscapeFixture builds the F1 fixture: a registered copy whose
+// e2e home (or final socket) is a symlink to a live socket in an outside
+// copy. The outside copy keeps its own row-free live listener.
+func newSymlinkEscapeFixture(t *testing.T, kind string) (*copiesFixture, string, string, string) {
+	t.Helper()
+	f := newCopiesFixture(t, []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stdout: agentIdleJSON}})
+	f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
+	addReleaseReport(t, f.stateDir(t), "worker", false)
+	base := newLiveCoreRoot(t)
+	host := filepath.Join(base, "host")
+	spare := filepath.Join(base, "spare")
+	for _, dir := range []string{host, spare} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.writeCopies(t, []core.CopyRow{
+		{Path: host, Owner: "worker", Pane: "p-worker", Created: "2020-01-01T00:00:00Z", Source: "-", Origin: "mutation-copy"},
+		{Path: spare, Owner: "worker", Pane: "p-worker", Created: "2020-01-01T00:00:00Z", Source: "-", Origin: "mutation-copy"},
+	})
+	outside := newLiveCoreRoot(t)
+	outsideSocket := makeLiveCoreSocket(t, outside, true)
+	switch kind {
+	case "home":
+		home := filepath.Join(host, ".tmp", "e2e", "home")
+		if err := os.MkdirAll(filepath.Dir(home), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(filepath.Join(outside, ".tmp", "e2e", "home"), home); err != nil {
+			t.Fatal(err)
+		}
+	case "socket":
+		inside := filepath.Join(append([]string{host}, liveCoreSocketRel...)...)
+		if err := os.MkdirAll(filepath.Dir(inside), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Symlink(outsideSocket, inside); err != nil {
+			t.Fatal(err)
+		}
+	case "profile":
+		profiles := filepath.Join(host, ".tmp", "e2e", "home", ".local", "state", "herdr-core")
+		if err := os.MkdirAll(profiles, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		outProfile := filepath.Join(outside, ".tmp", "e2e", "home", ".local", "state", "herdr-core", "default")
+		if err := os.Symlink(outProfile, filepath.Join(profiles, "default")); err != nil {
+			t.Fatal(err)
+		}
+	default:
+		t.Fatalf("unknown kind %q", kind)
+	}
+	return f, host, spare, outsideSocket
+}
+
+// TestCopiesLiveCoreSymlinkEscapeKeepsCopy is F1: a symlink anywhere from
+// the copy root to a control socket refuses the candidate — it is never
+// dialed — and the copy is kept with the unproven-path line, so a hostile
+// link never lets a live core be deleted.
+func TestCopiesLiveCoreSymlinkEscapeKeepsCopy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	for _, kind := range []string{"home", "socket", "profile"} {
+		t.Run(kind, func(t *testing.T) {
+			f, host, spare, outsideSocket := newSymlinkEscapeFixture(t, kind)
+			code, out, errOut := f.run(t, f.env, "release", "worker")
+			if code != 0 {
+				t.Fatalf("code=%d out=%q stderr=%q", code, out, errOut)
+			}
+			if _, err := os.Stat(host); err != nil {
+				t.Fatalf("the copy with the symlinked socket was removed: %v (stderr=%q)", err, errOut)
+			}
+			if !strings.Contains(errOut, "could not be proven inside the copy") {
+				t.Fatalf("stderr=%q; want the unproven-socket kept line", errOut)
+			}
+			if !strings.Contains(out, "removed copy "+spare) {
+				t.Fatalf("stdout=%q; want the unrelated copy removed in the same run", out)
+			}
+			// The outside listener was never touched: still answering.
+			conn, err := net.DialTimeout("unix", outsideSocket, 100*time.Millisecond)
+			if err != nil {
+				t.Fatalf("the outside live socket stopped answering: %v", err)
+			}
+			_ = conn.Close()
+		})
+	}
+}
+
+// TestCopiesLiveCoreGlobMetaRootKeepsCopy is F2 on the production path: a
+// copy root whose name is a glob metacharacter is enumerated literally, so
+// its live core is found and the copy kept.
+func TestCopiesLiveCoreGlobMetaRootKeepsCopy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f := newCopiesFixture(t, []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stdout: agentIdleJSON}})
+	f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
+	addReleaseReport(t, f.stateDir(t), "worker", false)
+	base := newLiveCoreRoot(t)
+	host := filepath.Join(base, "[")
+	if err := os.MkdirAll(host, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	socket := makeLiveCoreSocket(t, host, true)
+	f.writeCopies(t, []core.CopyRow{
+		{Path: host, Owner: "worker", Pane: "p-worker", Created: "2020-01-01T00:00:00Z", Source: "-", Origin: "mutation-copy"},
+	})
+	code, out, errOut := f.run(t, f.env, "release", "worker")
+	if code != 0 {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if _, err := os.Stat(host); err != nil {
+		t.Fatalf("the live-core copy below the metacharacter root was removed: %v (stderr=%q)", err, errOut)
+	}
+	if !strings.Contains(errOut, wantLiveCoreKeptLine(host, socket)) {
+		t.Fatalf("stderr=%q; want the kept line %q", errOut, wantLiveCoreKeptLine(host, socket))
+	}
+}
+
+// TestLiveHerdrCoreSocketGlobStarRootStaysLiteral is F2's sibling: a root
+// named "*" never globs into a sibling directory's socket.
+func TestLiveHerdrCoreSocketGlobStarRootStaysLiteral(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	base := newLiveCoreRoot(t)
+	star := filepath.Join(base, "*")
+	other := filepath.Join(base, "other")
+	if err := os.MkdirAll(star, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	otherSocket := makeLiveCoreSocket(t, other, true)
+	if got := liveHerdrCoreSocket(star); got != "" {
+		t.Fatalf("the glob-star root dialed the sibling socket %q instead of %q", got, otherSocket)
+	}
+}
+
+// newNestedLiveCoreFixture is the F3 fixture: a registered parent copy
+// without a socket of its own, and a registered child below it with a live
+// core. childFirst picks the registry order. ghostOwned builds the gc shape
+// (old ghost lines, the candidates gc offers); the owned shape belongs to
+// worker with a release report, the rows soho release and copies release
+// act on.
+func newNestedLiveCoreFixture(t *testing.T, childFirst, ghostOwned bool) (*copiesFixture, string, string, string) {
+	t.Helper()
+	var f *copiesFixture
+	var owner string
+	if ghostOwned {
+		f = gcEmptyFixture(t)
+		owner = "ghost"
+	} else {
+		f = newCopiesFixture(t, []fakecli.Rule{{Argv: []string{"agent", "get", "worker"}, Stdout: agentIdleJSON}})
+		f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
+		addReleaseReport(t, f.stateDir(t), "worker", false)
+		owner = "worker"
+	}
+	base := newLiveCoreRoot(t)
+	parent := filepath.Join(base, "p")
+	child := filepath.Join(parent, "n")
+	if err := os.MkdirAll(child, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	childSocket := makeLiveCoreSocket(t, child, true)
+	created := "2020-01-01T00:00:00Z"
+	if ghostOwned {
+		created = core.FrictionISO(platform.Now().Add(-3 * time.Hour))
+	}
+	parentRow := core.CopyRow{Path: parent, Owner: owner, Pane: "p-worker", Created: created, Source: "-", Origin: "mutation-copy"}
+	childRow := core.CopyRow{Path: child, Owner: owner, Pane: "p-worker", Created: created, Source: "-", Origin: "mutation-copy"}
+	ordered := []core.CopyRow{childRow, parentRow}
+	if !childFirst {
+		ordered = []core.CopyRow{parentRow, childRow}
+	}
+	f.writeCopies(t, ordered)
+	return f, parent, child, childSocket
+}
+
+// TestCopiesLiveCoreNestedReleaseKeepsParent is F3 on soho release: a live
+// core in a registered child keeps the parent, and the line names the child.
+func TestCopiesLiveCoreNestedReleaseKeepsParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f, parent, child, childSocket := newNestedLiveCoreFixture(t, false, false)
+	code, out, errOut := f.run(t, f.env, "release", "worker")
+	if code != 0 {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	for _, path := range []string{parent, child} {
+		if _, err := os.Stat(path); err != nil {
+			t.Fatalf("%s was removed with its parent: %v (stderr=%q)", path, err, errOut)
+		}
+	}
+	if !strings.Contains(errOut, "nested copy "+child+": live Herdr Core control socket "+childSocket) {
+		t.Fatalf("stderr=%q; want the kept line naming the nested child %s", errOut, child)
+	}
+}
+
+// TestCopiesLiveCoreNestedCopiesReleaseKeepsParent is F3 on copies
+// release: the nested live core keeps the parent with a kept line, and the
+// run exits 0 (a kept line, not a failed run).
+func TestCopiesLiveCoreNestedCopiesReleaseKeepsParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f, parent, child, childSocket := newNestedLiveCoreFixture(t, false, false)
+	f.env["SOHO_AGENT"] = "worker"
+	code, out, errOut := f.run(t, f.env, "copies", "release", parent)
+	if code != 0 {
+		t.Fatalf("code=%d out=%q stderr=%q; want 0: the nested keep is a kept line", code, out, errOut)
+	}
+	if _, err := os.Stat(child); err != nil {
+		t.Fatalf("the nested live core was removed by copies release: %v (stderr=%q)", err, errOut)
+	}
+	if !strings.Contains(errOut, "nested copy "+child+": live Herdr Core control socket "+childSocket) {
+		t.Fatalf("stderr=%q; want the kept line naming the nested child %s", errOut, child)
+	}
+	conn, err := net.DialTimeout("unix", childSocket, 100*time.Millisecond)
+	if err != nil {
+		t.Fatalf("the nested listener stopped answering: %v", err)
+	}
+	_ = conn.Close()
+}
+
+// TestCopiesLiveCoreNestedGcKeepsParent is F3 on gc, in both registry
+// orders: the live child keeps the parent, and the child itself is never
+// removed as "with" the parent.
+func TestCopiesLiveCoreNestedGcKeepsParent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	for _, childFirst := range []bool{false, true} {
+		name := "parent-first"
+		if childFirst {
+			name = "child-first"
+		}
+		t.Run(name, func(t *testing.T) {
+			f, parent, child, childSocket := newNestedLiveCoreFixture(t, childFirst, true)
+			code, out, errOut := f.run(t, f.env, "gc", "--yes")
+			if code != 0 {
+				t.Fatalf("code=%d out=%q stderr=%q", code, out, errOut)
+			}
+			if _, err := os.Stat(child); err != nil {
+				t.Fatalf("the nested live core was removed by gc: %v (stderr=%q)", err, errOut)
+			}
+			if _, err := os.Stat(parent); err != nil {
+				t.Fatalf("the parent was removed: %v (stderr=%q)", err, errOut)
+			}
+			if !strings.Contains(errOut, "nested copy "+child+": live Herdr Core control socket "+childSocket) {
+				t.Fatalf("stderr=%q; want the kept line naming the nested child %s", errOut, child)
+			}
+		})
+	}
+}
+
+// TestCopiesLiveCoreGcPreviewKeepsCopy is F4: the dry run reports the same
+// keep the destructive run does — an idle-owner live copy, an orphan live
+// copy and a live unregistered entry — and promises no removal.
+func TestCopiesLiveCoreGcPreviewKeepsCopy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	t.Run("idle owner", func(t *testing.T) {
+		g, host, _, _ := newIdleLiveCoreFixture(t, true)
+		code, out, errOut := g.f.run(t, g.f.env, "gc")
+		if code != 0 {
+			t.Fatalf("code=%d out=%q stderr=%q", code, out, errOut)
+		}
+		if strings.Contains(out, "would remove "+host) {
+			t.Fatalf("the preview promises removal of the live-core copy gc --yes keeps: %q", out)
+		}
+		if !strings.Contains(out, host+": kept: live Herdr Core control socket") {
+			t.Fatalf("stdout=%q; want the kept line in the preview", out)
+		}
+	})
+	t.Run("orphan batch", func(t *testing.T) {
+		f := gcEmptyFixture(t)
+		f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
+		base := newLiveCoreRoot(t)
+		live := filepath.Join(base, "orphan-live")
+		if err := os.MkdirAll(live, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFileAt(t, filepath.Join(live, "a.txt"), "0123456789", platform.Now().Add(-3*time.Hour))
+		makeLiveCoreSocket(t, live, true)
+		f.writeCopies(t, []core.CopyRow{
+			{Path: live, Owner: "ghost", Pane: "-", Created: core.FrictionISO(platform.Now().Add(-3 * time.Hour)), Source: "-", Origin: "mutation-copy"},
+		})
+		code, out, errOut := f.run(t, f.env, "gc")
+		if code != 0 {
+			t.Fatalf("code=%d out=%q stderr=%q", code, out, errOut)
+		}
+		if strings.Contains(out, "would remove "+live) {
+			t.Fatalf("the preview promises removal of the live-core copy gc --yes keeps: %q", out)
+		}
+		if !strings.Contains(out, live+": kept: live Herdr Core control socket") {
+			t.Fatalf("stdout=%q; want the kept line in the preview", out)
+		}
+	})
+	t.Run("unregistered", func(t *testing.T) {
+		f := gcEmptyFixture(t)
+		f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
+		base := newLiveCoreRoot(t)
+		f.env["SOHO_COPIES_DIR"] = base
+		live := filepath.Join(base, "soho-mutation-live")
+		if err := os.MkdirAll(live, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		writeFileAt(t, filepath.Join(live, "a.txt"), "0123456789", platform.Now().Add(-3*time.Hour))
+		writeTestOriginMarker(t, live, gitCommonDirOf(t, f.repo, f.env), f.repo)
+		makeLiveCoreSocket(t, live, true)
+		code, out, errOut := f.run(t, f.env, "gc")
+		if code != 0 {
+			t.Fatalf("code=%d out=%q stderr=%q", code, out, errOut)
+		}
+		if !strings.Contains(out, live+": kept: live Herdr Core control socket") {
+			t.Fatalf("stdout=%q; want the kept line for the live unregistered copy", out)
+		}
+	})
+}
+
+// TestCopiesLiveCoreReleasePreflightReportsKeep is F4 on the release
+// preflight: the read-only preflight prints the same kept line the removal
+// phase prints, so the run emits it twice.
+func TestCopiesLiveCoreReleasePreflightReportsKeep(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f, _, _, _ := newOwnedLiveCoreFixture(t, true)
+	code, out, errOut := f.run(t, f.env, "release", "worker")
+	if code != 0 {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if got := strings.Count(errOut, "kept: live Herdr Core control socket"); got != 2 {
+		t.Fatalf("the live-core kept line appears %d times in stderr=%q; want 2: preflight and removal phase", got, errOut)
+	}
+}
+
+// TestCopiesLiveCoreCopiesReleaseSecondPhaseKeepsCopy is F5 on copies
+// release: a core started after the first check but before the phase-two
+// removal keeps the copy, left at its discard name.
+func TestCopiesLiveCoreCopiesReleaseSecondPhaseKeepsCopy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	f, host, _, _ := newOwnedLiveCoreFixture(t, false)
+	original := copiesReleaseDrop
+	var discard string
+	copiesReleaseDrop = func(sd string, removed map[string]bool) error {
+		entries, err := os.ReadDir(filepath.Dir(host))
+		if err != nil {
+			return err
+		}
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "host.soho-gc-") {
+				discard = filepath.Join(filepath.Dir(host), entry.Name())
+				stale := filepath.Join(append([]string{discard}, liveCoreSocketRel...)...)
+				if err := os.Remove(stale); err != nil && !os.IsNotExist(err) {
+					return err
+				}
+				makeLiveCoreSocket(t, discard, true)
+				break
+			}
+		}
+		if discard == "" {
+			t.Fatal("the discard was not created")
+		}
+		return original(sd, removed)
+	}
+	t.Cleanup(func() { copiesReleaseDrop = original })
+	f.env["SOHO_AGENT"] = "worker"
+	code, out, errOut := f.run(t, f.env, "copies", "release", host)
+	if code != 0 {
+		t.Fatalf("code=%d out=%q stderr=%q", code, out, errOut)
+	}
+	if discard == "" {
+		t.Fatal("the second-phase probe did not create a discard")
+	}
+	if _, err := os.Stat(discard); err != nil {
+		t.Fatalf("a core started between the first check and removal was deleted: %v (stderr=%q)", err, errOut)
+	}
+	if !strings.Contains(errOut, host+": kept: live Herdr Core control socket") {
+		t.Fatalf("stderr=%q; want the kept line for the second-phase core", errOut)
+	}
+	if !strings.Contains(errOut, "the copy stays at "+discard) {
+		t.Fatalf("stderr=%q; want the discard location named", errOut)
+	}
+}
+
+// TestCopiesLiveCoreGcIdleSecondPhaseKeepsCopy is F5 on the gc idle-owner
+// path: a core started in the discard window (after the first check, during
+// the registry section) keeps the copy, left at its discard, and the
+// removal never runs. The control arm starts no listener in the window and
+// the copy is removed as before.
+func TestCopiesLiveCoreGcIdleSecondPhaseKeepsCopy(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the fixture binds a unix socket under /tmp; the Windows run needs a native path short enough for sun_path")
+	}
+	t.Run("core starts in the window", func(t *testing.T) {
+		g, host, _, _ := newIdleLiveCoreFixture(t, false)
+		originalSection := gcIdleSectionHook
+		originalRemove := removeCopyHook
+		var removed []string
+		gcIdleSectionHook = func(path string) {
+			if path != host {
+				return
+			}
+			stale := filepath.Join(append([]string{host}, liveCoreSocketRel...)...)
+			if err := os.Remove(stale); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			makeLiveCoreSocket(t, host, true)
+		}
+		removeCopyHook = func(path string) { removed = append(removed, path) }
+		t.Cleanup(func() {
+			gcIdleSectionHook = originalSection
+			removeCopyHook = originalRemove
+		})
+		code, out, errOut := g.f.run(t, g.f.env, "gc", "--yes")
+		if code != 0 {
+			t.Fatalf("code=%d out=%q stderr=%q", code, out, errOut)
+		}
+		entries, err := os.ReadDir(filepath.Dir(host))
+		if err != nil {
+			t.Fatal(err)
+		}
+		var discard string
+		for _, entry := range entries {
+			if strings.HasPrefix(entry.Name(), "host.soho-gc-") {
+				discard = filepath.Join(filepath.Dir(host), entry.Name())
+			}
+		}
+		if discard == "" {
+			t.Fatalf("no discard beside the copy; base entries: see out=%q stderr=%q", out, errOut)
+		}
+		if _, err := os.Stat(filepath.Join(discard, liveCoreSocketRel[0])); err != nil {
+			t.Fatalf("the copy kept in the discard window was deleted: %v (stderr=%q)", err, errOut)
+		}
+		for _, path := range removed {
+			if strings.Contains(path, ".soho-gc-") {
+				t.Fatalf("the removal ran for the live-core discard %s", path)
+			}
+		}
+		if !strings.Contains(out, discard+" (live Herdr Core control socket") && !strings.Contains(errOut, "live Herdr Core control socket") {
+			t.Fatalf("out=%q stderr=%q; want the kept line naming the live core", out, errOut)
+		}
+	})
+	t.Run("control: no core in the window", func(t *testing.T) {
+		g, host, _, _ := newIdleLiveCoreFixture(t, false)
+		originalSection := gcIdleSectionHook
+		gcIdleSectionHook = func(path string) {
+			if path != host {
+				return
+			}
+			stale := filepath.Join(append([]string{host}, liveCoreSocketRel...)...)
+			if err := os.Remove(stale); err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			socketPath := filepath.Join(append([]string{host}, liveCoreSocketRel...)...)
+			if err := os.WriteFile(socketPath, []byte{}, 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		t.Cleanup(func() { gcIdleSectionHook = originalSection })
+		code, out, errOut := g.f.run(t, g.f.env, "gc", "--yes")
+		if code != 0 {
+			t.Fatalf("code=%d out=%q stderr=%q", code, out, errOut)
+		}
+		if strings.Contains(errOut, "live Herdr Core") {
+			t.Fatalf("a stale socket in the window blocked the removal: stderr=%q", errOut)
+		}
+		if _, err := os.Stat(host); !os.IsNotExist(err) {
+			t.Fatalf("the copy was not removed: %v (out=%q)", err, out)
+		}
+	})
+}
+
+// TestCopiesLiveCoreStopCommandQuotesHome is F6: the printed stop command
+// keeps the fake home one POSIX shell word.
+func TestCopiesLiveCoreStopCommandQuotesHome(t *testing.T) {
+	base := newLiveCoreRoot(t)
+	copyRoot := filepath.Join(base, "with space")
+	if err := os.MkdirAll(copyRoot, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	socket := filepath.Join(copyRoot, ".tmp", "e2e", "home", ".local", "state", "herdr-core", "default", "default.sock")
+	got := liveHerdrCoreKept(copyRoot, socket)
+	home := filepath.Join(copyRoot, ".tmp", "e2e", "home")
+	want := "env -i HOME=" + reopenShellQuote(home) + " PATH=/usr/bin:/bin:/usr/sbin:/sbin hc server stop"
+	if !strings.Contains(got, want) {
+		t.Fatalf("the stop command does not preserve the home as one shell word: %q; want substring %q", got, want)
+	}
+	if strings.Contains(got, "HOME="+home+" ") {
+		t.Fatalf("the home is unquoted in %q", got)
 	}
 }
