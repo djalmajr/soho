@@ -246,7 +246,7 @@ func classVariantsFindings(brief, body string) []string {
 // in the dispatch sidecar and warns nothing: ordinary dispatch keeps the
 // warning path, so reopen never emits it twice.
 func ClassVariantsRefusal(brief, body string, ctx *core.Config, env platform.Env) string {
-	if core.Cfg(ctx, "brief_lint", "warn", env) != "strict" {
+	if core.CfgDefault(ctx, "brief_lint", env) != "strict" {
 		return ""
 	}
 	findings := classVariantsFindings(brief, body)

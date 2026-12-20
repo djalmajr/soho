@@ -268,7 +268,7 @@ func sliceSizeReviewWarning(brief string, facts sliceSizeFacts, maxPaths, maxDir
 // (warn warns, strict refuses). reopen prints the advisory before it
 // redispatches. It records nothing in the dispatch sidecar.
 func SliceSizeAdvisory(brief, body, tree string, ctx *core.Config, env platform.Env) (advisory string, malformed bool) {
-	if core.Cfg(ctx, "brief_lint", "warn", env) == "off" {
+	if core.CfgDefault(ctx, "brief_lint", env) == "off" {
 		return "", false
 	}
 	aliases, _ := ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))

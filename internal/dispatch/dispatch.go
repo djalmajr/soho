@@ -90,7 +90,7 @@ func isTestStrengthRole(role string) bool {
 // `e2e` test layer or `Type: ui`. Every other role, and `test_strength=off`,
 // gets the empty string and keeps the prompt byte for byte as it was.
 func testStrengthRulesFor(role, briefRaw string, ctx *core.Config, env platform.Env) string {
-	if !isTestStrengthRole(role) || core.Cfg(ctx, "test_strength", "on", env) == "off" {
+	if !isTestStrengthRole(role) || core.CfgDefault(ctx, "test_strength", env) == "off" {
 		return ""
 	}
 	var out strings.Builder

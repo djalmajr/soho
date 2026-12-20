@@ -604,7 +604,7 @@ func TransportValueOk(value string) bool {
 
 // TrustCwdMode fails closed on invalid config or environment values.
 func TrustCwdMode(ctx *Config, env platform.Env) string {
-	if Cfg(ctx, "trust_cwd", "on", env) == "on" {
+	if CfgDefault(ctx, "trust_cwd", env) == "on" {
 		return "on"
 	}
 	return "off"

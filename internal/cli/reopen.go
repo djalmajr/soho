@@ -201,7 +201,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		// nothing.
 		if core.RoleIsEdit(role, env, cwd) {
 			if advisory, malformed := dispatch.SliceSizeAdvisory(briefPath, briefBody, dispatch.LintTree(briefBody, "", wdir), ctx, env); malformed {
-				if core.Cfg(ctx, "brief_lint", "warn", env) == "strict" {
+				if core.CfgDefault(ctx, "brief_lint", env) == "strict" {
 					core.DieFriction("reopen: "+advisory+"; nothing was closed", 2, frictionLogPath, "reopen")
 				}
 			}

@@ -445,7 +445,7 @@ func retiredWorkerBlocked(sd, agent string) bool {
 
 func TryAutoApprove(sd, agent string, ctx *core.Config, env platform.Env) bool {
 	svc := backend.New(env)
-	if core.Cfg(ctx, "auto_approve", "off", env) != "on" {
+	if core.CfgDefault(ctx, "auto_approve", env) != "on" {
 		return false
 	}
 	maxRaw := core.Cfg(ctx, "max_auto_approvals", "20", env)

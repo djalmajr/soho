@@ -31,9 +31,9 @@ func ConfigExplicit(ctx *Config, key string, env platform.Env) bool {
 	s := CfgSource(ctx, key, env)
 	return s == "user" || s == "project" || s == "env" || s == "session"
 }
-func LanesEnabled(ctx *Config, env platform.Env) bool { return Cfg(ctx, "lanes", "on", env) != "off" }
+func LanesEnabled(ctx *Config, env platform.Env) bool { return CfgDefault(ctx, "lanes", env) != "off" }
 func PanesValue(ctx *Config, env platform.Env) string {
-	p := Cfg(ctx, "panes", "4", env)
+	p := CfgDefault(ctx, "panes", env)
 	if p == "2" || p == "3" || p == "4" {
 		return p
 	}
