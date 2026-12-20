@@ -469,6 +469,10 @@ func Main() {
 		return
 	}
 	started := time.Now()
+	// The OS start instant of this very process, beside the Main time: the
+	// kernel set it at fork, so unlike `started` it carries none of the
+	// image-load and runtime-init noise of the re-executed binary (SOH-869).
+	created, _ := procStart()
 	if info, statErr := os.Stat(configPath); statErr == nil && info.IsDir() {
 		name := configName(filepath.Base(os.Args[0]))
 		configPath = filepath.Join(configPath, name+".json")
@@ -523,7 +527,7 @@ func Main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(126)
 	}
-	recordStart(cfg.Log, started)
+	recordStart(cfg.Log, started, created)
 	callNumber := 0
 	if calls, readErr := ReadCalls(cfg.Log); readErr == nil {
 		for _, c := range calls {
@@ -558,20 +562,33 @@ func Main() {
 }
 
 // startsFile is the file beside the call log that holds the start time of
-// each call, one line per log line and in the log's order.
+// each call, one line per log line and in the log's order. A line holds the
+// Main time (UnixNano) and, when the platform reports it, the OS creation
+// instant of the call's process (UnixNano) after a space.
 func startsFile(log string) string { return log + ".starts" }
 
-// recordStart appends the time the fake began running (UnixNano) to the
+// procStartPlausible reports whether wall is a process start instant of the
+// last 400 days and not more than a minute in the future (clock-skew room).
+func procStartPlausible(wall, now time.Time) bool {
+	return !wall.Before(now.AddDate(0, 0, -400)) && !wall.After(now.Add(time.Minute))
+}
+
+// recordStart appends the time the fake began running (UnixNano), and the OS
+// creation instant of its process when the platform reports one, to the
 // starts file. It runs inside the call log's lock, right after the call's log
 // line, so both files list the calls in the same order. It is best effort: a
 // failed write leaves the starts short, which ReadCallStarts callers see as
 // fewer starts than calls.
-func recordStart(log string, started time.Time) {
+func recordStart(log string, started, created time.Time) {
 	f, err := os.OpenFile(startsFile(log), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return
 	}
-	_, _ = f.WriteString(strconv.FormatInt(started.UnixNano(), 10) + "\n")
+	line := strconv.FormatInt(started.UnixNano(), 10)
+	if !created.IsZero() {
+		line += " " + strconv.FormatInt(created.UnixNano(), 10)
+	}
+	_, _ = f.WriteString(line + "\n")
 	_ = f.Close()
 }
 
@@ -615,7 +632,8 @@ func ReadCalls(file string) ([]Call, error) {
 // ReadCallStarts returns when each call of the log began running, in the log's
 // order: the fake takes the time as soon as the re-executed process reaches
 // Main, so it is the call's own start and does not depend on when, or how
-// late, the test reads the log.
+// late, the test reads the log. A line's optional second field (the OS
+// creation instant, ReadCallProcStarts) does not change this value.
 func ReadCallStarts(log string) ([]time.Time, error) {
 	b, err := os.ReadFile(startsFile(log))
 	if err != nil {
@@ -626,7 +644,40 @@ func ReadCallStarts(log string) ([]time.Time, error) {
 		if line == "" {
 			continue
 		}
-		nano, err := strconv.ParseInt(line, 10, 64)
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			return nil, fmt.Errorf("fakecli: starts line %q has no time", line)
+		}
+		nano, err := strconv.ParseInt(fields[0], 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		starts = append(starts, time.Unix(0, nano))
+	}
+	return starts, nil
+}
+
+// ReadCallProcStarts returns when the OS created each call's process, in the
+// log's order: the second field of the starts line, the fork stamp the parent
+// sets when it starts the child. Unlike the Main time it carries none of the
+// re-executed image's load and runtime-init noise. A call whose platform
+// reports no start instant reads as the zero time.
+func ReadCallProcStarts(log string) ([]time.Time, error) {
+	b, err := os.ReadFile(startsFile(log))
+	if err != nil {
+		return nil, err
+	}
+	var starts []time.Time
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			starts = append(starts, time.Time{})
+			continue
+		}
+		nano, err := strconv.ParseInt(fields[1], 10, 64)
 		if err != nil {
 			return nil, err
 		}
