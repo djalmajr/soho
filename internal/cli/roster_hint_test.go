@@ -22,8 +22,9 @@ func TestReleaseReopenInvalidNameReason(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newReleaseFixture(t, "", "")
 			r := f.run(t, tc.name)
-			if r.code != 3 || !strings.HasSuffix(r.stderr, tc.reason+"\n") {
-				t.Fatalf("release: code=%d stderr=%q want 3 ending with %q", r.code, r.stderr, tc.reason)
+			want := "soho: agent '" + tc.name + "' is not in the roster (state dir: " + f.state + ")" + tc.reason + "; the session comes from the current directory (" + f.cwd + "); run it from the project that spawned the worker\n"
+			if r.code != 3 || r.stderr != want {
+				t.Fatalf("release: code=%d stderr=%q want 3 %q", r.code, r.stderr, want)
 			}
 
 			o := newReopenFixture(t, "")
@@ -64,7 +65,7 @@ func TestModelSetInvalidNameReason(t *testing.T) {
 func TestRosterHintKeepsValidMissingNameUnchanged(t *testing.T) {
 	f := newReleaseFixture(t, "", "")
 	r := f.run(t, "absent")
-	want := "soho: agent 'absent' is not in the roster (state dir: " + f.state + ")\n"
+	want := "soho: agent 'absent' is not in the roster (state dir: " + f.state + "); the session comes from the current directory (" + f.cwd + "); run it from the project that spawned the worker\n"
 	if r.code != 3 || r.stderr != want {
 		t.Fatalf("release: code=%d stderr=%q want 3 %q", r.code, r.stderr, want)
 	}

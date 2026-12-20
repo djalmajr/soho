@@ -268,6 +268,10 @@ func exitDisplay(code *int) string {
 // the client parser and the backend stay in the delivery path.
 var newReleaseServices = backend.New
 
+func releaseCwdRule(cwd string) string {
+	return fmt.Sprintf("the session comes from the current directory (%s); run it from the project that spawned the worker", cwd)
+}
+
 func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env, cwd string, expected releaseTarget) int {
 	if len(argv) == 0 {
 		platform.Die("agent: Parameter not set", 1)
@@ -288,11 +292,21 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 			core.DieFriction("release: unknown option "+arg, 2, frictionLogPath, "release")
 		}
 	}
+	sd := core.StateDirPath(ctx, env, cwd)
+	if expected.row == "" {
+		if _, err := os.Stat(sd); os.IsNotExist(err) {
+			// There is no roster row or orphan in a missing state dir. Refuse
+			// before constructing a transport or taking the lifecycle lock.
+			message := fmt.Sprintf("agent '%s' is not in the roster (state dir: %s)", agent, sd)
+			message += "; " + releaseCwdRule(cwd)
+			core.DieFriction(message, 3, frictionLogPath, "release")
+		}
+	}
+
 	// One transport per release, before the first Herdr call.
 	svc := newReleaseServices(env)
 	hcMode := env.Get("SOHO_TRANSPORT") == "hc"
 
-	sd := core.StateDirPath(ctx, env, cwd)
 	if hcMode && !core.WorkerLifecycleHeld(sd, agent) {
 		unlock, err := workerLifecycleLock(sd, agent)
 		if err != nil {
@@ -310,6 +324,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 		message := fmt.Sprintf("agent '%s' is not in the roster (state dir: %s)", agent, sd)
 		message += waitpkg.RosterRefusalHint(agent, ctx, env, cwd)
+		message += "; " + releaseCwdRule(cwd)
 		core.DieFriction(message, 3, frictionLogPath, "release")
 	}
 	fields := strings.Split(line, "\t")
