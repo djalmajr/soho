@@ -20,10 +20,13 @@ package main
 import (
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"syscall"
 	"testing"
 	"time"
+
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 // waitForGone polls cond until it holds or the bound passes, failing the
@@ -376,4 +379,306 @@ func TestCloseFinishedHandoffBoundReportsLeftover(t *testing.T) {
 	if !ok || got.Name != "wake-hb" || got.Pid != stand.Process.Pid {
 		t.Fatalf("close result = %+v, want the unproven supervisor %d of wake-hb reported as a leftover", reply.Result, stand.Process.Pid)
 	}
+}
+
+// The PR #928 review's F2 (class false-handoff-wait) probes run below as
+// tests, with the obligation they only measured: the bounded handoff wait
+// enters only for a handoff a live holder can still finish — the lock held
+// and the named holder a process the kernel still reads a start identity
+// from — so a zombie (exited, unreaped; kill(pid, 0) answers for it) or a
+// stale sidecar with no lock concludes as the baseline does. The bound is
+// the reviewer's measurement: 3.04 s baseline (close's own 3 s child-naming
+// loop) against 8.05 s when the wait entered on the false shapes; 5 s sits
+// between the two and fails the false shape with room to spare under load.
+
+// TestCloseZombieHolderConcludesPromptly holds F2 on the reviewer's zombie
+// probe shape: a replacement that exited before writing its identity and
+// stays a zombie until its parent reaps it, with no lock behind the name.
+// Close concludes promptly, reports the zombie as the leftover and signals
+// nothing; the mutant that gates the wait on kill(pid, 0) alone waits the
+// full closeHandoffWait and fails the bound.
+func TestCloseZombieHolderConcludesPromptly(t *testing.T) {
+	zombie := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := zombie.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = zombie.Process.Kill()
+		_ = zombie.Wait()
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, _, live := platform.ProcStartIdentity(zombie.Process.Pid, platform.EnvFromOS())
+		if live == platform.ProcGone {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("child did not become a zombie")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	other := startForeignSleeper(t)
+	core := t.TempDir()
+	writeLiveRecordAt(t, core, "wake-zo", 0)
+	if err := os.WriteFile(filepath.Join(core, "terminals", "wake-zo.sup"), []byte(itoa(zombie.Process.Pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSupervisorIdentityAt(t, core, "wake-zo", other.Process.Pid, "stale")
+	h := &host{hcBin: ""}
+	h.trial = &trial{coreDir: core}
+	start := time.Now()
+	reply := closeViaHandler(t, h)
+	elapsed := time.Since(start)
+	t.Logf("zombie holder without a lock: elapsed=%s result=%+v", elapsed, reply.Result)
+	if elapsed >= 5*time.Second {
+		t.Fatalf("close waited %s for a zombie holder with no lock: the handoff wait entered on a dead holder", elapsed)
+	}
+	if !foreignStillRunning(t, other, 250*time.Millisecond) {
+		t.Fatalf("close ended the unproven pid %d", other.Process.Pid)
+	}
+	got, ok := leftoverOf(t, reply, "supervisor")
+	if !ok || got.Pid != zombie.Process.Pid {
+		t.Fatalf("close result = %+v, want the zombie supervisor %d reported as the leftover", reply.Result, zombie.Process.Pid)
+	}
+}
+
+// TestCloseZombieHolderWithLockConcludesPromptly holds F2's liveness seam
+// on its own: the lock IS held (the test stands in for a supervisor that
+// stands behind the name) while the named holder is a zombie — the shape a
+// re-arm leaves when the generation it named exited before writing its
+// identity. The lock alone must not earn the wait: the kernel reads no
+// start identity from the zombie, so close concludes promptly. The mutant
+// that keeps kill(pid, 0) as the liveness seam (a zombie "runs") waits the
+// full closeHandoffWait and fails the bound.
+func TestCloseZombieHolderWithLockConcludesPromptly(t *testing.T) {
+	zombie := exec.Command("/bin/sh", "-c", "exit 0")
+	if err := zombie.Start(); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() {
+		_ = zombie.Process.Kill()
+		_ = zombie.Wait()
+	})
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		_, _, live := platform.ProcStartIdentity(zombie.Process.Pid, platform.EnvFromOS())
+		if live == platform.ProcGone {
+			break
+		}
+		if time.Now().After(deadline) {
+			t.Fatal("child did not become a zombie")
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	other := startForeignSleeper(t)
+	core := t.TempDir()
+	writeLiveRecordAt(t, core, "wake-zl", 0)
+	if err := os.WriteFile(filepath.Join(core, "terminals", "wake-zl.sup"), []byte(itoa(zombie.Process.Pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSupervisorIdentityAt(t, core, "wake-zl", other.Process.Pid, "stale")
+	holdNameLock(t, core, "wake-zl")
+	h := &host{hcBin: ""}
+	h.trial = &trial{coreDir: core}
+	start := time.Now()
+	reply := closeViaHandler(t, h)
+	elapsed := time.Since(start)
+	t.Logf("zombie holder with the lock held: elapsed=%s result=%+v", elapsed, reply.Result)
+	if elapsed >= 5*time.Second {
+		t.Fatalf("close waited %s for a zombie holder behind a held lock: the wait's liveness seam answers for a zombie", elapsed)
+	}
+	if !foreignStillRunning(t, other, 250*time.Millisecond) {
+		t.Fatalf("close ended the unproven pid %d", other.Process.Pid)
+	}
+	got, ok := leftoverOf(t, reply, "supervisor")
+	if !ok || got.Pid != zombie.Process.Pid {
+		t.Fatalf("close result = %+v, want the zombie supervisor %d reported as the leftover", reply.Result, zombie.Process.Pid)
+	}
+}
+
+// TestCloseStaleSidecarWithoutLockConcludesPromptly holds F2 on the
+// reviewer's no-lock probe shape: a stale sidecar — the identity file names
+// another generation — with no lock behind the name is not a handoff, and
+// the mismatched identity must not make close wait for one. Close
+// concludes promptly, the unproven pid survives and is reported as the
+// leftover; the mutant that drops the lock condition from the wait's gate
+// waits the full closeHandoffWait and fails the bound.
+func TestCloseStaleSidecarWithoutLockConcludesPromptly(t *testing.T) {
+	target := startForeignSleeper(t)
+	other := startForeignSleeper(t)
+	core := t.TempDir()
+	writeLiveRecordAt(t, core, "wake-sn", 0)
+	if err := os.WriteFile(filepath.Join(core, "terminals", "wake-sn.sup"), []byte(itoa(target.Process.Pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSupervisorIdentityAt(t, core, "wake-sn", other.Process.Pid, runningIdentity(t, target.Process.Pid))
+	h := &host{hcBin: ""}
+	h.trial = &trial{coreDir: core}
+	start := time.Now()
+	reply := closeViaHandler(t, h)
+	elapsed := time.Since(start)
+	t.Logf("stale identity without a lock: elapsed=%s result=%+v", elapsed, reply.Result)
+	if elapsed >= 5*time.Second {
+		t.Fatalf("close waited %s for a stale sidecar with no lock: the handoff wait entered without a held lock", elapsed)
+	}
+	if !foreignStillRunning(t, target, 250*time.Millisecond) {
+		t.Fatalf("close ended the unproven pid %d", target.Process.Pid)
+	}
+	got, ok := leftoverOf(t, reply, "supervisor")
+	if !ok || got.Pid != target.Process.Pid {
+		t.Fatalf("close result = %+v, want the unproven supervisor %d reported as the leftover", reply.Result, target.Process.Pid)
+	}
+}
+
+// finishedHandoffStandIns sets one finished record over a group-leader
+// stand-in and its member (SOH-882 review F1's fixture): the test holds the
+// name's lock, the sidecar names the leader and the identity file carries
+// the leader's true start identity — so close's proof succeeds at once and
+// the only window left to exercise is the one between the proof and the
+// group signal. The stand-ins are the test's own children, stopped in their
+// cleanups whatever the assertion did.
+func finishedHandoffStandIns(t *testing.T, name string) (core string, leader, member *exec.Cmd) {
+	t.Helper()
+	core = t.TempDir()
+	if err := os.MkdirAll(filepath.Join(core, "terminals"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	leader = startForeignGroupLeader(t)
+	member = startForeignGroupMember(t, leader)
+	holdNameLock(t, core, name)
+	rec, _ := json.Marshal(map[string]any{"name": name, "state": "finished", "pid": 0})
+	if err := os.WriteFile(filepath.Join(core, "terminals", name+".json"), rec, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(core, "terminals", name+".sup"), []byte(itoa(leader.Process.Pid)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeSupervisorIdentityAt(t, core, name, leader.Process.Pid, runningIdentity(t, leader.Process.Pid))
+	return core, leader, member
+}
+
+// TestCloseRevalidatesHolderBeforeGroupSignal holds the PR #928 review's F1
+// (class pid-reuse-toctou) deterministically through the seam between the
+// bounded proof and the group signal: no real pid reuse is needed — the
+// test swaps the holder's state inside the window the review traced (proof,
+// then recordRewritten's read, then the signal), and the re-check next to
+// the signal must withhold the signal. Every shape asserts the obligation in
+// both directions: the stand-ins survive and the leftover is reported, and
+// close does not stall on a pid it never signalled. The mutant that signals
+// right after the proof — the baseline's shape — ends the stand-ins and
+// fails every subtest.
+func TestCloseRevalidatesHolderBeforeGroupSignal(t *testing.T) {
+	t.Run("finished_identity_swap", func(t *testing.T) {
+		core, leader, member := finishedHandoffStandIns(t, "wake-rs")
+		preGroupSignalHook = func(dir, name string, supPid int) {
+			// The window's swap: the identity file now names another
+			// generation, and the record is rewritten with the child the new
+			// generation started — the group-signal shape.
+			writeSupervisorIdentityAt(t, dir, name, supPid+1, "swapped-after-proof")
+			writeLiveRecordAt(t, dir, name, member.Process.Pid)
+		}
+		t.Cleanup(func() { preGroupSignalHook = nil })
+		h := &host{hcBin: ""}
+		h.trial = &trial{coreDir: core}
+		start := time.Now()
+		reply := closeViaHandler(t, h)
+		elapsed := time.Since(start)
+		t.Logf("identity swapped after the proof: elapsed=%s result=%+v", elapsed, reply.Result)
+		if elapsed >= 5*time.Second {
+			t.Fatalf("close waited %s after withholding the signal: the exit wait ran for a pid it never signalled", elapsed)
+		}
+		if !foreignStillRunning(t, leader, 250*time.Millisecond) {
+			t.Fatalf("close signalled the holder %d after the identity file stopped naming it", leader.Process.Pid)
+		}
+		if !foreignStillRunning(t, member, 250*time.Millisecond) {
+			t.Fatalf("close signalled the holder's group %d after the identity file stopped naming it", member.Process.Pid)
+		}
+		got, ok := leftoverOf(t, reply, "supervisor")
+		if !ok || got.Pid != leader.Process.Pid {
+			t.Fatalf("close result = %+v, want the withheld holder %d reported as the leftover", reply.Result, leader.Process.Pid)
+		}
+	})
+	t.Run("finished_holder_gone", func(t *testing.T) {
+		core, leader, member := finishedHandoffStandIns(t, "wake-rg")
+		preGroupSignalHook = func(dir, name string, supPid int) {
+			// The window's other shape: the holder exits between the proof
+			// and the signal — the start identity the kernel reads from the
+			// pid no longer matches the record (a reused pid reads another
+			// one) — and the record is rewritten: the group-signal shape.
+			// The poll is the fixture's determinism: the re-check runs when
+			// the hook returns, so the holder must read as gone by then,
+			// never mid-teardown (a dying process still reads as running).
+			_ = leader.Process.Kill()
+			deadline := time.Now().Add(2 * time.Second)
+			for {
+				_, _, live := platform.ProcStartIdentity(leader.Process.Pid, platform.EnvFromOS())
+				if live == platform.ProcGone {
+					break
+				}
+				if time.Now().After(deadline) {
+					t.Fatal("holder did not read as gone before the re-check")
+				}
+				time.Sleep(10 * time.Millisecond)
+			}
+			writeLiveRecordAt(t, dir, name, member.Process.Pid)
+		}
+		t.Cleanup(func() { preGroupSignalHook = nil })
+		h := &host{hcBin: ""}
+		h.trial = &trial{coreDir: core}
+		start := time.Now()
+		reply := closeViaHandler(t, h)
+		elapsed := time.Since(start)
+		t.Logf("holder gone after the proof: elapsed=%s result=%+v", elapsed, reply.Result)
+		if !foreignStillRunning(t, member, 250*time.Millisecond) {
+			t.Fatalf("close signalled the group %d of a holder that was gone at signal time", member.Process.Pid)
+		}
+		if elapsed >= 5*time.Second {
+			t.Fatalf("close waited %s after withholding the signal: the exit wait ran for a pid it never signalled", elapsed)
+		}
+		// The gone holder still answers kill(pid, 0) as an unreaped zombie,
+		// so it stays the reported leftover — close reports, never signals.
+		got, ok := leftoverOf(t, reply, "supervisor")
+		if !ok || got.Pid != leader.Process.Pid {
+			t.Fatalf("close result = %+v, want the withheld holder %d reported as the leftover", reply.Result, leader.Process.Pid)
+		}
+	})
+	t.Run("live_identity_swap", func(t *testing.T) {
+		core := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(core, "terminals"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		leader := startForeignGroupLeader(t)
+		member := startForeignGroupMember(t, leader)
+		holdNameLock(t, core, "wake-rl")
+		writeLiveRecordAt(t, core, "wake-rl", member.Process.Pid)
+		if err := os.WriteFile(filepath.Join(core, "terminals", "wake-rl.sup"), []byte(itoa(leader.Process.Pid)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeSupervisorIdentityAt(t, core, "wake-rl", leader.Process.Pid, runningIdentity(t, leader.Process.Pid))
+		preGroupSignalHook = func(dir, name string, supPid int) {
+			writeSupervisorIdentityAt(t, dir, name, supPid+1, "swapped-after-proof")
+		}
+		t.Cleanup(func() { preGroupSignalHook = nil })
+		h := &host{hcBin: ""}
+		h.trial = &trial{coreDir: core}
+		start := time.Now()
+		reply := closeViaHandler(t, h)
+		elapsed := time.Since(start)
+		t.Logf("live record, identity swapped after the proof: elapsed=%s result=%+v", elapsed, reply.Result)
+		if elapsed >= 5*time.Second {
+			t.Fatalf("close waited %s after withholding the signal: the exit wait ran for a pid it never signalled", elapsed)
+		}
+		if !foreignStillRunning(t, leader, 250*time.Millisecond) {
+			t.Fatalf("close signalled the holder %d of a live record after the identity stopped matching it", leader.Process.Pid)
+		}
+		if !foreignStillRunning(t, member, 250*time.Millisecond) {
+			t.Fatalf("close signalled the live holder's group %d after the identity stopped matching it", member.Process.Pid)
+		}
+		if got, ok := leftoverOf(t, reply, "supervisor"); !ok || got.Pid != leader.Process.Pid {
+			t.Fatalf("close result = %+v, want the withheld supervisor %d reported as the leftover", reply.Result, leader.Process.Pid)
+		}
+		if got, ok := leftoverOf(t, reply, "child"); !ok || got.Pid != member.Process.Pid {
+			t.Fatalf("close result = %+v, want the withheld child %d reported as the leftover", reply.Result, member.Process.Pid)
+		}
+	})
 }

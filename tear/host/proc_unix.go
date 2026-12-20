@@ -28,6 +28,18 @@ func pidRuns(pid int) bool {
 	return syscall.Kill(pid, 0) == nil
 }
 
+// holderRunning reports whether supPid names a process the kernel still
+// runs (SOH-882 review F2, class false-handoff-wait): the start-identity
+// read is the liveness seam that excludes zombies — a process that exited
+// and waits for its reap keeps its table entry and answers kill(pid, 0)
+// but runs no program, so a handoff that named it must not be waited for.
+// An unreadable read is not a running read either: only a pid the kernel
+// proves runs earns the bounded wait.
+func holderRunning(supPid int) bool {
+	_, _, live := platform.ProcStartIdentity(supPid, platform.EnvFromOS())
+	return live == platform.ProcRunning
+}
+
 // supervisorLockPath is the lock file the supervisor of one terminal holds
 // for its whole life — the fake core's own layout (fakehc's proc_unix.go
 // takes it from the supervisor's first instruction).
@@ -121,18 +133,23 @@ func handoffInFlight(dir, name string, supPid int) bool {
 }
 
 // supervisorProvenWithin gives a handoff in flight its bounded chance to
-// finish (SOH-882): it is supervisorProven, and while the named supervisor
-// still runs and the identity file names another generation it re-reads
-// the proof every 50 ms until the bound passes. The wait never signals and
+// finish (SOH-882): it is supervisorProven, and while the lock is held,
+// the named supervisor is a process the kernel still reads a start identity
+// from and the identity file names another generation, it re-reads the
+// proof every 50 ms until the bound passes. The wait never signals and
 // never kills anything — it only keeps close from concluding "no proven
 // holder" a moment before the holder proves itself; unproven at the bound
 // the caller reports the leftover it always would, and an unproven pid is
-// never signalled either way.
+// never signalled either way. The gate is the shape a handoff a live
+// holder can still finish leaves behind (SOH-882 review F2): a zombie —
+// exited, unreaped, answering kill(pid, 0) — or a stale sidecar with no
+// lock is no handoff to wait for, and concludes as the baseline does,
+// promptly.
 func supervisorProvenWithin(dir, name string, supPid int, budget time.Duration) bool {
 	if supervisorProven(dir, name, supPid) {
 		return true
 	}
-	if supPid <= 0 || !pidRuns(supPid) || !handoffInFlight(dir, name, supPid) {
+	if supPid <= 0 || !supervisorLockHeld(dir, name) || !holderRunning(supPid) || !handoffInFlight(dir, name, supPid) {
 		return false
 	}
 	deadline := time.Now().Add(budget)
@@ -160,18 +177,27 @@ func supervisorProvenWithin(dir, name string, supPid int, budget time.Duration) 
 // fails while a handoff is in flight (SOH-882) gets the bounded re-read of
 // supervisorProvenWithin first — the re-arm's new supervisor proves itself
 // once the previous one exits, and this group signal then ends it with its
-// child. Without the proof (no identity file, no lock, a mismatched
-// identity: the supervisor is gone, or the record was written without one,
-// and no handoff is in flight) nothing is signalled — the record's pid may
-// belong to another process now.
+// child. The group signal takes revalidateHolder's re-check next to it
+// (SOH-882 review F1): a pid reused in the window between the proof and the
+// signal reads another start identity and is never signalled. Without the
+// proof (no identity file, no lock, a mismatched identity: the supervisor is
+// gone, or the record was written without one, and no handoff is in flight)
+// nothing is signalled — the record's pid may belong to another process now.
 func signalLiveRecord(coreDir, name string, pid, supPid int) []leftover {
 	if supervisorProvenWithin(coreDir, name, supPid, closeHandoffWait) {
-		_ = syscall.Kill(-supPid, syscall.SIGKILL)
-		// The signal is only a start: the child and supervisor must be gone
-		// when close returns, so wait, bounded, for them to leave the process
-		// table (an exiting process lingers only as an unreaped zombie,
-		// which runs no program).
-		waitPidsGone([]int{pid, supPid}, closeExitWait)
+		if preGroupSignalHook != nil {
+			preGroupSignalHook(coreDir, name, supPid)
+		}
+		if revalidateHolder(coreDir, name, supPid) {
+			_ = syscall.Kill(-supPid, syscall.SIGKILL)
+			// The signal is only a start: the child and supervisor must be gone
+			// when close returns, so wait, bounded, for them to leave the process
+			// table (an exiting process lingers only as an unreaped zombie,
+			// which runs no program).
+			waitPidsGone([]int{pid, supPid}, closeExitWait)
+		}
+		// A holder that stopped proving itself in the window is never
+		// signalled: the leftover report below names it.
 	}
 	var left []leftover
 	if pid > 0 && pidRuns(pid) {
@@ -194,7 +220,11 @@ func signalLiveRecord(coreDir, name string, pid, supPid int) []leftover {
 // bounded re-read: the new supervisor proves itself once the previous one
 // exits — and when the handoff rewrote the record, the proven holder now
 // leads the new generation's session, so its group ends the way a live
-// record's proven holder's does, child included.
+// record's proven holder's does, child included. The group signal takes
+// revalidateHolder's re-check next to it (SOH-882 review F1): a holder
+// that stopped proving itself in the window between the proof and the
+// signal is never signalled, and the wait for a signalled exit is skipped
+// with the signal.
 func signalFinishedSupervisor(coreDir, name string, supPid int) []leftover {
 	if supPid <= 0 {
 		return nil
@@ -203,24 +233,64 @@ func signalFinishedSupervisor(coreDir, name string, supPid int) []leftover {
 	// is the baseline the handoff's rewrite is measured against (SOH-882).
 	before, _ := coreRecordOf(coreDir, name)
 	if supervisorProvenWithin(coreDir, name, supPid, closeHandoffWait) {
+		if preGroupSignalHook != nil {
+			preGroupSignalHook(coreDir, name, supPid)
+		}
 		if recordRewritten(coreDir, name, before) {
 			// The handoff's new generation took the name and started its
 			// program: the proven holder leads a session that carries the new
 			// child, so one group signal ends both, the way the live record's
-			// proven holder does. The proof that just succeeded is the identity
-			// check before the signal, and it binds the group leader to the
-			// holder — a group led by anyone else is never signalled.
-			_ = syscall.Kill(-supPid, syscall.SIGKILL)
+			// proven holder does. The re-check next to the signal is the
+			// identity check before it (SOH-882 review F1): it binds the group
+			// leader to the holder — a group led by anyone else, or a pid the
+			// kernel no longer reads with the recorded start identity, is never
+			// signalled, and the leftover report below names it.
+			if revalidateHolder(coreDir, name, supPid) {
+				_ = syscall.Kill(-supPid, syscall.SIGKILL)
+				waitPidsGone([]int{supPid}, closeExitWait)
+			}
 		} else {
 			signalRecordedPid(supPid)
+			waitPidsGone([]int{supPid}, closeExitWait)
 		}
-		waitPidsGone([]int{supPid}, closeExitWait)
 	}
 	if pidRuns(supPid) {
 		return []leftover{{Name: name, Role: "supervisor", Pid: supPid}}
 	}
 	return nil
 }
+
+// revalidateHolder re-checks the holder immediately before a group signal
+// (SOH-882 review F1, class pid-reuse-toctou): the identity file under the
+// lock still names supPid with a start identity, the kernel still reads
+// supPid with that very identity, and supPid still leads its own group. A
+// pid reused in the window between the proof and the signal reads another
+// start identity — or leads no group — and the signal is withheld; the
+// caller reports the leftover instead. The check stays adjacent to the
+// signal: no file read between it and the Kill, so the window it closes is
+// the one that matters.
+func revalidateHolder(dir, name string, supPid int) bool {
+	data, err := os.ReadFile(supervisorIdentityPath(dir, name))
+	if err != nil {
+		return false
+	}
+	var id supervisorIdentity
+	if json.Unmarshal(data, &id) != nil || id.Pid != supPid || id.Identity == "" {
+		return false
+	}
+	identity, _, live := platform.ProcStartIdentity(supPid, platform.EnvFromOS())
+	if live != platform.ProcRunning || !platform.SameStarted(identity, id.Identity) {
+		return false
+	}
+	pgid, err := syscall.Getpgid(supPid)
+	return err == nil && pgid == supPid
+}
+
+// preGroupSignalHook, when a test sets it, runs in the window between the
+// bounded proof and the group signal (SOH-882 review F1): no production
+// path fills it. The test that swaps the holder's identity inside it proves
+// the re-check next to the signal withholds the signal.
+var preGroupSignalHook func(dir, name string, supPid int)
 
 // recordRewritten reports whether the record on disk now differs from the
 // one the branch took over: a rewrite is the handoff's own evidence that a
