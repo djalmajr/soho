@@ -681,4 +681,214 @@ func TestCloseRevalidatesHolderBeforeGroupSignal(t *testing.T) {
 			t.Fatalf("close result = %+v, want the withheld child %d reported as the leftover", reply.Result, member.Process.Pid)
 		}
 	})
+	t.Run("finished_same_pid_other_identity", func(t *testing.T) {
+		core, leader, member := finishedHandoffStandIns(t, "wake-rs-same")
+		preGroupSignalHook = func(dir, name string, supPid int) {
+			// The file and the kernel now disagree about the start identity
+			// while the pid and its group stay the same: only the live-read
+			// half can withhold this group signal.
+			writeSupervisorIdentityAt(t, dir, name, supPid, "other-start-identity")
+			writeLiveRecordAt(t, dir, name, member.Process.Pid)
+		}
+		t.Cleanup(func() { preGroupSignalHook = nil })
+		h := &host{hcBin: ""}
+		h.trial = &trial{coreDir: core}
+		reply := closeViaHandler(t, h)
+		t.Logf("same pid, other start identity: result=%+v", reply.Result)
+		if !foreignStillRunning(t, leader, 250*time.Millisecond) {
+			t.Fatalf("close signalled the holder %d after its live start identity stopped matching", leader.Process.Pid)
+		}
+		if !foreignStillRunning(t, member, 250*time.Millisecond) {
+			t.Fatalf("close signalled the holder's group %d after its live start identity stopped matching", member.Process.Pid)
+		}
+		if got, ok := leftoverOf(t, reply, "supervisor"); !ok || got.Pid != leader.Process.Pid {
+			t.Fatalf("close result = %+v, want the withheld supervisor %d reported as the leftover", reply.Result, leader.Process.Pid)
+		}
+	})
+	t.Run("live_same_pid_other_identity", func(t *testing.T) {
+		core := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(core, "terminals"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		leader := startForeignGroupLeader(t)
+		member := startForeignGroupMember(t, leader)
+		holdNameLock(t, core, "wake-rl-same")
+		writeLiveRecordAt(t, core, "wake-rl-same", member.Process.Pid)
+		if err := os.WriteFile(filepath.Join(core, "terminals", "wake-rl-same.sup"), []byte(itoa(leader.Process.Pid)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeSupervisorIdentityAt(t, core, "wake-rl-same", leader.Process.Pid, runningIdentity(t, leader.Process.Pid))
+		preGroupSignalHook = func(dir, name string, supPid int) {
+			writeSupervisorIdentityAt(t, dir, name, supPid, "other-start-identity")
+		}
+		t.Cleanup(func() { preGroupSignalHook = nil })
+		h := &host{hcBin: ""}
+		h.trial = &trial{coreDir: core}
+		reply := closeViaHandler(t, h)
+		t.Logf("live record, same pid and other start identity: result=%+v", reply.Result)
+		if !foreignStillRunning(t, leader, 250*time.Millisecond) {
+			t.Fatalf("close signalled the live holder %d after its start identity stopped matching", leader.Process.Pid)
+		}
+		if !foreignStillRunning(t, member, 250*time.Millisecond) {
+			t.Fatalf("close signalled the live holder's group %d after its start identity stopped matching", member.Process.Pid)
+		}
+		if got, ok := leftoverOf(t, reply, "supervisor"); !ok || got.Pid != leader.Process.Pid {
+			t.Fatalf("close result = %+v, want the withheld supervisor %d reported as the leftover", reply.Result, leader.Process.Pid)
+		}
+		if got, ok := leftoverOf(t, reply, "child"); !ok || got.Pid != member.Process.Pid {
+			t.Fatalf("close result = %+v, want the withheld child %d reported as the leftover", reply.Result, member.Process.Pid)
+		}
+	})
+	t.Run("live_pgid_self_move", func(t *testing.T) {
+		core := t.TempDir()
+		if err := os.MkdirAll(filepath.Join(core, "terminals"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		leader, move, ack, leaderDone := startClosePgidStandIn(t)
+		leaderPid := leader.Process.Pid
+		if pgid, err := syscall.Getpgid(leaderPid); err != nil || pgid != leaderPid {
+			t.Fatalf("stand-in did not start as its own group leader: pgid=%d err=%v", pgid, err)
+		}
+		member := startForeignGroupMember(t, leader)
+		holdNameLock(t, core, "wake-rl-pgid")
+		writeLiveRecordAt(t, core, "wake-rl-pgid", member.Process.Pid)
+		if err := os.WriteFile(filepath.Join(core, "terminals", "wake-rl-pgid.sup"), []byte(itoa(leaderPid)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeSupervisorIdentityAt(t, core, "wake-rl-pgid", leaderPid, runningIdentity(t, leaderPid))
+		preGroupSignalHook = func(dir, name string, supPid int) {
+			if _, err := move.Write([]byte{1}); err != nil {
+				t.Fatalf("ask the stand-in to move itself: %v", err)
+			}
+			if err := ack.SetReadDeadline(time.Now().Add(2 * time.Second)); err != nil {
+				t.Fatalf("set the stand-in acknowledgement deadline: %v", err)
+			}
+			var reply [1]byte
+			n, err := ack.Read(reply[:])
+			if err != nil || n != 1 || reply[0] != 'M' {
+				t.Fatalf("stand-in did not move itself (n=%d err=%v reply=%q)", n, err, reply)
+			}
+			pgid, err := syscall.Getpgid(supPid)
+			if err != nil || pgid == supPid {
+				t.Fatalf("stand-in is not outside its original group: pgid=%d supPid=%d err=%v", pgid, supPid, err)
+			}
+		}
+		t.Cleanup(func() { preGroupSignalHook = nil })
+		h := &host{hcBin: ""}
+		h.trial = &trial{coreDir: core}
+		reply := closeViaHandler(t, h)
+		t.Logf("holder moved out of its group after the proof: result=%+v", reply.Result)
+		if !foreignStillRunning(t, member, 250*time.Millisecond) {
+			t.Fatalf("close signalled the original group %d after the holder left it", member.Process.Pid)
+		}
+		select {
+		case <-leaderDone:
+			t.Fatalf("close ended the moved holder %d", leaderPid)
+		case <-time.After(250 * time.Millisecond):
+		}
+		if got, ok := leftoverOf(t, reply, "child"); !ok || got.Pid != member.Process.Pid {
+			t.Fatalf("close result = %+v, want the original group member %d reported as the leftover", reply.Result, member.Process.Pid)
+		}
+		if got, ok := leftoverOf(t, reply, "supervisor"); !ok || got.Pid != leaderPid {
+			t.Fatalf("close result = %+v, want the moved holder %d reported as the leftover", reply.Result, leaderPid)
+		}
+	})
+}
+
+// startClosePgidStandIn starts the test binary itself as a process-group
+// leader. The helper test waits for a byte on fd 3, joins the parent's group
+// with setpgid, acknowledges on fd 4, and stays alive until the test cleanup
+// kills it. The original group keeps its member, so a wrong group signal has
+// an observable victim even after the leader has moved.
+func startClosePgidStandIn(t *testing.T) (cmd *exec.Cmd, move *os.File, ack *os.File, done chan struct{}) {
+	t.Helper()
+	moveR, moveW, err := os.Pipe()
+	if err != nil {
+		t.Fatalf("create the stand-in move pipe: %v", err)
+	}
+	ackR, ackW, err := os.Pipe()
+	if err != nil {
+		_ = moveR.Close()
+		_ = moveW.Close()
+		t.Fatalf("create the stand-in acknowledgement pipe: %v", err)
+	}
+	exe, err := os.Executable()
+	if err != nil {
+		_ = moveR.Close()
+		_ = moveW.Close()
+		_ = ackR.Close()
+		_ = ackW.Close()
+		t.Fatalf("resolve the test binary: %v", err)
+	}
+	cmd = exec.Command(exe, "-test.run=^TestCloseRevalidatePgidStandIn$", "soh882-pgid-standin")
+	// The helper is selected by an explicit argument, not by reading or
+	// forwarding the parent's environment.
+	cmd.Env = []string{}
+	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	cmd.ExtraFiles = []*os.File{moveR, ackW}
+	if err := cmd.Start(); err != nil {
+		_ = moveR.Close()
+		_ = moveW.Close()
+		_ = ackR.Close()
+		_ = ackW.Close()
+		t.Fatalf("start the self-moving stand-in: %v", err)
+	}
+	_ = moveR.Close()
+	_ = ackW.Close()
+	done = make(chan struct{})
+	go func() {
+		_ = cmd.Wait()
+		close(done)
+	}()
+	t.Cleanup(func() {
+		select {
+		case <-done:
+			// Wait already reaped this exact child; its pid may have been reused.
+		default:
+			_ = cmd.Process.Kill()
+			select {
+			case <-done:
+			case <-time.After(2 * time.Second):
+				t.Errorf("self-moving stand-in %d did not exit after its cleanup kill", cmd.Process.Pid)
+			}
+		}
+		_ = moveW.Close()
+		_ = ackR.Close()
+	})
+	return cmd, moveW, ackR, done
+}
+
+// TestCloseRevalidatePgidStandIn is the child-half of the pgid stand-in.
+// Without the marker it is a no-op in the parent's ordinary test run.
+func TestCloseRevalidatePgidStandIn(t *testing.T) {
+	if len(os.Args) == 0 || os.Args[len(os.Args)-1] != "soh882-pgid-standin" {
+		return
+	}
+	control := os.NewFile(uintptr(3), "soh882-move")
+	ack := os.NewFile(uintptr(4), "soh882-ack")
+	var b [1]byte
+	n, err := control.Read(b[:])
+	if err != nil || n != 1 {
+		_, _ = ack.Write([]byte("E"))
+		return
+	}
+	parentPGID, err := syscall.Getpgid(os.Getppid())
+	if err != nil || parentPGID == os.Getpid() {
+		_, _ = ack.Write([]byte("E"))
+		return
+	}
+	if err := syscall.Setpgid(0, parentPGID); err != nil {
+		_, _ = ack.Write([]byte("E"))
+		return
+	}
+	if pgid, err := syscall.Getpgid(0); err != nil || pgid != parentPGID {
+		_, _ = ack.Write([]byte("E"))
+		return
+	}
+	if _, err := ack.Write([]byte("M")); err != nil {
+		return
+	}
+	for {
+		time.Sleep(time.Second)
+	}
 }
