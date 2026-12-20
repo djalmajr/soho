@@ -279,7 +279,7 @@ func runMutationCopy(args []string, env platform.Env) int {
 	for _, pattern := range excludes {
 		filteredArgs = append(filteredArgs, ":(exclude,glob)"+pattern)
 	}
-	result := platform.RunCli("git", filteredArgs, platform.RunOptions{Env: env, Cwd: source, TimeoutMs: 30_000})
+	result := platform.RunCli("git", filteredArgs, platform.RunOptions{Env: cliGitEnv(env), Cwd: source, TimeoutMs: 30_000})
 	if result.NotFound {
 		return failIO("git is not available on PATH")
 	}
@@ -289,7 +289,7 @@ func runMutationCopy(args []string, env platform.Env) int {
 	excluded := 0
 	if len(excludes) > 0 {
 		// This listing is for cardinality only: never visit or log its paths.
-		unfiltered := platform.RunCli("git", listArgs, platform.RunOptions{Env: env, Cwd: source, TimeoutMs: 30_000})
+		unfiltered := platform.RunCli("git", listArgs, platform.RunOptions{Env: cliGitEnv(env), Cwd: source, TimeoutMs: 30_000})
 		if unfiltered.NotFound || unfiltered.Status == nil || *unfiltered.Status != 0 {
 			return failIO("git ls-files count failed")
 		}
@@ -328,7 +328,7 @@ func runMutationCopy(args []string, env platform.Env) int {
 			if filepath.IsAbs(target) {
 				// Index membership is independent of ignore rules: a trailing
 				// slash ignore pattern does not hide a directory symlink.
-				tracked := platform.RunCli("git", []string{"-C", source, "ls-files", "-z", "--cached", "--", ":(literal)" + rel}, platform.RunOptions{Env: env, Cwd: source, TimeoutMs: 30_000})
+				tracked := platform.RunCli("git", []string{"-C", source, "ls-files", "-z", "--cached", "--", ":(literal)" + rel}, platform.RunOptions{Env: cliGitEnv(env), Cwd: source, TimeoutMs: 30_000})
 				if tracked.Status == nil || *tracked.Status != 0 {
 					return failIO("git ls-files index check failed: " + strings.TrimSpace(tracked.Stderr))
 				}
@@ -1137,7 +1137,7 @@ func replaceOriginMarker(markerPath, content string) error {
 // error is non-nil when git cannot answer (missing git, not a repository,
 // an unreadable result).
 func gitCommonDirResolved(dir string, env platform.Env) (string, error) {
-	result := platform.RunCli("git", []string{"-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"}, platform.RunOptions{Env: env, Cwd: dir, TimeoutMs: 30_000})
+	result := platform.RunCli("git", []string{"-C", dir, "rev-parse", "--path-format=absolute", "--git-common-dir"}, platform.RunOptions{Env: cliGitEnv(env), Cwd: dir, TimeoutMs: 30_000})
 	if result.NotFound {
 		return "", errors.New("git is not available on PATH")
 	}
@@ -1276,7 +1276,7 @@ func mutationCopyPrepareDest(raw, cwd string, env platform.Env, home, source str
 }
 
 func gitToplevel(dir string, env platform.Env) (string, bool) {
-	result := platform.RunCli("git", []string{"-C", dir, "rev-parse", "--show-toplevel"}, platform.RunOptions{Env: env, Cwd: dir, TimeoutMs: 30_000})
+	result := platform.RunCli("git", []string{"-C", dir, "rev-parse", "--show-toplevel"}, platform.RunOptions{Env: cliGitEnv(env), Cwd: dir, TimeoutMs: 30_000})
 	if result.NotFound || result.Status == nil || *result.Status != 0 {
 		return "", false
 	}

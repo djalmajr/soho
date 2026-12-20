@@ -226,8 +226,15 @@ func TestMutationCopyExcludeListingCount(t *testing.T) {
 	for _, filtered := range []bool{false, true} {
 		t.Run(map[bool]string{false: "unfiltered", true: "filtered"}[filtered], func(t *testing.T) {
 			f := newMutationCopyFixture(t)
+			// The command scrubs GIT_TRACE* from its Git calls (SOH-879), so
+			// the count comes from trace2 configured in a global config file,
+			// which the scrub keeps (GIT_CONFIG_GLOBAL is not repository-local).
 			trace := filepath.Join(f.root, "git.trace")
-			f.env["GIT_TRACE"] = trace
+			global := filepath.Join(f.root, "trace.gitconfig")
+			if err := os.WriteFile(global, []byte("[trace2]\n\tnormalTarget = "+filepath.ToSlash(trace)+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f.env["GIT_CONFIG_GLOBAL"] = global
 			args := []string{"--source", f.source, "--dest", filepath.Join(f.root, "copy")}
 			want := 1
 			if filtered {
@@ -242,7 +249,7 @@ func TestMutationCopyExcludeListingCount(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := strings.Count(string(b), "built-in: git ls-files "); got != want {
+			if got := strings.Count(string(b), "cmd_name ls-files "); got != want {
 				t.Fatalf("whole command ran %d ls-files calls, want %d; trace=%s", got, want, b)
 			}
 		})
