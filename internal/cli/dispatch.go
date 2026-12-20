@@ -390,7 +390,16 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		core.DieFriction("dispatch: --when-idle cannot be combined with "+other, 2, frictionLogPath, "dispatch")
 	}
-	dispatchLiveRunPreflight(agent, brief, ctx, env, cwd)
+	// Resolve the state dir before the advisory transport so a missing dir
+	// refuses without probing the worker or taking the lifecycle lock. Keep
+	// the advisory in its original position when the state dir exists.
+	sd := core.StateDirPath(ctx, env, cwd)
+	missingState := false
+	if _, err := os.Stat(sd); os.IsNotExist(err) {
+		missingState = true
+	} else {
+		dispatchLiveRunPreflight(agent, brief, ctx, env, cwd)
+	}
 	// One shared ceiling for every --no-wait wait. The deferred recovery
 	// prints the required stderr line, sets the exit code and restores an
 	// unsubmitted task so a busy worker keeps its previous brief. The defer
@@ -416,9 +425,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// Resolve the native command before any compact step, task state,
 	// collaboration cleanup or interaction with the worker.
 	platform.LauncherPath(env)
-	sd := core.StateDirPath(ctx, env, cwd)
 	refusedSD = sd
 	ceilingSD = sd
+	if missingState {
+		message := fmt.Sprintf("agent '%s' is not in the roster (state dir: %s)", agent, sd)
+		message += "; " + releaseCwdRule(cwd)
+		core.DieFriction(message, 3, frictionLogPath, "dispatch")
+	}
 	unlockLifecycle := func() {}
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		unlock, err := workerLifecycleLock(sd, agent)
@@ -469,6 +482,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			message += fmt.Sprintf("; renamed to '%s'; use the current name for dispatch", replacement)
 		}
 		message += waitpkg.RosterRefusalHint(agent, ctx, env, cwd)
+		message += "; " + releaseCwdRule(cwd)
 		core.DieFriction(message, 3, frictionLogPath, "dispatch")
 	}
 	rosterFields := strings.Split(line, "\t")
