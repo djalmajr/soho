@@ -19,6 +19,7 @@ import (
 	"strconv"
 	"strings"
 
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/release"
 )
@@ -462,6 +463,13 @@ func runGH(gh string, env platform.Env, cwd string, args ...string) (string, err
 
 // gitRun runs git in the repository. A failure carries a one-line cause.
 func gitRun(env platform.Env, cwd string, timeoutMs int, args ...string) (string, error) {
+	// SOH-879: the scrub lives inside gitRun, so every release-status probe
+	// runs under the shared list: an inherited GIT_DIR, GIT_WORK_TREE,
+	// GIT_CONFIG_PARAMETERS, GIT_CONFIG_COUNT pair or GIT_CEILING_DIRECTORIES
+	// cannot redirect a probe into the caller's repository, and an inherited
+	// GIT_TRACE cannot make Git write trace output to a caller-chosen file
+	// (gitenv). Arguments and timeouts are unchanged.
+	env = platform.Env(gitenv.Scrub(env))
 	bin, ok := platform.FindExecutable("git", env, platform.Current())
 	if !ok {
 		return "", fmt.Errorf("git not found")
