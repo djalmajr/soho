@@ -10,6 +10,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -42,7 +43,11 @@ func doctorCopiesPressure(ctx *core.Config, env platform.Env, cwd string, s *Say
 	// then; the volume line below carries no per-entry label.
 	project := ""
 	if part != "" {
-		result := platform.RunCli("git", []string{"-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"}, platform.RunOptions{Env: env, Cwd: cwd, TimeoutMs: 2000})
+		// SOH-879: the scrubbed environment (gitenv.Scrub) — an inherited
+		// GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_PARAMETERS or
+		// GIT_CEILING_DIRECTORIES would resolve the identity to the caller's
+		// repository, mislabeling this project's copies.
+		result := platform.RunCli("git", []string{"-C", cwd, "rev-parse", "--path-format=absolute", "--git-common-dir"}, platform.RunOptions{Env: gitenv.Scrub(env), Cwd: cwd, TimeoutMs: 2000})
 		if result.Status != nil && *result.Status == 0 {
 			project, _ = filepath.EvalSymlinks(strings.TrimSpace(result.Stdout))
 		}
