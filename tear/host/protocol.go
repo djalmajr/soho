@@ -1459,16 +1459,25 @@ func (fr *frameReassembler) finish() error {
 // ---------------------------------------------------------------------------------------------
 // The serve loop.
 
-// openChannel returns the request reader and the reply writer. tear starts a
-// host command with the channel on file descriptors 3 and 4
-// (TEAR_CHANNEL_FDS="3,4"); a hand-driven host falls back to stdio.
+// openChannel returns the request reader and the reply writer. The reference
+// consumes FDS and ADDR, then tries FDS, ADDR, TEAR_SOCKET and stdio in that
+// order (dist/host/channel.js:127-285). The socket branch also writes its
+// token hello before serving (channel.js:77-117, 268-274).
 func openChannel() (io.Reader, io.Writer, error) {
-	if fds := os.Getenv("TEAR_CHANNEL_FDS"); fds != "" {
-		var r, w int
-		if _, err := fmt.Sscanf(fds, "%d,%d", &r, &w); err != nil {
-			return nil, nil, fmt.Errorf("TEAR_CHANNEL_FDS %q is not two descriptors", fds)
-		}
+	fdsValue := os.Getenv("TEAR_CHANNEL_FDS")
+	r, w, hasFDS := channelFds(fdsValue)
+	_ = os.Unsetenv("TEAR_CHANNEL_FDS")
+	addr := os.Getenv("TEAR_CHANNEL_ADDR")
+	_ = os.Unsetenv("TEAR_CHANNEL_ADDR")
+	socket := os.Getenv("TEAR_SOCKET")
+	if hasFDS {
 		return os.NewFile(uintptr(r), "tear-requests"), os.NewFile(uintptr(w), "tear-replies"), nil
+	}
+	if addr != "" {
+		return openChannelAddr(addr)
+	}
+	if socket != "" {
+		return openChannelSocket(socket)
 	}
 	return os.Stdin, os.Stdout, nil
 }
