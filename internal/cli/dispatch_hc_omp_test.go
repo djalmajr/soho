@@ -130,6 +130,9 @@ func newOMPCoreFixture(t *testing.T, rules ...fakecli.Rule) *ompCoreFixture {
 	// unless a caller rule answers it first, the editor is settled.
 	all = append(all, ompEditorRead())
 	f := newDispatchHcFixture(t, all)
+	// SOH-920: these fixtures test the OMP send and compact paths; the
+	// dispatch's own wake arm is tested in dispatch_wake_test.go.
+	f.env["SOHO_DISPATCH_WAKE"] = "off"
 	policy, err := spawn.OMPManagedPolicy(f.env, f.root, "implementer")
 	if err != nil {
 		t.Fatal(err)

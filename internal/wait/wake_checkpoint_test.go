@@ -27,6 +27,8 @@ func TestWakeCheckpointTimeout(t *testing.T) {
 		{name: "role override", argv: []string{"w1", "--wake"}, role: true, wantMillis: 300000},
 		{name: "explicit timeout wins", argv: []string{"w1", "--wake", "--timeout", "90s"}, global: "10", wantMillis: 90000},
 		{name: "invalid value warns once and uses default", argv: []string{"w1", "--wake"}, global: "invalid", wantMillis: 1800000, wantWarning: true},
+		{name: "minutes past the millisecond bound warn and use default", argv: []string{"w1", "--wake"}, global: "18446744073709551615", wantMillis: 1800000, wantWarning: true},
+		{name: "minutes just past the int64 millisecond bound warn and use default", argv: []string{"w1", "--wake"}, global: "153722867280913", wantMillis: 1800000, wantWarning: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			conn := newWakeRPCConn(wakeRPCRun)
@@ -174,6 +176,43 @@ func TestWakeCheckpointIncludesCarriedAgents(t *testing.T) {
 				t.Fatalf("observer timeout=%v, want %v", got, tc.wantMillis)
 			}
 		})
+	}
+}
+
+// A --add arm watches only the agents no live wake of the caller covers,
+// so its default checkpoint comes from those agents alone.
+func TestWakeCheckpointAddUsesUncoveredAgents(t *testing.T) {
+	conn := newWakeRPCConn(wakeRPCRun)
+	live := `{"terminals":[{"address":"t8","name":"wake-reviewer","state":"live","parent":"t1"}]}`
+	rules := []fakecli.Rule{
+		{Argv: []string{"ls", "--json"}, Stdout: live},
+		notFoundRule("wake-reviewer"),
+		notFoundRule(WakeName([]string{"implementer"})),
+		notFoundRule(WakeName([]string{"implementer", "reviewer"})),
+	}
+	f := newWakeFixture(t, conn, []string{"implementer", "reviewer"}, rules...)
+	roster := "implementer\tp0a\tclaude\timplementer\nreviewer\tp0a\tclaude\treviewer\n"
+	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte(roster), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	writeWakeRecord(t, f, "t8", "reviewer\n")
+	f.env["SOHO_ROLE_REVIEWER_WAKE_CHECKPOINT_MINUTES"] = "60"
+	f.env["SOHO_ROLE_IMPLEMENTER_WAKE_CHECKPOINT_MINUTES"] = "5"
+	code, msg, out, stderr := f.cmd(t, "implementer", "reviewer", "--wake", "--add")
+	if code != 0 || msg != "" {
+		t.Fatalf("code=%d msg=%q stderr=%q, want exit 0", code, msg, stderr)
+	}
+	arm := wakeJSON(t, out)
+	if arm["timeout_ms"] != float64(300000) {
+		t.Fatalf("timeout_ms=%v, want 300000 from the uncovered implementer; arm=%v", arm["timeout_ms"], arm)
+	}
+	runs := conn.runs(t)
+	if len(runs) != 1 {
+		t.Fatalf("runs=%v, want one observer", runs)
+	}
+	argv := stringsOf(runs[0]["argv"])
+	if got := wantArgs(argv, "--timeout"); got != float64(300000) {
+		t.Fatalf("observer timeout=%v, want 300000", got)
 	}
 }
 
