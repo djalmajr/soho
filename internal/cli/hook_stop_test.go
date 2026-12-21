@@ -1,7 +1,9 @@
 package cli
 
 import (
+	"crypto/sha256"
 	"encoding/json"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -14,6 +16,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	skillbundle "github.com/djalmajr/soho/skills"
 )
 
 const stopHookInput = `{"hook_event_name":"Stop","stop_hook_active":false}`
@@ -152,6 +155,82 @@ func stopHookBlock(reason string) string {
 	return string(raw) + "\n"
 }
 
+// stopHookSnapshot records every path and regular-file hash below roots. A
+// missing root and an empty root are different snapshots, so a hook cannot
+// hide the creation of a new cache or state directory.
+func stopHookSnapshot(t *testing.T, roots ...string) map[string]string {
+	t.Helper()
+	snapshot := make(map[string]string)
+	for _, root := range roots {
+		if root == "" {
+			continue
+		}
+		if _, err := os.Lstat(root); err != nil {
+			if os.IsNotExist(err) {
+				continue
+			}
+			t.Fatal(err)
+		}
+		err := filepath.Walk(root, func(path string, info os.FileInfo, err error) error {
+			if err != nil {
+				return err
+			}
+			switch {
+			case info.IsDir():
+				snapshot[path] = "dir"
+			case info.Mode()&os.ModeSymlink != 0:
+				target, err := os.Readlink(path)
+				if err != nil {
+					return err
+				}
+				snapshot[path] = "link:" + target
+			case info.Mode().IsRegular():
+				data, err := os.ReadFile(path)
+				if err != nil {
+					return err
+				}
+				sum := sha256.Sum256(data)
+				snapshot[path] = string(sum[:])
+			default:
+				snapshot[path] = info.Mode().String()
+			}
+			return nil
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	return snapshot
+}
+
+func assertStopHookSnapshotUnchanged(t *testing.T, before map[string]string, roots ...string) {
+	t.Helper()
+	after := stopHookSnapshot(t, roots...)
+	for path, value := range after {
+		previous, ok := before[path]
+		if !ok {
+			t.Errorf("Stop hook created %s", path)
+		} else if previous != value {
+			t.Errorf("Stop hook changed %s", path)
+		}
+	}
+	for path := range before {
+		if _, ok := after[path]; !ok {
+			t.Errorf("Stop hook removed %s", path)
+		}
+	}
+}
+
+func writeStopHookProjectTransport(t *testing.T, cwd, mode string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Join(cwd, ".agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(cwd, ".agents", "soho.conf"), []byte("transport="+mode+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
 func TestHookStopResolvesTransportFromProject(t *testing.T) {
 	f := newStopHookFixture(t, "a")
 	f.report(t, "a", "a.md", "working")
@@ -166,6 +245,96 @@ func TestHookStopResolvesTransportFromProject(t *testing.T) {
 	want := stopHookBlock("soho: a is working with no live wake; arm one before ending the turn: soho wait a --wake --any")
 	if code != 0 || out != want || stderr != "" {
 		t.Fatalf("code=%d stdout=%q stderr=%q, want %q", code, out, stderr, want)
+	}
+}
+
+func TestHookStopResolvesTransportFromSession(t *testing.T) {
+	f := newStopHookFixture(t, "a")
+	f.report(t, "a", "a.md", "working")
+	delete(f.env, "SOHO_TRANSPORT")
+	writeStopHookProjectTransport(t, f.cwd, "herdr")
+	if err := os.WriteFile(filepath.Join(f.sd, "session.conf"), []byte("transport=hc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr := f.run(t, stopHookInput)
+	want := stopHookBlock("soho: a is working with no live wake; arm one before ending the turn: soho wait a --wake --any")
+	if code != 0 || out != want || stderr != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want %q", code, out, stderr, want)
+	}
+}
+
+func TestHookStopDoesNotMaterializeSkill(t *testing.T) {
+	variants := []struct {
+		name     string
+		skillDir bool
+		cached   bool
+	}{
+		{name: "F1.1 SOHO_SKILL_DIR set", skillDir: true},
+		{name: "F1.2 cached bundle", cached: true},
+		{name: "F1.3 no cache"},
+	}
+	for _, variant := range variants {
+		variant := variant
+		t.Run(variant.name+" project", func(t *testing.T) {
+			f := newStopHookFixture(t)
+			writeStopHookProjectTransport(t, f.cwd, "hc")
+			delete(f.env, "SOHO_TRANSPORT")
+			cache := filepath.Join(filepath.Dir(f.cwd), "stop-cache")
+			home := filepath.Join(filepath.Dir(f.cwd), "stop-home")
+			if err := os.MkdirAll(home, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			f.env["XDG_CACHE_HOME"] = cache
+			f.env["HOME"] = home
+			f.env["USERPROFILE"] = home
+			if variant.skillDir {
+				f.env["SOHO_SKILL_DIR"] = testSkillDir(t)
+			} else {
+				delete(f.env, "SOHO_SKILL_DIR")
+				if variant.cached {
+					if _, err := skillbundle.Materialize(cache); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			before := stopHookSnapshot(t, cache, home, f.env["SOHO_DIR"])
+			code, out, stderr := f.run(t, stopHookInput)
+			assertStopHookSnapshotUnchanged(t, before, cache, home, f.env["SOHO_DIR"])
+			if code != 0 || out != "" || stderr != "" {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+		})
+		t.Run(variant.name+" background", func(t *testing.T) {
+			f, _ := newBgFixture(t)
+			bgBind(t, f, bgShown)
+			cache := filepath.Join(f.root, "stop-cache")
+			home := filepath.Join(f.root, "stop-home")
+			if err := os.MkdirAll(home, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			f.env["XDG_CACHE_HOME"] = cache
+			f.env["HOME"] = home
+			f.env["USERPROFILE"] = home
+			if variant.skillDir {
+				f.env["SOHO_SKILL_DIR"] = testSkillDir(t)
+			} else {
+				delete(f.env, "SOHO_SKILL_DIR")
+				if variant.cached {
+					if _, err := skillbundle.Materialize(cache); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			old := hookStdin
+			hookStdin = strings.NewReader(stopHookInput)
+			defer func() { hookStdin = old }()
+			before := stopHookSnapshot(t, cache, home, f.env["SOHO_DIR"])
+			code, out, stderr := f.run(t, "hook", "stop")
+			assertStopHookSnapshotUnchanged(t, before, cache, home, f.env["SOHO_DIR"])
+			if code != 0 || out != "" || stderr != "" {
+				t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+		})
 	}
 }
 
@@ -304,6 +473,33 @@ func TestHookStopNoCoreVariants(t *testing.T) {
 	})
 }
 
+func TestHookStopNoCoreDoesNotReadStdin(t *testing.T) {
+	f := newStopHookFixture(t, "a")
+	f.report(t, "a", "a.md", "working")
+	delete(f.env, "HC_TERMINAL_ID")
+	reader, writer := io.Pipe()
+	old := hookStdin
+	hookStdin = reader
+	defer func() {
+		hookStdin = old
+		_ = reader.Close()
+		_ = writer.Close()
+	}()
+	done := make(chan int, 1)
+	go func() { done <- Run([]string{"hook", "stop"}, f.env) }()
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("code=%d, want silent exit 0", code)
+		}
+	case <-time.After(300 * time.Millisecond):
+		_ = writer.Close()
+		_ = reader.Close()
+		code := <-done
+		t.Fatalf("Stop hook read stdin after HC_TERMINAL_ID was unset; code=%d", code)
+	}
+}
+
 func TestHookStopBackgroundBinding(t *testing.T) {
 	f, bin := newBgFixture(t)
 	bgBind(t, f, bgShown)
@@ -325,6 +521,80 @@ func TestHookStopBackgroundBinding(t *testing.T) {
 		}
 	}
 	t.Fatalf("the bound terminal was not used after binding: %v", calls[before:])
+}
+
+func TestHookStopTimeoutCancelsBackgroundBindInspect(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a Unix process and ps")
+	}
+	f, _ := newBgFixture(t)
+	bgBind(t, f, bgShown)
+	pidFile := filepath.Join(t.TempDir(), "hc-bind.pid")
+	script := `#!/bin/sh
+export PATH=/usr/bin:/bin
+if [ "$1" = "get" ] && [ "$2" = "tshow" ]; then
+  printf '%s\n' "$$" >> "$REVIEW_PID_FILE"
+  exec sleep 5
+fi
+if [ "$1" = "get" ] && [ "$2" = "t13ss" ]; then
+  printf '%s\n' '{"address":"t13ss","state":"live","created_ms":500,"labels":{"soho.session":"s-t13ss"},"status":{"app":"claude-code","state":"working"}}'
+  exit 0
+fi
+if [ "$1" = "ls" ]; then
+  printf '%s\n' '{"terminals":[]}'
+  exit 0
+fi
+exit 2
+`
+	bindBin := filepath.Join(f.root, "bind-bin")
+	if err := os.MkdirAll(bindBin, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(bindBin, "hc"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.env["PATH"] = bindBin
+	f.env["REVIEW_PID_FILE"] = pidFile
+	old := hookStdin
+	hookStdin = strings.NewReader(stopHookInput)
+	defer func() { hookStdin = old }()
+	start := time.Now()
+	code, out, stderr := f.run(t, "hook", "stop")
+	elapsed := time.Since(start)
+	raw, readErr := os.ReadFile(pidFile)
+	if readErr != nil {
+		t.Fatalf("bind-inspection helper did not start: %v", readErr)
+	}
+	pids := strings.Fields(string(raw))
+	if len(pids) == 0 {
+		t.Fatal("bind-inspection helper did not record a pid")
+	}
+	for _, field := range pids {
+		pid, _ := strconv.Atoi(field)
+		if pid <= 0 {
+			continue
+		}
+		identity := processIdentity(pid)
+		if identity == "" {
+			continue
+		}
+		t.Cleanup(func() {
+			if processIdentity(pid) == identity {
+				_ = syscall.Kill(pid, syscall.SIGTERM)
+				time.Sleep(100 * time.Millisecond)
+			}
+		})
+		if after := processIdentity(pid); after != "" {
+			if after != identity {
+				t.Errorf("process identity changed; not signaling pid=%d before=%q after=%q", pid, identity, after)
+			} else {
+				t.Errorf("bind-inspection process outlived the hook: pid=%d before=%q after=%q", pid, identity, after)
+			}
+		}
+	}
+	if code != 0 || out != "" || stderr != "" || elapsed >= 4*time.Second {
+		t.Fatalf("code=%d stdout=%q stderr=%q elapsed=%v", code, out, stderr, elapsed)
+	}
 }
 
 func TestHookStopLiveWakeAndCompleteReportFiltering(t *testing.T) {
@@ -588,10 +858,18 @@ exit 2
 		if identity == "" {
 			continue
 		}
-		_ = syscall.Kill(pid, syscall.SIGTERM)
-		time.Sleep(100 * time.Millisecond)
+		t.Cleanup(func() {
+			if processIdentity(pid) == identity {
+				_ = syscall.Kill(pid, syscall.SIGTERM)
+				time.Sleep(100 * time.Millisecond)
+			}
+		})
 		if after := processIdentity(pid); after != "" {
-			t.Errorf("fake hc process outlived the hook: pid=%d before=%q after=%q", pid, identity, after)
+			if after != identity {
+				t.Errorf("process identity changed; not signaling pid=%d before=%q after=%q", pid, identity, after)
+			} else {
+				t.Errorf("fake hc process outlived the hook: pid=%d before=%q after=%q", pid, identity, after)
+			}
 		}
 	}
 }

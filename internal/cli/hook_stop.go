@@ -52,6 +52,15 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 			code = 0
 		}
 	}()
+	// A legacy caller retains the pure Herdr path; every other caller without
+	// a Core terminal returns before reading stdin.
+	if env.Get("HC_TERMINAL_ID") == "" &&
+		(env.Get("SOHO_TRANSPORT") == "hc" || env.Get("HERDR_ENV") != "1") {
+		return 0
+	}
+	nowrite := core.Nowrite(env)
+	readOnlyEnv := env.Clone()
+	readOnlyEnv["SOHO_NOWRITE"] = "1"
 	input, tooLarge, ok := readHookInput()
 	if !ok || tooLarge {
 		return 0
@@ -76,13 +85,13 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 		// Run deliberately does not prepare the transport for this hook. Resolve
 		// it (and the session layer when needed) under checkCtx, before any
 		// backend is constructed.
-		resolvedEnv := hookStopResolveEnv(checkCtx, env, cwd)
+		resolvedEnv := hookStopResolveEnv(checkCtx, readOnlyEnv, cwd)
 		if resolvedEnv.Get("SOHO_TRANSPORT") != "hc" || resolvedEnv.Get("HC_TERMINAL_ID") == "" {
 			return
 		}
 		readEnv := resolvedEnv.Clone()
 		readEnv["SOHO_NOWRITE"] = "1"
-		result.nowrite = core.Nowrite(resolvedEnv)
+		result.nowrite = nowrite
 		if hookCallerInRosterContext(checkCtx, readEnv, cwd) {
 			return
 		}
