@@ -63,10 +63,10 @@ func TestOpenCodeSessionModelQueryPinsDirectoryAndFloor(t *testing.T) {
 	}
 }
 
-// TestOpenCodeFooterModelMatches pins the token rule: the footer matches
-// only when it holds every token of the requested id AND of the requested
-// provider (a request that named no provider compares the id alone), and a
-// request with no tokens to compare never matches.
+// TestOpenCodeFooterModelMatches pins the field-run rule: the footer matches
+// when the requested id and provider each have a non-overlapping run of
+// consecutive fields (a request that named no provider compares the id alone),
+// and a request with no fields to compare never matches.
 func TestOpenCodeFooterModelMatches(t *testing.T) {
 	cases := []struct {
 		name, provider, id, footer string
@@ -88,11 +88,11 @@ func TestOpenCodeFooterModelMatches(t *testing.T) {
 	}
 }
 
-// TestOpenCodeFooterModelMatchesLetterDigitBoundaries pins the display-name
-// split at letter/digit transitions as well as at punctuation. Both the
-// requested id and the footer go through the same tokenizer, so a footer such
-// as "Qwen 3.8" can verify a request such as "qwen3.8" without making a
-// different model or a missing provider match.
+// TestOpenCodeFooterModelMatchesLetterDigitBoundaries pins display-name
+// field alignment as well as punctuation. The requested id and footer go
+// through the same field splitter, so a footer such as "Qwen 3.8" can verify
+// a request such as "qwen3.8" without making a different model or a missing
+// provider match.
 func TestOpenCodeFooterModelMatchesLetterDigitBoundaries(t *testing.T) {
 	cases := []struct {
 		name, requested, footer string
@@ -104,6 +104,18 @@ func TestOpenCodeFooterModelMatchesLetterDigitBoundaries(t *testing.T) {
 		{name: "different qwen model refuses", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen4 35B-A3B ai-eveo", want: false},
 		{name: "different mistral variant refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Medium ai-01", want: false},
 		{name: "missing provider refuses", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen 3.8 Flash-Next", want: false},
+		{name: "qwen3-8b digit to letter display", requested: "ai-eveo/qwen3-8b", footer: "Qwen 3 8 B ai-eveo", want: true},
+		{name: "qwen3-8b compact display", requested: "ai-eveo/qwen3-8b", footer: "Qwen3 8B ai-eveo", want: true},
+		{name: "qwen4 35b missing a3b digit", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3 ai-eveo", want: false},
+		{name: "qwen4 35b swapped a3b", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 3B-A35B ai-eveo", want: false},
+		{name: "qwen3 30b missing a3b digit", requested: "ai-eveo/qwen3-30b-a3b", footer: "Qwen3 30B-A3 ai-eveo", want: false},
+		{name: "qwen3 30b swapped a3b", requested: "ai-eveo/qwen3-30b-a3b", footer: "Qwen3 3B-A30B ai-eveo", want: false},
+		{name: "v2 3b swapped digits", requested: "ai-eveo/v2-3b", footer: "V3 2B ai-eveo", want: false},
+		{name: "model 1a 2b swapped digits", requested: "ai-eveo/model-1a-2b", footer: "Model 2A 1B ai-eveo", want: false},
+		{name: "qwen3 7b swapped digits", requested: "ai-eveo/qwen3-7b", footer: "Qwen 7 3B ai-eveo", want: false},
+		{name: "mistral 5.5nano refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.5Nano ai-01", want: false},
+		{name: "gpt-4 vs gpt-4o refuses", requested: "openai/gpt-4", footer: "GPT-4o openai", want: false},
+		{name: "provider cannot overlap id run", requested: "nano/mistral-5-nano", footer: "Mistral 5 Nano", want: false},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

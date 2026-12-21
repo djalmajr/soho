@@ -410,49 +410,61 @@ func opencodeFooterText(line string) (string, bool) {
 	return strings.TrimSpace(strings.TrimPrefix(line, openCodeModelFooterPrefix)), true
 }
 
-// openCodeFooterModelMatches decides on tokens: opencode names models on the
-// footer with their display text, so the footer matches when its tokens hold
-// every token of the requested model id (and of the provider, when one was
-// named). A footer that drops a requested token names another model.
+// openCodeFooterModelMatches decides on field-aligned runs: opencode names
+// models on the footer with their display text. The requested id and provider
+// each match a run of consecutive footer fields; joining a run with no
+// separator must equal the requested fields joined the same way. The provider
+// run cannot overlap the id run.
 func openCodeFooterModelMatches(providerWanted, idWanted, footer string) bool {
-	have := modelTokens(footer)
-	wanted := modelTokens(idWanted)
-	if len(wanted) == 0 {
+	footerFields := modelFields(footer)
+	idFields := modelFields(idWanted)
+	if len(idFields) == 0 {
 		return false
 	}
-	for token := range wanted {
-		if !have[token] {
-			return false
-		}
+	id := strings.Join(idFields, "")
+	providerFields := modelFields(providerWanted)
+	if providerWanted != "" && len(providerFields) == 0 {
+		return false
 	}
-	if providerWanted != "" {
-		for token := range modelTokens(providerWanted) {
-			if !have[token] {
-				return false
+	provider := strings.Join(providerFields, "")
+	for idStart := 0; idStart < len(footerFields); idStart++ {
+		idEnd, ok := modelFieldRun(footerFields, idStart, id)
+		if !ok {
+			continue
+		}
+		if providerWanted == "" {
+			return true
+		}
+		for providerStart := 0; providerStart < len(footerFields); providerStart++ {
+			providerEnd, ok := modelFieldRun(footerFields, providerStart, provider)
+			if ok && (idEnd <= providerStart || providerEnd <= idStart) {
+				return true
 			}
 		}
 	}
-	return true
+	return false
 }
 
-func modelTokens(value string) map[string]bool {
-	out := map[string]bool{}
-	for _, token := range strings.FieldsFunc(strings.ToLower(value), func(r rune) bool {
+func modelFields(value string) []string {
+	return strings.FieldsFunc(strings.ToLower(value), func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
-	}) {
-		start := 0
-		var previous rune
-		for i, r := range token {
-			if i > 0 && ((previous >= 'a' && previous <= 'z' && r >= '0' && r <= '9') ||
-				(previous >= '0' && previous <= '9' && r >= 'a' && r <= 'z')) {
-				out[token[start:i]] = true
-				start = i
-			}
-			previous = r
+	})
+}
+
+// modelFieldRun returns the end of a run beginning at start whose fields join
+// to wanted. The end is exclusive and always on a field boundary.
+func modelFieldRun(fields []string, start int, wanted string) (int, bool) {
+	joined := ""
+	for i := start; i < len(fields); i++ {
+		joined += fields[i]
+		if joined == wanted {
+			return i + 1, true
 		}
-		out[token[start:]] = true
+		if len(joined) >= len(wanted) || !strings.HasPrefix(wanted, joined) {
+			return 0, false
+		}
 	}
-	return out
+	return 0, false
 }
 
 func openCodeModelMismatchMessage(name, requested, effective string, env platform.Env) string {
