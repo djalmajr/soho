@@ -241,7 +241,11 @@ func (t *trial) settleDispatch(id int, name string) (*Reply, error) {
 	if err := os.WriteFile(brief, []byte(settleBrief(len(m.tasks)+1)), 0o600); err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}
-	out, code, err := t.soho([]string{"dispatch", name, brief, "--no-wait"})
+	// SOH-920: on hc a --no-wait dispatch arms a wake observer by default.
+	// This model settles only through the foreground wait, so the dispatch
+	// runs with dispatch_wake=off: an observer would probe the report and
+	// write its report-settled marker before the model's own settle.
+	out, code, err := t.sohoAs([]string{"dispatch", name, brief, "--no-wait"}, "SOHO_DISPATCH_WAKE=off")
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}

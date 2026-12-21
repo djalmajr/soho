@@ -87,7 +87,7 @@ var ConfigScalarKeys = []string{
 	"multi_role", "panes", "lanes", "pane_mode", "flex_extra", "flex_roles",
 	"worker_context", "brief_lint", "brief_lint_aliases", "brief_lint_placeholders", "brief_max_owned", "brief_max_owned_dirs", "slice_max_minutes", "approvals",
 	"auto_approve", "max_auto_approvals", "max_effort",
-	"settled_grace", "report_working_max", "idle_alert_minutes", "e2e_port_base", "trust_cwd", "spawn_timeout", "dispatch_timeout", "compact_timeout", "provider_retries",
+	"settled_grace", "report_working_max", "idle_alert_minutes", "e2e_port_base", "trust_cwd", "spawn_timeout", "dispatch_timeout", "compact_timeout", "dispatch_wake", "wake_checkpoint_minutes", "provider_retries",
 	"provider_retry_delay", "provider_capacity_texts", "provider_error_texts",
 	"prompt_check_seconds", "prompt_settle_seconds", "stuck_warn_minutes", "context_warn_percent", "context_fresh_percent", "state_dir",
 	"report_language", "notify", "feedback", "feedback_repo", "feedback_dir", "feedback_to", "feedback_command",
@@ -219,7 +219,7 @@ var testLayerNameRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
 var KnownKinds = []string{"claude", "codex", "grok", "agy", "pi", "opencode", "omp", "fx", "crush"}
 var EffortLadder = []string{"low", "medium", "high", "xhigh", "max"}
 
-var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|effort|approvals|mcp|args|config_dir|hooks_off)|lane\.[a-z][a-z0-9_-]*\.(?:roles|kind|model|models|effort|approvals|panes|args|mcp|config_dir)|model\.[a-z][a-z0-9_.-]+|effort\.[a-z][a-z0-9_-]+|context_window\.[a-z][a-z0-9_-]+|background_patterns\.[a-z][a-z0-9_-]+|args\.[a-z][a-z0-9_-]+|worker_messages\.rules\.[a-z][a-z0-9_]*\.(?:from|to|types|scope|enabled))$`)
+var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|effort|approvals|mcp|args|config_dir|hooks_off|wake_checkpoint_minutes)|lane\.[a-z][a-z0-9_-]*\.(?:roles|kind|model|models|effort|approvals|panes|args|mcp|config_dir)|model\.[a-z][a-z0-9_.-]+|effort\.[a-z][a-z0-9_-]+|context_window\.[a-z][a-z0-9_-]+|background_patterns\.[a-z][a-z0-9_-]+|args\.[a-z][a-z0-9_-]+|worker_messages\.rules\.[a-z][a-z0-9_]*\.(?:from|to|types|scope|enabled))$`)
 var decimalRE = regexp.MustCompile(`^[0-9]+$`)
 var positiveDecimalRE = regexp.MustCompile(`^[1-9][0-9]*$`)
 
@@ -1122,7 +1122,7 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return ConfigDirValueOk(value)
 	case key == "max_workers" || key == "provider_retries" || key == "provider_retry_delay" || key == "prompt_check_seconds" || key == "prompt_settle_seconds" || key == "stuck_warn_minutes" || key == "pressure_disk_free_percent" || key == "pressure_swap_percent" || key == "pressure_refuse_disk_free_percent" || key == "pressure_refuse_swap_percent" || key == "footprint_warn_gb":
 		return decimalRE.MatchString(value)
-	case key == "multi_role" || key == "reuse_workers" || key == "lanes" || key == "trust_cwd" || key == "login_shell" || key == "config_override_warnings":
+	case key == "multi_role" || key == "reuse_workers" || key == "lanes" || key == "trust_cwd" || key == "login_shell" || key == "config_override_warnings" || key == "dispatch_wake":
 		return value == "on" || value == "off"
 	case key == "setup_target":
 		return value == "canonical" || value == "local"
@@ -1184,6 +1184,16 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// a timeout of zero or less is a refusal, not a value.
 		ms, ok := ParseTimeoutMS(value)
 		return ok && ms > 0
+	case key == "wake_checkpoint_minutes" ||
+		(strings.HasPrefix(key, "role.") && strings.HasSuffix(key, ".wake_checkpoint_minutes")) ||
+		(strings.HasPrefix(key, "role_") && strings.HasSuffix(key, "_wake_checkpoint_minutes")):
+		// A wake checkpoint is a positive integer number of minutes. Keep
+		// the value within the int64 millisecond range used by cmdWake.
+		if !positiveDecimalRE.MatchString(value) {
+			return false
+		}
+		minutes, err := strconv.ParseUint(value, 10, 64)
+		return err == nil && minutes > 0 && minutes <= uint64(^uint64(0)>>1)/60000
 	case key == "job_blocked_timeout":
 		return jobBlockedTimeoutValueOk(value)
 	case key == "job_finishing_timeout":
@@ -2089,7 +2099,14 @@ func ConfigScalarValue(ctx *Config, key string, env platform.Env, cwd string) st
 	if key == "max_workers" && LanesEnabled(ctx, env) && !ConfigExplicit(ctx, key, env) {
 		return MaxWorkers(ctx, env)
 	}
-	value := Cfg(ctx, key, "", env)
+	fallback := ""
+	switch key {
+	case "dispatch_wake":
+		fallback = "on"
+	case "wake_checkpoint_minutes":
+		fallback = "30"
+	}
+	value := Cfg(ctx, key, fallback, env)
 	if key == "state_dir" && CfgSource(ctx, key, env) == "defaults" {
 		value = StateDirSetting(ctx, env, cwd)
 	}

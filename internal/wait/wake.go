@@ -133,7 +133,7 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	if env.Get("SOHO_TRANSPORT") != "hc" {
 		core.DieFriction("wait: --wake needs the native transport (SOHO_TRANSPORT=hc)", 2, "", "wait")
 	}
-	if math.IsNaN(timeoutMs) || math.IsInf(timeoutMs, 0) || timeoutMs < 0 {
+	if math.IsInf(timeoutMs, 0) || timeoutMs < 0 {
 		core.DieFriction("wait: --wake needs a finite --timeout", 2, "", "wait")
 	}
 	// SOH-703: a live dispatch refusal names itself and arms nothing —
@@ -259,6 +259,15 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 			carried = append(carried, agent)
 		}
 		agents = append(agents, carried...)
+	}
+	// The default checkpoint belongs to the final watch set, including the
+	// agents carried from the wakes replaced above. An explicit timeout stays
+	// untouched; only the NaN default is resolved here.
+	if math.IsNaN(timeoutMs) {
+		timeoutMs = wakeCheckpointTimeout(agents, sd, ctx, env)
+	}
+	if math.IsNaN(timeoutMs) || math.IsInf(timeoutMs, 0) || timeoutMs < 0 {
+		core.DieFriction("wait: --wake needs a finite --timeout", 2, "", "wait")
 	}
 	ms := int64(timeoutMs)
 	// SOH-852: terminal names are global on Core, so a wake another

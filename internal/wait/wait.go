@@ -2516,6 +2516,46 @@ func mirrorReport(sd, agent, report string, ctx *core.Config, env platform.Env, 
 	}
 }
 
+const wakeCheckpointDefaultMinutes = 30
+
+// wakeCheckpointTimeout resolves the timeout used by a --wake child. The
+// global key supplies the default; a role override supplies that role's
+// checkpoint, and the largest value wins when several agents are watched.
+// Invalid values fall back to 30 minutes with one warning for this command.
+func wakeCheckpointTimeout(agents []string, sd string, ctx *core.Config, env platform.Env) float64 {
+	var timeout = math.NaN()
+	warned := false
+	maxMinutes := uint64(^uint64(0)>>1) / 60000
+	for _, agent := range agents {
+		role := TaskRole(sd, agent)
+		key := "wake_checkpoint_minutes"
+		raw := ""
+		if role != "" {
+			roleKey := "role_" + strings.ReplaceAll(role, "-", "_") + "_wake_checkpoint_minutes"
+			raw = core.Cfg(ctx, roleKey, "", env)
+			if raw != "" {
+				key = "role." + role + ".wake_checkpoint_minutes"
+			}
+		}
+		if raw == "" {
+			raw = core.Cfg(ctx, "wake_checkpoint_minutes", "30", env)
+		}
+		minutes, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || !uintPattern.MatchString(raw) || minutes == 0 || minutes > maxMinutes {
+			if !warned {
+				fmt.Fprintf(platform.Stderr, "soho: warning: invalid value '%s' for %s; using the default 30\n", raw, key)
+				warned = true
+			}
+			minutes = wakeCheckpointDefaultMinutes
+		}
+		milliseconds := minutes * 60000
+		if math.IsNaN(timeout) || float64(milliseconds) > timeout {
+			timeout = float64(milliseconds)
+		}
+	}
+	return timeout
+}
+
 func CmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	return cmdWait(argv, ctx, env, cwd, nil)
 }
@@ -2612,7 +2652,7 @@ func cmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string, matc
 			core.DieFriction(message+cause, 3, "", "wait")
 		}
 	}
-	if math.IsNaN(timeout) {
+	if math.IsNaN(timeout) && !wake {
 		for _, agent := range agents {
 			role := TaskRole(sd, agent)
 			if ms := core.RoleTimeoutMs(role, ctx, env, cwd); float64(ms) > timeout || math.IsNaN(timeout) {
