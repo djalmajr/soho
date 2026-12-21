@@ -52,10 +52,9 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 			code = 0
 		}
 	}()
-	// A legacy caller retains the pure Herdr path; every other caller without
-	// a Core terminal returns before reading stdin.
-	if env.Get("HC_TERMINAL_ID") == "" &&
-		(env.Get("SOHO_TRANSPORT") == "hc" || env.Get("HERDR_ENV") != "1") {
+	// Nothing below acts without a Core terminal, a legacy caller included, so
+	// return before the unbounded stdin read.
+	if env.Get("HC_TERMINAL_ID") == "" {
 		return 0
 	}
 	nowrite := core.Nowrite(env)

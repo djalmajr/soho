@@ -474,30 +474,47 @@ func TestHookStopNoCoreVariants(t *testing.T) {
 }
 
 func TestHookStopNoCoreDoesNotReadStdin(t *testing.T) {
-	f := newStopHookFixture(t, "a")
-	f.report(t, "a", "a.md", "working")
-	delete(f.env, "HC_TERMINAL_ID")
-	reader, writer := io.Pipe()
-	old := hookStdin
-	hookStdin = reader
-	defer func() {
-		hookStdin = old
-		_ = reader.Close()
-		_ = writer.Close()
-	}()
-	done := make(chan int, 1)
-	go func() { done <- Run([]string{"hook", "stop"}, f.env) }()
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("code=%d, want silent exit 0", code)
-		}
-	case <-time.After(300 * time.Millisecond):
-		_ = writer.Close()
-		_ = reader.Close()
-		code := <-done
-		t.Fatalf("Stop hook read stdin after HC_TERMINAL_ID was unset; code=%d", code)
+	cases := []struct {
+		name string
+		env  map[string]string
+	}{
+		{name: "no transport"},
+		{name: "hc transport", env: map[string]string{"SOHO_TRANSPORT": "hc"}},
+		{name: "legacy marker only", env: map[string]string{"HERDR_ENV": "1"}},
+		{name: "legacy transport", env: map[string]string{"HERDR_ENV": "1", "SOHO_TRANSPORT": "herdr"}},
+		{name: "legacy caller", env: map[string]string{"HERDR_ENV": "1", "HERDR_PANE_ID": "p1", "HERDR_WORKSPACE_ID": "w1"}},
 	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStopHookFixture(t, "a")
+			f.report(t, "a", "a.md", "working")
+			for _, key := range []string{"HC_TERMINAL_ID", "SOHO_TRANSPORT", "HERDR_ENV", "HERDR_PANE_ID", "HERDR_WORKSPACE_ID"} {
+				delete(f.env, key)
+			}
+			for key, value := range tc.env {
+				f.env[key] = value
+			}
+			// The probe records a read instead of timing one, so a slow host
+			// cannot fail it.
+			probe := &stdinProbe{}
+			old := hookStdin
+			hookStdin = probe
+			defer func() { hookStdin = old }()
+			if code := Run([]string{"hook", "stop"}, f.env); code != 0 {
+				t.Fatalf("code=%d, want silent exit 0", code)
+			}
+			if probe.read {
+				t.Fatal("the Stop hook read stdin without HC_TERMINAL_ID")
+			}
+		})
+	}
+}
+
+type stdinProbe struct{ read bool }
+
+func (p *stdinProbe) Read([]byte) (int, error) {
+	p.read = true
+	return 0, io.EOF
 }
 
 func TestHookStopBackgroundBinding(t *testing.T) {
