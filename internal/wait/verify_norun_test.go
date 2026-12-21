@@ -1,8 +1,8 @@
 package wait
 
-// SOH-676 / SOH-670: a go test Verify: line that ran no test is failed, and a
-// report that changed nothing (blocked by scope, or Files changed: None)
-// runs no Verify: line at settle.
+// SOH-676 / SOH-670: a go test Verify: line that ran no test is failed. A
+// blocked-by-scope report with no recorded edits, or any report whose Files
+// changed is only None, runs no Verify: line at settle; real edits still run.
 
 import (
 	"os"
@@ -141,7 +141,7 @@ func TestVerifySkipBlockedByScope(t *testing.T) { // E5 + lifetime; mutation: re
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran")
 	brief := verifyBrief(dir, "Verify: touch "+marker+" → ok")
-	report := "# Report\n\n- [done] attempted\n\nblocked-by-scope: internal/other/file.go:12 — needs a change outside owned files\n\n## Files changed\n- `internal/wait/verify.go` — touched\n"
+	report := "# Report\n\n- [done] attempted\n\nblocked-by-scope: internal/other/file.go:12 — needs a change outside owned files\n"
 	f := newVerifyFixture(t, metricsImplementerRoster, report, brief)
 	out, errText, _, code := f.run(t)
 	if code != 0 {
@@ -171,6 +171,50 @@ func TestVerifySkipBlockedByScope(t *testing.T) { // E5 + lifetime; mutation: re
 	}
 	if _, err := os.Stat(marker); !os.IsNotExist(err) {
 		t.Fatalf("gate ran on the second settle (stat err=%v)", err)
+	}
+}
+
+func TestVerifyBlockedByScopeWithChangesRuns(t *testing.T) { // F1: mixed report; mutation: restore the marker-only skip
+	resetVerifyConfigWarned(t)
+	verifyPOSIXOnly(t)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	brief := verifyBrief(dir, "Verify: touch "+marker+" → ok")
+	report := "# Report\n\nblocked-by-scope: internal/other/file.go:12 — needs a change outside owned files\n\n## Files changed\n- `internal/wait/verify.go` — touched\n"
+	f := newVerifyFixture(t, metricsImplementerRoster, report, brief)
+	out, _, _, code := f.run(t)
+	if code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	items := verifyItems(t, verifyDoneLine(t, out))
+	if len(items) != 1 {
+		t.Fatalf("want 1 item, got %v", items)
+	}
+	assertVerified(t, items[0], 7, "touch "+marker)
+	if _, err := os.Stat(marker); err != nil {
+		t.Fatalf("a blocked report with real changes did not run its Verify line: %v", err)
+	}
+}
+
+func TestVerifyBlockedByScopeFilesChangedNoneSkips(t *testing.T) { // F1: marker plus None; mutation: ignore the None condition
+	resetVerifyConfigWarned(t)
+	verifyPOSIXOnly(t)
+	dir := t.TempDir()
+	marker := filepath.Join(dir, "ran")
+	brief := verifyBrief(dir, "Verify: touch "+marker+" → ok")
+	report := "# Report\n\nblocked-by-scope: internal/other/file.go:12 — needs a change outside owned files\n\n## Files changed\n- None\n"
+	f := newVerifyFixture(t, metricsImplementerRoster, report, brief)
+	out, _, _, code := f.run(t)
+	if code != 0 {
+		t.Fatalf("code=%d", code)
+	}
+	items := verifyItems(t, verifyDoneLine(t, out))
+	if len(items) != 1 {
+		t.Fatalf("want 1 item, got %v", items)
+	}
+	assertStatus(t, items[0], "not-run", "report is blocked by scope")
+	if _, err := os.Stat(marker); !os.IsNotExist(err) {
+		t.Fatalf("gate ran despite a blocked report with no edits (stat err=%v)", err)
 	}
 }
 
@@ -274,7 +318,7 @@ func TestVerifySkipListItemBlockedByScopeSkips(t *testing.T) { // round-1 E3/F1;
 	dir := t.TempDir()
 	marker := filepath.Join(dir, "ran")
 	brief := verifyBrief(dir, "Verify: touch "+marker+" → ok")
-	report := "# Report\n\n- blocked-by-scope: internal/other/file.go:3 — needs a change outside owned files\n\n## Files changed\n- `internal/wait/verify.go` — touched\n"
+	report := "# Report\n\n- blocked-by-scope: internal/other/file.go:3 — needs a change outside owned files\n\n## Files changed\n- None\n"
 	f := newVerifyFixture(t, metricsImplementerRoster, report, brief)
 	out, _, _, code := f.run(t)
 	if code != 0 {
