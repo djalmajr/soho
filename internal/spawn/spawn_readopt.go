@@ -235,34 +235,22 @@ func removeStaleRosterRow(sd, stale string, ctx *core.Config, env platform.Env) 
 		return
 	}
 	if !removed {
-		Warn(fmt.Sprintf("spawn: stale roster row for '%s' is already gone; leaving it in place", name), ctx, env, "spawn")
 		return
 	}
 	Warn(fmt.Sprintf("replaced the stale roster line of '%s' (pane %s)", name, pane), ctx, env, "spawn")
 }
 
 func removeJailRosterRow(sd string, o spawnOptions, row []string, ctx *core.Config, env platform.Env) {
-	removed, removeErr := core.RosterRemoveAllIf(sd, o.pane, strings.Join(row, "\t"))
-	if removeErr != nil {
+	if _, removeErr := core.RosterRemoveAllIf(sd, o.pane, strings.Join(row, "\t")); removeErr != nil {
 		Warn(fmt.Sprintf("spawn: jail roster row for '%s' changed; leaving it in place (%s)", o.name, text.SanitizeCause(removeErr.Error())), ctx, env, "spawn")
-		return
-	}
-	if !removed {
-		Warn(fmt.Sprintf("spawn: jail roster row for '%s' is already gone; leaving it in place", o.name), ctx, env, "spawn")
 	}
 }
 
 func removePiReadyRosterRow(sd string, o spawnOptions, row []string, ctx *core.Config, env platform.Env) {
-	if len(row) == 0 || strings.Join(row, "\t") == "" {
-		Warn(fmt.Sprintf("spawn: pi readiness row for '%s' is already gone; leaving it in place", o.name), ctx, env, "spawn")
+	if strings.Join(row, "\t") == "" {
 		return
 	}
-	removed, removeErr := core.RosterRemoveAllIf(sd, o.pane, strings.Join(row, "\t"))
-	if removeErr != nil {
+	if _, removeErr := core.RosterRemoveAllIf(sd, o.pane, strings.Join(row, "\t")); removeErr != nil {
 		Warn(fmt.Sprintf("spawn: pi readiness row for '%s' changed; leaving it in place (%s)", o.name, text.SanitizeCause(removeErr.Error())), ctx, env, "spawn")
-		return
-	}
-	if !removed {
-		Warn(fmt.Sprintf("spawn: pi readiness row for '%s' is already gone; leaving it in place", o.name), ctx, env, "spawn")
 	}
 }

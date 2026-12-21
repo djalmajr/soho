@@ -320,14 +320,95 @@ func TestCleanRetirementFailureKeepsRowAndRemovesMarker(t *testing.T) {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(realDir, 0o700) })
+	other := releaseRow("other", "p-other", "1", "implementer", false, "/tmp/work")
+	rosterPath := filepath.Join(state, "agents.tsv")
+	roster, err := os.ReadFile(rosterPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(rosterPath, append(roster, []byte(other+"\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	oldFile := cleanOldArtifact(t, state)
+	keptReport := core.LastReport(state, "worker")
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	if err := os.Chtimes(keptReport, old, old); err != nil {
+		t.Fatal(err)
+	}
 	code, out, errOut := runCommandOutput(t, []string{"clean"}, env)
-	if code != 4 {
+	if code != 4 || !strings.Contains(errOut, "could not retire task pointer") {
 		t.Fatalf("clean exit=%d stdout=%q stderr=%q; want the retirement refusal", code, out, errOut)
+	}
+	if got := core.RosterLine(state, "other"); got != "" {
+		t.Fatalf("one worker's refusal stopped the sweep; the next gone row survived: %q", got)
+	}
+	if _, err := os.Stat(oldFile); !os.IsNotExist(err) {
+		t.Fatalf("one worker's refusal stopped the age sweep: %v", err)
+	}
+	if _, err := os.Stat(keptReport); err != nil {
+		t.Fatalf("the kept row's report was swept: %v", err)
 	}
 	if got := core.RosterLine(state, "worker"); got == "" {
 		t.Fatal("the roster row was removed before the pointer retirement was proved")
 	}
 	if _, err := os.Stat(core.LastReportPath(state, "worker")); !os.IsNotExist(err) {
 		t.Fatalf("the marker remained and could bind a stale settlement: %v", err)
+	}
+}
+
+// While another row holds the gone worker's name, the pointer, the marker and
+// the wait files belong to that worker: clean must leave them.
+func TestCleanKeepsReportStateOfReusedName(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		// keepGone leaves the gone row beside the new one (matched > 0).
+		keepGone bool
+	}{
+		{name: "row_moved_to_another_pane"},
+		{name: "gone_row_beside_the_new_one", keepGone: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, state := newCleanWaitFixture(t)
+			row := core.RosterLine(state, "worker")
+			moved := strings.Replace(row, "\tp-worker\t", "\tp-moved\t", 1)
+			roster := "# header\n" + moved + "\n"
+			if tc.keepGone {
+				roster = "# header\n" + row + "\n" + moved + "\n"
+			}
+			waitFile := filepath.Join(state, "wait", "worker.since")
+			if err := os.WriteFile(waitFile, []byte("1\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			pointerPath := filepath.Join(state, "task-report-worker.json")
+			before, err := os.ReadFile(pointerPath)
+			if err != nil {
+				t.Fatal(err)
+			}
+			oldHook := cleanBeforeRemoveHook
+			cleanBeforeRemoveHook = func(string) {
+				core.WithRosterLock(state, func() {
+					if err := os.WriteFile(filepath.Join(state, "agents.tsv"), []byte(roster), 0o600); err != nil {
+						t.Error(err)
+					}
+				})
+			}
+			t.Cleanup(func() { cleanBeforeRemoveHook = oldHook })
+			code, out, errOut := runCommandOutput(t, []string{"clean"}, env)
+			if code != 0 {
+				t.Fatalf("clean exit=%d stdout=%q stderr=%q", code, out, errOut)
+			}
+			if rows := core.RosterRows(state); len(rows) != 1 || rows[0] != moved {
+				t.Fatalf("roster=%q, want only the new row", rows)
+			}
+			after, err := os.ReadFile(pointerPath)
+			if err != nil || string(after) != string(before) {
+				t.Fatalf("the new worker's task pointer changed (err=%v):\nbefore %s\nafter  %s", err, before, after)
+			}
+			for _, path := range []string{core.LastReportPath(state, "worker"), waitFile} {
+				if _, err := os.Stat(path); err != nil {
+					t.Errorf("clean removed the new worker's %s: %v", filepath.Base(path), err)
+				}
+			}
+		})
 	}
 }

@@ -326,8 +326,10 @@ func TestSpawnStaleRowGoneDuringRemoval(t *testing.T) {
 	if row != "" {
 		t.Fatalf("gone row was recreated: %q", row)
 	}
-	if count := strings.Count(result.stderr, "stale roster row for 'worker' is already gone"); count != 1 {
-		t.Fatalf("gone-row warning count=%d, want one; stderr=%q", count, result.stderr)
+	// The row is gone, which is what the removal wanted: no warning, and no
+	// claim that this spawn replaced it.
+	if strings.Contains(result.stderr, "stale roster row for 'worker'") || strings.Contains(result.stderr, "replaced the stale roster line") {
+		t.Fatalf("a gone row must stay silent; stderr=%q", result.stderr)
 	}
 }
 
@@ -422,8 +424,8 @@ func TestPiReadyGoneRowDuringProof(t *testing.T) {
 	if row != "" {
 		t.Fatalf("gone row was recreated: %q", row)
 	}
-	if count := strings.Count(errOut, "leaving it in place"); count != 1 {
-		t.Fatalf("gone-row warning count=%d, want one; stderr=%q", count, errOut)
+	if strings.Contains(errOut, "leaving it in place") {
+		t.Fatalf("a gone row must stay silent; stderr=%q", errOut)
 	}
 }
 
