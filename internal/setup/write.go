@@ -264,6 +264,9 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 			platform.DieFriction("could not merge hooks into "+settings, 4)
 		}
 		after, note := canonicalClaudeHooks(root, before, false, guard)
+		if after == nil && (before != nil || note == "") {
+			platform.DieFriction("could not merge hooks into "+settings, 4)
+		}
 		warnTrackedCanonical(root, settings, env, before, after, cache)
 		if note != "" {
 			_, _ = fmt.Fprintln(platform.Stdout, note)
@@ -280,8 +283,10 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 			}
 			if removalOnly {
 				_, _ = fmt.Fprintf(platform.Stdout, "removed soho feedback hook from %s\n", settings)
+			} else if names := hookEventNames(after); len(names) == 0 {
+				_, _ = fmt.Fprintf(platform.Stdout, "removed soho hooks from %s\n", settings)
 			} else {
-				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor, Stop)\n", settings)
+				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (%s)\n", settings, strings.Join(names, ", "))
 			}
 			noteUntrackedHookFile(settings, env, false)
 		}
@@ -346,6 +351,40 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 		core.Warn("SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor' and 'soho hook stop') can run", "", "setup")
 	}
 	return ready
+}
+
+// hookEventKeys lists the generated event keys present in a settings document.
+func hookEventKeys(content *string) []string {
+	mask := claudeHookMask(content)
+	var keys []string
+	for i, event := range claudeHookEvents {
+		if mask&(1<<i) != 0 {
+			keys = append(keys, event)
+		}
+	}
+	return keys
+}
+
+// hookEventNames lists the generated events present in a settings document,
+// in canonical event order. It keeps output truthful when a split leaves only
+// a subset of the managed hooks in the shared file.
+func hookEventNames(content *string) []string {
+	mask := claudeHookMask(content)
+	var names []string
+	for i, event := range claudeHookEvents {
+		if mask&(1<<i) == 0 {
+			continue
+		}
+		switch event {
+		case "UserPromptSubmit":
+			names = append(names, "UserPromptSubmit reminder")
+		case "SessionStart":
+			names = append(names, "SessionStart doctor")
+		case "Stop":
+			names = append(names, "Stop")
+		}
+	}
+	return names
 }
 
 // writeLocalStopHook keeps the Stop guard in an existing local split without
@@ -820,6 +859,9 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 			if !modeLocal {
 				before := readOrRefuse(settings, false)
 				after, note = canonicalClaudeHooks(root, before, false, guard)
+				if after == nil && (before != nil || note == "") {
+					platform.DieFriction("could not merge hooks into "+settings, 4)
+				}
 				if note != "" {
 					_, _ = fmt.Fprintln(platform.Stdout, note)
 				}
@@ -831,7 +873,12 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 							_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", settings)
 						}
 					} else if note == "" || (after != nil && (before == nil || *after != *before)) {
-						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart + Stop hooks\n", settings)
+						names := hookEventKeys(after)
+						if len(names) == 0 {
+							_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho hooks from %s\n", settings)
+						} else {
+							_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: %s hooks\n", settings, strings.Join(names, " + "))
+						}
 					}
 				}
 			} else {
@@ -847,7 +894,12 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 					if feedbackRemovalOnly(before, after) {
 						_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", settings)
 					} else {
-						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart + Stop hooks\n", settings)
+						names := hookEventKeys(after)
+						if len(names) == 0 {
+							_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho hooks from %s\n", settings)
+						} else {
+							_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: %s hooks\n", settings, strings.Join(names, " + "))
+						}
 					}
 				}
 			}

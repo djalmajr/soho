@@ -21,7 +21,7 @@ func claudeSettingsPath(root string, local bool) string {
 	return filepath.Join(root, ".claude", "settings.json")
 }
 
-const claudeLocalHooksNote = "hooks stay in .claude/settings.local.json; setup --local manages them, including Stop"
+const claudeLocalHooksNote = "Stop stays in .claude/settings.local.json; setup --local manages Stop and the other local hooks"
 const claudeDuplicateHooksWarning = "warning: soho hooks run twice; remove the duplicate hooks from .claude/settings.json or .claude/settings.local.json manually"
 
 // Reminder, doctor and Stop are managed project events. Feedback is removed
@@ -71,7 +71,8 @@ func claudeHookMask(content *string) uint8 {
 }
 
 // canonicalClaudeHooks computes the same merge for plan, preflight and write.
-// A duplicate event requires manual repair; never rewrite either file then.
+// A duplicate Stop is stripped from the shared file; other duplicate events
+// require manual repair.
 func canonicalClaudeHooks(root string, before *string, plan bool, guards ...bool) (after *string, note string) {
 	merged := setuptext.SettingsHooksResult(before)
 	if len(guards) > 0 && guards[0] {
@@ -85,18 +86,29 @@ func canonicalClaudeHooks(root string, before *string, plan bool, guards ...bool
 	if localMask == 0 {
 		return merged, ""
 	}
-	if localMask&claudeHookMask(before) != 0 {
-		// A duplicate Stop must not survive in both files. Other duplicate
-		// events keep the existing manual-repair warning, but the shared Stop
-		// is still removed while foreign rows are preserved.
+	overlap := localMask & claudeHookMask(before)
+	if overlap != 0 {
+		// A duplicate Stop is stripped from the shared file and the normal
+		// merge continues. Other duplicate events keep the manual-repair
+		// warning instead of being silently rewritten.
 		cleaned := removeSohoHookText(before, "Stop", recognizedSohoCommands("Stop"))
 		if cleaned == nil && before != nil {
 			return nil, ""
 		}
-		return cleaned, claudeDuplicateHooksWarning
+		var stopBit uint8
+		for i, event := range claudeHookEvents {
+			if event == "Stop" {
+				stopBit = 1 << i
+				break
+			}
+		}
+		if overlap&^stopBit != 0 {
+			return cleaned, claudeDuplicateHooksWarning
+		}
+		before = cleaned
 	}
-	// If every managed event is local, there is no shared change at all,
-	// including when the shared file contains unrelated settings.
+	// If every managed event is local, the shared file keeps only unrelated
+	// settings; any shared soho Stop is removed.
 	if localMask == claudeHookMaskFull() {
 		// The split stays local, but a shared file from the old three-hook
 		// generation must still lose its feedback entry.
@@ -204,8 +216,9 @@ type HookFileDecision struct {
 // PreviewHooks answers, with no write, no refusal and no printed line, the
 // question the plan, the apply table and doctor ask: what would a hooks
 // refresh do to each managed file. The decisions cover the selected Claude
-// settings file, .codex/hooks.json and .pi/extensions/soho-inbound.ts, in
-// that order, and they are the writer's own decisions, not a re-derivation:
+// settings file, .codex/hooks.json and .pi/extensions/soho-inbound.ts, plus
+// the canonical local Stop decision, in that order, and they are the writer's
+// own decisions, not a re-derivation:
 // the same merges a no-migration refresh performs (never guarded), the same
 // tracking skip --local performs (wouldSkipLocalChange, over the same cache
 // the invocation carries), the same unmarked-pi leave-alone, and the same
@@ -214,11 +227,29 @@ type HookFileDecision struct {
 // hit the writer's skip note: the refusal claims no write, exactly as the
 // rows did before this function existed.
 func PreviewHooks(env platform.Env, root string, local bool, cache *SetupTracking) []HookFileDecision {
-	return []HookFileDecision{
+	decisions := []HookFileDecision{
 		previewHooksSettings(root, local, env, cache),
 		previewHooksCodex(root, local, env, cache),
 		previewHooksPi(root, local, env, cache),
 	}
+	if !local {
+		decisions = append(decisions, previewLocalStopHookDecision(root))
+	}
+	return decisions
+}
+
+// previewLocalStopHookDecision reports the canonical local Stop-only write
+// separately from the selected shared settings file.
+func previewLocalStopHookDecision(root string) HookFileDecision {
+	file := claudeSettingsPath(root, true)
+	before, after, split := localStopHookResult(root, true, false)
+	if !split {
+		return HookFileDecision{Rel: claudeLocalHookRel, File: file, Action: HookFileUnchanged}
+	}
+	if before == nil || *before != *after {
+		return HookFileDecision{Rel: claudeLocalHookRel, File: file, Action: HookFileWrites}
+	}
+	return HookFileDecision{Rel: claudeLocalHookRel, File: file, Action: HookFileUnchanged}
 }
 
 // previewHooksSettings is the writer's decision for the selected Claude
@@ -511,6 +542,8 @@ func removeSohoHookText(content *string, event string, known []string) *string {
 	}
 	rows, ok := rowsValue.([]any)
 	if !ok {
+		// A non-list event is a merge refusal. Callers turn the nil result
+		// into the setup friction error instead of dereferencing it.
 		return nil
 	}
 	if !rowsContainSoho(rows, known) {

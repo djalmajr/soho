@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -61,6 +62,8 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 	readEnv := env.Clone()
 	readEnv["SOHO_NOWRITE"] = "1"
 	nowrite := core.Nowrite(env)
+	checkCtx, cancelCheck := context.WithCancel(context.Background())
+	defer cancelCheck()
 	resultCh := make(chan hookStopResult, 1)
 	go func() {
 		result := hookStopResult{}
@@ -123,7 +126,7 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 		if len(ordered) == 0 {
 			return
 		}
-		covered, err := waitpkg.LiveWakeAgents(backend.New(readEnv), caller.PaneID, stateDir)
+		covered, err := waitpkg.LiveWakeAgentsContext(checkCtx, backend.New(readEnv), caller.PaneID, stateDir)
 		if err != nil {
 			result.failed = true
 			return
@@ -194,6 +197,8 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 		}
 		_, _ = platform.Stdout.Write(line.Bytes())
 	case <-timer.C:
+		cancelCheck()
+		<-resultCh
 		return 0
 	}
 	return 0

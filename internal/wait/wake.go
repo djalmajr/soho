@@ -401,7 +401,14 @@ type wakeSnapshot struct {
 }
 
 func liveWakeSnapshot(svc transport.Services, caller string) (wakeSnapshot, error) {
-	rep := svc.Runtime.List(context.Background(), transport.Scope{All: true}, transport.Call{})
+	return liveWakeSnapshotContext(context.Background(), svc, caller)
+}
+
+func liveWakeSnapshotContext(ctx context.Context, svc transport.Services, caller string) (wakeSnapshot, error) {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	rep := svc.Runtime.List(ctx, transport.Scope{All: true}, transport.Call{})
 	if rep.Err != nil {
 		return wakeSnapshot{}, rep.Err
 	}
@@ -425,7 +432,11 @@ func liveWakeSnapshot(svc transport.Services, caller string) (wakeSnapshot, erro
 // the existing record stores without creating them, never prunes a record or
 // sidecar, and makes exactly one Core listing through liveWakeSnapshot.
 func LiveWakeAgents(svc transport.Services, caller, stateDir string) (map[string]bool, error) {
-	snapshot, err := liveWakeSnapshot(svc, caller)
+	return LiveWakeAgentsContext(context.Background(), svc, caller, stateDir)
+}
+
+func LiveWakeAgentsContext(ctx context.Context, svc transport.Services, caller, stateDir string) (map[string]bool, error) {
+	snapshot, err := liveWakeSnapshotContext(ctx, svc, caller)
 	if err != nil {
 		return nil, err
 	}

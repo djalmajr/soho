@@ -2168,7 +2168,8 @@ func TestUpdatePlanCountsMissingSelectedHookFiles(t *testing.T) {
 // TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision proves the
 // hooks row follows the canonical writer's split decision: when the local
 // settings file already carries soho events, the canonical writer leaves
-// the shared file untouched, so the row is unchanged — both for a local
+// the shared file untouched and adds only the managed Stop to the local file
+// (SOH-920); a second plan then reports the row unchanged — both for a local
 // reminder with a shared doctor and for the reverse — and the apply keeps
 // the shared file byte-identical while it reports the writer's own note.
 // The feedback hook lives only in the user's Claude settings (SOH-896),
@@ -2206,8 +2207,10 @@ func TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision(t *testing.T) {
 			}
 			hooksLine := fix523bHooksLine(planOut)
 			t.Logf("plan hooks row: %q", hooksLine)
-			if !strings.Contains(hooksLine, "  unchanged  ") {
-				t.Errorf("plan reports a difference although the canonical writer leaves the split shared/local hooks unchanged: %q", hooksLine)
+			// A pre-Stop split: the canonical writer adds only the local Stop
+			// (SOH-920), so the row names the local file as differing.
+			if !strings.Contains(hooksLine, "  differs  ") || !strings.HasSuffix(hooksLine, filepath.Join(".claude", "settings.local.json")) {
+				t.Errorf("plan does not report the local Stop write the canonical writer performs: %q", hooksLine)
 			}
 			code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
 			if code != 0 {
@@ -2216,10 +2219,17 @@ func TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision(t *testing.T) {
 			if after, err := os.ReadFile(filepath.Join(root, ".claude", "settings.json")); err != nil || string(after) != shared {
 				t.Errorf("canonical writer changed the shared settings: %q, %v", after, err)
 			}
-			if !strings.Contains(out, "hooks stay in .claude/settings.local.json") {
-				t.Errorf("canonical writer did not report the local-hook decision: %s", out)
+			if !strings.Contains(out, "Stop stays in .claude/settings.local.json") || !strings.Contains(out, "settings.local.json (Stop)") {
+				t.Errorf("canonical writer did not report the local Stop decision and write: %s", out)
 			}
 			t.Logf("post-apply hooks row: %q", fix523bHooksLine(out))
+			againCode, againOut, againErr := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
+			if againCode != 0 {
+				t.Fatalf("second plan failed: code=%d stderr=%q", againCode, againErr)
+			}
+			if again := fix523bHooksLine(againOut); !strings.Contains(again, "  unchanged  ") {
+				t.Errorf("plan after the apply still reports a hooks difference: %q", again)
+			}
 		})
 	}
 }

@@ -151,7 +151,7 @@ func TestFeedbackHookGlobalCanonicalSplitWritesMissingSharedHook(t *testing.T) {
 	if globalFeedbackCount(t, []byte(raw)) != 0 || !strings.Contains(raw, setuptext.SetupHookDoctor()) || strings.Contains(raw, setuptext.SetupHookReminder()) {
 		t.Fatalf("partial local split did not write only the missing shared hook:\n%s", raw)
 	}
-	want := "hooks written: " + sharedFile + " (UserPromptSubmit reminder, SessionStart doctor, Stop)\n"
+	want := "hooks written: " + sharedFile + " (SessionStart doctor)\n"
 	if !strings.Contains(out, want) || strings.Contains(out, "removed soho feedback hook from "+sharedFile) {
 		t.Fatalf("partial local split reported the wrong write:\n%s", out)
 	}

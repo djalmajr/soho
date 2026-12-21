@@ -485,6 +485,9 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 			settingsFailed = true
 		} else if !modeLocal {
 			settingsAfter, settingsNote = canonicalClaudeHooks(root, settingsBefore, true, guard)
+			if settingsAfter == nil && (settingsBefore != nil || settingsNote == "") {
+				settingsFailed = true
+			}
 		}
 	}
 	if hooks && !modeLocal {
