@@ -514,11 +514,15 @@ func newOpenCodeJoinFixture(t *testing.T) *openCodeJoinFixture {
 func TestSpawnOpenCodeJoinUsesPostVerificationAllowance(t *testing.T) {
 	skipUnlessWorkerExitSupervisorBuilt(t) // the worker-exit join is the managed supervisor path
 	const callerTimeout = 4 * time.Second
-	// The verification spends about two seconds of the four-second allowance,
-	// so a join that kept the pre-verification allowance would wait about two
+	// This fixture shrinks the verification window to two seconds, so the
+	// verification spends about two seconds of the four-second allowance, and
+	// a join that kept the pre-verification allowance would wait about two
 	// seconds longer. The floor is shrunk below the remainder: at its
 	// production 45 s it would raise both budgets to the same value and hide
 	// the stale-budget negative control.
+	oldWindow := openCodeModelRetryWindow
+	openCodeModelRetryWindow = 2 * time.Second
+	t.Cleanup(func() { openCodeModelRetryWindow = oldWindow })
 	oldFloor := openCodeReceiptFloor
 	openCodeReceiptFloor = 250 * time.Millisecond
 	t.Cleanup(func() { openCodeReceiptFloor = oldFloor })
