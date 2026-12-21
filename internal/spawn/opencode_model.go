@@ -432,8 +432,9 @@ const (
 // classifyOpenCodeFooterModel returns one of three footer classifications.
 // Verified requires the exact id pieces followed by the provider id pieces.
 // Unknown means the id's letter pieces are a prefix after digit pieces are
-// ignored; this includes a provider-less tail and display names with extra
-// digits. Other is the only classification that can feed the mismatch candidate.
+// ignored, unless the positional digit-swap check proves a different model;
+// this includes a provider-less tail and display names with extra digits.
+// Other is the only classification that can feed the mismatch candidate.
 // The flat Verified comparison intentionally accepts the id/provider boundary
 // shift (for example b-c/a with "A B C"): display text cannot preserve that
 // boundary. Punctuation only separates pieces, so qwen3-8b still matches
@@ -454,10 +455,40 @@ func classifyOpenCodeFooterModel(providerWanted, idWanted, footer string) openCo
 	if modelPiecesEqual(footerPieces, wanted) {
 		return openCodeFooterVerified
 	}
-	if modelPiecesHavePrefix(modelLetterPieces(footerPieces), modelLetterPieces(idPieces)) {
+	idLetters := modelLetterPieces(idPieces)
+	if len(idLetters) > 0 && modelDigitSwap(idPieces, footerPieces) {
+		return openCodeFooterOther
+	}
+	if modelPiecesHavePrefix(modelLetterPieces(footerPieces), idLetters) {
 		return openCodeFooterUnknown
 	}
 	return openCodeFooterOther
+}
+
+// modelDigitSwap reports whether the first idPieces worth of footerPieces
+// keeps the same piece kinds and letters while at least one digit run changed.
+// The caller requires an id letter piece so an all-digit id keeps the
+// fail-safe Unknown fallback instead of becoming a mismatch by vacuity.
+func modelDigitSwap(idPieces, footerPieces []string) bool {
+	if len(footerPieces) < len(idPieces) {
+		return false
+	}
+	digitChanged := false
+	for i, idPiece := range idPieces {
+		footerPiece := footerPieces[i]
+		idKind := modelPieceKind([]rune(idPiece)[0])
+		if modelPieceKind([]rune(footerPiece)[0]) != idKind {
+			return false
+		}
+		if idKind == 1 {
+			if footerPiece != idPiece {
+				return false
+			}
+		} else if footerPiece != idPiece {
+			digitChanged = true
+		}
+	}
+	return digitChanged
 }
 
 // openCodeFooterModelMatches reports only the Verified classification.
@@ -490,7 +521,7 @@ func modelPiecesHavePrefix(value, prefix []string) bool {
 }
 
 // modelLetterPieces returns only the letter runs of a piece sequence. Digit
-// runs are deliberately ignored for the Unknown/Other fallback.
+// runs are deliberately ignored for the letter-prefix Unknown fallback.
 func modelLetterPieces(pieces []string) []string {
 	letters := make([]string, 0, len(pieces))
 	for _, piece := range pieces {

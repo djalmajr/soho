@@ -556,7 +556,7 @@ func TestHcOpencodeEffectiveModel(t *testing.T) {
 		{name: "footer without a variant reports none", sqlite: true, dbCode: 1, footer: "Build auto · Test Model Testprovider\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"effective_model": "Test Model Testprovider"`},
 		{name: "requested effort is not the observed variant", sqlite: true, dbCode: 1, footer: "Build auto · Test Model Testprovider · high\n/repo  3.2K (1%)  ctrl+p commands\n", effort: "low", wantOut: `"effective_model": "Test Model Testprovider"`, wantVariant: "high"},
 		{name: "footer mismatch refused", sqlite: false, footer: modelFooterMismatch, wantFail: true, wantErr: "opened model 'DeepSeek V4.1 Flash 1017 OpenCode Go' where 'testprovider/test-model' was asked"},
-		{name: "both unreadable", sqlite: true, dbCode: 1, footer: "hello\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"model_verified": false`, wantErr: "could not read the effective model"},
+		{name: "both unreadable", sqlite: true, dbCode: 1, footer: "hello\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"model_verified": false`, wantErr: `no "Build auto · <model>" footer on its screen`},
 		{name: "unknown footer warning names the observed footer", sqlite: true, dbCode: 1, footer: "Build auto · Test Model Display Suffix\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"model_verified": false`, wantErr: "Test Model Display Suffix"},
 		{name: "other kinds keep the keys away", kind: "pi", sqlite: true, dbCode: 1, footer: "pi model • high\n", gateControl: true},
 	}
@@ -1197,8 +1197,10 @@ func TestLegacyOpencodeEffectiveVariantUnreadable(t *testing.T) {
 			t.Fatalf("stdout lacks %s: %s", field, stdout)
 		}
 	}
-	if !strings.Contains(stderr, "could not read the effective model") {
-		t.Fatalf("stderr lacks the existing unverified diagnostic: %s", stderr)
+	for _, want := range []string{"could not read the effective model", `no "Build auto · <model>" footer on its screen`} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr lacks %q: %s", want, stderr)
+		}
 	}
 	for _, c := range calls {
 		if len(c.Argv) > 1 && c.Argv[0] == "pane" && c.Argv[1] == "close" {
@@ -1219,7 +1221,7 @@ func TestLegacyOpencodeEffectiveVariantUnreadable(t *testing.T) {
 func TestOpenCodeLegacyUnknownFooterWarning(t *testing.T) {
 	const model = "testprovider/test-model"
 	savedInterval, savedWindow := openCodeModelRetryInterval, openCodeModelRetryWindow
-	openCodeModelRetryInterval, openCodeModelRetryWindow = 5*time.Millisecond, 20*time.Millisecond
+	openCodeModelRetryInterval, openCodeModelRetryWindow = 5*time.Millisecond, 500*time.Millisecond
 	defer func() { openCodeModelRetryInterval, openCodeModelRetryWindow = savedInterval, savedWindow }()
 	f := newSpawnFixture(t, freshSpawnRules(
 		fakecli.Rule{Argv: []string{"agent", "read"}, ArgvPrefix: true, Stdout: "Build auto · Test Model Display Suffix\n"},
