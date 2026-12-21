@@ -67,6 +67,24 @@ func TestResolveConfigDirKindRoleLayer(t *testing.T) {
 			t.Fatalf("role fallback match: ConfigDir=%q From=%q, want %q and role.reviewer.config_dir", got.ConfigDir, got.ConfigDirFrom, dir)
 		}
 	})
+
+	t.Run("hyphenated role reads its own role kind", func(t *testing.T) {
+		env, repo := fixture(t)
+		dir := filepath.Join(t.TempDir(), "role-profile")
+		write(t, filepath.Join(repo, ".agents", "soho.conf"),
+			"lanes=on\nlane.review.roles=security-reviewer\nrole.security-reviewer.kind=codex\nrole.security-reviewer.config_dir="+dir+"\n")
+		ctx := LoadConfig(env, repo)
+
+		got := ResolveRoleSettings("security-reviewer", &ctx, env, repo, RoleFlags{Kind: "claude"})
+		if got.ConfigDir != "" || got.DiscardedConfigDirFrom != "role.security-reviewer.config_dir" || got.DiscardedConfigDirKind != "codex" {
+			t.Fatalf("hyphen role mismatch: ConfigDir=%q From=%q Discarded=%q/%q, want empty and discarded from the codex role", got.ConfigDir, got.ConfigDirFrom, got.DiscardedConfigDirFrom, got.DiscardedConfigDirKind)
+		}
+
+		got = ResolveRoleSettings("security-reviewer", &ctx, env, repo, RoleFlags{})
+		if got.ConfigDir != dir || got.ConfigDirFrom != "role.security-reviewer.config_dir" {
+			t.Fatalf("hyphen role match: ConfigDir=%q From=%q, want %q and role.security-reviewer.config_dir", got.ConfigDir, got.ConfigDirFrom, dir)
+		}
+	})
 }
 
 func TestResolveConfigDirKindRoleFileKindDoesNotReplaceConfigKind(t *testing.T) {

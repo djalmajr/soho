@@ -287,6 +287,43 @@ func TestConfigDirKindUnsupportedConfiguredValueRefusedThroughSpawn(t *testing.T
 	}
 }
 
+func TestConfigDirKindUnsupportedRoleConfiguredValueRefusedThroughSpawn(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		unsetRoleKind bool
+	}{
+		{name: "matching role kind", unsetRoleKind: false},
+		{name: "unset role kind with pi role file", unsetRoleKind: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newConfigDirKindSpawnFixture(t, "pi")
+			delete(f.env, "SOHO_LANE_REVIEW_CONFIG_DIR")
+			f.env["SOHO_ROLE_REVIEWER_CONFIG_DIR"] = configDirFixtureDir(t)
+			if tc.unsetRoleKind {
+				delete(f.env, "SOHO_LANE_REVIEW_KIND")
+			} else {
+				f.env["SOHO_ROLE_REVIEWER_KIND"] = "pi"
+			}
+			f.installHc(t, "pi")
+			conn := f.conn(t, "pi")
+			exit, out, stderr, _ := spawnHcExitWithConn(t, f.bin, []string{"reviewer"}, f.ctx, f.env, f.cwd, conn)
+			want := "spawn: config_dir is not supported for kind 'pi' (claude and codex only)"
+			if exit == nil || exit.Code != 2 || exit.Msg != want {
+				t.Fatalf("exit=%+v stderr=%q, want code 2 and %q", exit, stderr.String(), want)
+			}
+			if conn.getConnectCount() != 0 || len(conn.getWritten()) != 0 {
+				t.Fatal("unsupported configured role config_dir refusal started a terminal")
+			}
+			if line := rosterRowMaybe(t, f.state); strings.Contains(line, "reviewer") {
+				t.Fatalf("refusal wrote a roster row: %q", line)
+			}
+			if strings.Contains(out.String(), "config_dir") {
+				t.Fatalf("refused spawn emitted config_dir metadata: %s", out.String())
+			}
+		})
+	}
+}
+
 func TestConfigDirKindDroppedRoleFallsBackToLaneWithoutKindThroughSpawn(t *testing.T) {
 	f := newConfigDirKindSpawnFixture(t, "claude")
 	delete(f.env, "SOHO_LANE_REVIEW_KIND")
