@@ -24,7 +24,13 @@ func claudeSettingsPath(root string, local bool) string {
 const claudeLocalHooksNote = "hooks stay in .claude/settings.local.json; setup --local manages them"
 const claudeDuplicateHooksWarning = "warning: soho hooks run twice; remove the duplicate hooks from .claude/settings.json or .claude/settings.local.json manually"
 
-var claudeHookEvents = []string{"UserPromptSubmit", "SessionStart", "PostToolUse"}
+// Only reminder and doctor are managed project events. Feedback is removed
+// as a legacy project entry, but is not part of the canonical/local split.
+var claudeHookEvents = []string{"UserPromptSubmit", "SessionStart"}
+
+// claudeMigrationHookEvents also includes PostToolUse so local setup removes
+// the old feedback entry from the shared project file during migration.
+var claudeMigrationHookEvents = []string{"UserPromptSubmit", "SessionStart", "PostToolUse"}
 
 // claudeHookMaskFull is the mask with every managed event's bit set.
 func claudeHookMaskFull() uint8 {
@@ -85,7 +91,13 @@ func canonicalClaudeHooks(root string, before *string, plan bool, guards ...bool
 	// If every managed event is local, there is no shared change at all,
 	// including when the shared file contains unrelated settings.
 	if localMask == claudeHookMaskFull() {
-		return before, claudeLocalHooksNote
+		// The split stays local, but a shared file from the old three-hook
+		// generation must still lose its feedback entry.
+		cleaned := setuptext.RemoveFeedbackHook(before)
+		if cleaned == nil && before != nil {
+			return nil, ""
+		}
+		return cleaned, claudeLocalHooksNote
 	}
 	// Preserve the shared value of each locally managed event; merge the
 	// missing events as usual so a partial local installation remains useful.
@@ -212,8 +224,11 @@ func previewHooksSettings(root string, local bool, env platform.Env, cache *Setu
 	if _, err := platform.ReadTextFile(localFile); err != nil && !os.IsNotExist(err) {
 		return refused("could not read " + localFile + ": " + err.Error())
 	}
-	after, _ := canonicalClaudeHooks(root, before, true)
+	after, note := canonicalClaudeHooks(root, before, true)
 	if after == nil {
+		if before == nil && note != "" {
+			return HookFileDecision{Rel: rel, File: file, Action: HookFileUnchanged}
+		}
 		return refused("the hooks file is unreadable or unpaired: " + file)
 	}
 	// The writer writes exactly when the canonical result is text that
@@ -327,7 +342,7 @@ func sharedHooksMigration(root string) (string, *string) {
 	value, _ := document.Get("hooks")
 	hooks := value.(*jsonjs.Object)
 	changed := false
-	for _, event := range claudeHookEvents {
+	for _, event := range claudeMigrationHookEvents {
 		old, exists := oldHooks.Get(event)
 		oldRows, _ := old.([]any)
 		known := recognizedSohoCommands(event)

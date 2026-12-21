@@ -204,6 +204,26 @@ func markedLines(text string) string {
 	return strings.Join(out, "\n") + "\n"
 }
 
+// feedbackRemovalOnly reports whether after is exactly the result of removing
+// feedback from before. The comparison keeps a partial local split, which also
+// writes managed hooks, on the normal hooks-written path.
+func feedbackRemovalOnly(before, after *string) bool {
+	if before == nil || after == nil || *before == *after {
+		return false
+	}
+	cleaned := setuptext.RemoveFeedbackHook(before)
+	return cleaned != nil && *cleaned == *after
+}
+
+// SharedHooksTrackingWarning returns the warning setup uses when local mode
+// cannot migrate the tracked shared settings file. Doctor uses the same
+// tracking cache and wording instead of promising a command that would leave
+// the feedback entry behind.
+func SharedHooksTrackingWarning(root string, env platform.Env) string {
+	cache := &SetupTracking{}
+	return sharedHooksTrackingWarning(cache.status(root, ".claude/settings.json", env))
+}
+
 // Managed hook comparisons use ReadTextFile: CRLF-only differences are unchanged by design.
 // The migrate flag gates the shared .claude/settings.json migration: `soho
 // setup --local` migrates the shared file's soho hooks into the local one; a
@@ -228,8 +248,13 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 		} else if migrate {
 			migrateSharedHooks(root, env, cache)
 		}
+		removalOnly := feedbackRemovalOnly(old, next)
 		if changed {
-			_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor, PostToolUse feedback)\n", settings)
+			if removalOnly {
+				_, _ = fmt.Fprintf(platform.Stdout, "removed soho feedback hook from %s\n", settings)
+			} else {
+				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
+			}
 		} else if !skipped {
 			_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s\n", settings)
 		}
@@ -246,13 +271,18 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 		if after != nil && before != nil && *after == *before && note == "" {
 			_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s\n", settings)
 		} else if note == "" || (after != nil && (before == nil || *after != *before)) {
+			removalOnly := feedbackRemovalOnly(before, after)
 			if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
 				platform.DieFriction("could not merge hooks into "+settings, 4)
 			}
 			if err := platform.AtomicWrite(settings, *after); err != nil {
 				platform.DieFriction("could not merge hooks into "+settings, 4)
 			}
-			_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor, PostToolUse feedback)\n", settings)
+			if removalOnly {
+				_, _ = fmt.Fprintf(platform.Stdout, "removed soho feedback hook from %s\n", settings)
+			} else {
+				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
+			}
 			noteUntrackedHookFile(settings, env, false)
 		}
 	}
@@ -312,7 +342,7 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 	// paths, never the process-global HOME). Resolution only: the binary
 	// is not executed here and PATH is not modified.
 	if _, found := platform.FindExecutable("soho", env, platform.Current()); !found {
-		core.Warn("SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor', 'soho hook feedback') can run", "", "setup")
+		core.Warn("SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor') can run", "", "setup")
 	}
 	return ready
 }
@@ -762,7 +792,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		}
 		if hooks {
 			if guard {
-				_, _ = fmt.Fprintln(platform.Stdout, "# guarded hooks: "+setuptext.GuardedHookReminder()+"; "+setuptext.GuardedHookDoctor()+"; "+setuptext.GuardedHookFeedback()+"; "+setuptext.GuardedHookCodexReminder()+"; "+setuptext.GuardedHookCodexDoctor())
+				_, _ = fmt.Fprintln(platform.Stdout, "# guarded hooks: "+setuptext.GuardedHookReminder()+"; "+setuptext.GuardedHookDoctor()+"; "+setuptext.GuardedHookCodexReminder()+"; "+setuptext.GuardedHookCodexDoctor())
 			}
 			settings := claudeSettingsPath(root, modeLocal)
 			var after *string
@@ -770,12 +800,20 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 			skippedLocalHooks := false
 			if !modeLocal {
 				before := readOrRefuse(settings, false)
-				after, note = canonicalClaudeHooks(root, before, false)
+				after, note = canonicalClaudeHooks(root, before, false, guard)
 				if note != "" {
 					_, _ = fmt.Fprintln(platform.Stdout, note)
 				}
-				if note == "" || (after != nil && (before == nil || *after != *before)) {
-					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart + PostToolUse hooks\n", settings)
+				unchanged := after != nil && before != nil && *after == *before && note == ""
+				removalOnly := feedbackRemovalOnly(before, after)
+				if !unchanged {
+					if removalOnly {
+						if note == "" || (after != nil && (before == nil || *after != *before)) {
+							_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", settings)
+						}
+					} else if note == "" || (after != nil && (before == nil || *after != *before)) {
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+					}
 				}
 			} else {
 				before := readOrRefuse(settings, false)
@@ -786,8 +824,12 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 				skippedLocalHooks = trackedLocalChange(root, claudeLocalHookRel, env, before, after, cache)
 				if skippedLocalHooks {
 					printSharedHooksDestinationSkipped(root, env, cache)
-				} else {
-					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart + PostToolUse hooks\n", settings)
+				} else if before == nil || after == nil || *before != *after {
+					if feedbackRemovalOnly(before, after) {
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", settings)
+					} else {
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+					}
 				}
 			}
 			if modeLocal && !skippedLocalHooks {

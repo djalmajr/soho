@@ -1978,6 +1978,72 @@ func doctorCodexNetwork(ctx *core.Config, env platform.Env, cwd string, s *Say) 
 	}
 }
 
+// claudeUserSettingsPath resolves only the explicit fixture/production
+// environment. An empty HOME or USERPROFILE means there is no fallback to
+// the process-global home directory.
+func claudeUserSettingsPath(env platform.Env) string {
+	if config := env.Get("CLAUDE_CONFIG_DIR"); config != "" && filepath.IsAbs(config) {
+		return filepath.Join(config, "settings.json")
+	}
+	home := env.Get("HOME")
+	if home == "" {
+		home = env.Get("USERPROFILE")
+	}
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".claude", "settings.json")
+}
+
+// doctorFeedbackHookChecks reads, but never writes, the user and project
+// Claude settings. The user hook is the only place feedback belongs now.
+func doctorFeedbackHookChecks(root string, env platform.Env, s *Say, entry string, setupLocal bool) {
+	if userFile := claudeUserSettingsPath(env); userFile != "" {
+		raw, err := platform.ReadTextFile(userFile)
+		if err != nil || !setuptext.FeedbackHookPresent(&raw) {
+			entry := jsonjs.Stringify(jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookFeedback())}))
+			display := userFile
+			if !filepath.IsAbs(env.Get("CLAUDE_CONFIG_DIR")) {
+				// Keep the usual home-relative spelling when the variable is
+				// empty or relative; it names the file without leaking the
+				// machine's absolute home path.
+				display = "~/.claude/settings.json"
+			}
+			s.Warning(fmt.Sprintf("user feedback hook missing in %s: add %s to PostToolUse", display, entry))
+		}
+	}
+	for _, rel := range []string{".claude/settings.json", ".claude/settings.local.json"} {
+		file := filepath.Join(root, filepath.FromSlash(rel))
+		raw, err := platform.ReadTextFile(file)
+		if err == nil && setuptext.FeedbackHookPresent(&raw) {
+			if rel == ".claude/settings.local.json" {
+				localSkipped := false
+				for _, decision := range setupcmd.PreviewHooks(env, root, true, new(setupcmd.SetupTracking)) {
+					if decision.Rel == rel && decision.Action == setupcmd.HookFileSkipped {
+						localSkipped = true
+						break
+					}
+				}
+				if localSkipped {
+					s.Warning(fmt.Sprintf("project feedback hook remains in %s: remove the feedback entry by hand; setup leaves this file untouched when it is tracked or its tracking is unknown", file))
+					continue
+				}
+			}
+			if rel == ".claude/settings.json" && setupLocal {
+				if warning := setupcmd.SharedHooksTrackingWarning(root, env); warning != "" {
+					s.Warning(fmt.Sprintf("project feedback hook remains in %s: %s", file, warning))
+					continue
+				}
+			}
+			localArg := ""
+			if setupLocal || strings.HasSuffix(rel, "settings.local.json") {
+				localArg = " --local"
+			}
+			s.Warning(fmt.Sprintf("project feedback hook remains in %s: run '%s setup%s' to remove it", file, entry, localArg))
+		}
+	}
+}
+
 func checkSetup(ctx *core.Config, env platform.Env, cwd string, s *Say, memo *doctorSetupMemo) {
 	root := platform.ProjectRoot(env, cwd)
 	target := ""
@@ -2050,10 +2116,11 @@ func checkSetup(ctx *core.Config, env platform.Env, cwd string, s *Say, memo *do
 	} else if obsolete {
 		// Each obsolete file already has its own migration warning.
 	} else if ln || setupLocal {
-		s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup --local' (UserPromptSubmit reminder + SessionStart doctor + PostToolUse feedback)", entry))
+		s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup --local' (UserPromptSubmit reminder + SessionStart doctor)", entry))
 	} else {
-		s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup' (UserPromptSubmit reminder + SessionStart doctor + PostToolUse feedback)", entry))
+		s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup' (UserPromptSubmit reminder + SessionStart doctor)", entry))
 	}
+	doctorFeedbackHookChecks(root, env, s, entry, ll || setupLocal)
 }
 
 // settingsDoctorHook classifies the SessionStart hook the settings file
