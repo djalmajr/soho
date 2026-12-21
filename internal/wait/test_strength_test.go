@@ -313,7 +313,8 @@ func TestStrengthSweep(t *testing.T) {
 // TestStrengthGating covers E4, F1.9, F1.10 and F1.11: only the three
 // resolved roles warn, test_strength=off (config entry or environment,
 // only the exact value) silences every warning, and a report the verify
-// check skips (blocked by scope, Files changed only None) warns nothing.
+// check skips (a block with no edits, or Files changed only None without a
+// block) warns nothing.
 func TestStrengthGating(t *testing.T) {
 	rosterFor := func(role string) string {
 		return strings.Replace(metricsImplementerRoster, "\timplementer\t", "\t"+role+"\t", 1)
@@ -390,6 +391,21 @@ func TestStrengthGating(t *testing.T) {
 			t.Fatalf("a Files changed None report warned: %q", errText)
 		}
 	})
+}
+
+// TestStrengthBlockedWithChangesWarns covers F1: a blocked report with real
+// edits still goes through the test-strength check. The mutation restores
+// the marker-only skip and must make this test fail.
+func TestStrengthBlockedWithChangesWarns(t *testing.T) {
+	report := "# Report\n\nblocked-by-scope: internal/other/file.go:10 — smallest change\n\n## Files changed\n- `internal/wait/verify.go` — touched\n"
+	f := soh835bFixture(t, report, metricsBriefBackend)
+	out, errText, rc := f.run(t)
+	if rc != 0 || !strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("rc=%d out=%q err=%q", rc, out, errText)
+	}
+	if !strings.Contains(errText, soh835bMissingNeedle) {
+		t.Fatalf("a mixed blocked report did not get its test-strength warning: %q", errText)
+	}
 }
 
 // TestStrengthComplete covers E5: a complete report — every obligation
