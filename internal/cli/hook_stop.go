@@ -10,12 +10,14 @@ import (
 	"os"
 	"path/filepath"
 	"sort"
+	"strconv"
 	"strings"
 	"time"
 
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/hc"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
@@ -37,6 +39,7 @@ type hookStopResult struct {
 	key      string
 	seen     bool
 	failed   bool
+	nowrite  bool
 }
 
 // cmdHookStop is the Claude Code Stop safety net. It only reads the roster,
@@ -49,9 +52,6 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 			code = 0
 		}
 	}()
-	if env.Get("SOHO_TRANSPORT") != "hc" || env.Get("HC_TERMINAL_ID") == "" {
-		return 0
-	}
 	input, tooLarge, ok := readHookInput()
 	if !ok || tooLarge {
 		return 0
@@ -62,9 +62,6 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 	if err := json.Unmarshal(input, &in); err != nil || in.StopHookActive {
 		return 0
 	}
-	readEnv := env.Clone()
-	readEnv["SOHO_NOWRITE"] = "1"
-	nowrite := core.Nowrite(env)
 	checkCtx, cancelCheck := context.WithCancel(context.Background())
 	defer cancelCheck()
 	resultCh := make(chan hookStopResult, 1)
@@ -76,6 +73,16 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 			}
 			resultCh <- result
 		}()
+		// Run deliberately does not prepare the transport for this hook. Resolve
+		// it (and the session layer when needed) under checkCtx, before any
+		// backend is constructed.
+		resolvedEnv := hookStopResolveEnv(checkCtx, env, cwd)
+		if resolvedEnv.Get("SOHO_TRANSPORT") != "hc" || resolvedEnv.Get("HC_TERMINAL_ID") == "" {
+			return
+		}
+		readEnv := resolvedEnv.Clone()
+		readEnv["SOHO_NOWRITE"] = "1"
+		result.nowrite = core.Nowrite(resolvedEnv)
 		if hookCallerInRosterContext(checkCtx, readEnv, cwd) {
 			return
 		}
@@ -176,7 +183,7 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 		if result.failed || len(result.agents) == 0 || result.seen {
 			return 0
 		}
-		if !nowrite {
+		if !result.nowrite {
 			if err := platform.AtomicWrite(filepath.Join(result.stateDir, "hook-stop-seen"), result.key+"\n"); err != nil {
 				return 0
 			}
@@ -212,6 +219,115 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 		return 0
 	}
 	return 0
+}
+
+func hookStopCwd() string {
+	cwd, _ := os.Getwd()
+	return cwd
+}
+
+// hookStopResolveTransport resolves the transport that Run would have prepared
+// for the other commands. It never uses SessionConfPath: that helper resolves
+// the caller with a background context. The session file is read directly after
+// a context-aware caller lookup instead.
+func hookStopResolveTransport(ctx context.Context, env platform.Env, cwd string) platform.Env {
+	resolved := env.Clone()
+	if resolved.Get("HC_TERMINAL_ID") == "" || resolved.Get("SOHO_TRANSPORT") != "" {
+		return resolved
+	}
+	base := core.LoadConfigThrough(resolved, cwd, "project")
+	mode := core.TransportMode(&base, resolved)
+	workspace := ""
+	var legacyCaller transport.Caller
+	if mode == "herdr" {
+		legacyCaller = backend.New(resolved).Runtime.Caller()
+	}
+	if mode == "herdr" && legacyCaller.Inside {
+		// A legacy caller is pure; do not turn a legacy Stop hook into a Core
+		// lookup just to discover its session file.
+		workspace = legacyCaller.WorkspaceID
+	} else {
+		hcEnv := resolved.Clone()
+		hcEnv["SOHO_TRANSPORT"] = "hc"
+		workspace = hookCallerWithContext(ctx, hcEnv).WorkspaceID
+	}
+	if workspace != "" {
+		cfg := loadHookConfig(resolved, cwd, workspace)
+		resolved["SOHO_TRANSPORT"] = core.TransportMode(&cfg, resolved)
+		return resolved
+	}
+	resolved["SOHO_TRANSPORT"] = mode
+	return resolved
+}
+
+func hookStopResolveEnv(ctx context.Context, env platform.Env, cwd string) platform.Env {
+	return hookStopBackgroundEnv(ctx, hookStopResolveTransport(ctx, env, cwd), cwd)
+}
+
+// hookStopBackgroundEnv applies the same soft background-job identity binding
+// as Run, but reads the binding through ctx so a slow Core cannot outlive the
+// Stop hook's bound.
+func hookStopBackgroundEnv(ctx context.Context, env platform.Env, cwd string) platform.Env {
+	if !core.BackgroundJob(env) || env.Get("HC_TERMINAL_ID") == "" {
+		return env
+	}
+	caller := hookCallerWithContext(ctx, env)
+	cfg := loadHookConfig(env, cwd, caller.WorkspaceID)
+	if core.TransportMode(&cfg, env) != "hc" || core.CallerCheckMode(&cfg, env) == "off" {
+		return env
+	}
+	root := core.StateRootPath(&cfg, env, cwd)
+	if terminal, ok := hookStopBoundTerminal(ctx, root, env); ok {
+		bound := env.Clone()
+		bound["HC_TERMINAL_ID"] = terminal
+		return bound
+	}
+	return env
+}
+
+func hookStopBoundTerminal(ctx context.Context, root string, env platform.Env) (string, bool) {
+	session := env.Get("CLAUDE_CODE_SESSION_ID")
+	if !core.ValidBindSession(session) {
+		return "", false
+	}
+	record, found, err := core.ReadBind(root, session)
+	if err != nil || !found {
+		return "", false
+	}
+	state, created, err := hookStopInspect(ctx, env, record.Terminal)
+	if err != nil || state != "live" || created != record.TerminalCreatedMS {
+		return "", false
+	}
+	return record.Terminal, true
+}
+
+func hookStopInspect(ctx context.Context, env platform.Env, address string) (string, int64, error) {
+	if !transport.ValidTerminalName(address) {
+		return "", 0, fmt.Errorf("not a valid Core terminal name")
+	}
+	out, err := hc.New(env).Run(ctx, "get", address)
+	if err != nil {
+		return "", 0, err
+	}
+	var record struct {
+		Address string          `json:"address"`
+		State   string          `json:"state"`
+		Created json.RawMessage `json:"created_ms"`
+	}
+	if err := json.Unmarshal([]byte(out), &record); err != nil {
+		return "", 0, err
+	}
+	if record.Address != address {
+		return "", 0, fmt.Errorf("hc get returned another terminal")
+	}
+	var created int64
+	if record.Created != nil {
+		value, parseErr := strconv.ParseInt(strings.TrimSpace(string(record.Created)), 10, 64)
+		if parseErr == nil && value > 0 {
+			created = value
+		}
+	}
+	return record.State, created, nil
 }
 
 // hookContextCaller is the optional context-aware caller surface implemented

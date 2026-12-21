@@ -152,6 +152,23 @@ func stopHookBlock(reason string) string {
 	return string(raw) + "\n"
 }
 
+func TestHookStopResolvesTransportFromProject(t *testing.T) {
+	f := newStopHookFixture(t, "a")
+	f.report(t, "a", "a.md", "working")
+	delete(f.env, "SOHO_TRANSPORT")
+	if err := os.MkdirAll(filepath.Join(f.cwd, ".agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.cwd, ".agents", "soho.conf"), []byte("transport=hc\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr := f.run(t, stopHookInput)
+	want := stopHookBlock("soho: a is working with no live wake; arm one before ending the turn: soho wait a --wake --any")
+	if code != 0 || out != want || stderr != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q, want %q", code, out, stderr, want)
+	}
+}
+
 func TestHookStopBlocksOnceWithExactReason(t *testing.T) {
 	f := newStopHookFixture(t, "a")
 	f.report(t, "a", "a.md", "# Report\n\nWorking.\n")
@@ -247,6 +264,67 @@ func TestHookStopSilentConditions(t *testing.T) {
 		f.report(t, "a", "a.md", "working")
 		f.assertSilent(t, "not-json")
 	})
+}
+
+func TestHookStopNoCoreVariants(t *testing.T) {
+	t.Run("B1b.3 HC_TERMINAL_ID unset", func(t *testing.T) {
+		f := newStopHookFixture(t, "a")
+		f.report(t, "a", "a.md", "working")
+		delete(f.env, "HC_TERMINAL_ID")
+		start := time.Now()
+		code, out, stderr := f.run(t, stopHookInput)
+		if code != 0 || out != "" || stderr != "" || time.Since(start) >= 4*time.Second {
+			t.Fatalf("code=%d stdout=%q stderr=%q elapsed=%v", code, out, stderr, time.Since(start))
+		}
+		calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "hc.calls.jsonl"))
+		if err == nil && len(calls) != 0 {
+			t.Fatalf("Core calls = %#v, want none", calls)
+		}
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	})
+	t.Run("B1b.4 legacy Herdr", func(t *testing.T) {
+		f := newStopHookFixture(t, "a")
+		f.report(t, "a", "a.md", "working")
+		f.env["HERDR_ENV"] = "1"
+		delete(f.env, "SOHO_TRANSPORT")
+		start := time.Now()
+		code, out, stderr := f.run(t, stopHookInput)
+		if code != 0 || out != "" || stderr != "" || time.Since(start) >= 4*time.Second {
+			t.Fatalf("code=%d stdout=%q stderr=%q elapsed=%v", code, out, stderr, time.Since(start))
+		}
+		calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "hc.calls.jsonl"))
+		if err == nil && len(calls) != 0 {
+			t.Fatalf("Core calls = %#v, want none", calls)
+		}
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+	})
+}
+
+func TestHookStopBackgroundBinding(t *testing.T) {
+	f, bin := newBgFixture(t)
+	bgBind(t, f, bgShown)
+	old := hookStdin
+	hookStdin = strings.NewReader(stopHookInput)
+	defer func() { hookStdin = old }()
+	before := len(hcCalls(t, bin))
+	code, out, stderr := f.run(t, "hook", "stop")
+	if code != 0 || out != "" || stderr != "" {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, out, stderr)
+	}
+	calls := hcCalls(t, bin)
+	if len(calls) <= before {
+		t.Fatal("the Stop hook made no Core call")
+	}
+	for _, call := range calls[before:] {
+		if call == "get "+bgShown+" --json" {
+			return
+		}
+	}
+	t.Fatalf("the bound terminal was not used after binding: %v", calls[before:])
 }
 
 func TestHookStopLiveWakeAndCompleteReportFiltering(t *testing.T) {
@@ -458,6 +536,63 @@ exit 2
 		_ = syscall.Kill(pid, syscall.SIGTERM)
 		time.Sleep(100 * time.Millisecond)
 		t.Fatalf("delayed hc get process outlived the hook; ps_after=%q", after)
+	}
+}
+
+func TestHookStopSlowFirstGetAndHungLs(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a Unix process and ps")
+	}
+	f := newStopHookFixture(t, "a")
+	f.report(t, "a", "a.md", "working")
+	bin := t.TempDir()
+	pidFile := filepath.Join(t.TempDir(), "hc.pid")
+	script := `#!/bin/sh
+export PATH=/usr/bin:/bin
+printf '%s\n' "$$" >> "$REVIEW_PID_FILE"
+if [ "$1" = "get" ]; then
+  printf '%s\n' '{"address":"t1","state":"live","labels":{"soho.session":"sW"}}'
+  exec sleep 5
+fi
+if [ "$1" = "ls" ]; then
+  printf '%s\n' '{"terminals":[]}'
+  exec sleep 30
+fi
+exit 2
+`
+	if err := os.WriteFile(filepath.Join(bin, "hc"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.env["PATH"] = bin
+	f.env["REVIEW_PID_FILE"] = pidFile
+	start := time.Now()
+	code, out, stderr := f.run(t, stopHookInput)
+	elapsed := time.Since(start)
+	if code != 0 || out != "" || stderr != "" || elapsed >= 4*time.Second {
+		t.Fatalf("slow first get + hung ls: code=%d stdout=%q stderr=%q elapsed=%v", code, out, stderr, elapsed)
+	}
+	raw, err := os.ReadFile(pidFile)
+	if err != nil {
+		t.Fatalf("fake hc did not start: %v", err)
+	}
+	pids := strings.Fields(string(raw))
+	if len(pids) == 0 {
+		t.Fatal("fake hc was not called")
+	}
+	for _, field := range pids {
+		pid, _ := strconv.Atoi(field)
+		if pid <= 0 {
+			continue
+		}
+		identity := processIdentity(pid)
+		if identity == "" {
+			continue
+		}
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+		time.Sleep(100 * time.Millisecond)
+		if after := processIdentity(pid); after != "" {
+			t.Errorf("fake hc process outlived the hook: pid=%d before=%q after=%q", pid, identity, after)
+		}
 	}
 }
 

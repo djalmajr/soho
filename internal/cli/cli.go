@@ -251,12 +251,12 @@ func Run(args []string, env platform.Env) (code int) {
 		}
 		code = exitErr.Code
 	}()
+	if len(args) == 2 && args[0] == "hook" && args[1] == "stop" { // The hook derives its transport and caller under checkCtx.
+		return cmdHookStop(job.WithoutLaunchLocators(env), hookStopCwd())
+	}
 	env = enforceBackgroundJobIdentity(args, env)
 	refuseOrchestratorChild(args, env)
-	// A dispatch from a roster-less Core child adopts its registered
-	// orchestrator parent's session (SOH-545); every other command and
-	// every terminal with a roster of its own is untouched.
-	env = adoptDispatchParentSession(args, env)
+	env = adoptDispatchParentSession(args, env) // A dispatch from a roster-less Core child adopts its registered orchestrator parent's session (SOH-545); every other command and every terminal with a roster of its own is untouched.
 	// Exact command help does not load configuration, state, or transport.
 	// Keep the existing NOWRITE policy for every invocation.
 	if len(args) == 2 && knownCommands[args[0]] && (args[1] == "--help" || args[1] == "-h") && env.Get("SOHO_NOWRITE") != "1" {
