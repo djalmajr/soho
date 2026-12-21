@@ -1,0 +1,177 @@
+package cli
+
+import (
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/testutil"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
+)
+
+// newRosterLossFixture builds a state dir with one live worker and three
+// finished reviewers. The gate, when nonempty, pauses R1's pane close so a
+// test can change the roster read permissions at the release boundary.
+func newRosterLossFixture(t *testing.T, gate string) (*releaseFixture, []string) {
+	t.Helper()
+	f := soh269AcceptFixture(t, "idle", true)
+	reviewers := []string{"R1", "R2", "R3"}
+
+	var roster strings.Builder
+	roster.WriteString("# header\n")
+	roster.WriteString(releaseRow("worker", "p-worker", "1", "implementer", false, f.cwd) + "\n")
+	for _, name := range reviewers {
+		roster.WriteString(releaseRow(name, "p-"+name, "1", "reviewer", false, f.cwd) + "\n")
+		addReleaseReport(t, f.state, name, false)
+	}
+	if err := os.WriteFile(filepath.Join(f.state, "agents.tsv"), []byte(roster.String()), 0o600); err != nil {
+		t.Fatal(err)
+	}
+
+	rules := []fakecli.Rule{}
+	for _, name := range append([]string{"worker"}, reviewers...) {
+		pane := "p-" + name
+		if name == "worker" {
+			pane = "p-worker"
+		}
+		closeRule := fakecli.Rule{Argv: []string{"pane", "close", pane}}
+		if name == "R1" && gate != "" {
+			closeRule.WaitFile = gate
+		}
+		rules = append(rules,
+			fakecli.Rule{Argv: []string{"agent", "get", name}, Stdout: `{"result":{"agent":{"name":"` + name + `","agent_status":"idle"}}}`},
+			fakecli.Rule{Argv: []string{"agent", "read", name}, ArgvPrefix: true, Stdout: "done\n"},
+			closeRule,
+			fakecli.Rule{Argv: []string{"pane", "report-metadata", pane, "--source", "soho", "--clear-title"}},
+		)
+	}
+	rules = append(rules,
+		fakecli.Rule{Argv: []string{"pane", "list", "--workspace", "ws"}, Stdout: `{"result":{"panes":[]}}`},
+		fakecli.Rule{Argv: []string{"tab", "get", "t1"}, Stdout: `{"result":{"tab":{"label":"old"}}}`},
+		fakecli.Rule{Argv: []string{"tab", "rename", "t1", "herd"}},
+	)
+	fakeDir := t.TempDir()
+	if _, err := fakecli.Install(t, fakeDir, "herdr", rules); err != nil {
+		t.Fatal(err)
+	}
+	f.env = withFakeCLI(f.env, fakeDir)
+	f.configFile = filepath.Join(fakeDir, "herdr.json")
+	return f, reviewers
+}
+
+func waitForRosterLossCall(t *testing.T, f *releaseFixture, argv ...string) {
+	t.Helper()
+	deadline := time.Now().Add(10 * time.Second)
+	for {
+		calls, err := fakecli.ReadCallsForConfig(f.configFile)
+		if err == nil {
+			for _, call := range calls {
+				if strings.Join(call.Argv, "\x00") == strings.Join(argv, "\x00") {
+					return
+				}
+			}
+		} else if !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("fake call %q did not arrive", argv)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// TestRosterLossSequentialAcceptKeepsLiveWorker drives the real accept
+// command for three finished reviewers while an unrelated worker remains
+// live.
+func TestRosterLossSequentialAcceptKeepsLiveWorker(t *testing.T) {
+	f, reviewers := newRosterLossFixture(t, "")
+	f.env["SOHO_REGRID"] = "on"
+	for _, name := range reviewers {
+		r := f.runCommand(t, "accept", name)
+		if r.code != 0 {
+			t.Fatalf("accept %s exit=%d stdout=%q stderr=%q", name, r.code, r.stdout, r.stderr)
+		}
+	}
+	want := releaseRow("worker", "p-worker", "1", "implementer", false, f.cwd)
+	if got := core.RosterLine(f.state, "worker"); got != want {
+		t.Fatalf("live worker row changed or was lost: got %q want %q", got, want)
+	}
+	raw, err := os.ReadFile(filepath.Join(f.state, "released-panes.tsv"))
+	if err == nil && strings.Contains(string(raw), "worker\t") {
+		t.Fatalf("live worker was recorded as released: %q", raw)
+	} else if err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+}
+
+// TestRosterLossAcceptUnreadableRosterKeepsLiveWorker puts the roster read
+// denial at the exact release boundary. The old legacy reader turned that
+// error into an empty snapshot and erased the unrelated live row.
+func TestRosterLossAcceptSettlesMovedRowFromTaskReport(t *testing.T) {
+	f := newOrphanReleaseFixture(t,
+		`[{"name":"worker","pane_id":"p-worker","agent_status":"idle"}]`,
+		`[{"pane_id":"p-worker"}]`, "",
+		[]string{releasedRow("worker", "p-worker")},
+		[]fakecli.Rule{
+			{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"name":"worker","agent_status":"idle"}}}`},
+			{Argv: []string{"pane", "get", "p-worker"}, Stdout: `{"result":{"pane":{"pane_id":"p-worker"}}}`},
+			{Argv: []string{"pane", "close", "p-worker"}},
+			{Argv: []string{"pane", "report-metadata", "p-worker", "--source", "soho", "--clear-title"}},
+		})
+	f.env["SOHO_REPORT_WORKING_MAX"] = "0"
+	report := filepath.Join(f.state, "reports", "worker.md")
+	if err := os.MkdirAll(filepath.Dir(report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := "# Report\n\n## Files changed\n- internal/core/state.go: fixed\n"
+	if err := os.WriteFile(report, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(core.LastReportPath(f.state, "worker"), []byte(report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pointer, err := json.Marshal(map[string]any{
+		"version": 1, "task_report": report, "current": report, "history": []string{}, "role": "implementer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.state, "task-report-worker.json"), pointer, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	core.RosterRemove(f.state, "worker")
+	r := f.runCommand(t, "accept", "worker")
+	if r.code != 0 || !strings.Contains(r.stdout, `"status":"done"`) || !strings.Contains(r.stdout, "released worker") {
+		t.Fatalf("accept exit=%d stdout=%q stderr=%q; want the complete report settled and the released orphan closed", r.code, r.stdout, r.stderr)
+	}
+}
+
+func TestRosterLossAcceptUnreadableRosterKeepsLiveWorker(t *testing.T) {
+	gate := filepath.Join(t.TempDir(), "close-gate")
+	f, _ := newRosterLossFixture(t, gate)
+	f.env["SOHO_REGRID"] = "off"
+	type result struct {
+		code           int
+		stdout, stderr string
+	}
+	done := make(chan result, 1)
+	go func() {
+		code, out, errOut := runCommandOutput(t, []string{"accept", "R1"}, f.env)
+		done <- result{code: code, stdout: out, stderr: errOut}
+	}()
+	waitForRosterLossCall(t, f, "pane", "close", "p-R1")
+	releaseReadDenial := testutil.DenyFileReads(t, filepath.Join(f.state, "agents.tsv"))
+	if err := os.WriteFile(gate, []byte("close\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	got := <-done
+	releaseReadDenial()
+	want := releaseRow("worker", "p-worker", "1", "implementer", false, f.cwd)
+	if row := core.RosterLine(f.state, "worker"); row != want {
+		t.Fatalf("accept exit=%d stdout=%q stderr=%q erased the live row: got %q want %q", got.code, got.stdout, got.stderr, row, want)
+	}
+}

@@ -1527,6 +1527,11 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 			// rename-resolve or complete on it; every historical form passes
 			// through unchanged.
 			report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
+			if core.RosterLine(sd, agent) == "" {
+				if complete, ok := completeTaskReportForMissingRoster(sd, agent); ok {
+					report = complete
+				}
+			}
 			report = observeReport(sd, agent, report, ctx, env, cwd)
 			renamedReport, renameWarn := resolveRenamedReport(sd, agent, report, env)
 			if renameWarn != "" {
@@ -2567,6 +2572,30 @@ func CmdWaitWithGuardOrigin(argv []string, ctx *core.Config, env platform.Env, c
 	return cmdWait(argv, ctx, env, cwd, matches)
 }
 
+// completeTaskReportForMissingRoster returns the task pointer's current
+// report when its bytes already carry the completion contract. A roster row
+// is not needed for this evidence check: RecordedTaskRole and the report
+// readers use the pointer and its approved report roots.
+func completeTaskReportForMissingRoster(sd, agent string) (string, bool) {
+	pointer := taskreport.ReadTaskReportPointer(sd, agent)
+	if pointer == nil {
+		return "", false
+	}
+	current, ok := pointer.Get("current")
+	path, ok := current.(string)
+	if !ok || path == "" {
+		return "", false
+	}
+	report := core.FollowReportPointer(sd, agent, path)
+	if report == "" || strings.HasSuffix(report, ".part") {
+		return "", false
+	}
+	if reportCompleteForTask(sd, agent, report) || atomicReportFinished(sd, agent, report) {
+		return report, true
+	}
+	return "", false
+}
+
 func cmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string, matches gittree.GuardOriginMatcher) int {
 	agents := []string{}
 	timeout := float64(math.NaN())
@@ -2641,6 +2670,9 @@ func cmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string, matc
 	}
 	for _, agent := range agents {
 		if core.RosterLine(sd, agent) == "" {
+			if _, complete := completeTaskReportForMissingRoster(sd, agent); complete {
+				continue
+			}
 			message := "agent '" + agent + "' is not in the roster (state dir: " + sd + ")"
 			advice := ParentRosterHint("wait", agent, env)
 			cause := RosterRefusalHint(agent, ctx, env, cwd)

@@ -2,6 +2,8 @@ package core
 
 import (
 	"encoding/base64"
+	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -79,6 +81,10 @@ func readReleasedPanes(dir string) []ReleasedPane {
 	if err != nil {
 		return []ReleasedPane{}
 	}
+	return parseReleasedPanes(raw)
+}
+
+func parseReleasedPanes(raw string) []ReleasedPane {
 	rows := []ReleasedPane{}
 	for _, line := range strings.Split(raw, "\n") {
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -97,6 +103,20 @@ func readReleasedPanes(dir string) []ReleasedPane {
 		rows = append(rows, row)
 	}
 	return rows
+}
+
+// readReleasedPanesForWrite is the fail-closed counterpart for a registry
+// rewrite. An unreadable existing registry must not be mistaken for an empty
+// one and replaced with only the mutation's rows.
+func readReleasedPanesForWrite(dir string) ([]ReleasedPane, error) {
+	raw, err := platform.ReadTextFile(filepath.Join(dir, releasedPanesFile))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []ReleasedPane{}, nil
+		}
+		return nil, fmt.Errorf("the released-panes registry is unreadable: %w", err)
+	}
+	return parseReleasedPanes(raw), nil
 }
 
 // releasedPanesWrite applies one registry change the way the other state
@@ -120,7 +140,11 @@ func releasedPanesWriteErr(ctx *Config, env platform.Env, cwd string, mutate fun
 	svc := backend.New(env)
 	var writeErr error
 	WithRosterLock(sd, func() {
-		current := readReleasedPanes(sd)
+		current, readErr := readReleasedPanesForWrite(sd)
+		if readErr != nil {
+			writeErr = readErr
+			return
+		}
 		pruned := make([]ReleasedPane, 0, len(current))
 		for _, row := range current {
 			if !svc.Terminal.GetGone(nil, transport.Target{ID: row.Pane}, transport.Call{}).Value {

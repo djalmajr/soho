@@ -79,8 +79,9 @@ type RosterRemoveRefusal struct {
 func (e *RosterRemoveRefusal) Error() string { return e.Msg }
 
 // RosterRemoveIf is the compare-and-remove RosterRemove lacks: under the
-// roster lock it re-reads the roster strictly and boundedly (StrictRosterLines)
-// and removes the line expectedRow only while it still matches
+// roster lock it re-reads the roster strictly and boundedly through the
+// write-side strict reader, with the same decoded lines as RosterLine.
+// It removes the line expectedRow only while it still matches
 // byte-for-byte (the caller's identity revalidation: name, pane, kind,
 // role, family, created pane, cwd, started, model, approvals, roles and
 // lane all together — a row whose owner or session fields changed
@@ -103,7 +104,7 @@ func RosterRemoveIf(dir, pane, expectedRow string, beforeRemove ...func() (strin
 		check = beforeRemove[0]
 	}
 	WithRosterLock(dir, func() {
-		lines, rerr := StrictRosterLines(dir)
+		lines, rerr := tsvLinesForWrite(dir)
 		if rerr != nil {
 			err = rerr
 			return
@@ -158,4 +159,27 @@ func RosterRemoveIf(dir, pane, expectedRow string, beforeRemove ...func() (strin
 		removed = true
 	})
 	return removed, err
+}
+
+// tsvLinesForWrite is the fail-closed counterpart of the legacy reader for a
+// roster rewrite. An unreadable existing roster must never become an empty
+// snapshot; an absent roster retains the legacy empty interpretation.
+func tsvLinesForWrite(dir string) ([]string, error) {
+	raw, _, err := readStrictRoster(dir)
+	if err != nil {
+		return nil, err
+	}
+	lines := strings.Split(platform.DecodeText(raw), "\n")
+	if len(lines) > 0 && lines[len(lines)-1] == "" {
+		lines = lines[:len(lines)-1]
+	}
+	return lines, nil
+}
+
+func mustRosterLinesForWrite(dir string) []string {
+	lines, err := tsvLinesForWrite(dir)
+	if err != nil {
+		platform.DieFriction(err.Error(), 4)
+	}
+	return lines
 }

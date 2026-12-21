@@ -518,7 +518,13 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		_, _ = fmt.Fprintln(platform.Stderr, err)
 		return 4
 	}
-	core.RosterRemove(sd, agent)
+	removed, removeErr := core.RosterRemoveIf(sd, pane, line)
+	if removeErr != nil {
+		core.DieFriction(fmt.Sprintf("release: could not remove the verified roster row of '%s': %v", agent, removeErr), 4, frictionLogPath, "release")
+	}
+	if !removed && core.RosterLine(sd, agent) != "" {
+		core.DieFriction(fmt.Sprintf("release: roster row for '%s' changed before removal; retry", agent), 4, frictionLogPath, "release")
+	}
 	// Every release drops the recorded opencode session id: without --close
 	// nothing else consumes it, and a record left behind could only be read
 	// as a later worker's session (SOH-619). The closed opencode path below
