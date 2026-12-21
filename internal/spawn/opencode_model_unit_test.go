@@ -184,6 +184,9 @@ func TestOpenCodeFooterModelDigitSwap(t *testing.T) {
 		{name: "960b.2 size differs", requested: "ai-eveo/model-30b", footer: "Model 35B ai-eveo", want: openCodeFooterOther},
 		{name: "960b.3 extra trailing qualifier stays unknown", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Nano Latest", want: openCodeFooterUnknown},
 		{name: "960b.4 provider display tail stays unknown", requested: "opencode/hy4-flash-free", footer: "Hy4 Flash Free OpenCode Go", want: openCodeFooterUnknown},
+		// The aligned letters differ here, so the changed digit proves nothing.
+		{name: "provider-first footer with a digit provider stays unknown", requested: "ai-01/mistral-5-nano", footer: "ai-01/Mistral 5 Nano", want: openCodeFooterUnknown},
+		{name: "scrambled letter beside a swapped digit stays unknown", requested: "ai-01/mistral-5-nano", footer: "Mistral 4 Mistral Nano ai-01", want: openCodeFooterUnknown},
 		{name: "all-digit id digit swap stays unknown", requested: "openai/4090", footer: "4091 openai", want: openCodeFooterUnknown},
 		{name: "all-digit id unrelated footer stays unknown", requested: "openai/4090", footer: "DeepSeek V4.1 Flash 1017 OpenCode Go", want: openCodeFooterUnknown},
 		{name: "all-digit id exact stays verified", requested: "openai/4090", footer: "4090 openai", want: openCodeFooterVerified},
