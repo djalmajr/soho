@@ -23,6 +23,10 @@ const v6NativeBullet = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and lon
 // pinned the same way.
 const preWakeNativeBullet = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- sh -c '<cmd>'`):\n  its exit note wakes the orchestrator. A soho worker stays alive after its\n  report and sends no note, so the orchestrator keeps its turn open and\n  waits (`soho wait`) while it depends on one.\n"
 
+// v7NativeBullet is the exact hc standard v7 bullet before the SOH-920
+// dispatch-wake update, pinned independently of the setuptext implementation.
+const v7NativeBullet = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- bash -o\n  pipefail -c '<cmd> 2>&1 | tee <log>'`):\n  its exit note wakes the orchestrator. Keep a child's output visible: pipe\n  it through `tee <log>` under `bash -o pipefail`, so the note keeps the\n  command's exit code and a failing command or collector fails the pipeline\n  instead of redirecting it to a file, and have polling scripts print one\n  timestamped state line per round. The\n  orchestrator's prompt never blocks: a soho worker stays alive after its\n  report and sends no note, so dispatch with `--no-wait`, arm `soho wait\n  <agent> --wake` and end the turn. When the note says done, run `soho wait\n  <agent>` once; on a checkpoint or timeout (exit 9), arm `--wake` again. No\n  foreground `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n"
+
 func TestSetupWriteBlockMigratesTheNativeBullet(t *testing.T) {
 	current := setuptext.SetupBlock()
 	bullet := current[strings.Index(current, "- **Native Core**"):]
@@ -49,6 +53,10 @@ func TestSetupWriteBlockMigratesTheNativeBullet(t *testing.T) {
 	}{
 		{"v6 bullet is replaced", legacy(strings.Replace(current, bullet, v6NativeBullet, 1)), func(c string) bool { return c == "before\n"+current+"after\n" }, "unchanged"},
 		{"pre-wake bullet is replaced", legacy(strings.Replace(current, bullet, preWakeNativeBullet, 1)), func(c string) bool { return c == "before\n"+current+"after\n" }, "unchanged"},
+		{"v7 bullet is replaced", legacy(strings.Replace(current, bullet, v7NativeBullet, 1)), func(c string) bool { return c == "before\n"+current+"after\n" }, "unchanged"},
+		{"v7 bullet with an edit is kept", legacy(strings.Replace(current, bullet, strings.Replace(v7NativeBullet, "and end the turn.", "and end the turn always.", 1), 1)), func(c string) bool {
+			return strings.Contains(c, "and end the turn always.") && strings.Count(c, "- **Native Core**") == 1 && !strings.Contains(c, "On Core the dispatch arms")
+		}, "updated"},
 		{"v6 bullet with a tab continuation is kept", withTab(v6NativeBullet), keptTab, "updated"},
 		{"pre-wake bullet with a tab continuation is kept", withTab(preWakeNativeBullet), keptTab, "updated"},
 		{"absent bullet is added", legacy(strings.Replace(current, bullet, "", 1)), func(c string) bool { return c == "before\n"+current+"after\n" }, "unchanged"},

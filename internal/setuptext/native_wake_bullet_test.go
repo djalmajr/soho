@@ -23,6 +23,10 @@ const v6NativeBulletText = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and
 // arming, pinned the same way.
 const preWakeNativeBulletText = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- sh -c '<cmd>'`):\n  its exit note wakes the orchestrator. A soho worker stays alive after its\n  report and sends no note, so the orchestrator keeps its turn open and\n  waits (`soho wait`) while it depends on one.\n"
 
+// v7NativeBulletText is the exact hc standard v7 bullet before the SOH-920
+// dispatch-wake update, pinned independently of the implementation.
+const v7NativeBulletText = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- bash -o\n  pipefail -c '<cmd> 2>&1 | tee <log>'`):\n  its exit note wakes the orchestrator. Keep a child's output visible: pipe\n  it through `tee <log>` under `bash -o pipefail`, so the note keeps the\n  command's exit code and a failing command or collector fails the pipeline\n  instead of redirecting it to a file, and have polling scripts print one\n  timestamped state line per round. The\n  orchestrator's prompt never blocks: a soho worker stays alive after its\n  report and sends no note, so dispatch with `--no-wait`, arm `soho wait\n  <agent> --wake` and end the turn. When the note says done, run `soho wait\n  <agent>` once; on a checkpoint or timeout (exit 9), arm `--wake` again. No\n  foreground `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n"
+
 func legacyForm(block string) string { return strings.ReplaceAll(block, "soho", "herdr-soho") }
 
 func TestNativeBulletNeverBlocks(t *testing.T) {
@@ -45,12 +49,15 @@ func TestNativeBulletNeverBlocks(t *testing.T) {
 		!strings.Contains(nativeBulletText, "The\n  orchestrator's prompt never blocks:") {
 		t.Fatal("the current bullet does not open with the never-blocks rule")
 	}
-	if !strings.Contains(nativeBulletText, "dispatch with `--no-wait`, arm `soho wait\n  <agent> --wake` and end the turn.") ||
+	if !strings.Contains(nativeBulletText, "dispatch with `--no-wait` and end the turn.") ||
+		!strings.Contains(nativeBulletText, "On Core the dispatch arms `soho wait <agent> --wake` itself;") ||
+		!strings.Contains(nativeBulletText, "hand when `dispatch_wake=off` or for a worker you did not dispatch.") ||
 		!strings.Contains(nativeBulletText, "No\n  foreground `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n") {
-		t.Fatal("the current bullet does not replace the foreground wait with dispatch --no-wait plus the wake")
+		t.Fatal("the current bullet does not describe dispatch's automatic wake and its manual fallback")
 	}
-	if !strings.Contains(nativeBulletText, "turn. When the note says done, run `soho wait\n  <agent>` once; on a checkpoint or timeout (exit 9), arm `--wake` again.") {
-		t.Fatal("the current bullet does not say to read only a done note and to re-arm on a checkpoint or timeout")
+	if !strings.Contains(nativeBulletText, "wake checkpoints after `wake_checkpoint_minutes` (default 30).") ||
+		!strings.Contains(nativeBulletText, "note says done, run `soho wait <agent>` once; on a checkpoint or timeout\n  (exit 9), arm `--wake` again.") {
+		t.Fatal("the current bullet does not describe the wake checkpoints and done-note handling")
 	}
 	if !strings.Contains(sohoBlock, nativeBulletText) {
 		t.Fatal("the generated block does not carry the current bullet")
@@ -64,6 +71,40 @@ func TestNativeBulletNeverBlocks(t *testing.T) {
 	if SetupBlock() != sohoBlock {
 		t.Fatal("the generated block is not the pinned one")
 	}
+}
+
+func TestNativeBulletSOH920Migration(t *testing.T) {
+	withV7 := strings.Replace(sohoBlock, nativeBulletText, v7NativeBulletText, 1)
+	if withV7 == sohoBlock {
+		t.Fatal("the v7 fixture was not built")
+	}
+	t.Run("exact v7 bullet is upgraded in place", func(t *testing.T) {
+		in := "before\n" + legacyForm(withV7) + "after\n"
+		got := SetupBlockResult(&in)
+		if got == nil {
+			t.Fatal("result: refused")
+		}
+		if *got != "before\n"+sohoBlock+"after\n" {
+			t.Fatalf("result:\n%q", *got)
+		}
+		if second := SetupBlockResult(got); second == nil || *second != *got {
+			t.Fatal("a second setup run is not a no-op")
+		}
+	})
+	t.Run("edited v7 bullet is left untouched", func(t *testing.T) {
+		edited := strings.Replace(withV7, "and end the turn.", "and end the turn always.", 1)
+		if edited == withV7 {
+			t.Fatal("the v7 edit was not applied")
+		}
+		in := "before\n" + legacyForm(edited) + "after\n"
+		got := SetupBlockResult(&in)
+		if got == nil || !strings.Contains(*got, "and end the turn always.") || strings.Count(*got, "- **Native Core**") != 1 {
+			t.Fatalf("the edited v7 bullet was replaced:\n%v", got)
+		}
+		if *got == "before\n"+sohoBlock+"after\n" {
+			t.Fatal("the edited v7 block was replaced as a whole")
+		}
+	})
 }
 
 func TestNativeBulletMigration(t *testing.T) {
