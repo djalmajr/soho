@@ -268,7 +268,7 @@ func TestOpenCodeFooterMismatchNeedsStableFooter(t *testing.T) {
 				return blank
 			}
 			return otherA
-		}, window: 1400 * time.Millisecond, wantState: openCodeModelUnreadable, wantMinElapsed: 1300 * time.Millisecond, wantMinReads: 3},
+		}, window: 6 * time.Second, wantState: openCodeModelUnreadable, wantMinElapsed: 5 * time.Second, wantMinReads: 3},
 		{name: "E5 A then B restarts the clock and B stable mismatches after 5s", screenFor: func(elapsed time.Duration, _ int) string {
 			if elapsed < 300*time.Millisecond {
 				return otherA
