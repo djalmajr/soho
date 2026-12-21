@@ -64,8 +64,8 @@ func TestOpenCodeSessionModelQueryPinsDirectoryAndFloor(t *testing.T) {
 }
 
 // TestOpenCodeFooterModelMatches pins the three-way footer classification:
-// exact id/provider pieces are verified, an id prefix with a non-provider tail
-// is unknown, and every other shape is other.
+// exact id/provider pieces are verified, a footer that carries every letter
+// piece of the id is unknown, and every other shape is other.
 func TestOpenCodeFooterModelMatches(t *testing.T) {
 	cases := []struct {
 		name, provider, id, footer string
@@ -75,7 +75,7 @@ func TestOpenCodeFooterModelMatches(t *testing.T) {
 		{name: "provider missing from the footer", provider: "testprovider", id: "test-model", footer: "Test Model", want: openCodeFooterUnknown},
 		{name: "id token missing", provider: "testprovider", id: "test-model", footer: "DeepSeek V4.1 Flash OpenCode Go", want: openCodeFooterOther},
 		{name: "provider-less extra footer words", id: "hy4-flash-free", footer: "Hy4 Flash Free OpenCode Go", want: openCodeFooterUnknown},
-		{name: "provider-first identity", provider: "testprovider", id: "test-model", footer: "testprovider/test-model", want: openCodeFooterOther},
+		{name: "provider-first identity", provider: "testprovider", id: "test-model", footer: "testprovider/test-model", want: openCodeFooterUnknown},
 		{name: "token-less request", provider: "", id: "-", footer: "Test Model", want: openCodeFooterOther},
 		{name: "provider-less exact id matches", id: "hy4-flash-free", footer: "Hy4 Flash Free", want: openCodeFooterVerified},
 		{name: "extra piece between id and provider", provider: "testprovider", id: "test-model", footer: "Test Model Extra Testprovider", want: openCodeFooterUnknown},
@@ -135,7 +135,8 @@ func TestOpenCodeFooterModelMatchesLetterDigitBoundaries(t *testing.T) {
 		{name: "gpt-4 vs gpt-4 pro is unknown", requested: "ai-eveo/gpt-4", footer: "GPT-4 Pro ai-eveo", want: openCodeFooterUnknown},
 		{name: "claude 3.5 vs 3.5.1 is unknown", requested: "ai-eveo/claude-3-5", footer: "Claude 3.5.1 ai-eveo", want: openCodeFooterUnknown},
 		{name: "qwen extra 8 is unknown", requested: "ai-eveo/qwen-3-8", footer: "Qwen 3 8 8 ai-eveo", want: openCodeFooterUnknown},
-		{name: "foo repeated word refuses", requested: "ai-eveo/foo-bar", footer: "Foo Foo Bar ai-eveo", want: openCodeFooterOther},
+		{name: "foo repeated word is unknown", requested: "ai-eveo/foo-bar", footer: "Foo Foo Bar ai-eveo", want: openCodeFooterUnknown},
+		{name: "repeated id word shown once refuses", requested: "ai-eveo/foo-foo-bar", footer: "Foo Bar ai-eveo", want: openCodeFooterOther},
 		{name: "provider ai versus ai-01 is unknown", requested: "ai/mistral-5-nano", footer: "Mistral 5 Nano ai-01", want: openCodeFooterUnknown},
 		{name: "qwen3-8b merged digits refuse", requested: "ai-eveo/qwen3-8b", footer: "Qwen 38B ai-eveo", want: openCodeFooterUnknown},
 		{name: "qwen38b split digits refuse", requested: "ai-eveo/qwen38b", footer: "Qwen 3 8 B ai-eveo", want: openCodeFooterUnknown},
@@ -146,7 +147,9 @@ func TestOpenCodeFooterModelMatchesLetterDigitBoundaries(t *testing.T) {
 		{name: "provider-less footer cut mid-name refuses", requested: "qwen4-35b-a3b", footer: "Qwen4 35B-A3", want: openCodeFooterOther},
 		{name: "duplicate id pieces are unknown", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3B Qwen4 35B-A3B ai-eveo", want: openCodeFooterUnknown},
 		{name: "duplicate provider pieces are unknown", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3B ai-eveo ai-eveo", want: openCodeFooterUnknown},
-		{name: "extra piece before model refuses", requested: "ai-01/mistral-5-nano", footer: "Extra Mistral 5 Nano ai-01", want: openCodeFooterOther},
+		{name: "extra piece before model is unknown", requested: "ai-01/mistral-5-nano", footer: "Extra Mistral 5 Nano ai-01", want: openCodeFooterUnknown},
+		{name: "brand before model is unknown", requested: "meta/llama-3-1-8b-instruct", footer: "Meta Llama 3.1 8B Instruct", want: openCodeFooterUnknown},
+		{name: "reordered id pieces are unknown", requested: "ai-01/mistral-5-nano", footer: "Nano Mistral 5 ai-01", want: openCodeFooterUnknown},
 		{name: "extra piece between model and provider is unknown", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Nano Extra ai-01", want: openCodeFooterUnknown},
 		{name: "extra piece after provider is unknown", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Nano ai-01 Extra", want: openCodeFooterUnknown},
 		{name: "provider cannot overlap id run", requested: "nano/mistral-5-nano", footer: "Mistral 5 Nano", want: openCodeFooterUnknown},

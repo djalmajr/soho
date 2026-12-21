@@ -431,9 +431,10 @@ const (
 
 // classifyOpenCodeFooterModel returns one of three footer classifications.
 // Verified requires the exact id pieces followed by the provider id pieces.
-// Unknown means the id's letter pieces are a prefix after digit pieces are
-// ignored, unless the positional digit-swap check proves a different model;
-// this includes a provider-less tail and display names with extra digits.
+// Unknown means the footer carries every letter piece of the id, in any
+// position, unless the positional digit-swap check proves a different model;
+// this includes a provider-less tail, a provider or brand written first, and
+// display names with extra digits.
 // Other is the only classification that can feed the mismatch candidate.
 // The flat Verified comparison intentionally accepts the id/provider boundary
 // shift (for example b-c/a with "A B C"): display text cannot preserve that
@@ -459,7 +460,7 @@ func classifyOpenCodeFooterModel(providerWanted, idWanted, footer string) openCo
 	if len(idLetters) > 0 && modelDigitSwap(idPieces, footerPieces) {
 		return openCodeFooterOther
 	}
-	if modelPiecesHavePrefix(modelLetterPieces(footerPieces), idLetters) {
+	if modelPiecesContainAll(modelLetterPieces(footerPieces), idLetters) {
 		return openCodeFooterUnknown
 	}
 	return openCodeFooterOther
@@ -508,20 +509,25 @@ func modelPiecesEqual(left, right []string) bool {
 	return true
 }
 
-func modelPiecesHavePrefix(value, prefix []string) bool {
-	if len(value) < len(prefix) {
-		return false
+// modelPiecesContainAll reports whether value holds every wanted piece, each
+// repeat included. Position is ignored on purpose: Other closes the worker,
+// so a footer that still names the whole id is unverified, not another model.
+func modelPiecesContainAll(value, wanted []string) bool {
+	have := make(map[string]int, len(value))
+	for _, piece := range value {
+		have[piece]++
 	}
-	for i := range prefix {
-		if value[i] != prefix[i] {
+	for _, piece := range wanted {
+		if have[piece] == 0 {
 			return false
 		}
+		have[piece]--
 	}
 	return true
 }
 
 // modelLetterPieces returns only the letter runs of a piece sequence. Digit
-// runs are deliberately ignored for the letter-prefix Unknown fallback.
+// runs are deliberately ignored for the letter-based Unknown fallback.
 func modelLetterPieces(pieces []string) []string {
 	letters := make([]string, 0, len(pieces))
 	for _, piece := range pieces {

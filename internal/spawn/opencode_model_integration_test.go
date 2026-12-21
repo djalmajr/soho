@@ -171,6 +171,7 @@ func TestOpenCodeEffectiveModelSourcesDBMatchFooter(t *testing.T) {
 		{name: "agreeing footer reports its variant", screen: "┃  Build auto · Test Model Testprovider · high\n", wantVariant: "high"},
 		{name: "agreeing footer without a variant", screen: "Build auto · Test Model Testprovider\n"},
 		{name: "disagreeing footer never overrides the database", screen: modelFooterMismatch},
+		{name: "unknown footer adds no variant", screen: "Build auto · Test Model Display Suffix · high\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -1221,7 +1222,10 @@ func TestLegacyOpencodeEffectiveVariantUnreadable(t *testing.T) {
 func TestOpenCodeLegacyUnknownFooterWarning(t *testing.T) {
 	const model = "testprovider/test-model"
 	savedInterval, savedWindow := openCodeModelRetryInterval, openCodeModelRetryWindow
-	openCodeModelRetryInterval, openCodeModelRetryWindow = 5*time.Millisecond, 500*time.Millisecond
+	// The window must outlast one fake-CLI screen read under a loaded host
+	// (nice, -cpu=1): an Unknown footer keeps the loop until the window ends,
+	// so the run costs the window, and 500ms lost the read under -count=20.
+	openCodeModelRetryInterval, openCodeModelRetryWindow = 5*time.Millisecond, 3*time.Second
 	defer func() { openCodeModelRetryInterval, openCodeModelRetryWindow = savedInterval, savedWindow }()
 	f := newSpawnFixture(t, freshSpawnRules(
 		fakecli.Rule{Argv: []string{"agent", "read"}, ArgvPrefix: true, Stdout: "Build auto · Test Model Display Suffix\n"},
