@@ -637,16 +637,28 @@ func installTmpWorktreeRule(content string) string {
 }
 
 // SettingsHooksResult merges the generated project hooks — the
-// UserPromptSubmit reminder and the SessionStart doctor — and returns
-// jq-compatible indented JSON, or nil on invalid input. The feedback hook is
-// removed from PostToolUse instead: it belongs only in the user's Claude
-// settings, never in a project.
+// UserPromptSubmit reminder, the SessionStart doctor and the Stop guard — and
+// returns jq-compatible indented JSON, or nil on invalid input. The feedback
+// hook is removed from PostToolUse instead: it belongs only in the user's
+// Claude settings, never in a project.
 func SettingsHooksResult(content *string) *string {
 	return settingsHooksResult(content, false)
 }
 
 // SettingsHooksGuardedResult merges guarded hooks.
 func SettingsHooksGuardedResult(content *string) *string { return settingsHooksResult(content, true) }
+
+// SettingsHookStopResult merges only the Stop guard into a Claude settings
+// document. It is used when a local split already owns the other events and
+// plain setup must not add those events to the local file.
+func SettingsHookStopResult(content *string) *string {
+	return settingsHookStopResult(content, false)
+}
+
+// SettingsHookStopGuardedResult merges only the guarded Stop guard.
+func SettingsHookStopGuardedResult(content *string) *string {
+	return settingsHookStopResult(content, true)
+}
 
 // CodexHooksResult merges the generated pair (UserPromptSubmit reminder,
 // SessionStart doctor) and returns jq-compatible indented JSON, or nil on
@@ -1169,6 +1181,43 @@ func settingsHooksResult(content *string, guard bool) *string {
 		return nil
 	}
 	if _, ok := removeFeedbackHook(hooksObject); !ok {
+		return nil
+	}
+	result := jsonjs.StringifyIndent(document, 2) + "\n"
+	return &result
+}
+
+// settingsHookStopResult merges only the Stop event, leaving every other
+// event and foreign row untouched.
+func settingsHookStopResult(content *string, guard bool) *string {
+	var document *jsonjs.Object
+	if content == nil || strings.TrimFunc(*content, isJSWhitespace) == "" {
+		document = jsonjs.O()
+	} else {
+		parsed, err := jsonjs.Parse([]byte(*content))
+		if err != nil {
+			return nil
+		}
+		var ok bool
+		document, ok = parsed.(*jsonjs.Object)
+		if !ok {
+			return nil
+		}
+	}
+	hooksValue, hooksExists := document.Get("hooks")
+	if !hooksExists || hooksValue == nil {
+		document.Set("hooks", jsonjs.O())
+		hooksValue, _ = document.Get("hooks")
+	}
+	hooksObject, ok := hooksValue.(*jsonjs.Object)
+	if !ok {
+		return nil
+	}
+	command := SetupHookStop()
+	if guard {
+		command = GuardedHookStop()
+	}
+	if !putHook(hooksObject, "Stop", command, []string{SetupHookStop(), GuardedHookStop()}, guard) {
 		return nil
 	}
 	result := jsonjs.StringifyIndent(document, 2) + "\n"

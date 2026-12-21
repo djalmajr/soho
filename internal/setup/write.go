@@ -253,7 +253,7 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 			if removalOnly {
 				_, _ = fmt.Fprintf(platform.Stdout, "removed soho feedback hook from %s\n", settings)
 			} else {
-				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
+				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor, Stop)\n", settings)
 			}
 		} else if !skipped {
 			_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s\n", settings)
@@ -281,10 +281,11 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 			if removalOnly {
 				_, _ = fmt.Fprintf(platform.Stdout, "removed soho feedback hook from %s\n", settings)
 			} else {
-				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
+				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor, Stop)\n", settings)
 			}
 			noteUntrackedHookFile(settings, env, false)
 		}
+		writeLocalStopHook(root, guard)
 	}
 	if !local {
 		file := filepath.Join(root, filepath.FromSlash(piInboundRel))
@@ -342,9 +343,27 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 	// paths, never the process-global HOME). Resolution only: the binary
 	// is not executed here and PATH is not modified.
 	if _, found := platform.FindExecutable("soho", env, platform.Current()); !found {
-		core.Warn("SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor') can run", "", "setup")
+		core.Warn("SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor' and 'soho hook stop') can run", "", "setup")
 	}
 	return ready
+}
+
+// writeLocalStopHook keeps the Stop guard in an existing local split without
+// adding the reminder or doctor events to that file. Plain setup writes the
+// shared side first, so the canonical merge still sees the original split.
+func writeLocalStopHook(root string, guard bool) {
+	before, after, split := localStopHookResult(root, false, guard)
+	if !split || after == nil || (before != nil && *before == *after) {
+		return
+	}
+	file := claudeSettingsPath(root, true)
+	if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+		platform.DieFriction("could not merge Stop hook into "+file, 4)
+	}
+	if err := platform.AtomicWrite(file, *after); err != nil {
+		platform.DieFriction("could not merge Stop hook into "+file, 4)
+	}
+	_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (Stop)\n", file)
 }
 
 // noteUntrackedHookFile tells a shared (non --local) setup that a hook file it
@@ -792,7 +811,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		}
 		if hooks {
 			if guard {
-				_, _ = fmt.Fprintln(platform.Stdout, "# guarded hooks: "+setuptext.GuardedHookReminder()+"; "+setuptext.GuardedHookDoctor()+"; "+setuptext.GuardedHookCodexReminder()+"; "+setuptext.GuardedHookCodexDoctor())
+				_, _ = fmt.Fprintln(platform.Stdout, "# guarded hooks: "+setuptext.GuardedHookReminder()+"; "+setuptext.GuardedHookDoctor()+"; "+setuptext.GuardedHookStop()+"; "+setuptext.GuardedHookCodexReminder()+"; "+setuptext.GuardedHookCodexDoctor())
 			}
 			settings := claudeSettingsPath(root, modeLocal)
 			var after *string
@@ -812,7 +831,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 							_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", settings)
 						}
 					} else if note == "" || (after != nil && (before == nil || *after != *before)) {
-						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart + Stop hooks\n", settings)
 					}
 				}
 			} else {
@@ -828,8 +847,14 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 					if feedbackRemovalOnly(before, after) {
 						_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", settings)
 					} else {
-						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart + Stop hooks\n", settings)
 					}
+				}
+			}
+			if !modeLocal {
+				localBefore, localAfter, split := localStopHookResult(root, false, guard)
+				if split && localAfter != nil && (localBefore == nil || *localBefore != *localAfter) {
+					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: Stop hook\n", claudeSettingsPath(root, true))
 				}
 			}
 			if modeLocal && !skippedLocalHooks {

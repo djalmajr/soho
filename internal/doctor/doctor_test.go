@@ -372,7 +372,7 @@ func TestDoctorRecognizesNativeAndOldSessionStartHooks(t *testing.T) { // JS: "d
 		"an older version of the hooks in .claude/settings.json: run '",
 	}, {
 		"a foreign command that only mentions herdr-soho is not a soho hook", "sh -c herdr-soho doctor",
-		"warn   no soho hooks in .claude/settings.json",
+		"warn   missing soho hook: SessionStart",
 	}} {
 		t.Run(tc.name, func(t *testing.T) {
 			root := t.TempDir()
@@ -1029,5 +1029,82 @@ func TestDoctorStopHookPresenceAndMissingStop(t *testing.T) {
 	}
 	if got := settingsDoctorHook(shared, local); got != "native" {
 		t.Fatalf("split hooks classified as %q", got)
+	}
+}
+
+func TestDoctorMissingStopNamesEventAndRemedy(t *testing.T) {
+	const reminderDoctor = `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"soho hook doctor"}]}]}}`
+	for _, tc := range []struct {
+		name       string
+		split      bool
+		wantRemedy string
+	}{
+		{name: "canonical", wantRemedy: " setup"},
+		{name: "local split", split: true, wantRemedy: " setup --local"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root := t.TempDir()
+			env := platform.Env{"HOME": root, "USERPROFILE": root, "SOHO_DIR": filepath.Join(root, "state"), "SOHO_SKILL_DIR": root, "PATH": "", "HERDR_ENV": "1"}
+			ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
+			dir := filepath.Join(root, ".claude")
+			if err := os.MkdirAll(dir, 0o755); err != nil {
+				t.Fatal(err)
+			}
+			shared := filepath.Join(dir, "settings.json")
+			local := filepath.Join(dir, "settings.local.json")
+			sharedBody := reminderDoctor
+			if tc.split {
+				sharedBody = `{}`
+			}
+			if err := os.WriteFile(shared, []byte(sharedBody), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if tc.split {
+				if err := os.WriteFile(local, []byte(reminderDoctor), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var out strings.Builder
+			DoctorCheck(&ctx, env, root, &out)
+			got := out.String()
+			want := "missing soho hook: Stop; run '" + platform.LauncherPath(env) + tc.wantRemedy + "'"
+			if !strings.Contains(got, want) {
+				t.Fatalf("missing Stop diagnosis %q in:\n%s", want, got)
+			}
+			if strings.Contains(got, "no soho hooks in .claude/settings.json") {
+				t.Fatalf("partial install reported as empty:\n%s", got)
+			}
+		})
+	}
+}
+
+func TestDoctorEmptyHooksEnumerationIncludesStop(t *testing.T) {
+	root := t.TempDir()
+	env := platform.Env{"HOME": root, "USERPROFILE": root, "SOHO_DIR": filepath.Join(root, "state"), "SOHO_SKILL_DIR": root, "PATH": "", "HERDR_ENV": "1"}
+	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
+	var out strings.Builder
+	DoctorCheck(&ctx, env, root, &out)
+	if !strings.Contains(out.String(), "UserPromptSubmit reminder + SessionStart doctor + Stop") {
+		t.Fatalf("empty hook enumeration omits Stop:\n%s", out.String())
+	}
+}
+
+func TestDoctorMissingMultipleEvents(t *testing.T) {
+	root := t.TempDir()
+	env := platform.Env{"HOME": root, "USERPROFILE": root, "SOHO_DIR": filepath.Join(root, "state"), "SOHO_SKILL_DIR": root, "PATH": "", "HERDR_ENV": "1"}
+	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
+	dir := filepath.Join(root, ".claude")
+	if err := os.MkdirAll(dir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	settings := filepath.Join(dir, "settings.json")
+	body := `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"soho hook stop"}]}]}}`
+	if err := os.WriteFile(settings, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	var out strings.Builder
+	DoctorCheck(&ctx, env, root, &out)
+	if !strings.Contains(out.String(), "missing soho hooks: UserPromptSubmit, SessionStart") {
+		t.Fatalf("missing events not named:\n%s", out.String())
 	}
 }

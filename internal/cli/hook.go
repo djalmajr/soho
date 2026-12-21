@@ -46,7 +46,7 @@ func cmdHook(args []string, env platform.Env, cwd string) int {
 	}
 	codex := len(args) == 2 && (args[1] == "--codex" || args[1] == "--pi")
 	if (len(args) != 1 && !codex) || (args[0] != "reminder" && args[0] != "doctor" && args[0] != "inbound") {
-		platform.Die("usage: hook reminder|doctor|inbound|feedback [--codex|--pi]", 2)
+		platform.Die("usage: hook reminder|doctor|inbound|feedback|stop [--codex|--pi]", 2)
 	}
 	if args[0] != "doctor" {
 		blocked, prompt := hookInbound(env, cwd, codex)

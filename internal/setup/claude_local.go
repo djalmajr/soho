@@ -21,12 +21,12 @@ func claudeSettingsPath(root string, local bool) string {
 	return filepath.Join(root, ".claude", "settings.json")
 }
 
-const claudeLocalHooksNote = "hooks stay in .claude/settings.local.json; setup --local manages them"
+const claudeLocalHooksNote = "hooks stay in .claude/settings.local.json; setup --local manages them, including Stop"
 const claudeDuplicateHooksWarning = "warning: soho hooks run twice; remove the duplicate hooks from .claude/settings.json or .claude/settings.local.json manually"
 
-// Only reminder and doctor are managed project events. Feedback is removed
+// Reminder, doctor and Stop are managed project events. Feedback is removed
 // as a legacy project entry, but is not part of the canonical/local split.
-var claudeHookEvents = []string{"UserPromptSubmit", "SessionStart"}
+var claudeHookEvents = []string{"UserPromptSubmit", "SessionStart", "Stop"}
 
 // claudeMigrationHookEvents also includes PostToolUse so local setup removes
 // the old feedback entry from the shared project file during migration.
@@ -86,7 +86,14 @@ func canonicalClaudeHooks(root string, before *string, plan bool, guards ...bool
 		return merged, ""
 	}
 	if localMask&claudeHookMask(before) != 0 {
-		return before, claudeDuplicateHooksWarning
+		// A duplicate Stop must not survive in both files. Other duplicate
+		// events keep the existing manual-repair warning, but the shared Stop
+		// is still removed while foreign rows are preserved.
+		cleaned := removeSohoHookText(before, "Stop", recognizedSohoCommands("Stop"))
+		if cleaned == nil && before != nil {
+			return nil, ""
+		}
+		return cleaned, claudeDuplicateHooksWarning
 	}
 	// If every managed event is local, there is no shared change at all,
 	// including when the shared file contains unrelated settings.
@@ -138,6 +145,27 @@ func canonicalClaudeHooks(root string, before *string, plan bool, guards ...bool
 		text = *updated
 	}
 	return &text, claudeLocalHooksNote
+}
+
+// localStopHookResult computes the Stop-only merge for an existing local
+// split. A local file with no recognized soho event is not a split and is
+// left alone; plain setup then writes the normal shared hooks instead.
+func localStopHookResult(root string, plan, guard bool) (before, after *string, split bool) {
+	file := claudeSettingsPath(root, true)
+	before = readOrRefuse(file, plan)
+	if before == nil || claudeHookMask(before) == 0 {
+		return nil, nil, false
+	}
+	if guard {
+		after = setuptext.SettingsHookStopGuardedResult(before)
+	} else {
+		after = setuptext.SettingsHookStopResult(before)
+	}
+	if after == nil {
+		platform.DieFriction("could not merge Stop hook into "+file, 4)
+		return nil, nil, false
+	}
+	return before, after, true
 }
 
 // HookFileAction is what a hooks refresh does to one managed file, per the
@@ -455,8 +483,6 @@ func recognizedSohoCommands(event string) []string {
 	return nil
 }
 
-// rowsContainSoho reports whether any row of the event still carries a
-// soho-recognized command entry (exact command match only).
 // removeSohoHookText removes only the recognized soho command from one
 // event, preserving every foreign row and all other settings.
 func removeSohoHookText(content *string, event string, known []string) *string {
@@ -487,10 +513,10 @@ func removeSohoHookText(content *string, event string, known []string) *string {
 	if !ok {
 		return nil
 	}
-	kept := rowsWithoutSoho(rows, known)
-	if len(kept) == len(rows) {
+	if !rowsContainSoho(rows, known) {
 		return content
 	}
+	kept := rowsWithoutSoho(rows, known)
 	if len(kept) == 0 {
 		hooks.Delete(event)
 	} else {
@@ -500,6 +526,8 @@ func removeSohoHookText(content *string, event string, known []string) *string {
 	return &text
 }
 
+// rowsContainSoho reports whether any row of the event still carries a
+// soho-recognized command entry (exact command match only).
 func rowsContainSoho(rows []any, known []string) bool {
 	for _, row := range rows {
 		object, ok := row.(*jsonjs.Object)

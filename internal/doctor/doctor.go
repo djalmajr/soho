@@ -2111,29 +2111,49 @@ func checkSetup(ctx *core.Config, env platform.Env, cwd string, s *Say, memo *do
 			s.Warning(fmt.Sprintf("an older version of the hooks in %s: run '%s setup%s' to replace them", rel, entry, localArg))
 		}
 	}
-	combinedHook := settingsDoctorHook(filepath.Join(root, ".claude", "settings.json"), filepath.Join(root, ".claude", "settings.local.json"))
-	if combinedHook == "native" && len(nativeFiles) == 0 {
+	sharedSettings := filepath.Join(root, ".claude", "settings.json")
+	localSettings := filepath.Join(root, ".claude", "settings.local.json")
+	combinedStatus := settingsDoctorHookStatus(sharedSettings, localSettings)
+	if combinedStatus.class == "native" && len(nativeFiles) == 0 {
 		nativeFiles = append(nativeFiles, ".claude/settings.json")
 	}
 	if len(nativeFiles) > 0 {
 		s.Ok("Claude hooks present in " + strings.Join(nativeFiles, ", "))
 	} else if obsolete {
 		// Each obsolete file already has its own migration warning.
-	} else if ln || setupLocal {
-		s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup --local' (UserPromptSubmit reminder + SessionStart doctor)", entry))
 	} else {
-		s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup' (UserPromptSubmit reminder + SessionStart doctor)", entry))
+		localSplit := settingsDoctorHookStatus(localSettings).hasSoho()
+		remedy := ""
+		if ln || setupLocal || localSplit {
+			remedy = " --local"
+		}
+		hookList := "UserPromptSubmit reminder + SessionStart doctor + Stop"
+		missing := combinedStatus.missingEvents()
+		switch {
+		case len(missing) == 3:
+			s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup%s' (%s)", entry, remedy, hookList))
+		case len(missing) == 1:
+			s.Warning(fmt.Sprintf("missing soho hook: %s; run '%s setup%s' (%s)", missing[0], entry, remedy, hookList))
+		default:
+			s.Warning(fmt.Sprintf("missing soho hooks: %s; run '%s setup%s' (%s)", strings.Join(missing, ", "), entry, remedy, hookList))
+		}
 	}
 	doctorFeedbackHookChecks(root, env, s, entry, ll || setupLocal)
 }
 
-// settingsDoctorHook classifies the generated hooks the settings file
-// carries: "native" when the current reminder, doctor and Stop commands are
-// all present, "old" or "legacy" for a recognized previous command, and ""
-// for anything else. Recognition is by exact command equality; a foreign
-// command that merely mentions herdr-soho is not a soho hook.
-func settingsDoctorHook(file string, additional ...string) string {
-	files := append([]string{file}, additional...)
+// settingsDoctorStatus is the parsed state of the generated hooks in one or
+// more settings files. The class keeps the old doctor contract; current and
+// the missing event list let checkSetup distinguish a partial install from an
+// empty one. Recognition is by exact command equality; a foreign command that
+// merely mentions herdr-soho is not a soho hook.
+type settingsDoctorStatus struct {
+	class   string
+	current map[string]bool
+	old     bool
+	legacy  bool
+}
+
+func settingsDoctorHookStatus(files ...string) settingsDoctorStatus {
 	specs := []struct {
 		event, current, previous, legacy string
 	}{
@@ -2141,8 +2161,7 @@ func settingsDoctorHook(file string, additional ...string) string {
 		{"SessionStart", setuptext.SetupHookDoctor(), setuptext.PreviousHookDoctor(), setuptext.LegacyHookDoctor()},
 		{"Stop", setuptext.SetupHookStop(), "", ""},
 	}
-	current := make(map[string]bool)
-	old, legacy := false, false
+	status := settingsDoctorStatus{current: make(map[string]bool)}
 	for _, name := range files {
 		raw, e := platform.ReadTextFile(name)
 		if e != nil {
@@ -2184,28 +2203,48 @@ func settingsDoctorHook(file string, additional ...string) string {
 					}
 					c, _ := obj.Get("command")
 					if text, ok := c.(string); ok && setuptext.HookCommandMatches(text, spec.current) {
-						current[spec.event] = true
+						status.current[spec.event] = true
 					}
 					if spec.previous != "" && c == spec.previous {
-						old = true
+						status.old = true
 					}
 					if spec.legacy != "" && c == spec.legacy {
-						legacy = true
+						status.legacy = true
 					}
 				}
 			}
 		}
 	}
-	if old {
-		return "old"
+	if status.old {
+		status.class = "old"
+	} else if status.legacy {
+		status.class = "legacy"
+	} else if status.current["UserPromptSubmit"] && status.current["SessionStart"] && status.current["Stop"] {
+		status.class = "native"
 	}
-	if legacy {
-		return "legacy"
+	return status
+}
+
+// settingsDoctorHook classifies the generated hooks the settings file
+// carries: "native" when the current reminder, doctor and Stop commands are
+// all present, "old" or "legacy" for a recognized previous command, and ""
+// for anything else.
+func settingsDoctorHook(file string, additional ...string) string {
+	return settingsDoctorHookStatus(append([]string{file}, additional...)...).class
+}
+
+func (status settingsDoctorStatus) missingEvents() []string {
+	missing := make([]string, 0, 3)
+	for _, event := range []string{"UserPromptSubmit", "SessionStart", "Stop"} {
+		if !status.current[event] {
+			missing = append(missing, event)
+		}
 	}
-	if current["UserPromptSubmit"] && current["SessionStart"] && current["Stop"] {
-		return "native"
-	}
-	return ""
+	return missing
+}
+
+func (status settingsDoctorStatus) hasSoho() bool {
+	return len(status.current) > 0 || status.old || status.legacy
 }
 
 func trustCwdCheck(ctx *core.Config, env platform.Env, s *Say) {

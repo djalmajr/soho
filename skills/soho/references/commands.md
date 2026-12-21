@@ -23,7 +23,7 @@ soho setup --plan …                          # diff -u per file (config files:
 soho session set <key> <value>               # this-session override in <state>/session.conf (above project, below flags/env); also <key>=<value>; a value may begin with hyphens (session set lane.review.args --add-dir /abs/dir), and -- ends option parsing
 soho session show | session clear [key]
 soho help [<command>]                        # the usage, or the lines of one command (what <command> --help prints)
-soho hook reminder|doctor|inbound [--codex|--pi]   # native advisory hooks; `stop` is the Claude Code end-of-turn guard
+soho hook reminder|doctor|inbound [--codex|--pi]   # native advisory hooks; `stop` (no flags) is the Claude Code end-of-turn guard
 soho hook stop                                  # blocks once with one JSON line when an open-task worker has no live wake
 soho hook feedback                              # user-level feedback hook; project setup removes its old entry
 soho roles [--json]                          # roles with the kind, model and effort in effect and where each comes from; --json prints them as one JSON object (the plugin's Team view reads it)
