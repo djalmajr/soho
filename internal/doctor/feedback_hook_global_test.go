@@ -2,6 +2,7 @@ package doctor
 
 import (
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -135,6 +136,139 @@ func TestFeedbackHookGlobalDoctorLocalProjectLeftover(t *testing.T) {
 	want := "project feedback hook remains in " + projectFile + ": run '" + entryScript(f.env) + " setup --local' to remove it"
 	if strings.Count(out, want) != 1 || strings.Count(out, "project feedback hook remains in ") != 1 {
 		t.Fatalf("local project leftover warning missing, repeated, or missing --local:\n%s", out)
+	}
+}
+
+func initGlobalFeedbackDoctorGit(t *testing.T, f *globalFeedbackDoctorFixture) string {
+	t.Helper()
+	gitBin, err := exec.LookPath("git")
+	if err != nil {
+		t.Skip("git is required for the tracked-settings fixture")
+	}
+	f.env["PATH"] = filepath.Dir(gitBin)
+	cmd := exec.Command(gitBin, "init", "-q", f.repo)
+	cmd.Env = f.env.List()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git init: %v: %s", err, out)
+	}
+	resolved, err := filepath.EvalSymlinks(f.repo)
+	if err != nil {
+		t.Fatal(err)
+	}
+	f.repo = resolved
+	return gitBin
+}
+
+func globalFeedbackDoctorGit(t *testing.T, f *globalFeedbackDoctorFixture, gitBin string, args ...string) {
+	t.Helper()
+	argv := append([]string{"-C", f.repo}, args...)
+	cmd := exec.Command(gitBin, argv...)
+	cmd.Env = f.env.List()
+	if out, err := cmd.CombinedOutput(); err != nil {
+		t.Fatalf("git %v: %v: %s", args, err, out)
+	}
+}
+
+func TestFeedbackHookGlobalDoctorLocalModeSharedLeftover(t *testing.T) {
+	for _, tracked := range []bool{false, true} {
+		name := "untracked"
+		if tracked {
+			name = "tracked"
+		}
+		t.Run(name, func(t *testing.T) {
+			f := newGlobalFeedbackDoctorFixture(t)
+			gitBin := initGlobalFeedbackDoctorGit(t, f)
+			f.write(t, filepath.Join(f.config, "settings.json"), globalFeedbackDoctorSettings("soho hook feedback"))
+			projectFile := filepath.Join(f.repo, ".claude", "settings.json")
+			f.write(t, projectFile, globalFeedbackDoctorSettings("soho hook feedback"))
+			if tracked {
+				globalFeedbackDoctorGit(t, f, gitBin, "add", "--", ".claude/settings.json")
+			}
+			ctx := core.Config{Entries: map[string]core.ConfigEntry{
+				"setup_target": {Value: "local", Source: "project"},
+			}}
+			var out strings.Builder
+			DoctorCheck(&ctx, f.env, f.repo, &out)
+			got := out.String()
+			if strings.Count(got, "project feedback hook remains in ") != 1 {
+				t.Fatalf("local shared leftover warning count is not one:\n%s", got)
+			}
+			if tracked {
+				want := "project feedback hook remains in " + projectFile + ": shared .claude/settings.json still holds soho hooks; once .claude/settings.local.json holds the soho hooks (setup --local writes them there), remove them from .claude/settings.json"
+				if !strings.Contains(got, want) {
+					t.Fatalf("tracked shared leftover does not use setup's manual-removal wording:\n%s", got)
+				}
+				if strings.Contains(got, "project feedback hook remains in "+projectFile+": run ") {
+					t.Fatalf("tracked shared leftover still promises a setup command:\n%s", got)
+				}
+			} else {
+				want := "project feedback hook remains in " + projectFile + ": run '" + entryScript(f.env) + " setup --local' to remove it"
+				if !strings.Contains(got, want) {
+					t.Fatalf("untracked local shared leftover does not name setup --local:\n%s", got)
+				}
+			}
+		})
+	}
+}
+
+func TestFeedbackHookGlobalDoctorTrackingSweep(t *testing.T) {
+	for _, mode := range []string{"canonical", "local"} {
+		for _, fileKind := range []string{"shared", "local"} {
+			for _, tracked := range []bool{false, true} {
+				name := mode + "/" + fileKind + "/"
+				if tracked {
+					name += "tracked"
+				} else {
+					name += "untracked"
+				}
+				t.Run(name, func(t *testing.T) {
+					f := newGlobalFeedbackDoctorFixture(t)
+					gitBin := initGlobalFeedbackDoctorGit(t, f)
+					f.write(t, filepath.Join(f.config, "settings.json"), globalFeedbackDoctorSettings("soho hook feedback"))
+					rel := ".claude/settings.json"
+					if fileKind == "local" {
+						rel = ".claude/settings.local.json"
+					}
+					projectFile := filepath.Join(f.repo, filepath.FromSlash(rel))
+					f.write(t, projectFile, globalFeedbackDoctorSettings("soho hook feedback"))
+					if tracked {
+						globalFeedbackDoctorGit(t, f, gitBin, "add", "--", rel)
+					}
+					ctx := core.Config{Entries: map[string]core.ConfigEntry{
+						"setup_target": {Value: mode, Source: "project"},
+					}}
+					var out strings.Builder
+					DoctorCheck(&ctx, f.env, f.repo, &out)
+					got := out.String()
+					prefix := "project feedback hook remains in " + projectFile
+					var line string
+					count := 0
+					for _, candidate := range strings.Split(got, "\n") {
+						if strings.Contains(candidate, prefix) {
+							line = candidate
+							count++
+						}
+					}
+					if count != 1 {
+						t.Fatalf("leftover warning count=%d, want one:\n%s", count, got)
+					}
+					want := ""
+					switch {
+					case mode == "canonical" && fileKind == "shared":
+						want = prefix + ": run '" + entryScript(f.env) + " setup' to remove it"
+					case !tracked:
+						want = prefix + ": run '" + entryScript(f.env) + " setup --local' to remove it"
+					case fileKind == "shared":
+						want = prefix + ": shared .claude/settings.json still holds soho hooks; once .claude/settings.local.json holds the soho hooks (setup --local writes them there), remove them from .claude/settings.json"
+					default:
+						want = prefix + ": remove the feedback entry by hand; setup leaves this file untouched when it is tracked or its tracking is unknown"
+					}
+					if !strings.Contains(line, want) {
+						t.Fatalf("advice mismatch:\n got: %s\nwant: %s", line, want)
+					}
+				})
+			}
+		}
 	}
 }
 

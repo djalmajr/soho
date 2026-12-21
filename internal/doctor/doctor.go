@@ -2016,6 +2016,25 @@ func doctorFeedbackHookChecks(root string, env platform.Env, s *Say, entry strin
 		file := filepath.Join(root, filepath.FromSlash(rel))
 		raw, err := platform.ReadTextFile(file)
 		if err == nil && setuptext.FeedbackHookPresent(&raw) {
+			if rel == ".claude/settings.local.json" {
+				localSkipped := false
+				for _, decision := range setupcmd.PreviewHooks(env, root, true, new(setupcmd.SetupTracking)) {
+					if decision.Rel == rel && decision.Action == setupcmd.HookFileSkipped {
+						localSkipped = true
+						break
+					}
+				}
+				if localSkipped {
+					s.Warning(fmt.Sprintf("project feedback hook remains in %s: remove the feedback entry by hand; setup leaves this file untouched when it is tracked or its tracking is unknown", file))
+					continue
+				}
+			}
+			if rel == ".claude/settings.json" && setupLocal {
+				if warning := setupcmd.SharedHooksTrackingWarning(root, env); warning != "" {
+					s.Warning(fmt.Sprintf("project feedback hook remains in %s: %s", file, warning))
+					continue
+				}
+			}
 			localArg := ""
 			if setupLocal || strings.HasSuffix(rel, "settings.local.json") {
 				localArg = " --local"

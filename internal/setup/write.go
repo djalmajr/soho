@@ -215,6 +215,15 @@ func feedbackRemovalOnly(before, after *string) bool {
 	return cleaned != nil && *cleaned == *after
 }
 
+// SharedHooksTrackingWarning returns the warning setup uses when local mode
+// cannot migrate the tracked shared settings file. Doctor uses the same
+// tracking cache and wording instead of promising a command that would leave
+// the feedback entry behind.
+func SharedHooksTrackingWarning(root string, env platform.Env) string {
+	cache := &SetupTracking{}
+	return sharedHooksTrackingWarning(cache.status(root, ".claude/settings.json", env))
+}
+
 // Managed hook comparisons use ReadTextFile: CRLF-only differences are unchanged by design.
 // The migrate flag gates the shared .claude/settings.json migration: `soho
 // setup --local` migrates the shared file's soho hooks into the local one; a
@@ -239,8 +248,13 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 		} else if migrate {
 			migrateSharedHooks(root, env, cache)
 		}
+		removalOnly := feedbackRemovalOnly(old, next)
 		if changed {
-			_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
+			if removalOnly {
+				_, _ = fmt.Fprintf(platform.Stdout, "removed soho feedback hook from %s\n", settings)
+			} else {
+				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
+			}
 		} else if !skipped {
 			_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s\n", settings)
 		}
@@ -786,13 +800,20 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 			skippedLocalHooks := false
 			if !modeLocal {
 				before := readOrRefuse(settings, false)
-				after, note = canonicalClaudeHooks(root, before, false)
+				after, note = canonicalClaudeHooks(root, before, false, guard)
 				if note != "" {
 					_, _ = fmt.Fprintln(platform.Stdout, note)
 				}
+				unchanged := after != nil && before != nil && *after == *before && note == ""
 				removalOnly := feedbackRemovalOnly(before, after)
-				if !removalOnly && (note == "" || (after != nil && (before == nil || *after != *before))) {
-					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+				if !unchanged {
+					if removalOnly {
+						if note == "" || (after != nil && (before == nil || *after != *before)) {
+							_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", settings)
+						}
+					} else if note == "" || (after != nil && (before == nil || *after != *before)) {
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+					}
 				}
 			} else {
 				before := readOrRefuse(settings, false)
@@ -803,8 +824,12 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 				skippedLocalHooks = trackedLocalChange(root, claudeLocalHookRel, env, before, after, cache)
 				if skippedLocalHooks {
 					printSharedHooksDestinationSkipped(root, env, cache)
-				} else {
-					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+				} else if before == nil || after == nil || *before != *after {
+					if feedbackRemovalOnly(before, after) {
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", settings)
+					} else {
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+					}
 				}
 			}
 			if modeLocal && !skippedLocalHooks {
