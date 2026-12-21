@@ -981,8 +981,8 @@ func wakeSettledWarning(agent, state string) {
 // the agent's roster pane (readCollaboration) and a failed submission
 // (submitFailureState) both come before the report tests, so a stale
 // complete report in either state is never already-complete.
-func AlreadyCompleteReport(sd, agent string, ctx *core.Config, workspaceEnv func() platform.Env) (string, bool) {
-	if _, ok := readCollaboration(sd, field(strings.Split(core.RosterLine(sd, agent), "\t"), 1), ctx, workspaceEnv, "", nil); ok {
+func AlreadyCompleteReport(sd, agent string, ctx *core.Config, workspaceEnv func() platform.Env, active ...func(string) bool) (string, bool) {
+	if alreadyCompleteCollaboration(sd, agent, ctx, workspaceEnv, active...) {
 		return "", false
 	}
 	if submitFailureState(sd, agent, nil) != "" {
@@ -1210,4 +1210,15 @@ func wakeNameHeldByOther(terms []transport.Terminal, dir *os.Root, caller, name 
 	}
 	info, err := dir.Lstat(address)
 	return err != nil || !info.Mode().IsRegular()
+}
+
+// alreadyCompleteCollaboration keeps the Stop hook's active-collaboration
+// check optional: a caller-supplied check can use its bounded context, while
+// the ordinary path retains the original readCollaboration behavior.
+func alreadyCompleteCollaboration(sd, agent string, ctx *core.Config, workspaceEnv func() platform.Env, active ...func(string) bool) bool {
+	if len(active) > 0 {
+		return active[0](field(strings.Split(core.RosterLine(sd, agent), "\t"), 1))
+	}
+	_, ok := readCollaboration(sd, field(strings.Split(core.RosterLine(sd, agent), "\t"), 1), ctx, workspaceEnv, "", nil)
+	return ok
 }

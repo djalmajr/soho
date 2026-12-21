@@ -174,7 +174,11 @@ func localStopHookResult(root string, plan, guard bool) (before, after *string, 
 		after = setuptext.SettingsHookStopResult(before)
 	}
 	if after == nil {
-		platform.DieFriction("could not merge Stop hook into "+file, 4)
+		if plan {
+			platform.DieFriction("setup --plan: could not merge hooks into "+file+" (setup would refuse it and leave the file untouched)", 4)
+		} else {
+			platform.DieFriction("could not merge Stop hook into "+file, 4)
+		}
 		return nil, nil, false
 	}
 	return before, after, true
@@ -242,11 +246,25 @@ func PreviewHooks(env platform.Env, root string, local bool, cache *SetupTrackin
 // separately from the selected shared settings file.
 func previewLocalStopHookDecision(root string) HookFileDecision {
 	file := claudeSettingsPath(root, true)
-	before, after, split := localStopHookResult(root, true, false)
-	if !split {
+	refused := func(reason string) HookFileDecision {
+		return HookFileDecision{Rel: claudeLocalHookRel, File: file, Action: HookFileRefused, Reason: reason}
+	}
+	raw, err := platform.ReadTextFile(file)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return HookFileDecision{Rel: claudeLocalHookRel, File: file, Action: HookFileUnchanged}
+		}
+		return refused("could not read " + file + ": " + err.Error())
+	}
+	before := &raw
+	if claudeHookMask(before) == 0 {
 		return HookFileDecision{Rel: claudeLocalHookRel, File: file, Action: HookFileUnchanged}
 	}
-	if before == nil || *before != *after {
+	after := setuptext.SettingsHookStopResult(before)
+	if after == nil {
+		return refused("the hooks file is unreadable or unpaired: " + file)
+	}
+	if *before != *after {
 		return HookFileDecision{Rel: claudeLocalHookRel, File: file, Action: HookFileWrites}
 	}
 	return HookFileDecision{Rel: claudeLocalHookRel, File: file, Action: HookFileUnchanged}

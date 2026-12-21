@@ -14,14 +14,17 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/backend"
+	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/transport"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
 // hookStopCheckTimeout bounds the read-only part of the Stop check. The
 // hook never keeps a turn open waiting for Core or for a state file.
 const hookStopCheckTimeout = 3 * time.Second
+const hookStopDrainGrace = 200 * time.Millisecond
 
 type hookStopAgent struct {
 	name   string
@@ -73,20 +76,20 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 			}
 			resultCh <- result
 		}()
-		if hookCallerInRoster(readEnv, cwd) {
+		if hookCallerInRosterContext(checkCtx, readEnv, cwd) {
 			return
 		}
-		ctx := core.LoadConfig(readEnv, cwd)
+		caller := hookCallerWithContext(checkCtx, readEnv)
+		if !caller.Inside || caller.PaneID == "" || caller.WorkspaceID == "" {
+			return
+		}
+		ctx := loadHookConfig(readEnv, cwd, caller.WorkspaceID)
 		mode := core.Cfg(&ctx, "stop_hook", "on", readEnv)
 		if mode != "on" && mode != "off" {
 			result.failed = true
 			return
 		}
 		if mode == "off" {
-			return
-		}
-		caller := backend.New(readEnv).Runtime.Caller()
-		if !caller.Inside || caller.PaneID == "" || caller.WorkspaceID == "" {
 			return
 		}
 		stateDir := filepath.Join(core.StateRootPath(&ctx, readEnv, cwd), caller.WorkspaceID)
@@ -114,7 +117,9 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 			if pointer == "" {
 				continue
 			}
-			if _, complete := waitpkg.AlreadyCompleteReport(stateDir, name, &ctx, func() platform.Env { return readEnv }); complete {
+			if _, complete := waitpkg.AlreadyCompleteReport(stateDir, name, &ctx, func() platform.Env { return readEnv }, func(pane string) bool {
+				return stopHookActiveCollaboration(checkCtx, stateDir, pane, caller.WorkspaceID, readEnv)
+			}); complete {
 				continue
 			}
 			report := core.FollowReportPointer(stateDir, name, pointer)
@@ -198,8 +203,82 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 		_, _ = platform.Stdout.Write(line.Bytes())
 	case <-timer.C:
 		cancelCheck()
-		<-resultCh
+		drain := time.NewTimer(hookStopDrainGrace)
+		defer drain.Stop()
+		select {
+		case <-resultCh:
+		case <-drain.C:
+		}
 		return 0
 	}
 	return 0
+}
+
+// hookContextCaller is the optional context-aware caller surface implemented
+// by the Core backend. Other transports keep their pure Caller method.
+type hookContextCaller interface {
+	CallerContext(context.Context) transport.Caller
+}
+
+func hookCallerWithContext(ctx context.Context, env platform.Env) transport.Caller {
+	svc := backend.New(env)
+	if caller, ok := svc.Runtime.(hookContextCaller); ok {
+		return caller.CallerContext(ctx)
+	}
+	return svc.Runtime.Caller()
+}
+
+// loadHookConfig loads the base layers without asking SessionConfPath to
+// resolve a caller. The session file is then read directly for the workspace
+// already resolved through ctx, preserving session overrides without a second
+// background Core lookup.
+func loadHookConfig(env platform.Env, cwd, workspace string) core.Config {
+	ctx := core.LoadConfigThrough(env, cwd, "project")
+	if workspace == "" {
+		return ctx
+	}
+	sessionFile := filepath.Join(core.StateRootPath(&ctx, env, cwd), workspace, "session.conf")
+	pairs, err := core.ReadConfigFilePairs(sessionFile)
+	if err != nil {
+		return ctx
+	}
+	for _, pair := range pairs {
+		if _, exists := ctx.Entries[pair.Key]; !exists {
+			ctx.Order = append(ctx.Order, pair.Key)
+		}
+		ctx.Entries[pair.Key] = core.ConfigEntry{Value: pair.Value, Source: "session", Original: pair.Original}
+	}
+	return ctx
+}
+
+func hookCallerInRosterContext(ctx context.Context, env platform.Env, cwd string) bool {
+	caller := hookCallerWithContext(ctx, env)
+	pane, workspace := caller.PaneID, caller.WorkspaceID
+	if pane == "" || workspace == "" {
+		return false
+	}
+	readEnv := env.Clone()
+	readEnv["SOHO_NOWRITE"] = "1"
+	config := loadHookConfig(readEnv, cwd, workspace)
+	dir := filepath.Join(core.StateRootPath(&config, readEnv, cwd), workspace)
+	for _, line := range core.RosterRows(dir) {
+		f := strings.Split(line, "\t")
+		if len(f) > 3 && f[0] != "" && f[1] == pane {
+			return true
+		}
+	}
+	return false
+}
+
+func stopHookActiveCollaboration(ctx context.Context, sd, pane, workspace string, env platform.Env) bool {
+	store := collaboration.Store{StateDir: sd}
+	assignment, err := store.ActiveFor(pane)
+	if err != nil {
+		return true
+	}
+	if assignment == nil {
+		return false
+	}
+	_ = collaboration.CheckParticipantsForWorkspace(*assignment, sd, workspace, env, ctx)
+	return true
 }

@@ -2234,6 +2234,34 @@ func TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision(t *testing.T) {
 	}
 }
 
+func TestUpdatePlanLocalStopRefusalIsReported(t *testing.T) {
+	root := t.TempDir()
+	gitBin := fix523bGitInit(t, root)
+	fix523bWriteFile(t, root, "AGENTS.md", "# Project\n\n"+setuptext.SetupBlock())
+	fix523bWriteFile(t, root, ".agents/soho.conf", "setup_target=canonical\n")
+	fix523bWriteFile(t, root, ".claude/settings.json", `{}`)
+	fix523bWriteFile(t, root, ".claude/settings.local.json", `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"Stop":{}}}`)
+	if out, err := exec.Command(gitBin, "-C", root, "add", "AGENTS.md", ".agents/soho.conf", ".claude/settings.json", ".claude/settings.local.json").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	home := fix523bHomeWithSkill(t)
+	f := updateFixtureServer(t, "v0.3.1")
+	env := f.env(t, home)
+	env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
+	setBuildVersion(t, "v0.3.1")
+	setSelfExecutable(t, filepath.Join(t.TempDir(), installBinaryName()))
+	code, out, errOut := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
+	if code != 0 {
+		t.Fatalf("plan code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "hooks  refused") || !strings.Contains(out, "settings.local.json") {
+		t.Fatalf("plan does not report the local Stop refusal: %q", out)
+	}
+	if strings.Contains(errOut, "could not merge Stop hook") {
+		t.Fatalf("preview escaped as a process refusal: %q", errOut)
+	}
+}
+
 // updateHooksRow returns the plan/apply table's hooks row line.
 func updateHooksRow(t *testing.T, out string) string {
 	t.Helper()

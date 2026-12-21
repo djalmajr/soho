@@ -579,6 +579,52 @@ func TestSetupNonListStopRefusal(t *testing.T) {
 	}
 }
 
+func TestSetupStopSplitWithoutSharedSohoHookSkipsEmptySharedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shared string
+	}{
+		{name: "missing shared file"},
+		{name: "permissions only", shared: `{"permissions":{"allow":["Bash(ls)"]}}`},
+	} {
+		for _, mode := range []string{"write", "dry-run"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				root, env, ctx := tm5LocalFixture(t)
+				writeStopHookFixture(t, root, map[string]string{"UserPromptSubmit": "soho hook reminder", "SessionStart": "soho hook doctor"})
+				if tc.shared != "" {
+					writeLocalSetupFixtureFile(t, root, ".claude/settings.json", tc.shared)
+				}
+				args := []string(nil)
+				if mode == "dry-run" {
+					args = []string{"--dry-run"}
+				}
+				code, out, msg := runSetupWrite(args, ctx, env, root)
+				if code != 0 {
+					t.Fatalf("code=%d out=%s msg=%s", code, out, msg)
+				}
+				if strings.Contains(out, "removed soho hooks from") || strings.Contains(out, "# would remove soho hooks from") {
+					t.Fatalf("false removal claim: %s", out)
+				}
+				sharedFile := filepath.Join(root, ".claude", "settings.json")
+				if tc.shared == "" {
+					if _, err := os.Stat(sharedFile); !os.IsNotExist(err) {
+						t.Fatalf("empty shared file was created: %v", err)
+					}
+				} else if got := string(stopHookFixtureRead(t, root, ".claude/settings.json")); got != tc.shared {
+					t.Fatalf("shared file changed: before=%q after=%q", tc.shared, got)
+				}
+				if mode == "write" {
+					if got := stopHookFixtureCount(stopHookFixtureRead(t, root, claudeLocalHookRel), "soho hook stop"); got != 1 {
+						t.Fatalf("local Stop count=%d want=1", got)
+					}
+				} else if got := stopHookFixtureCount(stopHookFixtureRead(t, root, claudeLocalHookRel), "soho hook stop"); got != 0 {
+					t.Fatalf("dry-run wrote local Stop count=%d want=0", got)
+				}
+			})
+		}
+	}
+}
+
 func TestSetupStopDuplicateOnlyMergesOtherHooks(t *testing.T) {
 	for _, tc := range []struct {
 		name   string

@@ -184,6 +184,14 @@ func TestHookStopSilentConditions(t *testing.T) {
 		f.env["SOHO_TRANSPORT"] = "herdr"
 		f.assertSilent(t, stopHookInput)
 	})
+	t.Run("session stop hook off", func(t *testing.T) {
+		f := newStopHookFixture(t, "a")
+		f.report(t, "a", "a.md", "working")
+		if err := os.WriteFile(filepath.Join(f.sd, "session.conf"), []byte("stop_hook=off\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.assertSilent(t, stopHookInput)
+	})
 	t.Run("no caller terminal", func(t *testing.T) {
 		f := newStopHookFixture(t, "a")
 		f.report(t, "a", "a.md", "working")
@@ -381,6 +389,75 @@ exit 2
 		_ = syscall.Kill(pid, syscall.SIGTERM)
 		time.Sleep(100 * time.Millisecond)
 		t.Fatalf("delayed hc process outlived the hook; ps_after=%q", after)
+	}
+}
+
+func TestHookStopTimeoutCancelsSlowCallerGet(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("requires a Unix process and ps")
+	}
+	f := newStopHookFixture(t, "a")
+	f.report(t, "a", "a.md", "working")
+	bin := t.TempDir()
+	pidFile := filepath.Join(t.TempDir(), "hc-get.pid")
+	countFile := filepath.Join(t.TempDir(), "hc-get.count")
+	script := `#!/bin/sh
+export PATH=/usr/bin:/bin
+if [ "$1" = "get" ]; then
+  if [ ! -f "$REVIEW_GET_COUNT" ]; then
+    printf '1\n' > "$REVIEW_GET_COUNT"
+    printf '%s\n' '{"address":"t1","state":"live","labels":{"soho.session":"sW"}}'
+    exit 0
+  fi
+  printf '%s\n' '{"address":"t1","state":"live","labels":{"soho.session":"sW"}}'
+  printf '%s\n' "$$" > "$REVIEW_PID_FILE"
+  exec sleep 5
+fi
+if [ "$1" = "ls" ]; then
+  printf '%s\n' '{"terminals":[]}'
+  exit 0
+fi
+exit 2
+`
+	if err := os.WriteFile(filepath.Join(bin, "hc"), []byte(script), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	f.env["PATH"] = bin
+	f.env["REVIEW_PID_FILE"] = pidFile
+	f.env["REVIEW_GET_COUNT"] = countFile
+	start := time.Now()
+	code, out, stderr := f.run(t, stopHookInput)
+	elapsed := time.Since(start)
+	rawPid, readErr := os.ReadFile(pidFile)
+	pid := 0
+	identity := ""
+	if readErr == nil {
+		pid, _ = strconv.Atoi(strings.TrimSpace(string(rawPid)))
+		if pid > 0 {
+			identity = processIdentity(pid)
+			t.Cleanup(func() {
+				if identity != "" && processIdentity(pid) == identity {
+					_ = syscall.Kill(pid, syscall.SIGTERM)
+				}
+			})
+		}
+	}
+	if code != 0 || out != "" || stderr != "" || elapsed > 4*time.Second {
+		t.Fatalf("slow get: code=%d stdout=%q stderr=%q elapsed=%v pid=%d identity=%q readErr=%v", code, out, stderr, elapsed, pid, identity, readErr)
+	}
+	if readErr != nil || pid <= 0 {
+		t.Fatalf("helper did not start the delayed hc get: %v", readErr)
+	}
+	if identity == "" {
+		return
+	}
+	if after := processIdentity(pid); after != "" {
+		if after != identity {
+			t.Fatalf("process identity changed; not signaling pid=%d before=%q after=%q", pid, identity, after)
+		}
+		_ = syscall.Kill(pid, syscall.SIGTERM)
+		time.Sleep(100 * time.Millisecond)
+		t.Fatalf("delayed hc get process outlived the hook; ps_after=%q", after)
 	}
 }
 

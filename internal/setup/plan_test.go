@@ -295,6 +295,53 @@ func TestPreviewHooksIncludesCanonicalLocalStopDecision(t *testing.T) {
 	t.Fatalf("no local Stop decision in %+v", decisions)
 }
 
+func TestPreviewHooksLocalStopRefusal(t *testing.T) {
+	root, env, _ := tm5LocalFixture(t)
+	writeLocalSetupFixtureFile(t, root, claudeLocalHookRel, `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"Stop":{}}}`)
+	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", `{}`)
+	decisions := PreviewHooks(env, root, false, &SetupTracking{})
+	for _, decision := range decisions {
+		if decision.Rel == claudeLocalHookRel {
+			if decision.Action != HookFileRefused || decision.Reason == "" {
+				t.Fatalf("local Stop decision=%+v, want a refusal with a reason", decision)
+			}
+			return
+		}
+	}
+	t.Fatalf("no local Stop decision in %+v", decisions)
+}
+
+func TestPreviewHooksUnreadableLocalStopRefusal(t *testing.T) {
+	root, env, _ := tm5LocalFixture(t)
+	writeLocalSetupFixtureFile(t, root, claudeLocalHookRel, `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}]}}`)
+	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", `{}`)
+	localFile := filepath.Join(root, ".claude", "settings.local.json")
+	if err := os.Chmod(localFile, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(localFile, 0o600) })
+	decisions := PreviewHooks(env, root, false, &SetupTracking{})
+	for _, decision := range decisions {
+		if decision.Rel == claudeLocalHookRel {
+			if decision.Action != HookFileRefused || !strings.Contains(decision.Reason, "could not read") {
+				t.Fatalf("local Stop decision=%+v, want an unreadable-file refusal", decision)
+			}
+			return
+		}
+	}
+	t.Fatalf("no local Stop decision in %+v", decisions)
+}
+
+func TestSetupPlanLocalStopRefusalMatchesShared(t *testing.T) {
+	root, env, ctx := tm5LocalFixture(t)
+	writeLocalSetupFixtureFile(t, root, claudeLocalHookRel, `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"Stop":{}}}`)
+	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", `{}`)
+	code, out, msg := runSetupWrite([]string{"--plan"}, ctx, env, root)
+	if code != 4 || !strings.Contains(msg, "setup --plan: could not merge hooks into") || !strings.Contains(msg, "settings.local.json") {
+		t.Fatalf("code=%d out=%s msg=%q; want the shared-file plan refusal", code, out, msg)
+	}
+}
+
 func TestSetupPlanStopPreview(t *testing.T) {
 	for _, mode := range []string{"canonical", "local"} {
 		for _, tc := range []struct {

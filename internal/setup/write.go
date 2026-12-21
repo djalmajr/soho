@@ -275,20 +275,24 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 			_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s\n", settings)
 		} else if note == "" || (after != nil && (before == nil || *after != *before)) {
 			removalOnly := feedbackRemovalOnly(before, after)
-			if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
-				platform.DieFriction("could not merge hooks into "+settings, 4)
+			names := hookEventNames(after)
+			skipEmptyRemoval := !removalOnly && len(names) == 0 && claudeHookMask(before) == 0
+			if !skipEmptyRemoval {
+				if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
+					platform.DieFriction("could not merge hooks into "+settings, 4)
+				}
+				if err := platform.AtomicWrite(settings, *after); err != nil {
+					platform.DieFriction("could not merge hooks into "+settings, 4)
+				}
+				if removalOnly {
+					_, _ = fmt.Fprintf(platform.Stdout, "removed soho feedback hook from %s\n", settings)
+				} else if len(names) == 0 {
+					_, _ = fmt.Fprintf(platform.Stdout, "removed soho hooks from %s\n", settings)
+				} else {
+					_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (%s)\n", settings, strings.Join(names, ", "))
+				}
+				noteUntrackedHookFile(settings, env, false)
 			}
-			if err := platform.AtomicWrite(settings, *after); err != nil {
-				platform.DieFriction("could not merge hooks into "+settings, 4)
-			}
-			if removalOnly {
-				_, _ = fmt.Fprintf(platform.Stdout, "removed soho feedback hook from %s\n", settings)
-			} else if names := hookEventNames(after); len(names) == 0 {
-				_, _ = fmt.Fprintf(platform.Stdout, "removed soho hooks from %s\n", settings)
-			} else {
-				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (%s)\n", settings, strings.Join(names, ", "))
-			}
-			noteUntrackedHookFile(settings, env, false)
 		}
 		writeLocalStopHook(root, guard)
 	}
@@ -867,7 +871,8 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 				}
 				unchanged := after != nil && before != nil && *after == *before && note == ""
 				removalOnly := feedbackRemovalOnly(before, after)
-				if !unchanged {
+				skipEmptyRemoval := !removalOnly && len(hookEventKeys(after)) == 0 && claudeHookMask(before) == 0
+				if !unchanged && !skipEmptyRemoval {
 					if removalOnly {
 						if note == "" || (after != nil && (before == nil || *after != *before)) {
 							_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", settings)
@@ -891,14 +896,18 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 				if skippedLocalHooks {
 					printSharedHooksDestinationSkipped(root, env, cache)
 				} else if before == nil || after == nil || *before != *after {
-					if feedbackRemovalOnly(before, after) {
-						_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", settings)
-					} else {
-						names := hookEventKeys(after)
-						if len(names) == 0 {
-							_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho hooks from %s\n", settings)
+					removalOnly := feedbackRemovalOnly(before, after)
+					skipEmptyRemoval := after == nil || (!removalOnly && len(hookEventKeys(after)) == 0 && claudeHookMask(before) == 0)
+					if !skipEmptyRemoval {
+						if removalOnly {
+							_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", settings)
 						} else {
-							_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: %s hooks\n", settings, strings.Join(names, " + "))
+							names := hookEventKeys(after)
+							if len(names) == 0 {
+								_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho hooks from %s\n", settings)
+							} else {
+								_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: %s hooks\n", settings, strings.Join(names, " + "))
+							}
 						}
 					}
 				}

@@ -3353,3 +3353,16 @@ func Label(env platform.Env, address, key, value string) error {
 	b := &backend{env: env, client: hc.New(env)}
 	return b.client.Label(context.Background(), address, key+"="+value)
 }
+
+// CallerContext returns the identity claimed from the inherited environment,
+// resolving the soho session within ctx. The session resolution may issue the
+// instance's one hc get on the first read (it is memoized per Services); the
+// environment fields themselves are pure.
+func (b *backend) CallerContext(ctx context.Context) transport.Caller {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pane := b.env.Get("HC_TERMINAL_ID")
+	session, _ := b.session(ctx, transport.Call{})
+	return transport.Caller{Inside: pane != "", PaneID: pane, WorkspaceID: session, TabID: ""}
+}
