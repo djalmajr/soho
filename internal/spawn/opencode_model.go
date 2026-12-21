@@ -33,12 +33,11 @@ import (
 // The database is read once; a verified match is authoritative for the model
 // and allows one short footer read for the observed variant, while unreadable
 // database evidence falls back to the footer, read immediately and retried
-// while the worker has not drawn a usable footer yet. SOH-574: a footer of
-// another model decides only when the same other model has been seen on
-// every read for at least openCodeModelMismatchStable, because opencode
-// can show its last-used model for about 0.6 s until a slow provider
-// catalog loads (fix round 1: the earlier two-read count at 150 ms spacing
-// still confirmed a 0.3-0.6 s stale footer).
+// while the worker has not drawn a usable footer yet. SOH-574 and SOH-938: a
+// footer of another model decides only when the same other model has been
+// seen on every read for at least openCodeModelMismatchStable. OpenCode 2.6.6
+// can show a placeholder or last-used model for about 2 s until the configured
+// model loads, so the stability bound is 5 s and the retry window is 12 s.
 
 const (
 	openCodeModelQueryTimeoutMS = 5000
@@ -51,6 +50,7 @@ const (
 	openCodeStandaloneCatalogTimeoutMS = 15000
 	openCodeModelFooterPrefix          = "Build auto · "
 	openCodeModelFooterSep             = " · "
+	openCodeModelPlaceholder           = "No provider selected"
 	// openCodeModelFooterGutter is the left gutter the OpenCode TUI draws
 	// before its footer text (the Core-rendered form).
 	openCodeModelFooterGutter = "┃"
@@ -63,10 +63,11 @@ const (
 	// override the canonical database model.
 	openCodeModelFooterReadCap = 150 * time.Millisecond
 	// openCodeModelMismatchStable is how long the same other-model footer
-	// must be seen on every read before it counts as a mismatch (SOH-574):
-	// opencode shows its last-used model for about 0.6 s, so two reads
-	// 150 ms apart cannot tell a stale footer from a stable wrong model.
-	openCodeModelMismatchStable = time.Second
+	// must be seen on every read before it counts as a mismatch (SOH-574 and
+	// SOH-938): OpenCode 2.6.6 can show a placeholder or last-used model for
+	// about 2 s, so the bound is 5 s; two reads 150 ms apart cannot tell a
+	// stale footer from a stable wrong model.
+	openCodeModelMismatchStable = 5 * time.Second
 )
 
 var (
@@ -74,8 +75,9 @@ var (
 	// just-opened worker is still drawing its footer.
 	openCodeModelRetryInterval = 150 * time.Millisecond
 	// openCodeModelRetryWindow bounds those retries; the startup budget can
-	// shorten it further. Variables so tests can shrink them.
-	openCodeModelRetryWindow = 2 * time.Second
+	// shorten it further. SOH-938 uses 12 s for the OpenCode 2.6.6 startup
+	// placeholder. Variables so tests can shrink them.
+	openCodeModelRetryWindow = 12 * time.Second
 )
 
 type openCodeModelState int
@@ -104,7 +106,7 @@ type openCodeModelCheck struct {
 // deadline, the caller's launch instant plus its startup budget: the database
 // is read once, and the footer is read immediately, then retried while it
 // yields no usable model or only an other-model footer not yet seen for
-// openCodeModelMismatchStable (SOH-574 fix round 1).
+// openCodeModelMismatchStable (SOH-574 and SOH-938).
 // A window or deadline shorter than that stability bound can never confirm
 // a mismatch, so it ends unreadable instead.
 // Each footer read uses the shorter of
@@ -131,7 +133,7 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 	// is only a candidate (SOH-574): opencode briefly shows its last-used
 	// model until a slow provider catalog loads, so a mismatch needs the
 	// same other model on every read for at least
-	// openCodeModelMismatchStable (1 s, past the ~0.6 s stale footer),
+	// openCodeModelMismatchStable (5 s, past the ~2 s placeholder),
 	// measured from the first read that showed it; a changed footer or an
 	// unreadable read restarts that clock. A matching footer verifies at
 	// once, and a candidate the window ends on stays unreadable — so a
@@ -361,10 +363,14 @@ func openCodeDBModelMatches(providerWanted, idWanted, dbModel string) bool {
 // left gutter): the text up to the final " · " is the model and the text after
 // it the variant, or the whole remainder is the model when the footer carries
 // no variant separator. A line that merely contains "Build auto" mid-line is
-// not a footer.
+// not a footer. A provider-selection placeholder is unreadable even when it
+// lacks the Build auto prefix, so it cannot become an effective model.
 func opencodeFooter(screen string) (model, variant string) {
 	lines := strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(lines[i], openCodeModelPlaceholder) {
+			return "", ""
+		}
 		value, ok := opencodeFooterText(lines[i])
 		if !ok {
 			continue

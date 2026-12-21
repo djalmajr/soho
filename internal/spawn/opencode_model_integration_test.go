@@ -226,8 +226,8 @@ func countSqliteCalls(t *testing.T, bin string) int {
 func TestOpenCodeStartModelRetry(t *testing.T) {
 	// The production bounds are part of the contract, pinned before the
 	// retry tests shrink them.
-	if openCodeModelRetryInterval != 150*time.Millisecond || openCodeModelRetryWindow != 2*time.Second || openCodeModelFooterReadCap != 150*time.Millisecond {
-		t.Fatalf("observation bounds = %s/%s/%s, want the 150ms/2s/150ms contract", openCodeModelRetryInterval, openCodeModelRetryWindow, openCodeModelFooterReadCap)
+	if openCodeModelRetryInterval != 150*time.Millisecond || openCodeModelRetryWindow != 12*time.Second || openCodeModelFooterReadCap != 150*time.Millisecond || openCodeModelMismatchStable != 5*time.Second {
+		t.Fatalf("observation bounds = %s/%s/%s/%s, want the 150ms/12s/150ms/5s contract", openCodeModelRetryInterval, openCodeModelRetryWindow, openCodeModelFooterReadCap, openCodeModelMismatchStable)
 	}
 	savedInterval, savedWindow := openCodeModelRetryInterval, openCodeModelRetryWindow
 	openCodeModelRetryInterval, openCodeModelRetryWindow = 5*time.Millisecond, 40*time.Millisecond
@@ -476,6 +476,9 @@ func TestOpenCodeFooterModel(t *testing.T) {
 		{name: "empty model segment", screen: "Build auto ·  · high\n"},
 		{name: "partial redraw after a complete footer is unreadable", screen: "Build auto · Old Model · high\nBuild auto · · high\n"},
 		{name: "partial redraw with a leading separator dot", screen: "Build auto · · high\n"},
+		{name: "provider selection placeholder is unreadable", screen: "Build auto · No provider selected Connect a provider\n"},
+		{name: "bare provider selection placeholder is unreadable", screen: "No provider selected Connect a provider\n"},
+		{name: "placeholder after a valid footer is unreadable", screen: "Build auto · Test Model Testprovider · high\nNo provider selected Connect a provider\n"},
 		{name: "trailing separator stays in the model segment", screen: "Build auto · New Model · \n", wantModel: "New Model ·"},
 		{name: "variant redraw in progress is not a variant", screen: "Build auto · New Model · ·\n", wantModel: "New Model"},
 	}
