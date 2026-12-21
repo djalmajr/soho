@@ -60,6 +60,27 @@ func (f *configDirKindSpawnFixture) conn(t *testing.T, kind string) *fakeSpawnRP
 	return conn
 }
 
+func assertConfigDirKindSpawnApplied(t *testing.T, f *configDirKindSpawnFixture, kind string, args []string, wantDir, wantFrom string) {
+	t.Helper()
+	f.installHc(t, kind)
+	conn := f.conn(t, kind)
+	out, stderr, _ := spawnHcWithConn(t, f.bin, args, f.ctx, f.env, f.cwd, conn)
+	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+		t.Fatalf("spawn did not become ready: %s", out.String())
+	}
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	envGot, _ := params["env"].(map[string]any)
+	if envGot["CLAUDE_CONFIG_DIR"] != wantDir {
+		t.Fatalf("env=%v, want CLAUDE_CONFIG_DIR=%q", envGot, wantDir)
+	}
+	if strings.Contains(stderr.String(), "config_dir is for kind") {
+		t.Fatalf("applied config_dir was dropped: %s", stderr.String())
+	}
+	if !spawnJSONHasField(t, out.String(), `"config_dir": "`+wantDir+`"`) || !spawnJSONHasField(t, out.String(), `"config_dir_from": "`+wantFrom+`"`) {
+		t.Fatalf("spawn JSON lost the applied directory or origin: %s", out.String())
+	}
+}
+
 func TestConfigDirKindLaneDropThroughSpawn(t *testing.T) {
 	f := newConfigDirKindSpawnFixture(t, "pi")
 	f.installHc(t, "pi")
@@ -122,6 +143,7 @@ func TestConfigDirKindExplicitFlagStillRefused(t *testing.T) {
 
 func TestConfigDirKindRoleDropThroughSpawn(t *testing.T) {
 	f := newConfigDirKindSpawnFixture(t, "claude")
+	delete(f.env, "SOHO_LANE_REVIEW_CONFIG_DIR")
 	f.env["SOHO_ROLE_REVIEWER_KIND"] = "codex"
 	f.env["SOHO_ROLE_REVIEWER_CONFIG_DIR"] = f.dir
 	f.installHc(t, "claude")
@@ -141,5 +163,62 @@ func TestConfigDirKindRoleDropThroughSpawn(t *testing.T) {
 	want := "spawn: role.reviewer.config_dir is for kind 'codex'; this claude worker starts without it"
 	if strings.Count(stderr.String(), want) != 1 {
 		t.Fatalf("stderr=%q, want one %q line", stderr.String(), want)
+	}
+}
+
+func TestConfigDirKindSameKindFlagThroughSpawn(t *testing.T) {
+	f := newConfigDirKindSpawnFixture(t, "claude")
+	assertConfigDirKindSpawnApplied(t, f, "claude", []string{"reviewer", "--kind", "claude"}, f.dir, "lane.review.config_dir")
+}
+
+func TestConfigDirKindUnsetLayerKindThroughSpawn(t *testing.T) {
+	t.Run("lane without kind", func(t *testing.T) {
+		f := newConfigDirKindSpawnFixture(t, "claude")
+		delete(f.env, "SOHO_LANE_REVIEW_KIND")
+		assertConfigDirKindSpawnApplied(t, f, "claude", []string{"reviewer"}, f.dir, "lane.review.config_dir")
+	})
+
+	t.Run("role without kind or lane kind", func(t *testing.T) {
+		f := newConfigDirKindSpawnFixture(t, "claude")
+		delete(f.env, "SOHO_LANE_REVIEW_KIND")
+		roleDir := configDirFixtureDir(t)
+		f.env["SOHO_ROLE_REVIEWER_CONFIG_DIR"] = roleDir
+		assertConfigDirKindSpawnApplied(t, f, "claude", []string{"reviewer"}, roleDir, "role.reviewer.config_dir")
+	})
+
+	t.Run("lanes off", func(t *testing.T) {
+		f := newConfigDirKindSpawnFixture(t, "claude")
+		f.env["SOHO_LANES"] = "off"
+		roleDir := configDirFixtureDir(t)
+		f.env["SOHO_ROLE_REVIEWER_CONFIG_DIR"] = roleDir
+		assertConfigDirKindSpawnApplied(t, f, "claude", []string{"reviewer"}, roleDir, "role.reviewer.config_dir")
+	})
+}
+
+func TestConfigDirKindDroppedRoleFallsBackToLaneThroughSpawn(t *testing.T) {
+	f := newConfigDirKindSpawnFixture(t, "claude")
+	roleDir := configDirFixtureDir(t)
+	f.env["SOHO_ROLE_REVIEWER_KIND"] = "codex"
+	f.env["SOHO_ROLE_REVIEWER_CONFIG_DIR"] = roleDir
+	f.installHc(t, "claude")
+	conn := f.conn(t, "claude")
+	out, stderr, _ := spawnHcWithConn(t, f.bin, []string{"reviewer", "--kind", "claude"}, f.ctx, f.env, f.cwd, conn)
+	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+		t.Fatalf("spawn did not become ready: %s", out.String())
+	}
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	envGot, _ := params["env"].(map[string]any)
+	if envGot["CLAUDE_CONFIG_DIR"] != f.dir {
+		t.Fatalf("env=%v, want the lane fallback CLAUDE_CONFIG_DIR=%q", envGot, f.dir)
+	}
+	if _, present := envGot["CODEX_HOME"]; present {
+		t.Fatalf("dropped role config_dir reached the start env: %v", envGot)
+	}
+	want := "spawn: role.reviewer.config_dir is for kind 'codex'; this claude worker starts without it"
+	if strings.Count(stderr.String(), want) != 1 {
+		t.Fatalf("stderr=%q, want one role drop line %q", stderr.String(), want)
+	}
+	if !spawnJSONHasField(t, out.String(), `"config_dir": "`+f.dir+`"`) || !spawnJSONHasField(t, out.String(), `"config_dir_from": "lane.review.config_dir"`) {
+		t.Fatalf("spawn JSON did not name the lane fallback: %s", out.String())
 	}
 }

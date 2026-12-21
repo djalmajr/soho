@@ -142,13 +142,21 @@ func resolveRoleSettingsInLane(role, lane string, ctx *Config, env platform.Env,
 			} else if strings.HasPrefix(from, "lane.") {
 				configuredKind = Cfg(ctx, LaneKey(lane, "kind"), "", env)
 			}
-			if configuredKind == r.Kind {
+			if configuredKind == "" || configuredKind == r.Kind {
 				r.ConfigDir, r.ConfigDirFrom = value, from
 			} else {
 				r.ConfigDir = ""
 				r.ConfigDirFrom = fmt.Sprintf("%s (kind %s; effective kind %s)", from, configuredKind, r.Kind)
 				r.DiscardedConfigDirFrom = from
 				r.DiscardedConfigDirKind = configuredKind
+				if roleConfig && lane != "" {
+					if laneValue := Cfg(ctx, LaneKey(lane, "config_dir"), "", env); laneValue != "" {
+						laneConfiguredKind := Cfg(ctx, LaneKey(lane, "kind"), "", env)
+						if laneConfiguredKind == "" || laneConfiguredKind == r.Kind {
+							r.ConfigDir, r.ConfigDirFrom = laneValue, fmt.Sprintf("lane.%s.config_dir", lane)
+						}
+					}
+				}
 			}
 		} else {
 			r.ConfigDirFrom = "default"

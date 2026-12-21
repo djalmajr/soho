@@ -113,3 +113,101 @@ func TestResolveConfigDirKindExplicitFlagIsNotDropped(t *testing.T) {
 		t.Fatalf("explicit flag: ConfigDir=%q From=%q, want %q and flag", got.ConfigDir, got.ConfigDirFrom, flagDir)
 	}
 }
+
+func TestResolveConfigDirKindExplicitSameKindFlag(t *testing.T) {
+	env, repo := fixture(t)
+	dir := filepath.Join(t.TempDir(), "lane-profile")
+	write(t, filepath.Join(repo, ".agents", "soho.conf"),
+		"lanes=on\nlane.review.roles=reviewer\nlane.review.kind=claude\nlane.review.config_dir="+dir+"\n")
+	ctx := LoadConfig(env, repo)
+
+	got := ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{Kind: "claude"})
+	if got.ConfigDir != dir || got.ConfigDirFrom != "lane.review.config_dir" || got.DiscardedConfigDirFrom != "" {
+		t.Fatalf("same-kind flag: ConfigDir=%q From=%q Discarded=%q, want %q and lane.review.config_dir with no discard", got.ConfigDir, got.ConfigDirFrom, got.DiscardedConfigDirFrom, dir)
+	}
+}
+
+func TestResolveConfigDirKindUnsetLayerKindApplies(t *testing.T) {
+	t.Run("lane without kind", func(t *testing.T) {
+		env, repo := fixture(t)
+		roles := filepath.Join(t.TempDir(), "roles")
+		env["SOHO_ROLES"] = roles
+		write(t, filepath.Join(roles, "reviewer.md"), "---\nkind: claude\n---\n")
+		dir := filepath.Join(t.TempDir(), "lane-profile")
+		write(t, filepath.Join(repo, ".agents", "soho.conf"),
+			"lanes=on\nlane.review.roles=reviewer\nlane.review.config_dir="+dir+"\n")
+		ctx := LoadConfig(env, repo)
+
+		got := ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{})
+		if got.ConfigDir != dir || got.ConfigDirFrom != "lane.review.config_dir" || got.DiscardedConfigDirFrom != "" {
+			t.Fatalf("lane without kind: ConfigDir=%q From=%q Discarded=%q, want %q and lane.review.config_dir with no discard", got.ConfigDir, got.ConfigDirFrom, got.DiscardedConfigDirFrom, dir)
+		}
+	})
+
+	t.Run("role without kind or lane kind", func(t *testing.T) {
+		env, repo := fixture(t)
+		roles := filepath.Join(t.TempDir(), "roles")
+		env["SOHO_ROLES"] = roles
+		write(t, filepath.Join(roles, "reviewer.md"), "---\nkind: claude\n---\n")
+		dir := filepath.Join(t.TempDir(), "role-profile")
+		write(t, filepath.Join(repo, ".agents", "soho.conf"),
+			"lanes=on\nlane.review.roles=reviewer\nrole.reviewer.config_dir="+dir+"\n")
+		ctx := LoadConfig(env, repo)
+
+		got := ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{})
+		if got.ConfigDir != dir || got.ConfigDirFrom != "role.reviewer.config_dir" || got.DiscardedConfigDirFrom != "" {
+			t.Fatalf("role without kind: ConfigDir=%q From=%q Discarded=%q, want %q and role.reviewer.config_dir with no discard", got.ConfigDir, got.ConfigDirFrom, got.DiscardedConfigDirFrom, dir)
+		}
+	})
+
+	t.Run("lanes off", func(t *testing.T) {
+		env, repo := fixture(t)
+		roles := filepath.Join(t.TempDir(), "roles")
+		env["SOHO_ROLES"] = roles
+		write(t, filepath.Join(roles, "reviewer.md"), "---\nkind: claude\n---\n")
+		dir := filepath.Join(t.TempDir(), "role-profile")
+		write(t, filepath.Join(repo, ".agents", "soho.conf"), "lanes=off\nrole.reviewer.config_dir="+dir+"\n")
+		ctx := LoadConfig(env, repo)
+
+		got := ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{})
+		if got.ConfigDir != dir || got.ConfigDirFrom != "role.reviewer.config_dir" || got.DiscardedConfigDirFrom != "" {
+			t.Fatalf("lanes off: ConfigDir=%q From=%q Discarded=%q, want %q and role.reviewer.config_dir with no discard", got.ConfigDir, got.ConfigDirFrom, got.DiscardedConfigDirFrom, dir)
+		}
+	})
+}
+
+func TestResolveConfigDirKindDroppedRoleFallsBackToLane(t *testing.T) {
+	t.Run("configured lane kind", func(t *testing.T) {
+		env, repo := fixture(t)
+		roleDir := filepath.Join(t.TempDir(), "role-profile")
+		laneDir := filepath.Join(t.TempDir(), "lane-profile")
+		write(t, filepath.Join(repo, ".agents", "soho.conf"),
+			"lanes=on\nlane.review.roles=reviewer\nlane.review.kind=claude\nlane.review.config_dir="+laneDir+"\nrole.reviewer.kind=codex\nrole.reviewer.config_dir="+roleDir+"\n")
+		ctx := LoadConfig(env, repo)
+
+		got := ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{Kind: "claude"})
+		if got.ConfigDir != laneDir || got.ConfigDirFrom != "lane.review.config_dir" {
+			t.Fatalf("configured lane fallback: ConfigDir=%q From=%q, want %q and lane.review.config_dir", got.ConfigDir, got.ConfigDirFrom, laneDir)
+		}
+		if got.DiscardedConfigDirFrom != "role.reviewer.config_dir" || got.DiscardedConfigDirKind != "codex" {
+			t.Fatalf("configured lane fallback: Discarded=%q/%q, want the role origin and codex kind", got.DiscardedConfigDirFrom, got.DiscardedConfigDirKind)
+		}
+	})
+
+	t.Run("lane without kind", func(t *testing.T) {
+		env, repo := fixture(t)
+		roleDir := filepath.Join(t.TempDir(), "role-profile")
+		laneDir := filepath.Join(t.TempDir(), "lane-profile")
+		write(t, filepath.Join(repo, ".agents", "soho.conf"),
+			"lanes=on\nlane.review.roles=reviewer\nlane.review.config_dir="+laneDir+"\nrole.reviewer.kind=codex\nrole.reviewer.config_dir="+roleDir+"\n")
+		ctx := LoadConfig(env, repo)
+
+		got := ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{Kind: "claude"})
+		if got.ConfigDir != laneDir || got.ConfigDirFrom != "lane.review.config_dir" {
+			t.Fatalf("unset lane fallback: ConfigDir=%q From=%q, want %q and lane.review.config_dir", got.ConfigDir, got.ConfigDirFrom, laneDir)
+		}
+		if got.DiscardedConfigDirFrom != "role.reviewer.config_dir" || got.DiscardedConfigDirKind != "codex" {
+			t.Fatalf("unset lane fallback: Discarded=%q/%q, want the role origin and codex kind", got.DiscardedConfigDirFrom, got.DiscardedConfigDirKind)
+		}
+	})
+}
