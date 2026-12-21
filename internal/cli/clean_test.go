@@ -73,10 +73,14 @@ func TestCleanKeepsChangedRowAndArtifacts(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
+	addLaterGoneRow(t, state)
 	hookCalled := false
 	var hookErr error
 	oldHook := cleanBeforeRemoveHook
 	cleanBeforeRemoveHook = func(line string) {
+		if line != row {
+			return
+		}
 		hookCalled = true
 		core.WithRosterLock(state, func() {
 			path := filepath.Join(state, "agents.tsv")
@@ -115,6 +119,29 @@ func TestCleanKeepsChangedRowAndArtifacts(t *testing.T) {
 	if strings.Contains(out, "dropped gone agent worker") {
 		t.Fatalf("clean reported dropping the changed row: %q", out)
 	}
+	assertLaterGoneRowDropped(t, state, out)
+}
+
+// addLaterGoneRow puts a second gone worker after the first row, so that a
+// test on one skipped row also proves that the sweep goes on.
+func addLaterGoneRow(t *testing.T, state string) {
+	t.Helper()
+	path := filepath.Join(state, "agents.tsv")
+	raw, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	later := releaseRow("later", "p-later", "1", "implementer", false, "/tmp/work")
+	if err := os.WriteFile(path, append(raw, []byte(later+"\n")...), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func assertLaterGoneRowDropped(t *testing.T, state, out string) {
+	t.Helper()
+	if !strings.Contains(out, "dropped gone agent later") || core.RosterLine(state, "later") != "" {
+		t.Fatalf("the skipped row stopped the sweep: stdout=%q rows=%q", out, core.RosterRows(state))
+	}
 }
 
 func TestCleanAlreadyGoneRowWarnsAndKeepsArtifacts(t *testing.T) {
@@ -124,6 +151,7 @@ func TestCleanAlreadyGoneRowWarnsAndKeepsArtifacts(t *testing.T) {
 	if err := os.WriteFile(waitPath, []byte("wait-bytes\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
+	addLaterGoneRow(t, state)
 	oldHook := cleanBeforeRemoveHook
 	cleanBeforeRemoveHook = func(line string) {
 		core.WithRosterLock(state, func() {
@@ -150,6 +178,7 @@ func TestCleanAlreadyGoneRowWarnsAndKeepsArtifacts(t *testing.T) {
 	if _, err := os.Stat(waitPath); err != nil {
 		t.Fatalf("wait marker was removed with the already-gone row: %v", err)
 	}
+	assertLaterGoneRowDropped(t, state, out)
 }
 
 func TestCleanUnreadableRosterRefuses(t *testing.T) {
