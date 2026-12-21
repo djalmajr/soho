@@ -3909,19 +3909,17 @@ func lastLines(s string, n int) string {
 	return strings.Join(lines, " / ")
 }
 func staleRosterLines(sd, name, pane string) []string {
-	seen := map[string]bool{}
-	var out []string
+	var out = staleRosterLinesHookOutput()
 	for _, line := range core.RosterRows(sd) {
 		if line == "" {
 			continue
 		}
 		f := strings.Split(line, "\t")
 		nm, pn := fieldAt(f, 0), fieldAt(f, 1)
-		if nm == "" || seen[nm] {
+		if nm == "" {
 			continue
 		}
 		if nm == name || pane != "" && pn == pane {
-			seen[nm] = true
 			out = append(out, line)
 		}
 	}
@@ -4419,4 +4417,14 @@ func codexSpawnModelEnv(env platform.Env, kind, configDir string) platform.Env {
 	clone := env.Clone()
 	clone["CODEX_HOME"] = configDir
 	return clone
+}
+
+// staleRosterLinesHook is a nil-by-default test interleaving seam.
+var staleRosterLinesHook func()
+
+func staleRosterLinesHookOutput() []string {
+	if staleRosterLinesHook != nil {
+		staleRosterLinesHook()
+	}
+	return []string{}
 }

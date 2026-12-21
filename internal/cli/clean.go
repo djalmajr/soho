@@ -10,9 +10,15 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/taskreport"
+	"github.com/djalmajr/soho/internal/text"
 )
 
 var cleanDaysPattern = regexp.MustCompile(`^[0-9]+$`)
+
+// cleanBeforeRemoveHook is a nil-by-default test interleaving seam. It runs
+// after the roster snapshot and before the compare-and-remove lock.
+var cleanBeforeRemoveHook func(string)
 
 func cmdClean(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 	days := "7"
@@ -34,7 +40,7 @@ func cmdClean(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 	if err != nil {
 		core.DieFriction(fmt.Sprintf("clean: could not read %s (%v)", waitDir, err), 4, frictionLogPath, "clean")
 	}
-	for _, line := range core.RosterRows(sd) {
+	for _, line := range strictCleanRosterRows(sd) {
 		f := strings.Split(line, "\t")
 		name, pane := f[0], ""
 		if len(f) > 1 {
@@ -55,8 +61,19 @@ func cmdClean(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 		}
 		// Retire only the exact row read above, under the roster lock: a row
 		// that a concurrent spawn or accept replaced is left alone (SOH-942).
-		if removed, err := core.RosterRemoveIf(sd, pane, line); err != nil || !removed {
+		if cleanBeforeRemoveHook != nil {
+			cleanBeforeRemoveHook(line)
+		}
+		removed, removeErr := core.RosterRemoveIf(sd, pane, line)
+		if removeErr != nil {
+			core.DieFriction(fmt.Sprintf("clean: could not remove the verified roster row of '%s': %s", name, text.SanitizeCause(removeErr.Error())), 4, frictionLogPath, "clean")
+		}
+		if !removed {
+			core.Warn(fmt.Sprintf("clean: roster row for '%s' changed or is already gone; leaving its report and wait state in place", name), frictionLogPath, "clean")
 			continue
+		}
+		if err := taskreport.RetireTaskReportPointer(sd, name); err != nil {
+			core.DieFriction("clean: could not retire task pointer: "+text.SanitizeCause(err.Error()), 4, frictionLogPath, "clean")
 		}
 		_ = os.Remove(core.LastReportPath(sd, name))
 		for _, entry := range waitEntries {
@@ -136,4 +153,19 @@ func parseCleanDays(value string) (int64, error) {
 		}
 	}
 	return n, nil
+}
+
+func strictCleanRosterRows(sd string) []string {
+	lines, err := core.StrictRosterLines(sd)
+	if err != nil {
+		core.DieFriction(err.Error(), 4, "", "clean")
+	}
+	out := make([]string, 0, len(lines))
+	for _, line := range lines {
+		if line == "" || strings.HasPrefix(line, "#") {
+			continue
+		}
+		out = append(out, line)
+	}
+	return out
 }

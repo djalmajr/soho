@@ -405,6 +405,34 @@ func TestReleasedPanesWriteRefusesUnreadableRegistry(t *testing.T) {
 	}
 }
 
+func TestReleasedPanesRecordRefusesUnreadableRegistry(t *testing.T) {
+	env, ctx, cwd, state := releasedPanesWriteFixture(t, []string{"ws:p2"}, nil)
+	writeFixtureRows(t, state, []string{"old\tws:p2\tgrok\t20261001T120000"})
+	path := filepath.Join(state, releasedPanesFile)
+	before, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deny := testutil.DenyFileReads(t, path)
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		ReleasedPanesRecord(ctx, env, cwd, "new", "ws:p2", "grok")
+	}()
+	deny()
+	exit, ok := recovered.(*platform.ExitError)
+	if !ok || exit.Code != 4 || !exit.Friction {
+		t.Fatalf("released-panes read failure recovered as %#v; want a friction exit 4", recovered)
+	}
+	after, err := os.ReadFile(path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != string(before) {
+		t.Fatalf("registry changed after the refusal: %q", after)
+	}
+}
+
 func TestReleasedPanesRefusedInsideSkill(t *testing.T) {
 	// Like the other state files, the registry refuses to be written inside
 	// the skill dir; the refusal dies before anything is written.

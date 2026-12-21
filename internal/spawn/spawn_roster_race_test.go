@@ -169,6 +169,141 @@ func runSpawnStaleRowRace(t *testing.T, mode string) (spawnRaceResult, string) {
 	return result, core.RosterLine(sd, "worker")
 }
 
+func TestSpawnStaleRowsRetireEveryDuplicate(t *testing.T) {
+	sd := t.TempDir()
+	first := raceOldRow
+	second := strings.Replace(first, "p-worker", "p-other", 1)
+	second = strings.Replace(second, "\told\t", "\told-2\t", 1)
+	third := strings.Replace(first, "\told\t", "\told-3\t", 1)
+	roster := "# name\tpane\n" + first + "\n" + first + "\n" + second + "\n" + third + "\n"
+	if err := os.WriteFile(filepath.Join(sd, "agents.tsv"), []byte(roster), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	selected := staleRosterLines(sd, "worker", "")
+	if len(selected) != 4 {
+		t.Fatalf("stale selector returned %d rows (%q), want every duplicate and the different-pane/same-pane rows", len(selected), selected)
+	}
+	env := platform.Env{"SOHO_DIR": filepath.Dir(sd), "HERDR_WORKSPACE_ID": filepath.Base(sd)}
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	for _, stale := range selected {
+		removeStaleRosterRow(sd, stale, ctx, env)
+	}
+	if rows := core.RosterRows(sd); len(rows) != 0 {
+		t.Fatalf("stale rows survived exact removal: %q", rows)
+	}
+}
+
+func runConcurrentSpawn(f spawnFixture, args []string) <-chan int {
+	done := make(chan int, 1)
+	go func() {
+		code := 0
+		func() {
+			defer func() {
+				if value := recover(); value != nil {
+					if exit, ok := value.(*platform.ExitError); ok {
+						code = exit.Code
+					} else {
+						code = -1
+					}
+				}
+			}()
+			CmdSpawn(args, f.ctx, f.env, f.cwd)
+		}()
+		done <- code
+	}()
+	return done
+}
+
+func TestSpawnConcurrentFreshSpawnsRetireDuplicates(t *testing.T) {
+	f := newSpawnFixture(t, freshSpawnRules())
+	configureSpawnFixture(t, &f)
+	sd := filepath.Join(f.state, "ws")
+	f.roster(t, raceOldRow, raceOtherRow)
+	gate := filepath.Join(t.TempDir(), "read-gate")
+	rules := []fakecli.Rule{{
+		Argv:     []string{"agent", "read", "new-worker", "--source", "visible", "--lines", "40"},
+		WaitFile: gate,
+		Stdout:   "working\n",
+	}}
+	rules = append(rules, freshSpawnRules()...)
+	fakeDir := t.TempDir()
+	if _, err := fakecli.Install(t, fakeDir, "herdr", rules); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, fakeDir, "grok", nil); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{}
+	testutil.MergeEnv(env, fakecli.Env(f.env.List(), fakeDir))
+	f.env = env
+	f.env["HERDR_ENV"] = "1"
+	f.env["SOHO_REGRID"] = "off"
+	f.bin = fakeDir
+	args := []string{"worker", "--name", "new-worker", "--kind", "grok", "--pane", "p-worker", "--fresh"}
+	lockStarted := make(chan struct{})
+	releaseLock := make(chan struct{})
+	lockDone := make(chan struct{})
+	go func() {
+		core.WithRosterLock(sd, func() {
+			close(lockStarted)
+			<-releaseLock
+		})
+		close(lockDone)
+	}()
+	<-lockStarted
+	hookCalled := make(chan struct{}, 2)
+	oldHook := staleRosterLinesHook
+	staleRosterLinesHook = func() { hookCalled <- struct{}{} }
+	t.Cleanup(func() { staleRosterLinesHook = oldHook })
+	first := runConcurrentSpawn(f, args)
+	second := runConcurrentSpawn(f, args)
+	if err := os.WriteFile(gate, []byte("read\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for i := 0; i < 2; i++ {
+		select {
+		case <-hookCalled:
+		case <-time.After(10 * time.Second):
+			t.Fatal("both concurrent spawns did not reach stale selection")
+		}
+	}
+	close(releaseLock)
+	<-lockDone
+	for _, done := range []<-chan int{first, second} {
+		select {
+		case code := <-done:
+			if code != 0 {
+				t.Fatalf("concurrent spawn exit=%d", code)
+			}
+		case <-time.After(20 * time.Second):
+			t.Fatal("concurrent spawn did not finish")
+		}
+	}
+	staleRosterLinesHook = nil
+	initial := 0
+	for _, row := range core.RosterRows(sd) {
+		if strings.HasPrefix(row, "new-worker\t") {
+			initial++
+		}
+	}
+	if initial < 2 {
+		t.Fatalf("concurrent probe did not create duplicate rows: %q", core.RosterRows(sd))
+	}
+	code, out, errOut, _ := runCmdSpawn(t, f, args)
+	if code != 0 {
+		t.Fatalf("third spawn exit=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	count := 0
+	for _, row := range core.RosterRows(sd) {
+		if strings.HasPrefix(row, "new-worker\t") {
+			count++
+		}
+	}
+	if count != 1 {
+		t.Fatalf("third spawn left %d new-worker rows, want one: %q", count, core.RosterRows(sd))
+	}
+}
+
 func TestSpawnStaleRowChangedDuringRemoval(t *testing.T) {
 	result, row := runSpawnStaleRowRace(t, "changed")
 	if row != changedRaceRow() {

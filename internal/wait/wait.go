@@ -1527,7 +1527,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 			// rename-resolve or complete on it; every historical form passes
 			// through unchanged.
 			report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
-			if core.RosterLine(sd, agent) == "" {
+			if row := waitRosterLine(sd, agent); row == "" {
 				if complete, ok := completeTaskReportForMissingRoster(sd, agent); ok {
 					report = complete
 				}
@@ -2583,7 +2583,7 @@ func completeTaskReportForMissingRoster(sd, agent string) (string, bool) {
 	}
 	current, ok := pointer.Get("current")
 	path, ok := current.(string)
-	if !ok || path == "" {
+	if !ok || path == "" || path != core.LastReport(sd, agent) {
 		return "", false
 	}
 	report := core.FollowReportPointer(sd, agent, path)
@@ -2669,7 +2669,7 @@ func cmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string, matc
 		sd = core.StateDir(ctx, env, cwd)
 	}
 	for _, agent := range agents {
-		if core.RosterLine(sd, agent) == "" {
+		if row := waitRosterLine(sd, agent); row == "" {
 			if _, complete := completeTaskReportForMissingRoster(sd, agent); complete {
 				continue
 			}
@@ -3100,4 +3100,27 @@ func backgroundTaskSnippet(text string, loc []int) string {
 // identity source settledCitationRoot and the evidence audit share.
 func settledReportPointer(sd, agent string) *jsonjs.Object {
 	return taskreport.ReadTaskReportPointer(sd, agent)
+}
+
+// waitRosterLine distinguishes an absent row from an unreadable roster. The
+// legacy reader returns an empty row for both; the strict read is needed only
+// after that empty result so ordinary waits keep their existing fast path.
+func waitRosterLine(sd, agent string) string {
+	if row := core.RosterLine(sd, agent); row != "" {
+		return row
+	}
+	lines, err := core.StrictRosterLines(sd)
+	if err != nil {
+		core.DieFriction(err.Error(), 4, "", "wait")
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.HasPrefix(lines[i], "#") {
+			continue
+		}
+		fields := strings.Split(lines[i], "\t")
+		if len(fields) > 0 && fields[0] == agent {
+			return lines[i]
+		}
+	}
+	return ""
 }

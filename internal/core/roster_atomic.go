@@ -99,6 +99,18 @@ func (e *RosterRemoveRefusal) Error() string { return e.Msg }
 // old or the new content, never a mix. An absent roster is an empty
 // roster: a no-op with no error.
 func RosterRemoveIf(dir, pane, expectedRow string, beforeRemove ...func() (string, int)) (removed bool, err error) {
+	return rosterRemoveIf(dir, pane, expectedRow, false, beforeRemove...)
+}
+
+// RosterRemoveAllIf is the stale-row cleanup variant: every identical copy of
+// expectedRow is retired under the same lock and exact comparison. Other rows
+// for the pane are left untouched when an exact row is present; an absent
+// exact row with a conflicting pane still refuses.
+func RosterRemoveAllIf(dir, pane, expectedRow string) (removed bool, err error) {
+	return rosterRemoveIf(dir, pane, expectedRow, true)
+}
+
+func rosterRemoveIf(dir, pane, expectedRow string, allDuplicates bool, beforeRemove ...func() (string, int)) (removed bool, err error) {
 	check := func() (string, int) { return "", 0 }
 	if len(beforeRemove) > 0 && beforeRemove[0] != nil {
 		check = beforeRemove[0]
@@ -127,10 +139,10 @@ func RosterRemoveIf(dir, pane, expectedRow string, beforeRemove ...func() (strin
 		switch {
 		case matched == 0 && other == "":
 			return
-		case matched > 1:
+		case matched > 1 && !allDuplicates:
 			err = fmt.Errorf("the roster holds %d identical rows for pane %s; the roster is corrupt", matched, pane)
 			return
-		case other != "":
+		case other != "" && !(allDuplicates && matched > 0):
 			err = fmt.Errorf("the roster holds a row for pane %s that is not the verified row; the roster is corrupt", pane)
 			return
 		}

@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"bytes"
 	"encoding/json"
 	"os"
 	"path/filepath"
@@ -9,6 +10,7 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
@@ -147,6 +149,134 @@ func TestRosterLossAcceptSettlesMovedRowFromTaskReport(t *testing.T) {
 	r := f.runCommand(t, "accept", "worker")
 	if r.code != 0 || !strings.Contains(r.stdout, `"status":"done"`) || !strings.Contains(r.stdout, "released worker") {
 		t.Fatalf("accept exit=%d stdout=%q stderr=%q; want the complete report settled and the released orphan closed", r.code, r.stdout, r.stderr)
+	}
+}
+
+func TestReleaseUnreadableReleasedPanesKeepsRosterRow(t *testing.T) {
+	f := newOrphanReleaseFixture(t,
+		`[{"name":"worker","pane_id":"p-worker","agent_status":"idle"}]`,
+		`[{"pane_id":"p-worker"}]`, "", nil, []fakecli.Rule{
+			{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"name":"worker","agent_status":"idle"}}}`},
+			{Argv: []string{"pane", "report-metadata", "p-worker", "--source", "soho", "--clear-title"}},
+			{Argv: []string{"tab", "get", "t1"}, Stdout: `{"result":{"tab":{"label":"old"}}}`},
+			{Argv: []string{"tab", "rename", "t1", "herd"}},
+		})
+	addReleaseReport(t, f.state, "worker", false)
+	rosterPath := filepath.Join(f.state, "agents.tsv")
+	registryPath := filepath.Join(f.state, "released-panes.tsv")
+	rosterBefore, err := os.ReadFile(rosterPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	registryBefore, err := os.ReadFile(registryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	deny := testutil.DenyFileReads(t, registryPath)
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	var out, errOut bytes.Buffer
+	platform.Stdout, platform.Stderr = &out, &errOut
+	code := 0
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		code = Run([]string{"release", "worker"}, f.env)
+	}()
+	platform.Stdout, platform.Stderr = oldOut, oldErr
+	deny()
+	if recovered != nil {
+		t.Fatalf("release panicked instead of refusing: %v", recovered)
+	}
+	if code != 4 || !strings.Contains(errOut.String(), "released-panes registry is unreadable") {
+		t.Fatalf("release exit=%d stdout=%q stderr=%q; want the registry refusal", code, out.String(), errOut.String())
+	}
+	rosterAfter, err := os.ReadFile(rosterPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(rosterAfter) != string(rosterBefore) {
+		t.Fatalf("release removed the roster row after the registry refusal:\n%q\nwant:\n%q", rosterAfter, rosterBefore)
+	}
+	registryAfter, err := os.ReadFile(registryPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(registryAfter) != string(registryBefore) {
+		t.Fatalf("registry changed after the refusal: %q", registryAfter)
+	}
+}
+
+func TestReleaseSanitizesCorruptRosterCause(t *testing.T) {
+	f := newOrphanReleaseFixture(t,
+		`[{"name":"worker","pane_id":"p-worker","agent_status":"idle"}]`,
+		`[{"pane_id":"p-worker"}]`, "", nil, []fakecli.Rule{
+			{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"name":"worker","agent_status":"idle"}}}`},
+			{Argv: []string{"pane", "report-metadata", "p-worker", "--source", "soho", "--clear-title"}},
+			{Argv: []string{"tab", "get", "t1"}, Stdout: `{"result":{"tab":{"label":"old"}}}`},
+			{Argv: []string{"tab", "rename", "t1", "herd"}},
+		})
+	pane := "p-worker\x1b[2J"
+	first := releaseRow("worker", pane, "1", "implementer", false, "/tmp/work")
+	second := strings.Replace(first, "\tnow\t", "\tother-start\t", 1)
+	roster := "# header\n" + first + "\n" + second + "\n"
+	if err := os.WriteFile(filepath.Join(f.state, "agents.tsv"), []byte(roster), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	addReleaseReport(t, f.state, "worker", false)
+	r := f.run(t, "worker")
+	if r.code != 4 || !strings.Contains(r.stderr, "could not remove the verified roster row") || strings.Contains(r.stderr, "\x1b") || strings.Count(r.stderr, "\n") != 1 {
+		t.Fatalf("release exit=%d stdout=%q stderr=%q; want one sanitized refusal", r.code, r.stdout, r.stderr)
+	}
+	after, err := os.ReadFile(filepath.Join(f.state, "agents.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(after) != roster {
+		t.Fatalf("corrupt roster changed after the refusal: %q", after)
+	}
+}
+
+func TestRosterLossAcceptUnreadableRosterRefusesWithoutSettlement(t *testing.T) {
+	f := newOrphanReleaseFixture(t,
+		`[{"name":"worker","pane_id":"p-worker","agent_status":"idle"}]`,
+		`[{"pane_id":"p-worker"}]`, "", nil, []fakecli.Rule{
+			{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"name":"worker","agent_status":"idle"}}}`},
+			{Argv: []string{"pane", "get", "p-worker"}, Stdout: `{"result":{"pane":{"pane_id":"p-worker"}}}`},
+			{Argv: []string{"pane", "close", "p-worker"}},
+			{Argv: []string{"pane", "report-metadata", "p-worker", "--source", "soho", "--clear-title"}},
+		})
+	f.env["SOHO_REPORT_WORKING_MAX"] = "0"
+	report := filepath.Join(f.state, "reports", "worker.md")
+	if err := os.MkdirAll(filepath.Dir(report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	body := "# Report\n\n## Files changed\n- internal/core/state.go: fixed\n"
+	if err := os.WriteFile(report, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(core.LastReportPath(f.state, "worker"), []byte(report+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	pointer, err := json.Marshal(map[string]any{
+		"version": 1, "task_report": report, "current": report, "history": []string{}, "role": "implementer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.state, "task-report-worker.json"), pointer, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	deny := testutil.DenyFileReads(t, filepath.Join(f.state, "agents.tsv"))
+	r := f.runCommand(t, "accept", "worker")
+	deny()
+	if r.code != 4 || strings.Contains(r.stdout, `"status":"done"`) || !strings.Contains(r.stderr, "roster is unreadable") {
+		t.Fatalf("accept exit=%d stdout=%q stderr=%q; want the unreadable-roster refusal", r.code, r.stdout, r.stderr)
+	}
+	if _, err := os.Stat(filepath.Join(f.state, "accepted", "worker")); !os.IsNotExist(err) {
+		t.Fatalf("accept wrote an acceptance record: %v", err)
+	}
+	if len(callsTo(r.calls, "pane", "close", "p-worker")) != 0 {
+		t.Fatalf("accept closed the pane after the roster refusal: %#v", r.calls)
 	}
 }
 

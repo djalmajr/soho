@@ -518,9 +518,14 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		_, _ = fmt.Fprintln(platform.Stderr, err)
 		return 4
 	}
+	if !closes && pane != "" && created == "1" {
+		if err := core.ReleasedPanesRecordErr(ctx, env, cwd, agent, pane, field(2), line); err != nil {
+			core.DieFriction(fmt.Sprintf("release: could not record the released pane of '%s': %s", agent, text.SanitizeCause(err.Error())), 4, frictionLogPath, "release")
+		}
+	}
 	removed, removeErr := core.RosterRemoveIf(sd, pane, line)
 	if removeErr != nil {
-		core.DieFriction(fmt.Sprintf("release: could not remove the verified roster row of '%s': %v", agent, removeErr), 4, frictionLogPath, "release")
+		core.DieFriction(fmt.Sprintf("release: could not remove the verified roster row of '%s': %s", agent, text.SanitizeCause(removeErr.Error())), 4, frictionLogPath, "release")
 	}
 	if !removed && core.RosterLine(sd, agent) != "" {
 		core.DieFriction(fmt.Sprintf("release: roster row for '%s' changed before removal; retry", agent), 4, frictionLogPath, "release")
@@ -569,11 +574,6 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 	if !closes && pane != "" && created == "1" {
-		// The pane stays alive outside the roster: register it, like the
-		// other state files, so the orphan commands know this project
-		// released it. A pane the skill did not create (spawn --pane) is
-		// never registered: release --close must never close it later.
-		core.ReleasedPanesRecord(ctx, env, cwd, agent, pane, field(2), line)
 		if hcMode {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho: release: terminal %s stays open outside the roster; close it later with: soho release %s --close\n", pane, agent)
 		} else {

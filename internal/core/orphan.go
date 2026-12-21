@@ -127,7 +127,7 @@ func readReleasedPanesForWrite(dir string) ([]ReleasedPane, error) {
 // cause is kept, so a herdr outage never wipes the registry.
 func releasedPanesWrite(ctx *Config, env platform.Env, cwd string, mutate func(rows []ReleasedPane) []ReleasedPane) {
 	if err := releasedPanesWriteErr(ctx, env, cwd, mutate); err != nil {
-		panic(err)
+		platform.DieFriction(err.Error(), 4)
 	}
 }
 
@@ -208,8 +208,8 @@ func writeReleasedPanesErr(dir string, rows []ReleasedPane) error {
 }
 
 // ReleasedPanesRecordErr registers a release without --close and reports a
-// bounded registry write failure. It is the Pi failed-start variant of
-// ReleasedPanesRecord; the existing callers keep their panic-on-write behavior.
+// bounded registry read or write failure. ReleasedPanesRecord turns the same
+// failure into the standard friction refusal instead of a plain panic.
 func ReleasedPanesRecordErr(ctx *Config, env platform.Env, cwd string, name, pane, kind string, row ...string) error {
 	return releasedPanesWriteErr(ctx, env, cwd, func(rows []ReleasedPane) []ReleasedPane {
 		for i, existing := range rows {

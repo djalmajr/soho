@@ -229,7 +229,7 @@ func readoptEvalPath(p string) string {
 func removeStaleRosterRow(sd, stale string, ctx *core.Config, env platform.Env) {
 	fields := strings.Split(stale, "\t")
 	name, pane := fieldAt(fields, 0), fieldAt(fields, 1)
-	removed, removeErr := core.RosterRemoveIf(sd, pane, stale)
+	removed, removeErr := core.RosterRemoveAllIf(sd, pane, stale)
 	if removeErr != nil {
 		Warn(fmt.Sprintf("spawn: stale roster row for '%s' changed; leaving it in place (%s)", name, text.SanitizeCause(removeErr.Error())), ctx, env, "spawn")
 		return
