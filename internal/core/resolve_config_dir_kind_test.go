@@ -210,4 +210,28 @@ func TestResolveConfigDirKindDroppedRoleFallsBackToLane(t *testing.T) {
 			t.Fatalf("unset lane fallback: Discarded=%q/%q, want the role origin and codex kind", got.DiscardedConfigDirFrom, got.DiscardedConfigDirKind)
 		}
 	})
+
+	t.Run("lane kind differs from effective kind", func(t *testing.T) {
+		env, repo := fixture(t)
+		roleDir := filepath.Join(t.TempDir(), "role-profile")
+		laneDir := filepath.Join(t.TempDir(), "lane-profile")
+		write(t, filepath.Join(repo, ".agents", "soho.conf"),
+			"lanes=on\nlane.review.roles=reviewer\nlane.review.kind=codex\nlane.review.config_dir="+laneDir+"\nrole.reviewer.kind=pi\nrole.reviewer.config_dir="+roleDir+"\n")
+		ctx := LoadConfig(env, repo)
+
+		got := ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{Kind: "claude"})
+		if got.ConfigDir != "" || got.DiscardedConfigDirFrom != "role.reviewer.config_dir" || got.DiscardedConfigDirKind != "pi" {
+			t.Fatalf("mismatched lane fallback: ConfigDir=%q Discarded=%q/%q, want empty with the role origin and pi kind", got.ConfigDir, got.DiscardedConfigDirFrom, got.DiscardedConfigDirKind)
+		}
+	})
+}
+
+func TestResolveConfigDirKindNoConfiguredValueUsesDefault(t *testing.T) {
+	env, repo := fixture(t)
+	ctx := LoadConfig(env, repo)
+
+	got := ResolveRoleSettings("missing", &ctx, env, repo, RoleFlags{})
+	if got.ConfigDir != "" || got.ConfigDirFrom != "default" || got.DiscardedConfigDirFrom != "" || got.DiscardedConfigDirKind != "" {
+		t.Fatalf("no configured value: ConfigDir=%q From=%q Discarded=%q/%q, want empty default with no discard", got.ConfigDir, got.ConfigDirFrom, got.DiscardedConfigDirFrom, got.DiscardedConfigDirKind)
+	}
 }

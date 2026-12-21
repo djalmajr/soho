@@ -222,3 +222,96 @@ func TestConfigDirKindDroppedRoleFallsBackToLaneThroughSpawn(t *testing.T) {
 		t.Fatalf("spawn JSON did not name the lane fallback: %s", out.String())
 	}
 }
+
+func TestConfigDirKindDroppedRoleLaneKindMismatchThroughSpawn(t *testing.T) {
+	f := newConfigDirKindSpawnFixture(t, "claude")
+	roleDir := configDirFixtureDir(t)
+	f.env["SOHO_ROLE_REVIEWER_KIND"] = "pi"
+	f.env["SOHO_ROLE_REVIEWER_CONFIG_DIR"] = roleDir
+	f.env["SOHO_LANE_REVIEW_KIND"] = "codex"
+	f.installHc(t, "claude")
+	conn := f.conn(t, "claude")
+	out, stderr, _ := spawnHcWithConn(t, f.bin, []string{"reviewer", "--kind", "claude"}, f.ctx, f.env, f.cwd, conn)
+	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+		t.Fatalf("spawn did not become ready: %s", out.String())
+	}
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	envGot, _ := params["env"].(map[string]any)
+	if _, present := envGot["CLAUDE_CONFIG_DIR"]; present {
+		t.Fatalf("mismatched lane fallback reached CLAUDE_CONFIG_DIR: %v", envGot)
+	}
+	if _, present := envGot["CODEX_HOME"]; present {
+		t.Fatalf("mismatched lane fallback reached CODEX_HOME: %v", envGot)
+	}
+	want := "spawn: role.reviewer.config_dir is for kind 'pi'; this claude worker starts without it"
+	if strings.Count(stderr.String(), "config_dir is for kind") != 1 || strings.Count(stderr.String(), want) != 1 {
+		t.Fatalf("stderr=%q, want exactly one role drop line %q", stderr.String(), want)
+	}
+	if strings.Contains(out.String(), "config_dir") {
+		t.Fatalf("dropped fallback appeared in spawn JSON: %s", out.String())
+	}
+}
+
+func TestConfigDirKindUnsupportedConfiguredValueRefusedThroughSpawn(t *testing.T) {
+	for _, tc := range []struct {
+		name          string
+		unsetLaneKind bool
+	}{
+		{name: "matching lane kind", unsetLaneKind: false},
+		{name: "unset lane kind with pi role file", unsetLaneKind: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newConfigDirKindSpawnFixture(t, "pi")
+			if tc.unsetLaneKind {
+				delete(f.env, "SOHO_LANE_REVIEW_KIND")
+			} else {
+				f.env["SOHO_LANE_REVIEW_KIND"] = "pi"
+			}
+			f.installHc(t, "pi")
+			conn := f.conn(t, "pi")
+			exit, out, stderr, _ := spawnHcExitWithConn(t, f.bin, []string{"reviewer"}, f.ctx, f.env, f.cwd, conn)
+			want := "spawn: config_dir is not supported for kind 'pi' (claude and codex only)"
+			if exit == nil || exit.Code != 2 || exit.Msg != want {
+				t.Fatalf("exit=%+v stderr=%q, want code 2 and %q", exit, stderr.String(), want)
+			}
+			if conn.getConnectCount() != 0 || len(conn.getWritten()) != 0 {
+				t.Fatal("unsupported configured config_dir refusal started a terminal")
+			}
+			if line := rosterRowMaybe(t, f.state); strings.Contains(line, "reviewer") {
+				t.Fatalf("refusal wrote a roster row: %q", line)
+			}
+			if strings.Contains(out.String(), "config_dir") {
+				t.Fatalf("refused spawn emitted config_dir metadata: %s", out.String())
+			}
+		})
+	}
+}
+
+func TestConfigDirKindDroppedRoleFallsBackToLaneWithoutKindThroughSpawn(t *testing.T) {
+	f := newConfigDirKindSpawnFixture(t, "claude")
+	delete(f.env, "SOHO_LANE_REVIEW_KIND")
+	roleDir := configDirFixtureDir(t)
+	f.env["SOHO_ROLE_REVIEWER_KIND"] = "codex"
+	f.env["SOHO_ROLE_REVIEWER_CONFIG_DIR"] = roleDir
+	f.installHc(t, "claude")
+	conn := f.conn(t, "claude")
+	out, stderr, _ := spawnHcWithConn(t, f.bin, []string{"reviewer", "--kind", "claude"}, f.ctx, f.env, f.cwd, conn)
+	if !spawnJSONHasField(t, out.String(), `"status": "ready"`) {
+		t.Fatalf("spawn did not become ready: %s", out.String())
+	}
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	envGot, _ := params["env"].(map[string]any)
+	if envGot["CLAUDE_CONFIG_DIR"] != f.dir {
+		t.Fatalf("env=%v, want the unset-kind lane fallback CLAUDE_CONFIG_DIR=%q", envGot, f.dir)
+	}
+	if _, present := envGot["CODEX_HOME"]; present {
+		t.Fatalf("dropped role config_dir reached the start env: %v", envGot)
+	}
+	want := "spawn: role.reviewer.config_dir is for kind 'codex'; this claude worker starts without it"
+	if strings.Count(stderr.String(), "config_dir is for kind") != 1 || strings.Count(stderr.String(), want) != 1 {
+		t.Fatalf("stderr=%q, want exactly one role drop line %q", stderr.String(), want)
+	}
+	if !spawnJSONHasField(t, out.String(), `"config_dir": "`+f.dir+`"`) || !spawnJSONHasField(t, out.String(), `"config_dir_from": "lane.review.config_dir"`) {
+		t.Fatalf("spawn JSON did not name the unset-kind lane fallback: %s", out.String())
+	}
+}
