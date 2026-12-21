@@ -7,6 +7,7 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
@@ -150,18 +151,24 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 	for {
 		footer, variant := openCodeFooterRead(rt, target, retryUntil, 0)
 		if footer != "" {
-			if openCodeFooterModelMatches(providerWanted, idWanted, footer) {
+			switch classifyOpenCodeFooterModel(providerWanted, idWanted, footer) {
+			case openCodeFooterVerified:
 				return openCodeModelCheck{state: openCodeModelVerified, effective: footer, variant: variant}
-			}
-			readAt := time.Now()
-			if footer != candidate {
-				// A new other model (candidate is empty here when the
-				// empty footer took the else branch below): its
-				// stability clock starts at this read.
-				candidate = footer
-				candidateSince = readAt
-			} else if readAt.Sub(candidateSince) >= openCodeModelMismatchStable {
-				return openCodeModelCheck{state: openCodeModelMismatch, effective: footer}
+			case openCodeFooterUnknown:
+				// Unknown display text is unreadable, never a mismatch candidate.
+				candidate = ""
+				candidateSince = time.Time{}
+			case openCodeFooterOther:
+				readAt := time.Now()
+				if footer != candidate {
+					// A new other model (candidate is empty here when the
+					// empty footer took the else branch below): its
+					// stability clock starts at this read.
+					candidate = footer
+					candidateSince = readAt
+				} else if readAt.Sub(candidateSince) >= openCodeModelMismatchStable {
+					return openCodeModelCheck{state: openCodeModelMismatch, effective: footer}
+				}
 			}
 		} else {
 			candidate = ""
@@ -410,61 +417,103 @@ func opencodeFooterText(line string) (string, bool) {
 	return strings.TrimSpace(strings.TrimPrefix(line, openCodeModelFooterPrefix)), true
 }
 
-// openCodeFooterModelMatches decides on field-aligned runs: opencode names
-// models on the footer with their display text. The requested id and provider
-// each match a run of consecutive footer fields; joining a run with no
-// separator must equal the requested fields joined the same way. The provider
-// run cannot overlap the id run.
+type openCodeFooterClass int
+
+const (
+	openCodeFooterOther openCodeFooterClass = iota
+	openCodeFooterUnknown
+	openCodeFooterVerified
+)
+
+// classifyOpenCodeFooterModel returns one of three footer classifications.
+// Verified requires the exact id pieces followed by the provider id pieces.
+// Unknown means the id pieces are an exact prefix, but the remaining pieces
+// are not exactly the provider id pieces; this includes a provider-less tail.
+// Other is the only classification that can feed the mismatch candidate.
+// Punctuation only separates pieces and is not compared itself, so the accepted
+// display limit remains qwen3-8b matching "Qwen 3.8B" without merging digit runs.
+func classifyOpenCodeFooterModel(providerWanted, idWanted, footer string) openCodeFooterClass {
+	idPieces := modelPieces(idWanted)
+	if len(idPieces) == 0 {
+		return openCodeFooterOther
+	}
+	providerPieces := modelPieces(providerWanted)
+	if providerWanted != "" && len(providerPieces) == 0 {
+		return openCodeFooterOther
+	}
+	wanted := make([]string, 0, len(idPieces)+len(providerPieces))
+	wanted = append(wanted, idPieces...)
+	wanted = append(wanted, providerPieces...)
+	footerPieces := modelPieces(footer)
+	if modelPiecesEqual(footerPieces, wanted) {
+		return openCodeFooterVerified
+	}
+	if modelPiecesHavePrefix(footerPieces, idPieces) && !modelPiecesEqual(footerPieces[len(idPieces):], providerPieces) {
+		return openCodeFooterUnknown
+	}
+	return openCodeFooterOther
+}
+
+// openCodeFooterModelMatches reports only the Verified classification.
 func openCodeFooterModelMatches(providerWanted, idWanted, footer string) bool {
-	footerFields := modelFields(footer)
-	idFields := modelFields(idWanted)
-	if len(idFields) == 0 {
+	return classifyOpenCodeFooterModel(providerWanted, idWanted, footer) == openCodeFooterVerified
+}
+
+func modelPiecesEqual(left, right []string) bool {
+	if len(left) != len(right) {
 		return false
 	}
-	id := strings.Join(idFields, "")
-	providerFields := modelFields(providerWanted)
-	if providerWanted != "" && len(providerFields) == 0 {
+	for i := range left {
+		if left[i] != right[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func modelPiecesHavePrefix(value, prefix []string) bool {
+	if len(value) < len(prefix) {
 		return false
 	}
-	provider := strings.Join(providerFields, "")
-	for idStart := 0; idStart < len(footerFields); idStart++ {
-		idEnd, ok := modelFieldRun(footerFields, idStart, id)
-		if !ok {
+	for i := range prefix {
+		if value[i] != prefix[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// modelPieces splits value after lowercasing it. A piece is one run of
+// letters or one run of digits; punctuation and every letter/digit transition
+// start a new piece.
+func modelPieces(value string) []string {
+	runes := []rune(strings.ToLower(value))
+	var pieces []string
+	for start := 0; start < len(runes); {
+		kind := modelPieceKind(runes[start])
+		if kind == 0 {
+			start++
 			continue
 		}
-		if providerWanted == "" {
-			return true
+		end := start + 1
+		for end < len(runes) && modelPieceKind(runes[end]) == kind {
+			end++
 		}
-		for providerStart := 0; providerStart < len(footerFields); providerStart++ {
-			providerEnd, ok := modelFieldRun(footerFields, providerStart, provider)
-			if ok && (idEnd <= providerStart || providerEnd <= idStart) {
-				return true
-			}
-		}
+		pieces = append(pieces, string(runes[start:end]))
+		start = end
 	}
-	return false
+	return pieces
 }
 
-func modelFields(value string) []string {
-	return strings.FieldsFunc(strings.ToLower(value), func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
-	})
-}
-
-// modelFieldRun returns the end of a run beginning at start whose fields join
-// to wanted. The end is exclusive and always on a field boundary.
-func modelFieldRun(fields []string, start int, wanted string) (int, bool) {
-	joined := ""
-	for i := start; i < len(fields); i++ {
-		joined += fields[i]
-		if joined == wanted {
-			return i + 1, true
-		}
-		if len(joined) >= len(wanted) || !strings.HasPrefix(wanted, joined) {
-			return 0, false
-		}
+func modelPieceKind(r rune) int {
+	switch {
+	case unicode.IsLetter(r):
+		return 1
+	case unicode.IsDigit(r):
+		return 2
+	default:
+		return 0
 	}
-	return 0, false
 }
 
 func openCodeModelMismatchMessage(name, requested, effective string, env platform.Env) string {

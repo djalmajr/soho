@@ -100,6 +100,7 @@ const (
 func TestOpenCodeEffectiveModelSources(t *testing.T) {
 	cases := []struct {
 		name          string
+		requested     string
 		sqlite        bool
 		dbOut         string
 		dbCode        int
@@ -119,7 +120,8 @@ func TestOpenCodeEffectiveModelSources(t *testing.T) {
 		{name: "sqlite failure falls to the footer", sqlite: true, dbCode: 1, screen: modelFooterMismatch, wantState: openCodeModelMismatch, wantEffective: "DeepSeek V4.1 Flash 1017 OpenCode Go"},
 		{name: "sqlite absent and no footer", screen: "hello\n", wantState: openCodeModelUnreadable},
 		{name: "sqlite fails and the read fails", sqlite: true, dbCode: 1, screenFail: true, wantState: openCodeModelUnreadable},
-		{name: "footer without the requested tokens", sqlite: true, dbCode: 1, screen: "Build auto · Hy4 Flash Free OpenCode Go · high\n", wantState: openCodeModelMismatch, wantEffective: "Hy4 Flash Free OpenCode Go"},
+		{name: "provider display tail is unreadable", requested: "opencode/hy4-flash-free", sqlite: true, dbCode: 1, screen: "Build auto · Hy4 Flash Free OpenCode Go · high\n", wantState: openCodeModelUnreadable},
+		{name: "provider-less display tail is unreadable", requested: "hy4-flash-free", sqlite: true, dbCode: 1, screen: "Build auto · Hy4 Flash Free OpenCode Go · high\n", wantState: openCodeModelUnreadable},
 		{name: "footer cut with no model segment", sqlite: true, dbCode: 1, screen: "Build auto · \n", wantState: openCodeModelUnreadable},
 		{name: "footer match with a variant", sqlite: true, dbCode: 1, screen: "Build auto · Test Model Testprovider · xhigh\n", wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider", wantVariant: "xhigh"},
 		{name: "footer match without a variant", sqlite: true, dbCode: 1, screen: "Build auto · Test Model Testprovider\n", wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider"},
@@ -133,7 +135,11 @@ func TestOpenCodeEffectiveModelSources(t *testing.T) {
 				t.Fatal(err)
 			}
 			rt := &screenStubTransport{screens: []string{tc.screen}, fail: tc.screenFail}
-			check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model", time.Now().Add(-time.Second), time.Now().Add(time.Minute))
+			requested := tc.requested
+			if requested == "" {
+				requested = "testprovider/test-model"
+			}
+			check := verifyOpenCodeStartModel(rt, env, "t7", cwd, requested, time.Now().Add(-time.Second), time.Now().Add(time.Minute))
 			if check.state != tc.wantState || check.effective != tc.wantEffective || check.variant != tc.wantVariant {
 				t.Fatalf("check=%+v want state=%d effective=%q variant=%q", check, tc.wantState, tc.wantEffective, tc.wantVariant)
 			}

@@ -63,64 +63,98 @@ func TestOpenCodeSessionModelQueryPinsDirectoryAndFloor(t *testing.T) {
 	}
 }
 
-// TestOpenCodeFooterModelMatches pins the field-run rule: the footer matches
-// when the requested id and provider each have a non-overlapping run of
-// consecutive fields (a request that named no provider compares the id alone),
-// and a request with no fields to compare never matches.
+// TestOpenCodeFooterModelMatches pins the three-way footer classification:
+// exact id/provider pieces are verified, an id prefix with a non-provider tail
+// is unknown, and every other shape is other.
 func TestOpenCodeFooterModelMatches(t *testing.T) {
 	cases := []struct {
 		name, provider, id, footer string
-		want                       bool
+		want                       openCodeFooterClass
 	}{
-		{name: "id and provider present", provider: "testprovider", id: "test-model", footer: "Test Model Testprovider", want: true},
-		{name: "provider missing from the footer", provider: "testprovider", id: "test-model", footer: "Test Model", want: false},
-		{name: "id token missing", provider: "testprovider", id: "test-model", footer: "DeepSeek V4.1 Flash OpenCode Go", want: false},
-		{name: "provider-less request compares the id alone", id: "hy4-flash-free", footer: "Hy4 Flash Free OpenCode Go", want: true},
-		{name: "spelled identity normalizes", provider: "testprovider", id: "test-model", footer: "testprovider/test-model", want: true},
-		{name: "token-less request never matches", provider: "", id: "-", footer: "Test Model", want: false},
+		{name: "id and provider present", provider: "testprovider", id: "test-model", footer: "Test Model Testprovider", want: openCodeFooterVerified},
+		{name: "provider missing from the footer", provider: "testprovider", id: "test-model", footer: "Test Model", want: openCodeFooterUnknown},
+		{name: "id token missing", provider: "testprovider", id: "test-model", footer: "DeepSeek V4.1 Flash OpenCode Go", want: openCodeFooterOther},
+		{name: "provider-less extra footer words", id: "hy4-flash-free", footer: "Hy4 Flash Free OpenCode Go", want: openCodeFooterUnknown},
+		{name: "provider-first identity", provider: "testprovider", id: "test-model", footer: "testprovider/test-model", want: openCodeFooterOther},
+		{name: "token-less request", provider: "", id: "-", footer: "Test Model", want: openCodeFooterOther},
+		{name: "provider-less exact id matches", id: "hy4-flash-free", footer: "Hy4 Flash Free", want: openCodeFooterVerified},
+		{name: "extra piece between id and provider", provider: "testprovider", id: "test-model", footer: "Test Model Extra Testprovider", want: openCodeFooterUnknown},
+		{name: "empty id", provider: "testprovider", id: "", footer: "Test Model Testprovider", want: openCodeFooterOther},
+		{name: "punctuation-only provider", provider: "-", id: "test-model", footer: "Test Model -", want: openCodeFooterOther},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			if got := openCodeFooterModelMatches(tc.provider, tc.id, tc.footer); got != tc.want {
+			if got := classifyOpenCodeFooterModel(tc.provider, tc.id, tc.footer); got != tc.want {
 				t.Fatalf("got %v want %v", got, tc.want)
 			}
 		})
 	}
 }
 
-// TestOpenCodeFooterModelMatchesLetterDigitBoundaries pins display-name
-// field alignment as well as punctuation. The requested id and footer go
-// through the same field splitter, so a footer such as "Qwen 3.8" can verify
-// a request such as "qwen3.8" without making a different model or a missing
-// provider match.
+// TestOpenCodeFooterModelMatchesLetterDigitBoundaries pins the piece-based
+// display-name rule, including both letter/digit transition directions and
+// the accepted punctuation limit. The requested id and footer go through the
+// same piece splitter; only identical piece sequences match.
 func TestOpenCodeFooterModelMatchesLetterDigitBoundaries(t *testing.T) {
 	cases := []struct {
 		name, requested, footer string
-		want                    bool
+		want                    openCodeFooterClass
 	}{
-		{name: "qwen 3.8 display", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen 3.8 Flash-Next ai-eveo", want: true},
-		{name: "mistral 5 nano display", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Nano ai-01", want: true},
-		{name: "qwen4 35b a3b display", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3B ai-eveo", want: true},
-		{name: "different qwen model refuses", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen4 35B-A3B ai-eveo", want: false},
-		{name: "different mistral variant refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Medium ai-01", want: false},
-		{name: "missing provider refuses", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen 3.8 Flash-Next", want: false},
-		{name: "qwen3-8b digit to letter display", requested: "ai-eveo/qwen3-8b", footer: "Qwen 3 8 B ai-eveo", want: true},
-		{name: "qwen3-8b compact display", requested: "ai-eveo/qwen3-8b", footer: "Qwen3 8B ai-eveo", want: true},
-		{name: "qwen4 35b missing a3b digit", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3 ai-eveo", want: false},
-		{name: "qwen4 35b swapped a3b", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 3B-A35B ai-eveo", want: false},
-		{name: "qwen3 30b missing a3b digit", requested: "ai-eveo/qwen3-30b-a3b", footer: "Qwen3 30B-A3 ai-eveo", want: false},
-		{name: "qwen3 30b swapped a3b", requested: "ai-eveo/qwen3-30b-a3b", footer: "Qwen3 3B-A30B ai-eveo", want: false},
-		{name: "v2 3b swapped digits", requested: "ai-eveo/v2-3b", footer: "V3 2B ai-eveo", want: false},
-		{name: "model 1a 2b swapped digits", requested: "ai-eveo/model-1a-2b", footer: "Model 2A 1B ai-eveo", want: false},
-		{name: "qwen3 7b swapped digits", requested: "ai-eveo/qwen3-7b", footer: "Qwen 7 3B ai-eveo", want: false},
-		{name: "mistral 5.5nano refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.5Nano ai-01", want: false},
-		{name: "gpt-4 vs gpt-4o refuses", requested: "openai/gpt-4", footer: "GPT-4o openai", want: false},
-		{name: "provider cannot overlap id run", requested: "nano/mistral-5-nano", footer: "Mistral 5 Nano", want: false},
+		{name: "qwen 3.8 display", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen 3.8 Flash-Next ai-eveo", want: openCodeFooterVerified},
+		{name: "mistral 5 nano display", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Nano ai-01", want: openCodeFooterVerified},
+		{name: "qwen4 35b a3b display", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3B ai-eveo", want: openCodeFooterVerified},
+		{name: "qwen3-8b digit to letter display", requested: "ai-eveo/qwen3-8b", footer: "Qwen 3 8 B ai-eveo", want: openCodeFooterVerified},
+		{name: "qwen3-8b compact display", requested: "ai-eveo/qwen3-8b", footer: "Qwen3 8B ai-eveo", want: openCodeFooterVerified},
+		{name: "qwen3-8b punctuation accepted", requested: "ai-eveo/qwen3-8b", footer: "Qwen 3.8B ai-eveo", want: openCodeFooterVerified},
+		{name: "qwen4 digit to letter display split", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35 B A3B ai-eveo", want: openCodeFooterVerified},
+		{name: "qwen4 letter to digit display split", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen 4 35 B A3B ai-eveo", want: openCodeFooterVerified},
+		{name: "mistral ai-cit display", requested: "ai-cit/mistral-5-nano", footer: "Mistral 5 Nano ai-cit", want: openCodeFooterVerified},
+		{name: "provider display tail is unknown", requested: "opencode/hy4-flash-free", footer: "Hy4 Flash Free OpenCode Go", want: openCodeFooterUnknown},
+		{name: "provider-less display tail is unknown", requested: "hy4-flash-free", footer: "Hy4 Flash Free OpenCode Go", want: openCodeFooterUnknown},
+		{name: "gpt-4 pro tail is unknown without provider", requested: "gpt-4", footer: "GPT-4 Pro ai-eveo", want: openCodeFooterUnknown},
+		{name: "different qwen model refuses", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen4 35B-A3B ai-eveo", want: openCodeFooterOther},
+		{name: "different mistral variant refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Medium ai-01", want: openCodeFooterOther},
+		{name: "missing provider is unknown", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen 3.8 Flash-Next", want: openCodeFooterUnknown},
+		{name: "qwen4 35b missing a3b digit", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3 ai-eveo", want: openCodeFooterOther},
+		{name: "qwen4 35b swapped a3b", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 3B-A35B ai-eveo", want: openCodeFooterOther},
+		{name: "qwen3 30b missing a3b digit", requested: "ai-eveo/qwen3-30b-a3b", footer: "Qwen3 30B-A3 ai-eveo", want: openCodeFooterOther},
+		{name: "qwen3 30b swapped a3b", requested: "ai-eveo/qwen3-30b-a3b", footer: "Qwen3 3B-A30B ai-eveo", want: openCodeFooterOther},
+		{name: "v2 3b swapped digits", requested: "ai-eveo/v2-3b", footer: "V3 2B ai-eveo", want: openCodeFooterOther},
+		{name: "model 1a 2b swapped digits", requested: "ai-eveo/model-1a-2b", footer: "Model 2A 1B ai-eveo", want: openCodeFooterOther},
+		{name: "qwen3 7b swapped digits", requested: "ai-eveo/qwen3-7b", footer: "Qwen 7 3B ai-eveo", want: openCodeFooterOther},
+		{name: "mistral 5.5nano refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.5Nano ai-01", want: openCodeFooterOther},
+		{name: "mistral 5.5 spaced refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.5 Nano ai-01", want: openCodeFooterOther},
+		{name: "mistral 5.1 spaced refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.1 Nano ai-01", want: openCodeFooterOther},
+		{name: "mistral 5.5.0 spaced refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.5.0 Nano ai-01", want: openCodeFooterOther},
+		{name: "mistral 55 nano refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 55 Nano ai-01", want: openCodeFooterOther},
+		{name: "mistral nano 5 refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral Nano 5 ai-01", want: openCodeFooterOther},
+		{name: "gpt-4 vs gpt-4o is unknown", requested: "openai/gpt-4", footer: "GPT-4o openai", want: openCodeFooterUnknown},
+		{name: "gpt-4o vs gpt-4 refuses", requested: "openai/gpt-4o", footer: "GPT-4 openai", want: openCodeFooterOther},
+		{name: "gpt-4 vs gpt-4.1 is unknown", requested: "ai-eveo/gpt-4", footer: "GPT-4.1 ai-eveo", want: openCodeFooterUnknown},
+		{name: "gpt-4 vs gpt-4.5 is unknown", requested: "ai-eveo/gpt-4", footer: "GPT-4.5 ai-eveo", want: openCodeFooterUnknown},
+		{name: "gpt-4 vs gpt-4 pro is unknown", requested: "ai-eveo/gpt-4", footer: "GPT-4 Pro ai-eveo", want: openCodeFooterUnknown},
+		{name: "claude 3.5 vs 3.5.1 is unknown", requested: "ai-eveo/claude-3-5", footer: "Claude 3.5.1 ai-eveo", want: openCodeFooterUnknown},
+		{name: "qwen extra 8 is unknown", requested: "ai-eveo/qwen-3-8", footer: "Qwen 3 8 8 ai-eveo", want: openCodeFooterUnknown},
+		{name: "foo repeated word refuses", requested: "ai-eveo/foo-bar", footer: "Foo Foo Bar ai-eveo", want: openCodeFooterOther},
+		{name: "provider ai versus ai-01 is unknown", requested: "ai/mistral-5-nano", footer: "Mistral 5 Nano ai-01", want: openCodeFooterUnknown},
+		{name: "qwen3-8b merged digits refuse", requested: "ai-eveo/qwen3-8b", footer: "Qwen 38B ai-eveo", want: openCodeFooterOther},
+		{name: "qwen38b split digits refuse", requested: "ai-eveo/qwen38b", footer: "Qwen 3 8 B ai-eveo", want: openCodeFooterOther},
+		{name: "qwen3.8 merged digits refuse", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen 38 Flash-Next ai-eveo", want: openCodeFooterOther},
+		{name: "model 1-2 merged digits refuse", requested: "ai-eveo/model-1-2", footer: "Model 12 ai-eveo", want: openCodeFooterOther},
+		{name: "v1-23 merged digits refuse", requested: "ai-eveo/v1-23", footer: "V12 3 ai-eveo", want: openCodeFooterOther},
+		{name: "footer cut mid-name refuses", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3 ai-eveo", want: openCodeFooterOther},
+		{name: "provider-less footer cut mid-name refuses", requested: "qwen4-35b-a3b", footer: "Qwen4 35B-A3", want: openCodeFooterOther},
+		{name: "duplicate id pieces are unknown", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3B Qwen4 35B-A3B ai-eveo", want: openCodeFooterUnknown},
+		{name: "duplicate provider pieces are unknown", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3B ai-eveo ai-eveo", want: openCodeFooterUnknown},
+		{name: "extra piece before model refuses", requested: "ai-01/mistral-5-nano", footer: "Extra Mistral 5 Nano ai-01", want: openCodeFooterOther},
+		{name: "extra piece between model and provider is unknown", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Nano Extra ai-01", want: openCodeFooterUnknown},
+		{name: "extra piece after provider is unknown", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Nano ai-01 Extra", want: openCodeFooterUnknown},
+		{name: "provider cannot overlap id run", requested: "nano/mistral-5-nano", footer: "Mistral 5 Nano", want: openCodeFooterUnknown},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
 			provider, id := splitOpenCodeModelID(tc.requested)
-			if got := openCodeFooterModelMatches(provider, id, tc.footer); got != tc.want {
+			if got := classifyOpenCodeFooterModel(provider, id, tc.footer); got != tc.want {
 				t.Fatalf("got %v want %v", got, tc.want)
 			}
 		})
