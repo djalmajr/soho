@@ -1,6 +1,8 @@
 package spawn
 
 import (
+	"bytes"
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -11,6 +13,7 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
+	"github.com/djalmajr/soho/internal/transport"
 )
 
 const (
@@ -193,5 +196,101 @@ func TestSpawnStaleRowUnchangedControl(t *testing.T) {
 	}
 	if count := strings.Count(result.stderr, "replaced the stale roster line of 'worker'"); count != 1 {
 		t.Fatalf("replacement warning count=%d, want one; stderr=%q", count, result.stderr)
+	}
+}
+
+type piRaceTransport struct {
+	fakeUncertainTransport
+	sd          string
+	changedRow  string
+	removeRow   bool
+	changedOnce bool
+}
+
+func (f *piRaceTransport) Read(ctx context.Context, target transport.Target, read transport.Read, call transport.Call) transport.Reply[string] {
+	if !f.changedOnce {
+		f.changedOnce = true
+		path := filepath.Join(f.sd, "agents.tsv")
+		raw, err := os.ReadFile(path)
+		if err != nil {
+			panic(err)
+		}
+		updated := string(raw)
+		if f.removeRow {
+			updated = strings.Replace(updated, raceOldRow+"\n", "", 1)
+		} else {
+			updated = strings.Replace(updated, raceOldRow, f.changedRow, 1)
+		}
+		if err := os.WriteFile(path, []byte(updated), 0o600); err != nil {
+			panic(err)
+		}
+	}
+	return transport.Reply[string]{}
+}
+
+func runPiReadyRace(t *testing.T, mode string) (string, string, *platform.ExitError) {
+	t.Helper()
+	sd := t.TempDir()
+	if err := os.WriteFile(filepath.Join(sd, "agents.tsv"), []byte("# name\tpane\n"+raceOldRow+"\n"+raceOtherRow+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o := &spawnOptions{name: "worker", pane: "p-worker"}
+	env := platform.Env{"SOHO_PI_READY_TIMEOUT_MS": "1", "HERDR_WORKSPACE_ID": "ws", "SOHO_DIR": sd}
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	changedRow := changedRaceRow()
+	if mode == "unchanged" {
+		changedRow = raceOldRow
+	}
+	rt := &piRaceTransport{sd: sd, changedRow: changedRow, removeRow: mode == "gone"}
+	oldErr := platform.Stderr
+	var errOut bytes.Buffer
+	platform.Stderr = &errOut
+	var exit *platform.ExitError
+	func() {
+		defer func() {
+			if value := recover(); value != nil {
+				e, ok := value.(*platform.ExitError)
+				if !ok {
+					panic(value)
+				}
+				exit = e
+			}
+		}()
+		proofPiReadyStartup(transport.Services{Runtime: rt}, o, sd, ctx, env)
+	}()
+	platform.Stderr = oldErr
+	if exit == nil || exit.Code != 7 || exit.Msg != "spawn: pi worker 'worker' showed no ready footer within 1 ms; the model or provider may not be answering; check models.json and the provider" {
+		t.Fatalf("exit=%+v, want the unchanged exit-7 refusal", exit)
+	}
+	return core.RosterLine(sd, "worker"), errOut.String(), exit
+}
+
+func TestPiReadyChangedRowDuringProof(t *testing.T) {
+	row, errOut, _ := runPiReadyRace(t, "changed")
+	if row != changedRaceRow() {
+		t.Fatalf("pi readiness removed the changed row: got %q want %q; stderr=%q", row, changedRaceRow(), errOut)
+	}
+	if count := strings.Count(errOut, "leaving it in place"); count != 1 {
+		t.Fatalf("changed-row warning count=%d, want one; stderr=%q", count, errOut)
+	}
+}
+
+func TestPiReadyGoneRowDuringProof(t *testing.T) {
+	row, errOut, _ := runPiReadyRace(t, "gone")
+	if row != "" {
+		t.Fatalf("gone row was recreated: %q", row)
+	}
+	if count := strings.Count(errOut, "leaving it in place"); count != 1 {
+		t.Fatalf("gone-row warning count=%d, want one; stderr=%q", count, errOut)
+	}
+}
+
+func TestPiReadyUnchangedRowControl(t *testing.T) {
+	row, errOut, _ := runPiReadyRace(t, "unchanged")
+	if row != "" {
+		t.Fatalf("unchanged pi row was not retired: %q", row)
+	}
+	if strings.Contains(errOut, "leaving it in place") {
+		t.Fatalf("unchanged row produced a changed/gone warning: %q", errOut)
 	}
 }

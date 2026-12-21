@@ -250,3 +250,18 @@ func removeJailRosterRow(sd string, o spawnOptions, row []string) {
 		core.DieFriction(fmt.Sprintf("spawn: roster row for '%s' changed while retiring it", o.name), 4, "", "spawn")
 	}
 }
+
+func removePiReadyRosterRow(sd string, o spawnOptions, row []string, ctx *core.Config, env platform.Env) {
+	if len(row) == 0 || strings.Join(row, "\t") == "" {
+		Warn(fmt.Sprintf("spawn: pi readiness row for '%s' is already gone; leaving it in place", o.name), ctx, env, "spawn")
+		return
+	}
+	removed, removeErr := core.RosterRemoveIf(sd, o.pane, strings.Join(row, "\t"))
+	if removeErr != nil {
+		Warn(fmt.Sprintf("spawn: pi readiness row for '%s' changed; leaving it in place (%s)", o.name, text.SanitizeCause(removeErr.Error())), ctx, env, "spawn")
+		return
+	}
+	if !removed {
+		Warn(fmt.Sprintf("spawn: pi readiness row for '%s' is already gone; leaving it in place", o.name), ctx, env, "spawn")
+	}
+}
