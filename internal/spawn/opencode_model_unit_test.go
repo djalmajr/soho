@@ -116,18 +116,18 @@ func TestOpenCodeFooterModelMatchesLetterDigitBoundaries(t *testing.T) {
 		{name: "different mistral variant refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Medium ai-01", want: openCodeFooterOther},
 		{name: "missing provider is unknown", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen 3.8 Flash-Next", want: openCodeFooterUnknown},
 		{name: "qwen4 35b missing a3b digit", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3 ai-eveo", want: openCodeFooterOther},
-		{name: "qwen4 35b swapped a3b", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 3B-A35B ai-eveo", want: openCodeFooterOther},
+		{name: "qwen4 35b swapped a3b", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 3B-A35B ai-eveo", want: openCodeFooterUnknown},
 		{name: "qwen3 30b missing a3b digit", requested: "ai-eveo/qwen3-30b-a3b", footer: "Qwen3 30B-A3 ai-eveo", want: openCodeFooterOther},
-		{name: "qwen3 30b swapped a3b", requested: "ai-eveo/qwen3-30b-a3b", footer: "Qwen3 3B-A30B ai-eveo", want: openCodeFooterOther},
-		{name: "v2 3b swapped digits", requested: "ai-eveo/v2-3b", footer: "V3 2B ai-eveo", want: openCodeFooterOther},
-		{name: "model 1a 2b swapped digits", requested: "ai-eveo/model-1a-2b", footer: "Model 2A 1B ai-eveo", want: openCodeFooterOther},
-		{name: "qwen3 7b swapped digits", requested: "ai-eveo/qwen3-7b", footer: "Qwen 7 3B ai-eveo", want: openCodeFooterOther},
-		{name: "mistral 5.5nano refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.5Nano ai-01", want: openCodeFooterOther},
-		{name: "mistral 5.5 spaced refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.5 Nano ai-01", want: openCodeFooterOther},
-		{name: "mistral 5.1 spaced refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.1 Nano ai-01", want: openCodeFooterOther},
-		{name: "mistral 5.5.0 spaced refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.5.0 Nano ai-01", want: openCodeFooterOther},
-		{name: "mistral 55 nano refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 55 Nano ai-01", want: openCodeFooterOther},
-		{name: "mistral nano 5 refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral Nano 5 ai-01", want: openCodeFooterOther},
+		{name: "qwen3 30b swapped a3b", requested: "ai-eveo/qwen3-30b-a3b", footer: "Qwen3 3B-A30B ai-eveo", want: openCodeFooterUnknown},
+		{name: "v2 3b swapped digits", requested: "ai-eveo/v2-3b", footer: "V3 2B ai-eveo", want: openCodeFooterUnknown},
+		{name: "model 1a 2b swapped digits", requested: "ai-eveo/model-1a-2b", footer: "Model 2A 1B ai-eveo", want: openCodeFooterUnknown},
+		{name: "qwen3 7b swapped digits", requested: "ai-eveo/qwen3-7b", footer: "Qwen 7 3B ai-eveo", want: openCodeFooterUnknown},
+		{name: "mistral 5.5nano refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.5Nano ai-01", want: openCodeFooterUnknown},
+		{name: "mistral 5.5 spaced refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.5 Nano ai-01", want: openCodeFooterUnknown},
+		{name: "mistral 5.1 spaced refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.1 Nano ai-01", want: openCodeFooterUnknown},
+		{name: "mistral 5.5.0 spaced refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5.5.0 Nano ai-01", want: openCodeFooterUnknown},
+		{name: "mistral 55 nano refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 55 Nano ai-01", want: openCodeFooterUnknown},
+		{name: "mistral nano 5 refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral Nano 5 ai-01", want: openCodeFooterUnknown},
 		{name: "gpt-4 vs gpt-4o is unknown", requested: "openai/gpt-4", footer: "GPT-4o openai", want: openCodeFooterUnknown},
 		{name: "gpt-4o vs gpt-4 refuses", requested: "openai/gpt-4o", footer: "GPT-4 openai", want: openCodeFooterOther},
 		{name: "gpt-4 vs gpt-4.1 is unknown", requested: "ai-eveo/gpt-4", footer: "GPT-4.1 ai-eveo", want: openCodeFooterUnknown},
@@ -137,11 +137,11 @@ func TestOpenCodeFooterModelMatchesLetterDigitBoundaries(t *testing.T) {
 		{name: "qwen extra 8 is unknown", requested: "ai-eveo/qwen-3-8", footer: "Qwen 3 8 8 ai-eveo", want: openCodeFooterUnknown},
 		{name: "foo repeated word refuses", requested: "ai-eveo/foo-bar", footer: "Foo Foo Bar ai-eveo", want: openCodeFooterOther},
 		{name: "provider ai versus ai-01 is unknown", requested: "ai/mistral-5-nano", footer: "Mistral 5 Nano ai-01", want: openCodeFooterUnknown},
-		{name: "qwen3-8b merged digits refuse", requested: "ai-eveo/qwen3-8b", footer: "Qwen 38B ai-eveo", want: openCodeFooterOther},
-		{name: "qwen38b split digits refuse", requested: "ai-eveo/qwen38b", footer: "Qwen 3 8 B ai-eveo", want: openCodeFooterOther},
-		{name: "qwen3.8 merged digits refuse", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen 38 Flash-Next ai-eveo", want: openCodeFooterOther},
-		{name: "model 1-2 merged digits refuse", requested: "ai-eveo/model-1-2", footer: "Model 12 ai-eveo", want: openCodeFooterOther},
-		{name: "v1-23 merged digits refuse", requested: "ai-eveo/v1-23", footer: "V12 3 ai-eveo", want: openCodeFooterOther},
+		{name: "qwen3-8b merged digits refuse", requested: "ai-eveo/qwen3-8b", footer: "Qwen 38B ai-eveo", want: openCodeFooterUnknown},
+		{name: "qwen38b split digits refuse", requested: "ai-eveo/qwen38b", footer: "Qwen 3 8 B ai-eveo", want: openCodeFooterUnknown},
+		{name: "qwen3.8 merged digits refuse", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen 38 Flash-Next ai-eveo", want: openCodeFooterUnknown},
+		{name: "model 1-2 merged digits refuse", requested: "ai-eveo/model-1-2", footer: "Model 12 ai-eveo", want: openCodeFooterUnknown},
+		{name: "v1-23 merged digits refuse", requested: "ai-eveo/v1-23", footer: "V12 3 ai-eveo", want: openCodeFooterUnknown},
 		{name: "footer cut mid-name refuses", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3 ai-eveo", want: openCodeFooterOther},
 		{name: "provider-less footer cut mid-name refuses", requested: "qwen4-35b-a3b", footer: "Qwen4 35B-A3", want: openCodeFooterOther},
 		{name: "duplicate id pieces are unknown", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3B Qwen4 35B-A3B ai-eveo", want: openCodeFooterUnknown},
@@ -150,6 +150,12 @@ func TestOpenCodeFooterModelMatchesLetterDigitBoundaries(t *testing.T) {
 		{name: "extra piece between model and provider is unknown", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Nano Extra ai-01", want: openCodeFooterUnknown},
 		{name: "extra piece after provider is unknown", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Nano ai-01 Extra", want: openCodeFooterUnknown},
 		{name: "provider cannot overlap id run", requested: "nano/mistral-5-nano", footer: "Mistral 5 Nano", want: openCodeFooterUnknown},
+		{name: "ministral catalog display is unknown", requested: "mistral/ministral-8b-latest", footer: "Ministral 3 8B (latest)", want: openCodeFooterUnknown},
+		{name: "mistral ai-cit display is unknown", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Nano ai-cit", want: openCodeFooterUnknown},
+		{name: "deepseek against hy4 flash free stays other", requested: "hy4-flash-free", footer: "DeepSeek V4.1 Flash 1017 OpenCode Go", want: openCodeFooterOther},
+		// Accepted limit (agy F2, P3): display text cannot preserve the
+		// id/provider boundary; b-c/a with "A B C" is intentionally accepted.
+		{name: "accepted id provider boundary shift", requested: "b-c/a", footer: "A B C", want: openCodeFooterVerified},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -202,6 +208,26 @@ func TestOpenCodeModelNotListedMessage(t *testing.T) {
 func TestOpenCodeModelListUnknownMessage(t *testing.T) {
 	if got := openCodeModelListUnknownMessage("writer", "testprovider/x", "'opencode models' exited with status 3"); got != "spawn: could not list the models opencode accepts to check the model 'testprovider/x' asked for worker 'writer' ('opencode models' exited with status 3); the spawn continues and the effective model is still verified after the start" {
 		t.Fatalf("got %q", got)
+	}
+}
+
+// TestOpenCodeModelUnreadableMessageFooter pins both diagnostics: a real
+// no-footer result keeps the historical text, while an Unknown footer is
+// quoted and described as unmatched to the requested model.
+func TestOpenCodeModelUnreadableMessageFooter(t *testing.T) {
+	env := platform.Env{"HOME": "/home/u", "USERPROFILE": "/home/u"}
+	noFooter := openCodeModelUnreadableMessage("writer", env)
+	if !strings.Contains(noFooter, `no "Build auto · <model>" footer on its screen`) {
+		t.Fatalf("no-footer diagnostic=%q", noFooter)
+	}
+	withFooter := openCodeModelUnreadableMessage("writer", env, "Test Model Display Suffix")
+	for _, want := range []string{"Test Model Display Suffix", "could not be matched to the requested model"} {
+		if !strings.Contains(withFooter, want) {
+			t.Fatalf("footer diagnostic lacks %q: %q", want, withFooter)
+		}
+	}
+	if strings.Contains(withFooter, `no "Build auto · <model>" footer on its screen`) {
+		t.Fatalf("footer diagnostic incorrectly says no footer: %q", withFooter)
 	}
 }
 
@@ -353,6 +379,15 @@ func TestOpenCodeFooterMismatchNeedsStableFooter(t *testing.T) {
 		// leaves the stale footer unconfirmed: unreadable, never mismatch.
 		{name: "E7 window shorter than the stability time stays unreadable", screenFor: func(time.Duration, int) string { return otherA }, window: 700 * time.Millisecond, wantState: openCodeModelUnreadable, wantMinElapsed: 600 * time.Millisecond, wantMinReads: 3},
 		{name: "E8 deadline shorter than the stability time stays unreadable", screenFor: func(time.Duration, int) string { return otherA }, window: 2 * time.Second, deadline: 900 * time.Millisecond, wantState: openCodeModelUnreadable, wantMinElapsed: 800 * time.Millisecond, wantMinReads: 3},
+		{name: "E13 other A, unknown display tail, other A again stays unreadable", screenFor: func(elapsed time.Duration, _ int) string {
+			if elapsed < 500*time.Millisecond {
+				return otherA
+			}
+			if elapsed < 6500*time.Millisecond {
+				return "Build auto · Test 3 Model\n"
+			}
+			return otherA
+		}, window: 8 * time.Second, wantState: openCodeModelUnreadable, wantMinElapsed: 7800 * time.Millisecond, wantMinReads: 3},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {

@@ -98,6 +98,8 @@ type openCodeModelCheck struct {
 	state     openCodeModelState
 	effective string
 	variant   string
+	// footer is the last Unknown footer, retained for the unreadable warning.
+	footer string
 }
 
 // verifyOpenCodeStartModel reads the effective model of the just-opened
@@ -148,6 +150,7 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 	}
 	candidate := ""
 	var candidateSince time.Time
+	unknownFooter := ""
 	for {
 		footer, variant := openCodeFooterRead(rt, target, retryUntil, 0)
 		if footer != "" {
@@ -156,6 +159,7 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 				return openCodeModelCheck{state: openCodeModelVerified, effective: footer, variant: variant}
 			case openCodeFooterUnknown:
 				// Unknown display text is unreadable, never a mismatch candidate.
+				unknownFooter = footer
 				candidate = ""
 				candidateSince = time.Time{}
 			case openCodeFooterOther:
@@ -176,13 +180,13 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 		}
 		now := time.Now()
 		if !now.Before(retryUntil) {
-			return openCodeModelCheck{state: openCodeModelUnreadable}
+			return openCodeModelCheck{state: openCodeModelUnreadable, footer: unknownFooter}
 		}
 		// Keep the cadence only while the next sample can start before the
 		// window ends: a pause truncated to the boundary would start no
 		// valid observation, so returning now avoids the redundant sleep.
 		if retryUntil.Sub(now) <= openCodeModelRetryInterval {
-			return openCodeModelCheck{state: openCodeModelUnreadable}
+			return openCodeModelCheck{state: openCodeModelUnreadable, footer: unknownFooter}
 		}
 		time.Sleep(openCodeModelRetryInterval)
 	}
@@ -427,11 +431,13 @@ const (
 
 // classifyOpenCodeFooterModel returns one of three footer classifications.
 // Verified requires the exact id pieces followed by the provider id pieces.
-// Unknown means the id pieces are an exact prefix, but the remaining pieces
-// are not exactly the provider id pieces; this includes a provider-less tail.
-// Other is the only classification that can feed the mismatch candidate.
-// Punctuation only separates pieces and is not compared itself, so the accepted
-// display limit remains qwen3-8b matching "Qwen 3.8B" without merging digit runs.
+// Unknown means the id's letter pieces are a prefix after digit pieces are
+// ignored; this includes a provider-less tail and display names with extra
+// digits. Other is the only classification that can feed the mismatch candidate.
+// The flat Verified comparison intentionally accepts the id/provider boundary
+// shift (for example b-c/a with "A B C"): display text cannot preserve that
+// boundary. Punctuation only separates pieces, so qwen3-8b still matches
+// "Qwen 3.8B" without merging digit runs.
 func classifyOpenCodeFooterModel(providerWanted, idWanted, footer string) openCodeFooterClass {
 	idPieces := modelPieces(idWanted)
 	if len(idPieces) == 0 {
@@ -448,7 +454,7 @@ func classifyOpenCodeFooterModel(providerWanted, idWanted, footer string) openCo
 	if modelPiecesEqual(footerPieces, wanted) {
 		return openCodeFooterVerified
 	}
-	if modelPiecesHavePrefix(footerPieces, idPieces) && !modelPiecesEqual(footerPieces[len(idPieces):], providerPieces) {
+	if modelPiecesHavePrefix(modelLetterPieces(footerPieces), modelLetterPieces(idPieces)) {
 		return openCodeFooterUnknown
 	}
 	return openCodeFooterOther
@@ -481,6 +487,18 @@ func modelPiecesHavePrefix(value, prefix []string) bool {
 		}
 	}
 	return true
+}
+
+// modelLetterPieces returns only the letter runs of a piece sequence. Digit
+// runs are deliberately ignored for the Unknown/Other fallback.
+func modelLetterPieces(pieces []string) []string {
+	letters := make([]string, 0, len(pieces))
+	for _, piece := range pieces {
+		if piece != "" && modelPieceKind([]rune(piece)[0]) == 1 {
+			letters = append(letters, piece)
+		}
+	}
+	return letters
 }
 
 // modelPieces splits value after lowercasing it. A piece is one run of
@@ -520,8 +538,12 @@ func openCodeModelMismatchMessage(name, requested, effective string, env platfor
 	return fmt.Sprintf("spawn: opencode worker '%s' opened model '%s' where '%s' was asked; opencode can open its recents model instead of --model (%s): clear that file or the entry and respawn; the worker was closed", name, effective, requested, OpenCodeRecentsPath(env))
 }
 
-func openCodeModelUnreadableMessage(name string, env platform.Env) string {
-	return fmt.Sprintf("spawn: could not read the effective model of opencode worker '%s' (no session row in %s and no \"Build auto · <model>\" footer on its screen); the requested model is unverified", name, filepath.Join(opencodeDataDir(env), "opencode", "opencode.db"))
+func openCodeModelUnreadableMessage(name string, env platform.Env, footer ...string) string {
+	db := filepath.Join(opencodeDataDir(env), "opencode", "opencode.db")
+	if len(footer) > 0 && footer[0] != "" {
+		return fmt.Sprintf("spawn: could not read the effective model of opencode worker '%s' (no session row in %s; saw footer %q which could not be matched to the requested model); the requested model is unverified", name, db, footer[0])
+	}
+	return fmt.Sprintf("spawn: could not read the effective model of opencode worker '%s' (no session row in %s and no \"Build auto · <model>\" footer on its screen); the requested model is unverified", name, db)
 }
 
 // SOH-548 part 2: opencode does not refuse an unknown --model: it silently

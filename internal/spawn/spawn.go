@@ -2345,7 +2345,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			}
 			core.DieFriction(o.outputText(openCodeModelMismatchMessage(o.name, o.model, check.effective, env)), 7, "", "spawn")
 		case openCodeModelUnreadable:
-			Warn(openCodeModelUnreadableMessage(o.name, env), ctx, env, "spawn")
+			Warn(openCodeModelUnreadableMessage(o.name, env, check.footer), ctx, env, "spawn")
 		default:
 			o.modelVerified = true
 			o.effectiveModel = check.effective
@@ -3335,7 +3335,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 					warnHcStartup(o, env, openCodeModelMismatchMessage(o.name, o.model, check.effective, env))
 					platform.Die("", 7)
 				case openCodeModelUnreadable:
-					warnHcStartup(o, env, openCodeModelUnreadableMessage(o.name, env))
+					warnHcStartup(o, env, openCodeModelUnreadableMessage(o.name, env, check.footer))
 				default:
 					o.modelVerified = true
 					o.effectiveModel = check.effective

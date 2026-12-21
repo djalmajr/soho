@@ -122,6 +122,7 @@ func TestOpenCodeEffectiveModelSources(t *testing.T) {
 		{name: "sqlite fails and the read fails", sqlite: true, dbCode: 1, screenFail: true, wantState: openCodeModelUnreadable},
 		{name: "provider display tail is unreadable", requested: "opencode/hy4-flash-free", sqlite: true, dbCode: 1, screen: "Build auto · Hy4 Flash Free OpenCode Go · high\n", wantState: openCodeModelUnreadable},
 		{name: "provider-less display tail is unreadable", requested: "hy4-flash-free", sqlite: true, dbCode: 1, screen: "Build auto · Hy4 Flash Free OpenCode Go · high\n", wantState: openCodeModelUnreadable},
+		{name: "ministral catalog display is unreadable", requested: "mistral/ministral-8b-latest", sqlite: true, dbCode: 1, screen: "Build auto · Ministral 3 8B (latest) · high\n", wantState: openCodeModelUnreadable},
 		{name: "footer cut with no model segment", sqlite: true, dbCode: 1, screen: "Build auto · \n", wantState: openCodeModelUnreadable},
 		{name: "footer match with a variant", sqlite: true, dbCode: 1, screen: "Build auto · Test Model Testprovider · xhigh\n", wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider", wantVariant: "xhigh"},
 		{name: "footer match without a variant", sqlite: true, dbCode: 1, screen: "Build auto · Test Model Testprovider\n", wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider"},
@@ -556,6 +557,7 @@ func TestHcOpencodeEffectiveModel(t *testing.T) {
 		{name: "requested effort is not the observed variant", sqlite: true, dbCode: 1, footer: "Build auto · Test Model Testprovider · high\n/repo  3.2K (1%)  ctrl+p commands\n", effort: "low", wantOut: `"effective_model": "Test Model Testprovider"`, wantVariant: "high"},
 		{name: "footer mismatch refused", sqlite: false, footer: modelFooterMismatch, wantFail: true, wantErr: "opened model 'DeepSeek V4.1 Flash 1017 OpenCode Go' where 'testprovider/test-model' was asked"},
 		{name: "both unreadable", sqlite: true, dbCode: 1, footer: "hello\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"model_verified": false`, wantErr: "could not read the effective model"},
+		{name: "unknown footer warning names the observed footer", sqlite: true, dbCode: 1, footer: "Build auto · Test Model Display Suffix\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"model_verified": false`, wantErr: "Test Model Display Suffix"},
 		{name: "other kinds keep the keys away", kind: "pi", sqlite: true, dbCode: 1, footer: "pi model • high\n", gateControl: true},
 	}
 	for _, tc := range cases {
@@ -1209,6 +1211,45 @@ func TestLegacyOpencodeEffectiveVariantUnreadable(t *testing.T) {
 	}
 	if !strings.Contains(string(roster), "worker") {
 		t.Fatalf("the unreadable check left no roster row: %s", roster)
+	}
+}
+
+// TestOpenCodeLegacyUnknownFooterWarning proves the legacy call site keeps
+// the observed Unknown footer in its warning while leaving the worker ready.
+func TestOpenCodeLegacyUnknownFooterWarning(t *testing.T) {
+	const model = "testprovider/test-model"
+	savedInterval, savedWindow := openCodeModelRetryInterval, openCodeModelRetryWindow
+	openCodeModelRetryInterval, openCodeModelRetryWindow = 5*time.Millisecond, 20*time.Millisecond
+	defer func() { openCodeModelRetryInterval, openCodeModelRetryWindow = savedInterval, savedWindow }()
+	f := newSpawnFixture(t, freshSpawnRules(
+		fakecli.Rule{Argv: []string{"agent", "read"}, ArgvPrefix: true, Stdout: "Build auto · Test Model Display Suffix\n"},
+	))
+	if err := os.WriteFile(filepath.Join(f.root, "roles", "worker.md"), []byte("---\nkind: opencode\nmodel: "+model+"\napprovals: full\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, f.bin, "sqlite3", []fakecli.Rule{{
+		Argv: []string{"-readonly"}, ArgvPrefix: true, Code: 1, Stderr: "Error: unable to open database file",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"worker"})
+	if code != 0 {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	for _, field := range []string{`"status": "ready"`, `"model_verified": false`} {
+		if !spawnJSONHasField(t, stdout, field) {
+			t.Fatalf("stdout lacks %s: %s", field, stdout)
+		}
+	}
+	for _, want := range []string{"Test Model Display Suffix", "could not be matched to the requested model"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr lacks %q: %s", want, stderr)
+		}
+	}
+	for _, c := range calls {
+		if len(c.Argv) > 1 && c.Argv[0] == "pane" && c.Argv[1] == "close" {
+			t.Fatalf("the unreadable check closed the worker: %v", c.Argv)
+		}
 	}
 }
 
