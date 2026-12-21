@@ -53,7 +53,11 @@ func cmdClean(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 		if alive {
 			continue
 		}
-		core.RosterRemove(sd, name)
+		// Retire only the exact row read above, under the roster lock: a row
+		// that a concurrent spawn or accept replaced is left alone (SOH-942).
+		if removed, err := core.RosterRemoveIf(sd, pane, line); err != nil || !removed {
+			continue
+		}
 		_ = os.Remove(core.LastReportPath(sd, name))
 		for _, entry := range waitEntries {
 			if strings.HasPrefix(entry.Name(), name+".") {
