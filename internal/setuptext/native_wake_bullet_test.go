@@ -1,7 +1,9 @@
 package setuptext
 
 // SOH-450: the native Core bullet reaches hc standard v7 — the
-// orchestrator's prompt never blocks. H6 (2026-12-05; fix, 2026-12-05;
+// orchestrator's prompt never blocks. SOH-920 (2026-12-21) makes the current
+// generation say that dispatch arms the wake; the exact v7 bullet is then a
+// previous generation, migrated in place like v6 and the pre-wake one. H6 (2026-12-05; fix, 2026-12-05;
 // dash fix, 2026-12-05): the current bullet keeps a child's output visible
 // and its exit status (tee under bash -o pipefail — dash does not implement
 // set -o pipefail — the command's exit code kept in the note, timestamped
@@ -51,11 +53,11 @@ func TestNativeBulletNeverBlocks(t *testing.T) {
 	}
 	if !strings.Contains(nativeBulletText, "dispatch with `--no-wait` and end the turn.") ||
 		!strings.Contains(nativeBulletText, "On Core the dispatch arms `soho wait <agent> --wake` itself;") ||
-		!strings.Contains(nativeBulletText, "hand when `dispatch_wake=off` or for a worker you did not dispatch.") ||
+		!strings.Contains(nativeBulletText, "hand when `dispatch_wake=off`, for a worker you did not dispatch, or\n  after a `--queue` dispatch, which arms none.") ||
 		!strings.Contains(nativeBulletText, "No\n  foreground `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n") {
 		t.Fatal("the current bullet does not describe dispatch's automatic wake and its manual fallback")
 	}
-	if !strings.Contains(nativeBulletText, "wake checkpoints after `wake_checkpoint_minutes` (default 30).") ||
+	if !strings.Contains(nativeBulletText, "wake checkpoints after\n  `wake_checkpoint_minutes` (default 30).") ||
 		!strings.Contains(nativeBulletText, "note says done, run `soho wait <agent>` once; on a checkpoint or timeout\n  (exit 9), arm `--wake` again.") {
 		t.Fatal("the current bullet does not describe the wake checkpoints and done-note handling")
 	}

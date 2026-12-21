@@ -2,8 +2,8 @@ package setup
 
 // R329/SOH-450: `soho setup` migrates the native Core bullet in the file it
 // writes: the canonical instruction file and the --local one go through the
-// same writer, so the exact v6 bullet or the exact pre-wake one becomes the
-// current v7 one, an absent one is added, a bullet the project edited is
+// same writer, so the exact v7, v6 or pre-wake bullet becomes the current
+// one (the SOH-920 generation, where dispatch arms the wake), an absent one is added, a bullet the project edited is
 // kept, and a second run changes nothing.
 
 import (
