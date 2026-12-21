@@ -180,6 +180,14 @@ func TestPreviewHooksCanonicalHasNoSkip(t *testing.T) {
 			t.Fatalf("canonical split: action=%d, want Unchanged (the writer keeps the split as it is)", d.Action)
 		}
 	})
+	t.Run("missing shared file with full local hooks", func(t *testing.T) {
+		root, env, _ := setupWriteFixture(t)
+		writeLocalSetupFixtureFile(t, root, claudeLocalHookRel, *setuptext.SettingsHooksResult(nil))
+		decisions := PreviewHooks(env, root, false, &setupTracking{})
+		if d := previewDecision(t, decisions, ".claude/settings.json"); d.Action != HookFileUnchanged {
+			t.Fatalf("missing shared file: action=%d, want Unchanged when both managed events are local", d.Action)
+		}
+	})
 }
 
 // TestPreviewHooksUnresolvableTrackingSkips proves trackingUnknown shares

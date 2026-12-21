@@ -1297,6 +1297,9 @@ func RemoveFeedbackHook(content *string) *string {
 	if !changed {
 		return content
 	}
+	if len(hooks.Keys()) == 0 {
+		document.Delete("hooks")
+	}
 	result := jsonjs.StringifyIndent(document, 2) + "\n"
 	return &result
 }

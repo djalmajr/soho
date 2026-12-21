@@ -99,19 +99,42 @@ func TestFeedbackHookGlobalDoctorUserSettings(t *testing.T) {
 }
 
 func TestFeedbackHookGlobalDoctorHomeFallback(t *testing.T) {
+	for _, mode := range []string{"unset", "empty", "relative"} {
+		t.Run(mode, func(t *testing.T) {
+			f := newGlobalFeedbackDoctorFixture(t)
+			switch mode {
+			case "unset":
+				delete(f.env, "CLAUDE_CONFIG_DIR")
+			case "empty":
+				f.env["CLAUDE_CONFIG_DIR"] = ""
+			case "relative":
+				f.env["CLAUDE_CONFIG_DIR"] = filepath.Join("relative-config", filepath.Base(f.root))
+			}
+			homeFile := filepath.Join(f.home, ".claude", "settings.json")
+			f.write(t, homeFile, globalFeedbackDoctorSettings("soho hook feedback"))
+			if out := f.run(t); strings.Contains(out, "user feedback hook missing") {
+				t.Fatalf("home fallback did not find the fixture hook:\n%s", out)
+			}
+			if err := os.Remove(homeFile); err != nil {
+				t.Fatal(err)
+			}
+			out := f.run(t)
+			if !strings.Contains(out, "user feedback hook missing in ~/.claude/settings.json") {
+				t.Fatalf("home fallback warning does not use the home-relative file name:\n%s", out)
+			}
+		})
+	}
+}
+
+func TestFeedbackHookGlobalDoctorLocalProjectLeftover(t *testing.T) {
 	f := newGlobalFeedbackDoctorFixture(t)
-	delete(f.env, "CLAUDE_CONFIG_DIR")
-	homeFile := filepath.Join(f.home, ".claude", "settings.json")
-	f.write(t, homeFile, globalFeedbackDoctorSettings("soho hook feedback"))
-	if out := f.run(t); strings.Contains(out, "user feedback hook missing") {
-		t.Fatalf("home fallback did not find the fixture hook:\n%s", out)
-	}
-	if err := os.Remove(homeFile); err != nil {
-		t.Fatal(err)
-	}
+	f.write(t, filepath.Join(f.config, "settings.json"), globalFeedbackDoctorSettings("soho hook feedback"))
+	projectFile := filepath.Join(f.repo, ".claude", "settings.local.json")
+	f.write(t, projectFile, globalFeedbackDoctorSettings("soho hook feedback"))
 	out := f.run(t)
-	if !strings.Contains(out, "user feedback hook missing in ~/.claude/settings.json") {
-		t.Fatalf("home fallback warning does not use the home-relative file name:\n%s", out)
+	want := "project feedback hook remains in " + projectFile + ": run '" + entryScript(f.env) + " setup --local' to remove it"
+	if strings.Count(out, want) != 1 || strings.Count(out, "project feedback hook remains in ") != 1 {
+		t.Fatalf("local project leftover warning missing, repeated, or missing --local:\n%s", out)
 	}
 }
 
@@ -121,8 +144,8 @@ func TestFeedbackHookGlobalDoctorProjectLeftover(t *testing.T) {
 	projectFile := filepath.Join(f.repo, ".claude", "settings.json")
 	f.write(t, projectFile, globalFeedbackDoctorSettings("soho hook feedback"))
 	out := f.run(t)
-	want := "project feedback hook remains in " + projectFile
-	if strings.Count(out, want) != 1 || !strings.Contains(out, "soho setup") {
+	want := "project feedback hook remains in " + projectFile + ": run '" + entryScript(f.env) + " setup' to remove it"
+	if strings.Count(out, want) != 1 {
 		t.Fatalf("project leftover warning missing or repeated:\n%s", out)
 	}
 	if strings.Contains(out, "user feedback hook missing") {

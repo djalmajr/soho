@@ -1982,7 +1982,7 @@ func doctorCodexNetwork(ctx *core.Config, env platform.Env, cwd string, s *Say) 
 // environment. An empty HOME or USERPROFILE means there is no fallback to
 // the process-global home directory.
 func claudeUserSettingsPath(env platform.Env) string {
-	if config := env.Get("CLAUDE_CONFIG_DIR"); config != "" {
+	if config := env.Get("CLAUDE_CONFIG_DIR"); config != "" && filepath.IsAbs(config) {
 		return filepath.Join(config, "settings.json")
 	}
 	home := env.Get("HOME")
@@ -1997,15 +1997,16 @@ func claudeUserSettingsPath(env platform.Env) string {
 
 // doctorFeedbackHookChecks reads, but never writes, the user and project
 // Claude settings. The user hook is the only place feedback belongs now.
-func doctorFeedbackHookChecks(root string, env platform.Env, s *Say) {
+func doctorFeedbackHookChecks(root string, env platform.Env, s *Say, entry string, setupLocal bool) {
 	if userFile := claudeUserSettingsPath(env); userFile != "" {
 		raw, err := platform.ReadTextFile(userFile)
 		if err != nil || !setuptext.FeedbackHookPresent(&raw) {
 			entry := jsonjs.Stringify(jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookFeedback())}))
 			display := userFile
-			if env.Get("CLAUDE_CONFIG_DIR") == "" {
-				// Keep the usual home-relative spelling; it names the file
-				// without leaking the machine's absolute home path.
+			if !filepath.IsAbs(env.Get("CLAUDE_CONFIG_DIR")) {
+				// Keep the usual home-relative spelling when the variable is
+				// empty or relative; it names the file without leaking the
+				// machine's absolute home path.
 				display = "~/.claude/settings.json"
 			}
 			s.Warning(fmt.Sprintf("user feedback hook missing in %s: add %s to PostToolUse", display, entry))
@@ -2015,7 +2016,11 @@ func doctorFeedbackHookChecks(root string, env platform.Env, s *Say) {
 		file := filepath.Join(root, filepath.FromSlash(rel))
 		raw, err := platform.ReadTextFile(file)
 		if err == nil && setuptext.FeedbackHookPresent(&raw) {
-			s.Warning(fmt.Sprintf("project feedback hook remains in %s: run 'soho setup' to remove it", file))
+			localArg := ""
+			if setupLocal || strings.HasSuffix(rel, "settings.local.json") {
+				localArg = " --local"
+			}
+			s.Warning(fmt.Sprintf("project feedback hook remains in %s: run '%s setup%s' to remove it", file, entry, localArg))
 		}
 	}
 }
@@ -2096,7 +2101,7 @@ func checkSetup(ctx *core.Config, env platform.Env, cwd string, s *Say, memo *do
 	} else {
 		s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup' (UserPromptSubmit reminder + SessionStart doctor)", entry))
 	}
-	doctorFeedbackHookChecks(root, env, s)
+	doctorFeedbackHookChecks(root, env, s, entry, ll || setupLocal)
 }
 
 // settingsDoctorHook classifies the SessionStart hook the settings file

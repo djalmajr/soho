@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -130,8 +131,39 @@ func TestFeedbackHookGlobalSetupPlanIsQuietAboutFeedback(t *testing.T) {
 	}
 }
 
+func TestFeedbackHookGlobalCanonicalSplitWritesMissingSharedHook(t *testing.T) {
+	root, env, ctx := tm5LocalFixture(t)
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root = resolvedRoot
+	localBody := settingsFixtureWithEvent("UserPromptSubmit", setuptext.SetupHookReminder())
+	writeLocalSetupFixtureFile(t, root, ".claude/settings.local.json", localBody)
+	sharedBody := "{\"custom\":true,\"hooks\":{\"PostToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook feedback\"}]}]}}\n"
+	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", sharedBody)
+	sharedFile := filepath.Join(root, ".claude", "settings.json")
+	code, out, msg := runSetupWrite(nil, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("setup: code=%d out=%s msg=%s", code, out, msg)
+	}
+	raw := mustReadFile(t, sharedFile)
+	if globalFeedbackCount(t, []byte(raw)) != 0 || !strings.Contains(raw, setuptext.SetupHookDoctor()) || strings.Contains(raw, setuptext.SetupHookReminder()) {
+		t.Fatalf("partial local split did not write only the missing shared hook:\n%s", raw)
+	}
+	want := "hooks written: " + sharedFile + " (UserPromptSubmit reminder, SessionStart doctor)\n"
+	if !strings.Contains(out, want) || strings.Contains(out, "removed soho feedback hook from "+sharedFile) {
+		t.Fatalf("partial local split reported the wrong write:\n%s", out)
+	}
+}
+
 func TestFeedbackHookGlobalCanonicalSplitRemovesSharedFeedback(t *testing.T) {
 	root, env, ctx := tm5LocalFixture(t)
+	resolvedRoot, err := filepath.EvalSymlinks(root)
+	if err != nil {
+		t.Fatal(err)
+	}
+	root = resolvedRoot
 	localBody := *setuptext.SettingsHooksResult(nil)
 	writeLocalSetupFixtureFile(t, root, ".claude/settings.local.json", localBody)
 	sharedBody := "{\"custom\":true,\"hooks\":{\"PostToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook feedback\"}]}]}}\n"
@@ -144,6 +176,16 @@ func TestFeedbackHookGlobalCanonicalSplitRemovesSharedFeedback(t *testing.T) {
 	if got := mustReadFile(t, sharedFile); got != sharedBody {
 		t.Fatalf("plan changed the shared file:\n--- before ---\n%s\n--- after ---\n%s", sharedBody, got)
 	}
+	code, dryOut, msg := runSetupWrite([]string{"--dry-run"}, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("dry-run: code=%d out=%s msg=%s", code, dryOut, msg)
+	}
+	if strings.Contains(dryOut, "# would merge into "+sharedFile) {
+		t.Fatalf("dry-run names managed hooks although only feedback is removed:\n%s", dryOut)
+	}
+	if got := mustReadFile(t, sharedFile); got != sharedBody {
+		t.Fatalf("dry-run changed the shared file:\n--- before ---\n%s\n--- after ---\n%s", sharedBody, got)
+	}
 	code, out, msg = runSetupWrite(nil, ctx, env, root)
 	if code != 0 {
 		t.Fatalf("setup: code=%d out=%s msg=%s", code, out, msg)
@@ -151,6 +193,17 @@ func TestFeedbackHookGlobalCanonicalSplitRemovesSharedFeedback(t *testing.T) {
 	raw := mustReadFile(t, sharedFile)
 	if globalFeedbackCount(t, []byte(raw)) != 0 || !strings.Contains(raw, `"custom": true`) {
 		t.Fatalf("canonical split did not remove only feedback:\n%s", raw)
+	}
+	wantRemoval := "removed soho feedback hook from " + sharedFile + "\n"
+	if !strings.Contains(out, wantRemoval) || strings.Contains(out, "hooks written: "+sharedFile) {
+		t.Fatalf("canonical split did not report only the feedback removal:\n%s", out)
+	}
+	var document map[string]json.RawMessage
+	if err := json.Unmarshal([]byte(raw), &document); err != nil {
+		t.Fatal(err)
+	}
+	if _, ok := document["hooks"]; ok {
+		t.Fatalf("canonical split left an empty hooks key:\n%s", raw)
 	}
 	if got := mustReadFile(t, filepath.Join(root, ".claude", "settings.local.json")); got != localBody {
 		t.Fatalf("canonical split changed the local file:\n--- before ---\n%s\n--- after ---\n%s", localBody, got)

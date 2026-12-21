@@ -204,6 +204,17 @@ func markedLines(text string) string {
 	return strings.Join(out, "\n") + "\n"
 }
 
+// feedbackRemovalOnly reports whether after is exactly the result of removing
+// feedback from before. The comparison keeps a partial local split, which also
+// writes managed hooks, on the normal hooks-written path.
+func feedbackRemovalOnly(before, after *string) bool {
+	if before == nil || after == nil || *before == *after {
+		return false
+	}
+	cleaned := setuptext.RemoveFeedbackHook(before)
+	return cleaned != nil && *cleaned == *after
+}
+
 // Managed hook comparisons use ReadTextFile: CRLF-only differences are unchanged by design.
 // The migrate flag gates the shared .claude/settings.json migration: `soho
 // setup --local` migrates the shared file's soho hooks into the local one; a
@@ -246,13 +257,18 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 		if after != nil && before != nil && *after == *before && note == "" {
 			_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s\n", settings)
 		} else if note == "" || (after != nil && (before == nil || *after != *before)) {
+			removalOnly := feedbackRemovalOnly(before, after)
 			if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
 				platform.DieFriction("could not merge hooks into "+settings, 4)
 			}
 			if err := platform.AtomicWrite(settings, *after); err != nil {
 				platform.DieFriction("could not merge hooks into "+settings, 4)
 			}
-			_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
+			if removalOnly {
+				_, _ = fmt.Fprintf(platform.Stdout, "removed soho feedback hook from %s\n", settings)
+			} else {
+				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
+			}
 			noteUntrackedHookFile(settings, env, false)
 		}
 	}
@@ -774,7 +790,8 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 				if note != "" {
 					_, _ = fmt.Fprintln(platform.Stdout, note)
 				}
-				if note == "" || (after != nil && (before == nil || *after != *before)) {
+				removalOnly := feedbackRemovalOnly(before, after)
+				if !removalOnly && (note == "" || (after != nil && (before == nil || *after != *before))) {
 					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
 				}
 			} else {

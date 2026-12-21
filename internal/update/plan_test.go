@@ -406,6 +406,19 @@ func TestHooksPartForStates(t *testing.T) {
 			t.Fatalf("part = %+v, want unchanged: both events are local, the shared file changes nothing", part)
 		}
 	})
+	t.Run("missing shared file with full local hooks", func(t *testing.T) {
+		root := t.TempDir()
+		writeFile(t, root, ".claude/settings.local.json", *setuptext.SettingsHooksResult(nil))
+		currentCodex(t, root)
+		currentPi(t, root)
+		part := hooksRow(t, "", root, false)
+		if part.State != StateUnchanged {
+			t.Fatalf("part = %+v, want unchanged: the missing shared file is not a refusal", part)
+		}
+		if part.Detail != filepath.Join(root, ".claude", "settings.json") {
+			t.Fatalf("part.Detail = %q, want the missing shared file", part.Detail)
+		}
+	})
 	t.Run("unreadable settings refuses", func(t *testing.T) {
 		root := t.TempDir()
 		writeFile(t, root, ".claude/settings.json", "not json at all")
