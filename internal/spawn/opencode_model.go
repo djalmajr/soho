@@ -440,7 +440,17 @@ func modelTokens(value string) map[string]bool {
 	for _, token := range strings.FieldsFunc(strings.ToLower(value), func(r rune) bool {
 		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
 	}) {
-		out[token] = true
+		start := 0
+		var previous rune
+		for i, r := range token {
+			if i > 0 && ((previous >= 'a' && previous <= 'z' && r >= '0' && r <= '9') ||
+				(previous >= '0' && previous <= '9' && r >= 'a' && r <= 'z')) {
+				out[token[start:i]] = true
+				start = i
+			}
+			previous = r
+		}
+		out[token[start:]] = true
 	}
 	return out
 }

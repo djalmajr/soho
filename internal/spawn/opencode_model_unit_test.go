@@ -88,6 +88,33 @@ func TestOpenCodeFooterModelMatches(t *testing.T) {
 	}
 }
 
+// TestOpenCodeFooterModelMatchesLetterDigitBoundaries pins the display-name
+// split at letter/digit transitions as well as at punctuation. Both the
+// requested id and the footer go through the same tokenizer, so a footer such
+// as "Qwen 3.8" can verify a request such as "qwen3.8" without making a
+// different model or a missing provider match.
+func TestOpenCodeFooterModelMatchesLetterDigitBoundaries(t *testing.T) {
+	cases := []struct {
+		name, requested, footer string
+		want                    bool
+	}{
+		{name: "qwen 3.8 display", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen 3.8 Flash-Next ai-eveo", want: true},
+		{name: "mistral 5 nano display", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Nano ai-01", want: true},
+		{name: "qwen4 35b a3b display", requested: "ai-eveo/qwen4-35b-a3b", footer: "Qwen4 35B-A3B ai-eveo", want: true},
+		{name: "different qwen model refuses", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen4 35B-A3B ai-eveo", want: false},
+		{name: "different mistral variant refuses", requested: "ai-01/mistral-5-nano", footer: "Mistral 5 Medium ai-01", want: false},
+		{name: "missing provider refuses", requested: "ai-eveo/qwen3.8-flash-next", footer: "Qwen 3.8 Flash-Next", want: false},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			provider, id := splitOpenCodeModelID(tc.requested)
+			if got := openCodeFooterModelMatches(provider, id, tc.footer); got != tc.want {
+				t.Fatalf("got %v want %v", got, tc.want)
+			}
+		})
+	}
+}
+
 // TestParseOpenCodeModelsList pins the reader of the `opencode models`
 // output: one provider/model per line, kept in the printed order; blank
 // lines and lines without a provider are not models and are skipped.
