@@ -9,10 +9,11 @@ package wait
 // result is not killed, or a correction brief (a Review: line outside fenced
 // code) answered without a ## Sweep section. The role is the resolved role
 // string, exactly as stage 1's prompt match reads it, and test_strength=off
-// (SOHO_TEST_STRENGTH=off included) silences every warning. A report blocked
-// by scope or whose Files changed is only None earns no warning, the same
-// skip the verify check applies. The checks are warnings only: the status,
-// the verdict, the exit code and the settled line's fields never change, and
+// (SOHO_TEST_STRENGTH=off included) silences every warning. A report with a
+// scope block and no recorded edits, or whose Files changed is only None
+// without a scope block, earns no warning, the same skip the verify check
+// applies. The checks are warnings only: the status, the verdict, the exit
+// code and the settled line's fields never change, and
 // no count field joins the line — review_reach, the only precedent that is a
 // standalone warning-only settle check with its own marker, adds none (the
 // class-variant-evidence check adds entries to the existing review_responses
@@ -70,9 +71,9 @@ func isTestStrengthRole(role string) bool {
 // Review: line outside fenced code — its ## Sweep section are checked and
 // the warnings go out at most once per report and per kind, through the
 // test-strength-warned wait file. An unreadable report, another role,
-// test_strength=off and a report the verify check skips (blocked by scope,
-// Files changed only None) change nothing. It never changes the status, the
-// exit code, the verdict or any line field.
+// test_strength=off and a report the verify check skips (a scope block with
+// no recorded edits, or Files changed only None without one) change nothing.
+// It never changes the status, the exit code, the verdict or any line field.
 func checkTestStrength(sd, agent, report, text, role string, ctx *core.Config, env platform.Env) {
 	if text == "" || !isTestStrengthRole(role) {
 		return
@@ -80,8 +81,9 @@ func checkTestStrength(sd, agent, report, text, role string, ctx *core.Config, e
 	if core.CfgDefault(ctx, "test_strength", env) == "off" {
 		return
 	}
-	// The verify skip, the same rule: a report blocked by scope or whose
-	// Files changed is only None changed nothing, so it owes no evidence.
+	// The verify skip, the same rule: a scope block with no recorded edits,
+	// or Files changed only None without one, changed nothing, so it owes no
+	// evidence.
 	if verifyReportSkipReason(text) != "" {
 		return
 	}

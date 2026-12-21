@@ -682,15 +682,15 @@ func verifyReportText(sd, agent, report string) string {
 // verifyReportSkipReason is the SOH-670 skip: "" when the report changed
 // something, else the not-run reason every line takes. A scope block as
 // read by the canonical reportscan.BlockedByScope (the reader wait
-// publishes as blocked_by_scope) blocks the report; a `## Files changed`
-// section whose only item is `None` (case-insensitive) changed nothing.
+// publishes as blocked_by_scope) blocks the report only when no `## Files
+// changed` section exists or its only item is `None` (case-insensitive).
+// A blocked report with real changes runs its lines; without a scope block,
+// a `## Files changed` section whose only item is `None` still changed nothing.
 func verifyReportSkipReason(text string) string {
 	if text == "" {
 		return ""
 	}
-	if len(reportscan.BlockedByScope(text)) > 0 {
-		return "report is blocked by scope"
-	}
+	blocked := len(reportscan.BlockedByScope(text)) > 0
 	lines := strings.Split(text, "\n")
 	mask := verifyFenceMask(lines)
 	for i, line := range lines {
@@ -714,9 +714,15 @@ func verifyReportSkipReason(text string) string {
 			}
 		}
 		if len(items) == 1 && verifyNoneItem(items[0]) {
+			if blocked {
+				return "report is blocked by scope"
+			}
 			return "report changed nothing"
 		}
 		return ""
+	}
+	if blocked {
+		return "report is blocked by scope"
 	}
 	return ""
 }
