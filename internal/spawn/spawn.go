@@ -1932,7 +1932,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		for _, row := range goneRows {
 			fields := strings.Split(row, "\t")
 			gone := fieldAt(fields, 0)
-			removed, err := core.RosterRemoveIf(sd, fieldAt(fields, 1), row)
+			removed, err := core.RosterRemoveAllIf(sd, fieldAt(fields, 1), row)
 			if err != nil {
 				core.DieFriction(fmt.Sprintf("spawn: could not remove stale worker '%s': %s", gone, text.SanitizeCause(err.Error())), 4, "", "")
 			}
@@ -2405,7 +2405,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			if closed.Err != nil || !closed.Value {
 				Warn(fmt.Sprintf("spawn: could not close '%s' after the worker jail read-only sidecar could not be written; it may still hold the name '%s'", o.pane, o.name), ctx, env, "spawn")
 			}
-			removeJailRosterRow(sd, o, row)
+			removeJailRosterRow(sd, o, row, ctx, env)
 			RemoveJailReadOnlySidecar(sd, o.name)
 			core.DieFriction("spawn: worker jail read-only sidecar could not be written; closed the just-launched worker", 4, "", "spawn")
 		}
@@ -3910,10 +3910,12 @@ func lastLines(s string, n int) string {
 }
 func staleRosterLines(sd, name, pane string) []string {
 	var out = staleRosterLinesHookOutput()
+	seen := make(map[string]bool)
 	for _, line := range core.RosterRows(sd) {
-		if line == "" {
+		if line == "" || seen[line] {
 			continue
 		}
+		seen[line] = true
 		f := strings.Split(line, "\t")
 		nm, pn := fieldAt(f, 0), fieldAt(f, 1)
 		if nm == "" {

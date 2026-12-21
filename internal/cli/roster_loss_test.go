@@ -305,3 +305,164 @@ func TestRosterLossAcceptUnreadableRosterKeepsLiveWorker(t *testing.T) {
 		t.Fatalf("accept exit=%d stdout=%q stderr=%q erased the live row: got %q want %q", got.code, got.stdout, got.stderr, row, want)
 	}
 }
+
+func TestReleaseChangedRowRefusesBeforeDestructiveSteps(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		close     bool
+		different bool
+	}{
+		{name: "without_close_identical"},
+		{name: "without_close_different", different: true},
+		{name: "with_close_identical", close: true},
+		{name: "with_close_different", close: true, different: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newOrphanReleaseFixture(t,
+				`[{"name":"worker","pane_id":"p-worker","agent_status":"idle"}]`,
+				`[{"pane_id":"p-worker"}]`, "", nil, []fakecli.Rule{
+					{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"name":"worker","agent_status":"idle"}}}`},
+					{Argv: []string{"pane", "report-metadata", "p-worker", "--source", "soho", "--clear-title"}},
+					{Argv: []string{"tab", "get", "t1"}, Stdout: `{"result":{"tab":{"label":"old"}}}`},
+					{Argv: []string{"tab", "rename", "t1", "herd"}},
+				})
+			addReleaseReport(t, f.state, "worker", false)
+			first := releaseRow("worker", "p-worker", "1", "implementer", false, "/tmp/work")
+			second := first
+			if tc.different {
+				second = strings.Replace(first, "\tnow\t", "\tother-start\t", 1)
+			}
+			roster := "# header\n" + first + "\n" + second + "\n"
+			if err := os.WriteFile(filepath.Join(f.state, "agents.tsv"), []byte(roster), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"worker"}
+			if tc.close {
+				args = append(args, "--close")
+			}
+			r := f.run(t, args...)
+			if r.code != 4 {
+				t.Fatalf("release exit=%d stdout=%q stderr=%q; want the changed-row refusal", r.code, r.stdout, r.stderr)
+			}
+			if got := len(callsTo(r.calls, "pane", "close", "p-worker")); got != 0 {
+				t.Fatalf("release closed the pane before the row check: %#v", r.calls)
+			}
+			after, err := os.ReadFile(filepath.Join(f.state, "agents.tsv"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != roster {
+				t.Fatalf("the changed roster was touched:\n%q\nwant:\n%q", after, roster)
+			}
+			registry, err := os.ReadFile(filepath.Join(f.state, "released-panes.tsv"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if strings.Contains(string(registry), "worker\t") {
+				t.Fatalf("release recorded the pane before the row check: %q", registry)
+			}
+		})
+	}
+}
+
+type blockingReleaseResult struct {
+	code        int
+	out, errOut string
+}
+
+func newBlockingReleaseFixture(t *testing.T) (*releaseFixture, string) {
+	t.Helper()
+	gate := filepath.Join(t.TempDir(), "close-gate")
+	f := newOrphanReleaseFixture(t,
+		`[{"name":"worker","pane_id":"p-worker","agent_status":"idle"}]`,
+		`[{"pane_id":"p-worker"}]`, "", nil, []fakecli.Rule{
+			{Argv: []string{"agent", "get", "worker"}, Stdout: `{"result":{"agent":{"name":"worker","agent_status":"idle"}}}`},
+			{Argv: []string{"pane", "report-metadata", "p-worker", "--source", "soho", "--clear-title"}},
+			{Argv: []string{"pane", "close", "p-worker"}, WaitFile: gate},
+			{Argv: []string{"tab", "get", "t1"}, Stdout: `{"result":{"tab":{"label":"old"}}}`},
+			{Argv: []string{"tab", "rename", "t1", "herd"}},
+		})
+	addReleaseReport(t, f.state, "worker", false)
+	return f, gate
+}
+
+func startBlockingRelease(t *testing.T, f *releaseFixture, gate string) (<-chan blockingReleaseResult, <-chan struct{}) {
+	t.Helper()
+	done := make(chan blockingReleaseResult, 1)
+	finished := make(chan struct{})
+	go func() {
+		code, out, errOut := runCommandOutput(t, []string{"release", "worker", "--close"}, f.env)
+		done <- blockingReleaseResult{code: code, out: out, errOut: errOut}
+		close(finished)
+	}()
+	t.Cleanup(func() {
+		_ = os.WriteFile(gate, []byte("close\n"), 0o600)
+		select {
+		case <-finished:
+		case <-time.After(5 * time.Second):
+		}
+	})
+	return done, finished
+}
+
+func TestReleaseCloseDoesNotHoldRosterLock(t *testing.T) {
+	f, gate := newBlockingReleaseFixture(t)
+	done, _ := startBlockingRelease(t, f, gate)
+	waitForRosterLossCall(t, f, "pane", "close", "p-worker")
+	lockPath := filepath.Join(f.state, "agents.lock")
+	if _, err := os.Lstat(lockPath); !os.IsNotExist(err) {
+		t.Fatalf("release holds the roster lock while close is blocked: %v", err)
+	}
+	acquired := make(chan struct{})
+	go func() {
+		core.WithRosterLock(f.state, func() { close(acquired) })
+	}()
+	select {
+	case <-acquired:
+	case <-time.After(5 * time.Second):
+		t.Fatal("a second goroutine could not take the roster lock while close was blocked")
+	}
+	if err := os.WriteFile(gate, []byte("close\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	result := <-done
+	if result.code != 0 {
+		t.Fatalf("release exit=%d stdout=%q stderr=%q", result.code, result.out, result.errOut)
+	}
+}
+
+func TestReleaseCloseChangedRowKeepsRowAndReportsClosedTerminal(t *testing.T) {
+	for _, tc := range []struct{ name, from, to string }{
+		{name: "other_start", from: "\tnow\t", to: "\tchanged-during-close\t"},
+		{name: "other_pane", from: "\tp-worker\t", to: "\tp-other\t"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, gate := newBlockingReleaseFixture(t)
+			done, _ := startBlockingRelease(t, f, gate)
+			waitForRosterLossCall(t, f, "pane", "close", "p-worker")
+			row := core.RosterLine(f.state, "worker")
+			changed := strings.Replace(row, tc.from, tc.to, 1)
+			if changed == row {
+				t.Fatalf("fixture row did not contain the changed field: %q", row)
+			}
+			roster := "# header\n" + changed + "\n"
+			if err := os.WriteFile(filepath.Join(f.state, "agents.tsv"), []byte(roster), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(gate, []byte("close\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			result := <-done
+			if result.code != 4 || !strings.Contains(result.errOut, "terminal was closed") || !strings.Contains(result.errOut, "row was kept") {
+				t.Fatalf("release exit=%d stdout=%q stderr=%q; want closed-terminal/row-kept refusal", result.code, result.out, result.errOut)
+			}
+			after, err := os.ReadFile(filepath.Join(f.state, "agents.tsv"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if string(after) != roster {
+				t.Fatalf("changed row was not kept:\n%q\nwant:\n%q", after, roster)
+			}
+		})
+	}
+}

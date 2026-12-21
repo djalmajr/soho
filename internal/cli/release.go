@@ -380,6 +380,11 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 
+	// Verify the row in a short lock before any destructive work.
+	if err := core.RosterCheckIf(sd, pane, line); err != nil {
+		releaseCheckError(err, agent, closes)
+	}
+
 	// A registry held by another soho never fails the release (as on main):
 	// the worker is released and its copies stay, with a warning, for gc.
 	// An unreadable queue or registry still refuses before any side effect.
@@ -524,10 +529,11 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 	removed, removeErr := core.RosterRemoveIf(sd, pane, line)
-	if removeErr != nil {
-		core.DieFriction(fmt.Sprintf("release: could not remove the verified roster row of '%s': %s", agent, text.SanitizeCause(removeErr.Error())), 4, frictionLogPath, "release")
-	}
+	releaseRemoveError(removeErr, agent, closes)
 	if !removed && core.RosterLine(sd, agent) != "" {
+		if closes {
+			releaseClosedRowKept(agent)
+		}
 		core.DieFriction(fmt.Sprintf("release: roster row for '%s' changed before removal; retry", agent), 4, frictionLogPath, "release")
 	}
 	// Every release drops the recorded opencode session id: without --close
@@ -1397,4 +1403,29 @@ func releaseCanonicalDir(p string) string {
 		resolved = eval
 	}
 	return platform.CanonPath(resolved, platform.Current())
+}
+
+func releaseCheckError(err error, agent string, closes bool) {
+	var conflict *core.RosterConflictError
+	if errors.As(err, &conflict) && closes {
+		core.DieFriction(fmt.Sprintf("release: roster row for '%s' changed before removal; retry", agent), 4, frictionLogPath, "release")
+	}
+	core.DieFriction(fmt.Sprintf("release: could not remove the verified roster row of '%s': %s", agent, text.SanitizeCause(err.Error())), 4, frictionLogPath, "release")
+}
+
+func releaseRemoveError(removeErr error, agent string, closes bool) {
+	if removeErr == nil {
+		return
+	}
+	var conflict *core.RosterConflictError
+	if errors.As(removeErr, &conflict) && closes {
+		releaseClosedRowKept(agent)
+	}
+	core.DieFriction(fmt.Sprintf("release: could not remove the verified roster row of '%s': %s", agent, text.SanitizeCause(removeErr.Error())), 4, frictionLogPath, "release")
+}
+
+// releaseClosedRowKept refuses a release whose roster row changed while the
+// terminal was closing: the close cannot be undone, so the message says so.
+func releaseClosedRowKept(agent string) {
+	core.DieFriction(fmt.Sprintf("release: the terminal was closed and the row was kept: the roster row for '%s' changed while it closed; retry", agent), 4, frictionLogPath, "release")
 }

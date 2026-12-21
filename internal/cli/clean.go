@@ -1,6 +1,7 @@
 package cli
 
 import (
+	"errors"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -40,7 +41,12 @@ func cmdClean(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 	if err != nil {
 		core.DieFriction(fmt.Sprintf("clean: could not read %s (%v)", waitDir, err), 4, frictionLogPath, "clean")
 	}
+	seen := make(map[string]bool)
 	for _, line := range strictCleanRosterRows(sd) {
+		if seen[line] {
+			continue
+		}
+		seen[line] = true
 		f := strings.Split(line, "\t")
 		name, pane := f[0], ""
 		if len(f) > 1 {
@@ -64,16 +70,30 @@ func cmdClean(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 		if cleanBeforeRemoveHook != nil {
 			cleanBeforeRemoveHook(line)
 		}
-		removed, removeErr := core.RosterRemoveIf(sd, pane, line)
+		removed, removeErr := core.RosterRemoveAllIf(sd, pane, line, func() (string, int) {
+			if err := taskreport.RetireTaskReportPointer(sd, name); err != nil {
+				// Without the marker, the missing-roster fallback cannot bind
+				// a stale report if the pointer write itself fails.
+				_ = os.Remove(core.LastReportPath(sd, name))
+				return "clean: could not retire task pointer: " + text.SanitizeCause(err.Error()), 4
+			}
+			return "", 0
+		})
 		if removeErr != nil {
+			var refusal *core.RosterRemoveRefusal
+			if errors.As(removeErr, &refusal) {
+				core.DieFriction(refusal.Msg, refusal.Code, frictionLogPath, "clean")
+			}
+			var conflict *core.RosterConflictError
+			if errors.As(removeErr, &conflict) {
+				core.Warn(fmt.Sprintf("clean: roster row for '%s' changed or is already gone; leaving its report and wait state in place", name), frictionLogPath, "clean")
+				continue
+			}
 			core.DieFriction(fmt.Sprintf("clean: could not remove the verified roster row of '%s': %s", name, text.SanitizeCause(removeErr.Error())), 4, frictionLogPath, "clean")
 		}
 		if !removed {
 			core.Warn(fmt.Sprintf("clean: roster row for '%s' changed or is already gone; leaving its report and wait state in place", name), frictionLogPath, "clean")
 			continue
-		}
-		if err := taskreport.RetireTaskReportPointer(sd, name); err != nil {
-			core.DieFriction("clean: could not retire task pointer: "+text.SanitizeCause(err.Error()), 4, frictionLogPath, "clean")
 		}
 		_ = os.Remove(core.LastReportPath(sd, name))
 		for _, entry := range waitEntries {
@@ -156,7 +176,7 @@ func parseCleanDays(value string) (int64, error) {
 }
 
 func strictCleanRosterRows(sd string) []string {
-	lines, err := core.StrictRosterLines(sd)
+	lines, err := core.StrictRosterLinesDecoded(sd)
 	if err != nil {
 		core.DieFriction(err.Error(), 4, "", "clean")
 	}

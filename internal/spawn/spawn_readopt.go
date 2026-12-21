@@ -241,13 +241,14 @@ func removeStaleRosterRow(sd, stale string, ctx *core.Config, env platform.Env) 
 	Warn(fmt.Sprintf("replaced the stale roster line of '%s' (pane %s)", name, pane), ctx, env, "spawn")
 }
 
-func removeJailRosterRow(sd string, o spawnOptions, row []string) {
-	removed, removeErr := core.RosterRemoveIf(sd, o.pane, strings.Join(row, "\t"))
+func removeJailRosterRow(sd string, o spawnOptions, row []string, ctx *core.Config, env platform.Env) {
+	removed, removeErr := core.RosterRemoveAllIf(sd, o.pane, strings.Join(row, "\t"))
 	if removeErr != nil {
-		core.DieFriction(fmt.Sprintf("spawn: could not retire the exact roster row for '%s': %s", o.name, text.SanitizeCause(removeErr.Error())), 4, "", "spawn")
+		Warn(fmt.Sprintf("spawn: jail roster row for '%s' changed; leaving it in place (%s)", o.name, text.SanitizeCause(removeErr.Error())), ctx, env, "spawn")
+		return
 	}
 	if !removed {
-		core.DieFriction(fmt.Sprintf("spawn: roster row for '%s' changed while retiring it", o.name), 4, "", "spawn")
+		Warn(fmt.Sprintf("spawn: jail roster row for '%s' is already gone; leaving it in place", o.name), ctx, env, "spawn")
 	}
 }
 
@@ -256,7 +257,7 @@ func removePiReadyRosterRow(sd string, o spawnOptions, row []string, ctx *core.C
 		Warn(fmt.Sprintf("spawn: pi readiness row for '%s' is already gone; leaving it in place", o.name), ctx, env, "spawn")
 		return
 	}
-	removed, removeErr := core.RosterRemoveIf(sd, o.pane, strings.Join(row, "\t"))
+	removed, removeErr := core.RosterRemoveAllIf(sd, o.pane, strings.Join(row, "\t"))
 	if removeErr != nil {
 		Warn(fmt.Sprintf("spawn: pi readiness row for '%s' changed; leaving it in place (%s)", o.name, text.SanitizeCause(removeErr.Error())), ctx, env, "spawn")
 		return

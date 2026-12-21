@@ -180,13 +180,20 @@ func TestSpawnStaleRowsRetireEveryDuplicate(t *testing.T) {
 		t.Fatal(err)
 	}
 	selected := staleRosterLines(sd, "worker", "")
-	if len(selected) != 4 {
-		t.Fatalf("stale selector returned %d rows (%q), want every duplicate and the different-pane/same-pane rows", len(selected), selected)
+	if len(selected) != 3 {
+		t.Fatalf("stale selector returned %d rows (%q), want each distinct row once", len(selected), selected)
 	}
 	env := platform.Env{"SOHO_DIR": filepath.Dir(sd), "HERDR_WORKSPACE_ID": filepath.Base(sd)}
 	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	oldErr := platform.Stderr
+	var warnings bytes.Buffer
+	platform.Stderr = &warnings
+	defer func() { platform.Stderr = oldErr }()
 	for _, stale := range selected {
 		removeStaleRosterRow(sd, stale, ctx, env)
+	}
+	if strings.Contains(warnings.String(), "roster is corrupt") {
+		t.Fatalf("duplicate selection produced a false corruption warning: %q", warnings.String())
 	}
 	if rows := core.RosterRows(sd); len(rows) != 0 {
 		t.Fatalf("stale rows survived exact removal: %q", rows)
@@ -427,5 +434,48 @@ func TestPiReadyUnchangedRowControl(t *testing.T) {
 	}
 	if strings.Contains(errOut, "leaving it in place") {
 		t.Fatalf("unchanged row produced a changed/gone warning: %q", errOut)
+	}
+}
+
+func TestPiReadyRetiresEveryDuplicate(t *testing.T) {
+	sd := t.TempDir()
+	row := raceOldRow
+	if err := os.WriteFile(filepath.Join(sd, "agents.tsv"), []byte("# name\tpane\n"+row+"\n"+row+"\n"+raceOtherRow+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o := spawnOptions{name: "worker", pane: "p-worker"}
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	env := platform.Env{"SOHO_DIR": sd, "HERDR_WORKSPACE_ID": "ws"}
+	oldErr := platform.Stderr
+	var warnings bytes.Buffer
+	platform.Stderr = &warnings
+	defer func() { platform.Stderr = oldErr }()
+	removePiReadyRosterRow(sd, o, strings.Split(row, "\t"), ctx, env)
+	rows := core.RosterRows(sd)
+	if len(rows) != 1 || rows[0] != raceOtherRow {
+		t.Fatalf("duplicate readiness rows survived: %q", rows)
+	}
+}
+
+func TestJailRosterRetiresEveryDuplicate(t *testing.T) {
+	sd := t.TempDir()
+	row := raceOldRow
+	if err := os.WriteFile(filepath.Join(sd, "agents.tsv"), []byte("# name\tpane\n"+row+"\n"+row+"\n"+raceOtherRow+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	o := spawnOptions{name: "worker", pane: "p-worker"}
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	env := platform.Env{"SOHO_DIR": sd, "HERDR_WORKSPACE_ID": "ws"}
+	var recovered any
+	func() {
+		defer func() { recovered = recover() }()
+		removeJailRosterRow(sd, o, strings.Split(row, "\t"), ctx, env)
+	}()
+	if recovered != nil {
+		t.Fatalf("jail duplicate removal refused: %v", recovered)
+	}
+	rows := core.RosterRows(sd)
+	if len(rows) != 1 || rows[0] != raceOtherRow {
+		t.Fatalf("duplicate jail rows survived: %q", rows)
 	}
 }
