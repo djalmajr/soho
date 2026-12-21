@@ -225,3 +225,28 @@ func readoptEvalPath(p string) string {
 	}
 	return p
 }
+
+func removeStaleRosterRow(sd, stale string, ctx *core.Config, env platform.Env) {
+	fields := strings.Split(stale, "\t")
+	name, pane := fieldAt(fields, 0), fieldAt(fields, 1)
+	removed, removeErr := core.RosterRemoveIf(sd, pane, stale)
+	if removeErr != nil {
+		Warn(fmt.Sprintf("spawn: stale roster row for '%s' changed; leaving it in place (%s)", name, text.SanitizeCause(removeErr.Error())), ctx, env, "spawn")
+		return
+	}
+	if !removed {
+		Warn(fmt.Sprintf("spawn: stale roster row for '%s' is already gone; leaving it in place", name), ctx, env, "spawn")
+		return
+	}
+	Warn(fmt.Sprintf("replaced the stale roster line of '%s' (pane %s)", name, pane), ctx, env, "spawn")
+}
+
+func removeJailRosterRow(sd string, o spawnOptions, row []string) {
+	removed, removeErr := core.RosterRemoveIf(sd, o.pane, strings.Join(row, "\t"))
+	if removeErr != nil {
+		core.DieFriction(fmt.Sprintf("spawn: could not retire the exact roster row for '%s': %s", o.name, text.SanitizeCause(removeErr.Error())), 4, "", "spawn")
+	}
+	if !removed {
+		core.DieFriction(fmt.Sprintf("spawn: roster row for '%s' changed while retiring it", o.name), 4, "", "spawn")
+	}
+}

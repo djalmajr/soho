@@ -2353,8 +2353,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 	}
 	for _, stale := range staleRosterLines(sd, o.name, o.pane) {
-		core.RosterRemove(sd, stale[0])
-		Warn(fmt.Sprintf("replaced the stale roster line of '%s' (pane %s)", stale[0], stale[1]), ctx, env, "spawn")
+		removeStaleRosterRow(sd, stale, ctx, env)
+		// The helper compares the full row under the roster lock.
 	}
 	// DJA-392 fatia 2 R2: the effective MCP choice (inherit, none or a
 	// canonical list, DJA-693) has a fixed column. Reopen passes it to the
@@ -2405,7 +2405,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			if closed.Err != nil || !closed.Value {
 				Warn(fmt.Sprintf("spawn: could not close '%s' after the worker jail read-only sidecar could not be written; it may still hold the name '%s'", o.pane, o.name), ctx, env, "spawn")
 			}
-			core.RosterRemove(sd, o.name)
+			removeJailRosterRow(sd, o, row)
 			RemoveJailReadOnlySidecar(sd, o.name)
 			core.DieFriction("spawn: worker jail read-only sidecar could not be written; closed the just-launched worker", 4, "", "spawn")
 		}
@@ -3908,9 +3908,9 @@ func lastLines(s string, n int) string {
 	}
 	return strings.Join(lines, " / ")
 }
-func staleRosterLines(sd, name, pane string) [][2]string {
+func staleRosterLines(sd, name, pane string) []string {
 	seen := map[string]bool{}
-	var out [][2]string
+	var out []string
 	for _, line := range core.RosterRows(sd) {
 		if line == "" {
 			continue
@@ -3922,7 +3922,7 @@ func staleRosterLines(sd, name, pane string) [][2]string {
 		}
 		if nm == name || pane != "" && pn == pane {
 			seen[nm] = true
-			out = append(out, [2]string{nm, pn})
+			out = append(out, line)
 		}
 	}
 	return out
