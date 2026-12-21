@@ -1623,7 +1623,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if kind == "" {
 		core.DieFriction(fmt.Sprintf("role %s has no default kind; pass --kind", o.role), 3, "", "")
 	}
-	warnBeforeAdmission(func() { warnDistributedKind(o.role, res) })
+	warnBeforeAdmission(func() { warnDistributedKind(o.role, res); warnDroppedConfigDir(res, ctx, env, warn) })
 	// R316: login_shell=on starts a native worker through the caller's login
 	// shell. Refused here, before any warning, reuse or terminal; the roster
 	// and the JSON keep the agent's own argv.

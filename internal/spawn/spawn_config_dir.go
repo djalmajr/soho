@@ -75,6 +75,15 @@ func configDirRefusal(path, reason string) {
 	platform.Die(fmt.Sprintf("spawn: config_dir %s: %s", text.SanitizeCause(path), reason), 2)
 }
 
+// warnDroppedConfigDir reports a configured profile directory that was
+// discarded because its layer kind differs from the worker's effective kind.
+func warnDroppedConfigDir(res core.RoleSettings, ctx *core.Config, env platform.Env, warn func(string, *core.Config, platform.Env, string)) {
+	if res.DiscardedConfigDirFrom == "" {
+		return
+	}
+	warn(fmt.Sprintf("spawn: %s is for kind '%s'; this %s worker starts without it", res.DiscardedConfigDirFrom, res.DiscardedConfigDirKind, res.Kind), ctx, env, "spawn")
+}
+
 // preflightSpawnConfigDir validates the resolved config_dir before any
 // terminal, roster write or reuse emission: kind, transport, syntax, the
 // directory itself, and conflicts with --env-drop, --env-from, --ai-jail

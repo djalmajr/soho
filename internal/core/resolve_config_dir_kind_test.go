@@ -1,0 +1,115 @@
+package core
+
+import (
+	"path/filepath"
+	"testing"
+)
+
+// SOH-897: a configured config_dir belongs to the kind that configured its
+// layer. An explicit kind flag changes the effective kind without changing
+// that layer's kind.
+func TestResolveConfigDirKindLaneMismatchAndMatch(t *testing.T) {
+	t.Run("lane kind differs from the flag", func(t *testing.T) {
+		env, repo := fixture(t)
+		dir := filepath.Join(t.TempDir(), "lane-profile")
+		write(t, filepath.Join(repo, ".agents", "soho.conf"),
+			"lanes=on\nlane.review.roles=reviewer\nlane.review.kind=claude\nlane.review.config_dir="+dir+"\n")
+		ctx := LoadConfig(env, repo)
+
+		got := ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{Kind: "pi"})
+		if got.ConfigDir != "" || got.ConfigDirFrom != "lane.review.config_dir (kind claude; effective kind pi)" {
+			t.Fatalf("lane mismatch: ConfigDir=%q From=%q, want empty and the annotated lane origin", got.ConfigDir, got.ConfigDirFrom)
+		}
+	})
+
+	t.Run("lane kind matches without a flag", func(t *testing.T) {
+		env, repo := fixture(t)
+		dir := filepath.Join(t.TempDir(), "lane-profile")
+		write(t, filepath.Join(repo, ".agents", "soho.conf"),
+			"lanes=on\nlane.review.roles=reviewer\nlane.review.kind=claude\nlane.review.config_dir="+dir+"\n")
+		ctx := LoadConfig(env, repo)
+
+		got := ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{})
+		if got.ConfigDir != dir || got.ConfigDirFrom != "lane.review.config_dir" {
+			t.Fatalf("lane match: ConfigDir=%q From=%q, want %q and lane.review.config_dir", got.ConfigDir, got.ConfigDirFrom, dir)
+		}
+	})
+}
+
+func TestResolveConfigDirKindRoleLayer(t *testing.T) {
+	t.Run("role kind differs from the flag", func(t *testing.T) {
+		env, repo := fixture(t)
+		dir := filepath.Join(t.TempDir(), "role-profile")
+		write(t, filepath.Join(repo, ".agents", "soho.conf"),
+			"lanes=on\nlane.review.roles=reviewer\nlane.review.kind=claude\nrole.reviewer.kind=codex\nrole.reviewer.config_dir="+dir+"\n")
+		ctx := LoadConfig(env, repo)
+
+		got := ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{Kind: "claude"})
+		if got.ConfigDir != "" || got.ConfigDirFrom != "role.reviewer.config_dir (kind codex; effective kind claude)" {
+			t.Fatalf("role mismatch: ConfigDir=%q From=%q, want empty and the annotated role origin", got.ConfigDir, got.ConfigDirFrom)
+		}
+	})
+
+	t.Run("role kind is unset so the lane kind decides", func(t *testing.T) {
+		env, repo := fixture(t)
+		dir := filepath.Join(t.TempDir(), "role-profile")
+		write(t, filepath.Join(repo, ".agents", "soho.conf"),
+			"lanes=on\nlane.review.roles=reviewer\nlane.review.kind=codex\nrole.reviewer.config_dir="+dir+"\n")
+		ctx := LoadConfig(env, repo)
+
+		got := ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{Kind: "claude"})
+		if got.ConfigDir != "" || got.ConfigDirFrom != "role.reviewer.config_dir (kind codex; effective kind claude)" {
+			t.Fatalf("role fallback mismatch: ConfigDir=%q From=%q, want empty and the lane-kind annotation", got.ConfigDir, got.ConfigDirFrom)
+		}
+
+		got = ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{})
+		if got.ConfigDir != dir || got.ConfigDirFrom != "role.reviewer.config_dir" {
+			t.Fatalf("role fallback match: ConfigDir=%q From=%q, want %q and role.reviewer.config_dir", got.ConfigDir, got.ConfigDirFrom, dir)
+		}
+	})
+}
+
+func TestResolveConfigDirKindRoleFileKindDoesNotReplaceConfigKind(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		effective string
+		apply     bool
+		wantFrom  string
+	}{
+		{name: "config kind matches", effective: "codex", apply: true, wantFrom: "role.reviewer.config_dir"},
+		{name: "config kind differs", effective: "pi", apply: false, wantFrom: "role.reviewer.config_dir (kind codex; effective kind pi)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, repo := fixture(t)
+			roles := filepath.Join(t.TempDir(), "roles")
+			env["SOHO_ROLES"] = roles
+			write(t, filepath.Join(roles, "reviewer.md"), "---\nkind: pi\n---\n")
+			dir := filepath.Join(t.TempDir(), "role-profile")
+			write(t, filepath.Join(repo, ".agents", "soho.conf"),
+				"lanes=on\nlane.review.roles=reviewer\nlane.review.kind=claude\nrole.reviewer.kind=codex\nrole.reviewer.config_dir="+dir+"\n")
+			ctx := LoadConfig(env, repo)
+
+			got := ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{Kind: tc.effective})
+			wantDir := ""
+			if tc.apply {
+				wantDir = dir
+			}
+			if got.ConfigDir != wantDir || got.ConfigDirFrom != tc.wantFrom {
+				t.Fatalf("ConfigDir=%q From=%q, want %q and %q (role file kind must not replace the configured kind)", got.ConfigDir, got.ConfigDirFrom, wantDir, tc.wantFrom)
+			}
+		})
+	}
+}
+
+func TestResolveConfigDirKindExplicitFlagIsNotDropped(t *testing.T) {
+	env, repo := fixture(t)
+	flagDir := filepath.Join(t.TempDir(), "flag-profile")
+	write(t, filepath.Join(repo, ".agents", "soho.conf"),
+		"lanes=on\nlane.review.roles=reviewer\nlane.review.kind=claude\nlane.review.config_dir="+filepath.Join(t.TempDir(), "lane-profile")+"\n")
+	ctx := LoadConfig(env, repo)
+
+	got := ResolveRoleSettings("reviewer", &ctx, env, repo, RoleFlags{Kind: "pi", ConfigDir: flagDir})
+	if got.ConfigDir != flagDir || got.ConfigDirFrom != "flag" {
+		t.Fatalf("explicit flag: ConfigDir=%q From=%q, want %q and flag", got.ConfigDir, got.ConfigDirFrom, flagDir)
+	}
+}

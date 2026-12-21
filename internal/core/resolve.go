@@ -13,17 +13,22 @@ type RoleFlags struct{ Kind, Model, Effort, Approvals, ConfigDir string }
 
 // RoleSettings describes the effective values before CLI-specific normalization.
 type RoleSettings struct {
-	Lane                      string
-	Kind                      string
-	KindFrom                  string
-	ModelSpec                 string
-	ModelFrom                 string
-	Effort                    string
-	EffortFrom                string
-	Approvals                 string
-	ApprovalsFrom             string
-	ConfigDir                 string
-	ConfigDirFrom             string
+	Lane          string
+	Kind          string
+	KindFrom      string
+	ModelSpec     string
+	ModelFrom     string
+	Effort        string
+	EffortFrom    string
+	Approvals     string
+	ApprovalsFrom string
+	ConfigDir     string
+	ConfigDirFrom string
+	// DiscardedConfigDirFrom and DiscardedConfigDirKind describe a configured
+	// profile directory that does not belong to the effective kind. Spawn uses
+	// them for its one-line drop warning; the value itself stays empty.
+	DiscardedConfigDirFrom    string
+	DiscardedConfigDirKind    string
 	LaneModels                []string // Populated only when the lane list supplies ModelSpec.
 	DiscardedFrontmatterModel string   // Grouped role model excluded by a different effective kind.
 	// KindFromDistributedFrontmatter marks a kind that came only from the
@@ -121,12 +126,30 @@ func resolveRoleSettingsInLane(role, lane string, ctx *Config, env platform.Env,
 	if r.ConfigDir == "" {
 		value, from := roleOrLaneSetting(role, lane, "config_dir", ctx, env)
 		if value != "" {
-			if strings.HasPrefix(from, "role config") {
+			roleConfig := strings.HasPrefix(from, "role config")
+			if roleConfig {
 				from = fmt.Sprintf("role.%s.config_dir", role)
 			} else if strings.HasPrefix(from, "lane ") {
 				from = fmt.Sprintf("lane.%s.config_dir", lane)
 			}
-			r.ConfigDir, r.ConfigDirFrom = value, from
+			configuredKind := ""
+			if roleConfig {
+				roleKindKey := "role_" + strings.ReplaceAll(role, "-", "_") + "_kind"
+				configuredKind = Cfg(ctx, roleKindKey, "", env)
+				if configuredKind == "" && lane != "" {
+					configuredKind = Cfg(ctx, LaneKey(lane, "kind"), "", env)
+				}
+			} else if strings.HasPrefix(from, "lane.") {
+				configuredKind = Cfg(ctx, LaneKey(lane, "kind"), "", env)
+			}
+			if configuredKind == r.Kind {
+				r.ConfigDir, r.ConfigDirFrom = value, from
+			} else {
+				r.ConfigDir = ""
+				r.ConfigDirFrom = fmt.Sprintf("%s (kind %s; effective kind %s)", from, configuredKind, r.Kind)
+				r.DiscardedConfigDirFrom = from
+				r.DiscardedConfigDirKind = configuredKind
+			}
 		} else {
 			r.ConfigDirFrom = "default"
 		}
