@@ -2079,18 +2079,6 @@ func fix523bSettings(event, command string) string {
 	return jsonjs.StringifyIndent(jsonjs.O("hooks", hooks), 2) + "\n"
 }
 
-// fix523bSettingsWithFeedback renders a settings file carrying the given
-// event plus the PostToolUse feedback hook (SOH-669): the shared side of a
-// current canonical split carries the events the local file does not
-// manage, the feedback hook among them.
-func fix523bSettingsWithFeedback(event, command string) string {
-	hook := jsonjs.O("type", "command", "command", command)
-	row := jsonjs.O("hooks", []any{hook})
-	feedback := jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookFeedback())})
-	hooks := jsonjs.O(event, []any{row}, "PostToolUse", []any{feedback})
-	return jsonjs.StringifyIndent(jsonjs.O("hooks", hooks), 2) + "\n"
-}
-
 // TestUpdatePlanCountsMissingSelectedHookFiles proves the plan row counts
 // every missing selected settings or Codex hooks file as differs (the
 // refresh creates it), names the missing files, and the apply then really
@@ -2183,9 +2171,9 @@ func TestUpdatePlanCountsMissingSelectedHookFiles(t *testing.T) {
 // the shared file untouched, so the row is unchanged — both for a local
 // reminder with a shared doctor and for the reverse — and the apply keeps
 // the shared file byte-identical while it reports the writer's own note.
-// The shared side of the split fixture carries the PostToolUse feedback
-// hook (SOH-669): it is an event the local file does not manage, so a
-// current split keeps it shared.
+// The feedback hook lives only in the user's Claude settings (SOH-896),
+// so the shared side of a current split carries just the event the local
+// file does not manage.
 func TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision(t *testing.T) {
 	for _, tc := range []struct {
 		name, localEvent, localCommand, sharedEvent, sharedCommand string
@@ -2198,7 +2186,7 @@ func TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision(t *testing.T) {
 			gitBin := fix523bGitInit(t, root)
 			fix523bWriteFile(t, root, "AGENTS.md", "# Project\n\n"+setuptext.SetupBlock())
 			fix523bWriteFile(t, root, ".agents/soho.conf", "setup_target=canonical\n")
-			shared := fix523bSettingsWithFeedback(tc.sharedEvent, tc.sharedCommand)
+			shared := fix523bSettings(tc.sharedEvent, tc.sharedCommand)
 			fix523bWriteFile(t, root, ".claude/settings.json", shared)
 			fix523bWriteFile(t, root, ".claude/settings.local.json", fix523bSettings(tc.localEvent, tc.localCommand))
 			fix523bWriteFile(t, root, ".codex/hooks.json", *setuptext.CodexHooksResult(nil))

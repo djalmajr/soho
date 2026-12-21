@@ -1,0 +1,158 @@
+package setup
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/djalmajr/soho/internal/setuptext"
+)
+
+func writeGlobalFeedbackFixture(t *testing.T, file, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func globalFeedbackCount(t *testing.T, raw []byte) int {
+	t.Helper()
+	return strings.Count(decodeHookText(t, raw), "soho hook feedback")
+}
+
+func TestFeedbackHookGlobalSetupWritesOnlyProjectReminderAndDoctor(t *testing.T) {
+	root, env, ctx := codexSetupFixture(t)
+	home := t.TempDir()
+	config := t.TempDir()
+	env["HOME"], env["USERPROFILE"] = home, home
+	env["CLAUDE_CONFIG_DIR"] = config
+	userFile := filepath.Join(config, "settings.json")
+	userBody := "{\"hooks\":{\"PostToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook feedback\"}]}]}}\n"
+	writeGlobalFeedbackFixture(t, userFile, userBody)
+	code, out, msg := runSetupWrite(nil, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("setup: code=%d out=%s msg=%s", code, out, msg)
+	}
+	projectFile := filepath.Join(root, ".claude", "settings.json")
+	raw := mustReadFile(t, projectFile)
+	if globalFeedbackCount(t, []byte(raw)) != 0 {
+		t.Fatalf("fresh setup wrote a project feedback hook:\n%s", raw)
+	}
+	for _, command := range []string{setuptext.SetupHookReminder(), setuptext.SetupHookDoctor()} {
+		if !strings.Contains(raw, command) {
+			t.Fatalf("fresh setup lost %s:\n%s", command, raw)
+		}
+	}
+	want := "hooks written: " + projectFile + " (UserPromptSubmit reminder, SessionStart doctor)\n"
+	if !strings.Contains(out, want) {
+		t.Fatalf("setup output lost %q:\n%s", want, out)
+	}
+	if got := mustReadFile(t, userFile); got != userBody {
+		t.Fatalf("setup changed the fixture user settings:\n--- before ---\n%s\n--- after ---\n%s", userBody, got)
+	}
+}
+
+func TestFeedbackHookGlobalSetupRemovesOnlyOwnProjectEntries(t *testing.T) {
+	for _, mode := range []struct {
+		name string
+		args []string
+		rel  string
+	}{
+		{"canonical", nil, ".claude/settings.json"},
+		{"local", []string{"--local"}, ".claude/settings.local.json"},
+		{"canonical-guarded", []string{"--guard-hooks"}, ".claude/settings.json"},
+		{"local-guarded", []string{"--local", "--guard-hooks"}, ".claude/settings.local.json"},
+	} {
+		t.Run(mode.name, func(t *testing.T) {
+			root, env, ctx := codexSetupFixture(t)
+			seed := "{\"custom\":true,\"hooks\":{\"PostToolUse\":[" +
+				"{\"matcher\":\"keep\",\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook feedback\",\"timeout\":73},{\"type\":\"command\",\"command\":\"echo user hook\",\"timeout\":42}]}," +
+				"{\"hooks\":[{\"type\":\"command\",\"command\":\"" + setuptext.GuardedHookFeedback() + "\"}]}," +
+				"{\"hooks\":[{\"type\":\"command\",\"command\":\"echo standalone user hook\"}]}" +
+				"]}}\n"
+			writeLocalSetupFixtureFile(t, root, mode.rel, seed)
+			if code, out, msg := runSetupWrite(mode.args, ctx, env, root); code != 0 {
+				t.Fatalf("setup: code=%d out=%s msg=%s", code, out, msg)
+			}
+			file := filepath.Join(root, filepath.FromSlash(mode.rel))
+			raw := mustReadFile(t, file)
+			if globalFeedbackCount(t, []byte(raw)) != 0 {
+				t.Fatalf("setup left a feedback entry:\n%s", raw)
+			}
+			for _, want := range []string{"echo user hook", "echo standalone user hook", `"matcher": "keep"`, `"timeout": 42`} {
+				if !strings.Contains(raw, want) {
+					t.Fatalf("setup lost foreign project data %q:\n%s", want, raw)
+				}
+			}
+			if code, _, msg := runSetupWrite(mode.args, ctx, env, root); code != 0 {
+				t.Fatalf("rerun: code=%d msg=%s", code, msg)
+			}
+			if again := mustReadFile(t, file); again != raw {
+				t.Fatalf("rerun changed the project file:\n--- first ---\n%s\n--- second ---\n%s", raw, again)
+			}
+		})
+	}
+}
+
+func TestFeedbackHookGlobalSetupDropsEmptyPostToolUse(t *testing.T) {
+	root, env, ctx := codexSetupFixture(t)
+	seed := "{\"hooks\":{\"PostToolUse\":[" +
+		"{\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook feedback\"}]}," +
+		"{\"hooks\":[{\"type\":\"command\",\"command\":\"" + setuptext.GuardedHookFeedback() + "\"}]}" +
+		"]}}\n"
+	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", seed)
+	if code, out, msg := runSetupWrite(nil, ctx, env, root); code != 0 {
+		t.Fatalf("setup: code=%d out=%s msg=%s", code, out, msg)
+	}
+	raw := mustReadFile(t, filepath.Join(root, ".claude", "settings.json"))
+	if globalFeedbackCount(t, []byte(raw)) != 0 || strings.Contains(raw, `"PostToolUse"`) {
+		t.Fatalf("setup did not drop the emptied PostToolUse event:\n%s", raw)
+	}
+}
+
+func TestFeedbackHookGlobalSetupPlanIsQuietAboutFeedback(t *testing.T) {
+	for _, args := range [][]string{{"--plan"}, {"--dry-run"}} {
+		root, env, ctx := codexSetupFixture(t)
+		code, out, msg := runSetupWrite(args, ctx, env, root)
+		if code != 0 {
+			t.Fatalf("args=%v code=%d out=%s msg=%s", args, code, out, msg)
+		}
+		if strings.Contains(out, "soho hook feedback") || strings.Contains(out, "PostToolUse") {
+			t.Fatalf("args=%v plan names a feedback hook:\n%s", args, out)
+		}
+		if _, err := os.Stat(filepath.Join(root, ".claude", "settings.json")); !os.IsNotExist(err) {
+			t.Fatalf("args=%v plan wrote settings: %v", args, err)
+		}
+	}
+}
+
+func TestFeedbackHookGlobalCanonicalSplitRemovesSharedFeedback(t *testing.T) {
+	root, env, ctx := tm5LocalFixture(t)
+	localBody := *setuptext.SettingsHooksResult(nil)
+	writeLocalSetupFixtureFile(t, root, ".claude/settings.local.json", localBody)
+	sharedBody := "{\"custom\":true,\"hooks\":{\"PostToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook feedback\"}]}]}}\n"
+	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", sharedBody)
+	sharedFile := filepath.Join(root, ".claude", "settings.json")
+	code, out, msg := runSetupWrite([]string{"--plan"}, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("plan: code=%d out=%s msg=%s", code, out, msg)
+	}
+	if got := mustReadFile(t, sharedFile); got != sharedBody {
+		t.Fatalf("plan changed the shared file:\n--- before ---\n%s\n--- after ---\n%s", sharedBody, got)
+	}
+	code, out, msg = runSetupWrite(nil, ctx, env, root)
+	if code != 0 {
+		t.Fatalf("setup: code=%d out=%s msg=%s", code, out, msg)
+	}
+	raw := mustReadFile(t, sharedFile)
+	if globalFeedbackCount(t, []byte(raw)) != 0 || !strings.Contains(raw, `"custom": true`) {
+		t.Fatalf("canonical split did not remove only feedback:\n%s", raw)
+	}
+	if got := mustReadFile(t, filepath.Join(root, ".claude", "settings.local.json")); got != localBody {
+		t.Fatalf("canonical split changed the local file:\n--- before ---\n%s\n--- after ---\n%s", localBody, got)
+	}
+}

@@ -169,9 +169,9 @@ var setupBlockTextShort = SetupStart + "\n## Multi-agent workflow (soho)\n\n" + 
 // path. The runtime native hook (internal/cli hook reminder|doctor) already
 // implements the HERDR_ENV gate, SOHO_NOWRITE and the advisory
 // doctor behavior the old shell one-liners emulated. The feedback hook
-// (SOH-669) is the native 'soho hook feedback' command of the same binary,
-// registered as the Claude PostToolUse hook beside the reminder and the
-// doctor.
+// (SOH-669) is the native 'soho hook feedback' command of the same binary.
+// It is retained for user settings and for removing old project entries; setup
+// does not register it beside the reminder and the doctor.
 const setupHookReminderText = "soho hook reminder"
 const setupHookDoctorText = "soho hook doctor"
 const setupHookFeedbackText = "soho hook feedback"
@@ -201,8 +201,9 @@ func SetupBlock() string        { return setupBlockText }
 func SetupHookReminder() string { return setupHookReminderText }
 func SetupHookDoctor() string   { return setupHookDoctorText }
 
-// SetupHookFeedback is the exact generated PostToolUse feedback command
-// (SOH-669): the native 'soho hook feedback' PATH command.
+// SetupHookFeedback is the exact user-settings PostToolUse feedback command
+// (SOH-669): the native 'soho hook feedback' PATH command. Setup also uses it
+// to recognize and remove the old project entry.
 func SetupHookFeedback() string { return setupHookFeedbackText }
 
 func guardHook(command string) string {
@@ -632,11 +633,11 @@ func installTmpWorktreeRule(content string) string {
 	return content[:start] + block + content[end:]
 }
 
-// SettingsHooksResult merges the generated hooks — the UserPromptSubmit
-// reminder, the SessionStart doctor and the PostToolUse feedback hook
-// (SOH-669) — and returns jq-compatible indented JSON, or nil on invalid
-// input. The three rows share one generation: every rule in the merge
-// applies to each of them the same way.
+// SettingsHooksResult merges the generated project hooks — the
+// UserPromptSubmit reminder and the SessionStart doctor — and returns
+// jq-compatible indented JSON, or nil on invalid input. The feedback hook is
+// removed from PostToolUse instead: it belongs only in the user's Claude
+// settings, never in a project.
 func SettingsHooksResult(content *string) *string {
 	return settingsHooksResult(content, false)
 }
@@ -1155,17 +1156,207 @@ func settingsHooksResult(content *string, guard bool) *string {
 	if !ok {
 		return nil
 	}
-	reminder, doctor, feedback := SetupHookReminder(), SetupHookDoctor(), SetupHookFeedback()
+	reminder, doctor := SetupHookReminder(), SetupHookDoctor()
 	if guard {
-		reminder, doctor, feedback = GuardedHookReminder(), GuardedHookDoctor(), GuardedHookFeedback()
+		reminder, doctor = GuardedHookReminder(), GuardedHookDoctor()
 	}
 	if !putHook(hooksObject, "UserPromptSubmit", reminder, []string{SetupHookReminder(), GuardedHookReminder(), PreviousHookReminder(), LegacyHookReminder()}, guard) ||
-		!putHook(hooksObject, "SessionStart", doctor, []string{SetupHookDoctor(), GuardedHookDoctor(), PreviousHookDoctor(), LegacyHookDoctor()}, guard) ||
-		!putHook(hooksObject, "PostToolUse", feedback, []string{SetupHookFeedback(), GuardedHookFeedback()}, guard) {
+		!putHook(hooksObject, "SessionStart", doctor, []string{SetupHookDoctor(), GuardedHookDoctor(), PreviousHookDoctor(), LegacyHookDoctor()}, guard) {
+		return nil
+	}
+	if _, ok := removeFeedbackHook(hooksObject); !ok {
 		return nil
 	}
 	result := jsonjs.StringifyIndent(document, 2) + "\n"
 	return &result
+}
+
+// feedbackHookCommands are the project-generated feedback forms that setup
+// removes. The command itself remains available to user settings and to the
+// native hook implementation.
+func feedbackHookCommands() []string {
+	return []string{SetupHookFeedback(), GuardedHookFeedback()}
+}
+
+// removeFeedbackHook removes only feedback entries recognized by setuptext.
+// It returns changed and ok. A changed empty PostToolUse array is removed
+// with its event; foreign rows, rows and their metadata stay in place.
+func removeFeedbackHook(hooks *jsonjs.Object) (changed bool, ok bool) {
+	value, exists := hooks.Get("PostToolUse")
+	if !exists || value == nil || isFalse(value) {
+		return false, true
+	}
+	entries, ok := value.([]any)
+	if !ok {
+		return false, false
+	}
+	known := feedbackHookCommands()
+	kept := make([]any, 0, len(entries))
+	for _, entry := range entries {
+		if entry == nil {
+			kept = append(kept, entry)
+			continue
+		}
+		row, ok := entry.(*jsonjs.Object)
+		if !ok {
+			return false, false
+		}
+		hooksValue, hasHooks := row.Get("hooks")
+		if !hasHooks || hooksValue == nil || isFalse(hooksValue) {
+			kept = append(kept, entry)
+			continue
+		}
+		list, ok := hooksValue.([]any)
+		if !ok {
+			return false, false
+		}
+		filtered := make([]any, 0, len(list))
+		rowChanged := false
+		for _, item := range list {
+			hook, ok := item.(*jsonjs.Object)
+			if !ok {
+				filtered = append(filtered, item)
+				continue
+			}
+			commandValue, _ := hook.Get("command")
+			if commandValue == nil || isFalse(commandValue) || isUndefined(commandValue) {
+				commandValue = ""
+			}
+			command, ok := commandValue.(string)
+			if !ok {
+				return false, false
+			}
+			owned := false
+			for _, knownCommand := range known {
+				if HookCommandMatches(command, knownCommand) {
+					owned = true
+					break
+				}
+			}
+			if owned {
+				rowChanged = true
+				changed = true
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+		if !rowChanged {
+			kept = append(kept, entry)
+			continue
+		}
+		if len(filtered) == 0 {
+			continue
+		}
+		clone := jsonjs.O()
+		for _, key := range row.Keys() {
+			value, _ := row.Get(key)
+			if key == "hooks" {
+				value = filtered
+			}
+			clone.Set(key, value)
+		}
+		kept = append(kept, clone)
+	}
+	if !changed {
+		return false, true
+	}
+	if len(kept) == 0 {
+		hooks.Delete("PostToolUse")
+	} else {
+		hooks.Set("PostToolUse", kept)
+	}
+	return true, true
+}
+
+// RemoveFeedbackHook returns a copy with only soho's project feedback entries
+// removed. It preserves the original bytes when there is nothing to remove.
+func RemoveFeedbackHook(content *string) *string {
+	if content == nil || strings.TrimFunc(*content, isJSWhitespace) == "" {
+		return content
+	}
+	parsed, err := jsonjs.Parse([]byte(*content))
+	if err != nil {
+		return nil
+	}
+	document, ok := parsed.(*jsonjs.Object)
+	if !ok {
+		return nil
+	}
+	hooksValue, exists := document.Get("hooks")
+	if !exists || hooksValue == nil || isFalse(hooksValue) {
+		return content
+	}
+	hooks, ok := hooksValue.(*jsonjs.Object)
+	if !ok {
+		return nil
+	}
+	changed, ok := removeFeedbackHook(hooks)
+	if !ok {
+		return nil
+	}
+	if !changed {
+		return content
+	}
+	result := jsonjs.StringifyIndent(document, 2) + "\n"
+	return &result
+}
+
+// FeedbackHookPresent reports whether a settings document contains a
+// recognized feedback hook. It is used by doctor for user and project files.
+func FeedbackHookPresent(content *string) bool {
+	if content == nil || strings.TrimFunc(*content, isJSWhitespace) == "" {
+		return false
+	}
+	parsed, err := jsonjs.Parse([]byte(*content))
+	if err != nil {
+		return false
+	}
+	document, ok := parsed.(*jsonjs.Object)
+	if !ok {
+		return false
+	}
+	hooksValue, _ := document.Get("hooks")
+	hooks, ok := hooksValue.(*jsonjs.Object)
+	if !ok {
+		return false
+	}
+	value, exists := hooks.Get("PostToolUse")
+	if !exists {
+		return false
+	}
+	rows, ok := value.([]any)
+	if !ok {
+		return false
+	}
+	known := feedbackHookCommands()
+	for _, row := range rows {
+		object, ok := row.(*jsonjs.Object)
+		if !ok {
+			continue
+		}
+		listValue, _ := object.Get("hooks")
+		list, ok := listValue.([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range list {
+			hook, ok := item.(*jsonjs.Object)
+			if !ok {
+				continue
+			}
+			commandValue, _ := hook.Get("command")
+			command, ok := commandValue.(string)
+			if !ok {
+				continue
+			}
+			for _, knownCommand := range known {
+				if HookCommandMatches(command, knownCommand) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // putHook keeps every foreign hook entry (exact-command recognition only,
@@ -1175,9 +1366,8 @@ func settingsHooksResult(content *string, guard bool) *string {
 // idempotent instead of stacking. A row leaves only when its last command
 // was soho's; the new soho entry goes to the end. Every generated event
 // goes through this one function: the placement and guarded-survival checks
-// recognize the generated commands of all events
-// (setupHookGeneratedCommands), so the feedback hook follows the same rules
-// as the reminder and the doctor.
+// recognize the generated reminder and doctor commands
+// (setupHookGeneratedCommands). Feedback is handled separately for removal.
 func putHook(hooks *jsonjs.Object, event, command string, recognized []string, guard bool) bool {
 	known := append([]string{command}, recognized...)
 	value, exists := hooks.Get(event)
@@ -1194,8 +1384,6 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 	guardedCommand := GuardedHookReminder()
 	if event == "SessionStart" {
 		guardedCommand = GuardedHookDoctor()
-	} else if event == "PostToolUse" {
-		guardedCommand = GuardedHookFeedback()
 	}
 	generated := setupHookGeneratedCommands()
 	guardedForms := setupHookGuardedCommands()
@@ -1291,20 +1479,19 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 	return true
 }
 
-// The generated commands of every event the settings merge writes, in both
-// forms: the rows' placement, guarded-survival and preservation rules
-// recognize exactly these, so a new event's hook follows the same rules as
-// the reminder and the doctor.
+// The generated commands of the events the settings merge writes, in both
+// forms. Feedback is deliberately absent: setup removes its old project
+// entries instead of writing them.
 func setupHookGeneratedCommands() []string {
-	return []string{SetupHookReminder(), GuardedHookReminder(), SetupHookDoctor(), GuardedHookDoctor(), SetupHookFeedback(), GuardedHookFeedback()}
+	return []string{SetupHookReminder(), GuardedHookReminder(), SetupHookDoctor(), GuardedHookDoctor()}
 }
 
 func setupHookGuardedCommands() []string {
-	return []string{GuardedHookReminder(), GuardedHookDoctor(), GuardedHookFeedback()}
+	return []string{GuardedHookReminder(), GuardedHookDoctor()}
 }
 
 func setupHookPlainCommands() []string {
-	return []string{SetupHookReminder(), SetupHookDoctor(), SetupHookFeedback()}
+	return []string{SetupHookReminder(), SetupHookDoctor()}
 }
 
 // containsHookCommand reports whether value is one of the given commands

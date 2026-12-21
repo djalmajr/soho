@@ -1,0 +1,131 @@
+package doctor
+
+import (
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
+)
+
+type globalFeedbackDoctorFixture struct {
+	root   string
+	repo   string
+	home   string
+	config string
+	env    platform.Env
+}
+
+func newGlobalFeedbackDoctorFixture(t *testing.T) *globalFeedbackDoctorFixture {
+	t.Helper()
+	root := t.TempDir()
+	f := &globalFeedbackDoctorFixture{
+		root:   root,
+		repo:   filepath.Join(root, "repo"),
+		home:   filepath.Join(root, "home"),
+		config: filepath.Join(root, "claude-config"),
+	}
+	for _, dir := range []string{f.repo, f.home, f.config, filepath.Join(root, "bin"), filepath.Join(root, "skill"), filepath.Join(root, "state"), filepath.Join(root, "xdg")} {
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	f.env = platform.Env{
+		"HOME": f.home, "USERPROFILE": f.home,
+		"XDG_CONFIG_HOME": filepath.Join(root, "xdg"),
+		"PATH":            filepath.Join(root, "bin"),
+		"SOHO_DIR":        filepath.Join(root, "state"), "SOHO_SKILL_DIR": filepath.Join(root, "skill"),
+		"SOHO_LANES": "off", "CLAUDE_CONFIG_DIR": f.config,
+	}
+	return f
+}
+
+func (f *globalFeedbackDoctorFixture) write(t *testing.T, file, body string) {
+	t.Helper()
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func (f *globalFeedbackDoctorFixture) run(t *testing.T) string {
+	t.Helper()
+	ctx := core.Config{Entries: map[string]core.ConfigEntry{}}
+	var out strings.Builder
+	DoctorCheck(&ctx, f.env, f.repo, &out)
+	return out.String()
+}
+
+func globalFeedbackDoctorSettings(command string) string {
+	return "{\"hooks\":{\"PostToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"" + command + "\"}]}]}}\n"
+}
+
+func TestFeedbackHookGlobalDoctorUserSettings(t *testing.T) {
+	f := newGlobalFeedbackDoctorFixture(t)
+	userFile := filepath.Join(f.config, "settings.json")
+	out := f.run(t)
+	want := "user feedback hook missing in " + userFile
+	if strings.Count(out, want) != 1 {
+		t.Fatalf("missing user settings warning count != 1:\n%s", out)
+	}
+	entry := `{"hooks":[{"type":"command","command":"soho hook feedback"}]}`
+	if !strings.Contains(out, entry) {
+		t.Fatalf("warning does not name the exact JSON row %s:\n%s", entry, out)
+	}
+	if _, err := os.Stat(userFile); !os.IsNotExist(err) {
+		t.Fatalf("doctor created the missing fixture user settings: %v", err)
+	}
+
+	f.write(t, userFile, globalFeedbackDoctorSettings("soho hook feedback"))
+	before, err := os.ReadFile(userFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	out = f.run(t)
+	if strings.Contains(out, "user feedback hook missing") {
+		t.Fatalf("doctor warns although the fixture user hook is present:\n%s", out)
+	}
+	after, err := os.ReadFile(userFile)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if string(before) != string(after) {
+		t.Fatalf("doctor changed the fixture user settings:\n--- before ---\n%s\n--- after ---\n%s", before, after)
+	}
+}
+
+func TestFeedbackHookGlobalDoctorHomeFallback(t *testing.T) {
+	f := newGlobalFeedbackDoctorFixture(t)
+	delete(f.env, "CLAUDE_CONFIG_DIR")
+	homeFile := filepath.Join(f.home, ".claude", "settings.json")
+	f.write(t, homeFile, globalFeedbackDoctorSettings("soho hook feedback"))
+	if out := f.run(t); strings.Contains(out, "user feedback hook missing") {
+		t.Fatalf("home fallback did not find the fixture hook:\n%s", out)
+	}
+	if err := os.Remove(homeFile); err != nil {
+		t.Fatal(err)
+	}
+	out := f.run(t)
+	if !strings.Contains(out, "user feedback hook missing in ~/.claude/settings.json") {
+		t.Fatalf("home fallback warning does not use the home-relative file name:\n%s", out)
+	}
+}
+
+func TestFeedbackHookGlobalDoctorProjectLeftover(t *testing.T) {
+	f := newGlobalFeedbackDoctorFixture(t)
+	f.write(t, filepath.Join(f.config, "settings.json"), globalFeedbackDoctorSettings("soho hook feedback"))
+	projectFile := filepath.Join(f.repo, ".claude", "settings.json")
+	f.write(t, projectFile, globalFeedbackDoctorSettings("soho hook feedback"))
+	out := f.run(t)
+	want := "project feedback hook remains in " + projectFile
+	if strings.Count(out, want) != 1 || !strings.Contains(out, "soho setup") {
+		t.Fatalf("project leftover warning missing or repeated:\n%s", out)
+	}
+	if strings.Contains(out, "user feedback hook missing") {
+		t.Fatalf("project leftover caused an unrelated user warning:\n%s", out)
+	}
+}
