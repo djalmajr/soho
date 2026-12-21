@@ -241,6 +241,9 @@ func newLiveRunDispatchFixture(t *testing.T) *dispatchHcFixture {
 		{Argv: []string{"read", "worker"}, ArgvPrefix: true},
 	}...))
 	setLiveRunWorkerCwd(t, f)
+	// These tests pin the pre-arm hc call sequence and stderr. The arm has
+	// its own fixture and tests in dispatch_wake_test.go.
+	f.env["SOHO_DISPATCH_WAKE"] = "off"
 	return f
 }
 
@@ -355,6 +358,7 @@ func TestDispatchLiveRunReviewDeliveryBoundary(t *testing.T) {
 				guarded,
 				{Argv: []string{"send", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: `{"turn":7,"started":false}`},
 			}...))
+			f.env["SOHO_DISPATCH_WAKE"] = "off"
 			dispatchCeilingMargin = tc.margin
 			if tc.flag == "--amend" {
 				f.scriptDispatchHc(t)
@@ -414,6 +418,7 @@ func TestDispatchLiveRunReviewArrival(t *testing.T) {
 	}...))
 	f.env["SOHO_PROMPT_SETTLE_SECONDS"] = "0"
 	f.env["SOHO_PROMPT_CHECK_SECONDS"] = "1"
+	f.env["SOHO_DISPATCH_WAKE"] = "off"
 	setLiveRunWorkerCwd(t, f)
 	f.scriptDispatchHc(t)
 	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")

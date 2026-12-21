@@ -89,22 +89,91 @@ func TestWakeCheckpointConfigKeys(t *testing.T) {
 }
 
 func TestWakeCheckpointUsesHighestRole(t *testing.T) {
-	conn := newWakeRPCConn(wakeRPCRun)
-	name := WakeName([]string{"w1", "w2"})
-	f := newWakeFixture(t, conn, []string{"w1", "w2"}, notFoundRule(name))
-	roster := "w1\tp0a\tclaude\treviewer\nw2\tp0a\tclaude\timplementer\n"
-	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte(roster), 0o600); err != nil {
-		t.Fatal(err)
+	for _, tc := range []struct {
+		name         string
+		roster       string
+		reviewer     string
+		implementer  string
+		wantMillis   float64
+		wantWarnings int
+	}{
+		{name: "larger role last", roster: "w1\tp0a\tclaude\treviewer\nw2\tp0a\tclaude\timplementer\n", reviewer: "5", implementer: "10", wantMillis: 600000},
+		{name: "larger role first", roster: "w1\tp0a\tclaude\timplementer\nw2\tp0a\tclaude\treviewer\n", reviewer: "5", implementer: "10", wantMillis: 600000},
+		{name: "two lower role invalid values warn once", roster: "w1\tp0a\tclaude\treviewer\nw2\tp0a\tclaude\treviewer\n", reviewer: "invalid", implementer: "invalid", wantMillis: 1800000, wantWarnings: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newWakeRPCConn(wakeRPCRun)
+			name := WakeName([]string{"w1", "w2"})
+			f := newWakeFixture(t, conn, []string{"w1", "w2"}, notFoundRule(name))
+			if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte(tc.roster), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f.env["SOHO_ROLE_REVIEWER_WAKE_CHECKPOINT_MINUTES"] = tc.reviewer
+			f.env["SOHO_ROLE_IMPLEMENTER_WAKE_CHECKPOINT_MINUTES"] = tc.implementer
+			code, _, out, stderr := f.cmd(t, "w1", "w2", "--wake")
+			if code != 0 {
+				t.Fatalf("code=%d stderr=%q, want exit 0", code, stderr)
+			}
+			arm := wakeJSON(t, out)
+			if arm["timeout_ms"] != tc.wantMillis {
+				t.Fatalf("timeout_ms=%v, want %v", arm["timeout_ms"], tc.wantMillis)
+			}
+			if got := strings.Count(stderr, "invalid value"); got != tc.wantWarnings {
+				t.Fatalf("warnings=%d stderr=%q, want %d", got, stderr, tc.wantWarnings)
+			}
+		})
 	}
-	f.env["SOHO_ROLE_REVIEWER_WAKE_CHECKPOINT_MINUTES"] = "5"
-	f.env["SOHO_ROLE_IMPLEMENTER_WAKE_CHECKPOINT_MINUTES"] = "10"
-	code, _, out, stderr := f.cmd(t, "w1", "w2", "--wake")
-	if code != 0 {
-		t.Fatalf("code=%d stderr=%q, want exit 0", code, stderr)
-	}
-	arm := wakeJSON(t, out)
-	if arm["timeout_ms"] != float64(600000) {
-		t.Fatalf("timeout_ms=%v, want the highest role checkpoint 600000", arm["timeout_ms"])
+}
+
+func TestWakeCheckpointIncludesCarriedAgents(t *testing.T) {
+	for _, tc := range []struct {
+		name             string
+		carriedMinutes   string
+		requestedMinutes string
+		wantMillis       float64
+	}{
+		{name: "carried reviewer is wider", carriedMinutes: "10", requestedMinutes: "5", wantMillis: 600000},
+		{name: "lower carried value keeps requested value", carriedMinutes: "5", requestedMinutes: "20", wantMillis: 1200000},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			conn := newWakeRPCConn(wakeRPCRun)
+			live := `{"terminals":[{"address":"t9","name":"wake-reviewer","state":"live","parent":"t1"}]}`
+			unionName := WakeName([]string{"implementer", "reviewer"})
+			rules := []fakecli.Rule{
+				{Argv: []string{"ls", "--json"}, Stdout: live},
+				notFoundRule("wake-reviewer"),
+				notFoundRule(unionName),
+			}
+			rules = append(rules, hcCloseRules("t9")...)
+			f := newWakeFixture(t, conn, []string{"implementer", "reviewer"}, rules...)
+			roster := "implementer\tp0a\tclaude\timplementer\nreviewer\tp0a\tclaude\treviewer\n"
+			if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte(roster), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			writeWakeRecord(t, f, "t9", "reviewer\n")
+			f.env["SOHO_ROLE_REVIEWER_WAKE_CHECKPOINT_MINUTES"] = tc.carriedMinutes
+			f.env["SOHO_ROLE_IMPLEMENTER_WAKE_CHECKPOINT_MINUTES"] = tc.requestedMinutes
+			code, msg, out, stderr := f.cmd(t, "implementer", "--wake")
+			if code != 0 || msg != "" {
+				t.Fatalf("code=%d msg=%q stderr=%q, want exit 0", code, msg, stderr)
+			}
+			arm := wakeJSON(t, out)
+			if arm["timeout_ms"] != tc.wantMillis {
+				t.Fatalf("timeout_ms=%v, want %v; arm=%v", arm["timeout_ms"], tc.wantMillis, arm)
+			}
+			carried := stringsOf(arm["carried"])
+			if len(carried) != 1 || carried[0] != "reviewer" {
+				t.Fatalf("carried=%v, want reviewer", carried)
+			}
+			runs := conn.runs(t)
+			if len(runs) != 1 {
+				t.Fatalf("runs=%v, want one observer", runs)
+			}
+			argv := stringsOf(runs[0]["argv"])
+			if got := wantArgs(argv, "--timeout"); got != tc.wantMillis {
+				t.Fatalf("observer timeout=%v, want %v", got, tc.wantMillis)
+			}
+		})
 	}
 }
 

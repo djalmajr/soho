@@ -2652,15 +2652,11 @@ func cmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string, matc
 			core.DieFriction(message+cause, 3, "", "wait")
 		}
 	}
-	if math.IsNaN(timeout) {
-		if wake {
-			timeout = wakeCheckpointTimeout(agents, sd, ctx, env)
-		} else {
-			for _, agent := range agents {
-				role := TaskRole(sd, agent)
-				if ms := core.RoleTimeoutMs(role, ctx, env, cwd); float64(ms) > timeout || math.IsNaN(timeout) {
-					timeout = float64(ms)
-				}
+	if math.IsNaN(timeout) && !wake {
+		for _, agent := range agents {
+			role := TaskRole(sd, agent)
+			if ms := core.RoleTimeoutMs(role, ctx, env, cwd); float64(ms) > timeout || math.IsNaN(timeout) {
+				timeout = float64(ms)
 			}
 		}
 	}
