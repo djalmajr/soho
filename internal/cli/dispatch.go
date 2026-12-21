@@ -223,7 +223,7 @@ var dispatchCodexSupportsNoDaemon = spawn.CodexSupportsNoDaemon
 var workerLifecycleLock = core.LockWorkerLifecycle
 
 func cmdDispatch(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
-	return cmdDispatchWithOptions(argv, ctx, env, cwd, dispatchOptions{})
+	return cmdDispatchWithWake(argv, ctx, env, cwd)
 }
 
 type dispatchOptions struct{ noResend bool }
@@ -4888,14 +4888,14 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		}
 	}
 	fmt.Fprintln(platform.Stdout, spawned)
-	dispatchCode := cmdDispatch(append([]string{name, brief}, dispatchArgs...), ctx, env, cwd)
+	dispatchCode, wakeOutcome := cmdDispatchWithWakeOutcome(append([]string{name, brief}, dispatchArgs...), ctx, env, cwd)
 	if !noWait {
 		_ = stats.CmdCollect([]string{name}, stats.CommandContext{Config: ctx, Env: env, Cwd: cwd, FrictionLog: frictionLogPath})
-	} else if dispatchCode == 0 && env.Get("SOHO_TRANSPORT") == "hc" {
-		// SOH-592: on native Core the submitted dispatch arms the same
-		// wake a manual `soho wait <agent> --wake --any` arms (through
-		// CmdWait into cmdWake); its arming line follows the dispatch
-		// JSON. The legacy transport arms nothing.
+	} else if dispatchCode == 0 && env.Get("SOHO_TRANSPORT") == "hc" && !wakeOutcome.attempted {
+		// SOH-592: dispatch normally arms the wake itself on native Core.
+		// Run keeps the fallback for dispatch_wake=off and for a queued
+		// dispatch, which made no dispatch arm attempt, so a successful run
+		// arms only once; the legacy transport arms nothing.
 		_ = waitpkg.CmdWait([]string{name, "--wake", "--any"}, ctx, env, cwd)
 	}
 	return 0
@@ -5497,4 +5497,110 @@ func sidecarDispatchRoundIdentity(path, briefSHA, role string) *dispatchRoundIde
 		}
 	}
 	return rec
+}
+
+// dispatchWakeOutcome records whether the dispatch itself made the wake
+// attempt. Run uses it to avoid a second arm without changing dispatch's
+// result or its output order.
+type dispatchWakeOutcome struct {
+	attempted bool
+	armed     bool
+}
+
+func cmdDispatchWithWake(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
+	code, _ := cmdDispatchWithWakeOutcome(argv, ctx, env, cwd)
+	return code
+}
+
+// cmdDispatchWithWakeOutcome is the public dispatch wrapper. It captures the
+// result just long enough to identify a queued dispatch, replays the result,
+// and then uses the manual wake path. Internal reopen/resume callers keep
+// calling cmdDispatchWithOptions directly and are unchanged.
+func cmdDispatchWithWakeOutcome(argv []string, ctx *core.Config, env platform.Env, cwd string) (int, dispatchWakeOutcome) {
+	oldOut := platform.Stdout
+	var out bytes.Buffer
+	platform.Stdout = &out
+	code := 0
+	func() {
+		defer func() {
+			platform.Stdout = oldOut
+			if value := recover(); value != nil {
+				fmt.Fprint(oldOut, out.String())
+				panic(value)
+			}
+		}()
+		code = cmdDispatchWithOptions(argv, ctx, env, cwd, dispatchOptions{})
+	}()
+	platform.Stdout = oldOut
+	fmt.Fprint(oldOut, out.String())
+	outcome := dispatchWakeOutcome{}
+	status, agent := dispatchWakeResult(out.String())
+	if code != 0 || !slices.Contains(argv, "--no-wait") || env.Get("SOHO_TRANSPORT") != "hc" || core.Cfg(ctx, "dispatch_wake", "on", env) == "off" || status == "queued" || agent == "" {
+		return code, outcome
+	}
+	outcome.attempted = true
+	outcome.armed = armDispatchWake(agent, ctx, env, cwd)
+	return code, outcome
+}
+
+func dispatchWakeResult(output string) (status, agent string) {
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if lines[i] == "" {
+			continue
+		}
+		value, err := jsonjs.Parse([]byte(lines[i]))
+		if err != nil {
+			continue
+		}
+		obj, ok := value.(*jsonjs.Object)
+		if !ok {
+			continue
+		}
+		statusValue, ok := obj.Get("wait_status")
+		if !ok {
+			continue
+		}
+		if text, ok := statusValue.(string); ok {
+			agentValue, _ := obj.Get("agent")
+			agentName, _ := agentValue.(string)
+			return text, agentName
+		}
+	}
+	return "", ""
+}
+
+// armDispatchWake runs the same CmdWait path as a manual wake, but keeps
+// the dispatch result intact when arming fails. The arming JSON is replayed
+// after the dispatch JSON, in the order run has always used.
+func armDispatchWake(agent string, ctx *core.Config, env platform.Env, cwd string) bool {
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	var out, errText bytes.Buffer
+	platform.Stdout, platform.Stderr = &out, &errText
+	code := -1
+	reason := ""
+	func() {
+		defer func() {
+			if value := recover(); value != nil {
+				code = -1
+				reason = fmt.Sprint(value)
+			}
+		}()
+		code = waitpkg.CmdWait([]string{agent, "--wake", "--any"}, ctx, env, cwd)
+	}()
+	platform.Stdout, platform.Stderr = oldOut, oldErr
+	if code != 0 || reason != "" {
+		reason = strings.TrimSpace(strings.Split(reason, "\n")[0])
+		if reason == "" {
+			reason = strings.TrimSpace(strings.Split(errText.String(), "\n")[0])
+		}
+		if reason == "" {
+			reason = fmt.Sprintf("wait exited %d", code)
+		}
+		fmt.Fprintf(oldErr, "soho: dispatch: the wake was not armed: %s; arm it with: soho wait %s --wake --any\n", reason, agent)
+		return false
+	}
+	fmt.Fprint(oldOut, out.String())
+	fmt.Fprint(oldErr, errText.String())
+	return true
 }
