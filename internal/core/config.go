@@ -87,7 +87,7 @@ var ConfigScalarKeys = []string{
 	"multi_role", "panes", "lanes", "pane_mode", "flex_extra", "flex_roles",
 	"worker_context", "brief_lint", "brief_lint_aliases", "brief_lint_placeholders", "brief_max_owned", "brief_max_owned_dirs", "slice_max_minutes", "approvals",
 	"auto_approve", "max_auto_approvals", "max_effort",
-	"settled_grace", "report_working_max", "idle_alert_minutes", "e2e_port_base", "trust_cwd", "spawn_timeout", "dispatch_timeout", "compact_timeout", "dispatch_wake", "wake_checkpoint_minutes", "provider_retries",
+	"settled_grace", "report_working_max", "idle_alert_minutes", "e2e_port_base", "trust_cwd", "spawn_timeout", "dispatch_timeout", "compact_timeout", "dispatch_wake", "stop_hook", "wake_checkpoint_minutes", "provider_retries",
 	"provider_retry_delay", "provider_capacity_texts", "provider_error_texts",
 	"prompt_check_seconds", "prompt_settle_seconds", "stuck_warn_minutes", "context_warn_percent", "context_fresh_percent", "state_dir",
 	"report_language", "notify", "feedback", "feedback_repo", "feedback_dir", "feedback_to", "feedback_command",
@@ -1122,7 +1122,7 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return ConfigDirValueOk(value)
 	case key == "max_workers" || key == "provider_retries" || key == "provider_retry_delay" || key == "prompt_check_seconds" || key == "prompt_settle_seconds" || key == "stuck_warn_minutes" || key == "pressure_disk_free_percent" || key == "pressure_swap_percent" || key == "pressure_refuse_disk_free_percent" || key == "pressure_refuse_swap_percent" || key == "footprint_warn_gb":
 		return decimalRE.MatchString(value)
-	case key == "multi_role" || key == "reuse_workers" || key == "lanes" || key == "trust_cwd" || key == "login_shell" || key == "config_override_warnings" || key == "dispatch_wake":
+	case key == "multi_role" || key == "reuse_workers" || key == "lanes" || key == "trust_cwd" || key == "login_shell" || key == "config_override_warnings" || key == "dispatch_wake" || key == "stop_hook":
 		return value == "on" || value == "off"
 	case key == "setup_target":
 		return value == "canonical" || value == "local"
@@ -2101,7 +2101,7 @@ func ConfigScalarValue(ctx *Config, key string, env platform.Env, cwd string) st
 	}
 	fallback := ""
 	switch key {
-	case "dispatch_wake":
+	case "dispatch_wake", "stop_hook":
 		fallback = "on"
 	case "wake_checkpoint_minutes":
 		fallback = "30"

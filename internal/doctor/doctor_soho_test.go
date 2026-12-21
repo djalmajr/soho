@@ -20,7 +20,7 @@ func TestDoctorSohoBlockAndHookRecognition(t *testing.T) {
 	newBlock := setuptext.SetupStart + "\nproject text\n" + setuptext.SetupEnd + "\n"
 	legacyBlock := setuptext.LegacySetupStart + "\nproject text\n" + setuptext.LegacySetupEnd + "\n"
 	hookDoc := func(command string) string {
-		return `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":` + quoteCommand(command) + `}]}]}}`
+		return `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"SessionStart":[{"hooks":[{"type":"command","command":` + quoteCommand(command) + `}]}],"Stop":[{"hooks":[{"type":"command","command":"soho hook stop"}]}]}}`
 	}
 	cases := []struct {
 		name, agents, settings string

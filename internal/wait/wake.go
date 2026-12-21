@@ -363,6 +363,34 @@ func openWakePrivateDir(sd, name string) (*os.Root, error) {
 	return root, nil
 }
 
+// openWakePrivateDirReadOnly opens an existing private wake directory without
+// creating it. The stop hook uses this path so a missing wake store is just an
+// empty set of records, never a directory-creation side effect.
+func openWakePrivateDirReadOnly(sd, name string) (*os.Root, error) {
+	path := filepath.Join(sd, name)
+	if err := core.CheckPrivateStateDirectory(path, name); err != nil {
+		return nil, err
+	}
+	before, err := os.Lstat(path)
+	if err != nil || !before.IsDir() || before.Mode()&os.ModeSymlink != 0 {
+		return nil, fmt.Errorf("wake directory changed")
+	}
+	root, err := os.OpenRoot(path)
+	if err != nil {
+		return nil, err
+	}
+	opened, err := root.Stat(".")
+	if err != nil || !os.SameFile(before, opened) {
+		_ = root.Close()
+		return nil, fmt.Errorf("wake directory changed")
+	}
+	if err := core.CheckPrivateStateDirectoryInfo(path, name, opened); err != nil {
+		_ = root.Close()
+		return nil, err
+	}
+	return root, nil
+}
+
 // wakeSnapshot is the live part of one successful Core listing: every live
 // terminal address, and the subset Core reports as a child of this caller.
 // No terminal is ever selected by name; recorded wakes are matched against
@@ -390,6 +418,50 @@ func liveWakeSnapshot(svc transport.Services, caller string) (wakeSnapshot, erro
 		}
 	}
 	return snapshot, nil
+}
+
+// LiveWakeAgents returns the agents covered by this caller's recorded wake
+// whose terminal is live and parented by the caller. It is read-only: it opens
+// the existing record stores without creating them, never prunes a record or
+// sidecar, and makes exactly one Core listing through liveWakeSnapshot.
+func LiveWakeAgents(svc transport.Services, caller, stateDir string) (map[string]bool, error) {
+	snapshot, err := liveWakeSnapshot(svc, caller)
+	if err != nil {
+		return nil, err
+	}
+	covered := make(map[string]bool)
+	dir, err := openWakePrivateDirReadOnly(stateDir, "wakes")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return covered, nil
+		}
+		return nil, err
+	}
+	defer func() { _ = dir.Close() }()
+	owners, err := openWakePrivateDirReadOnly(stateDir, "wake-owners")
+	if err != nil {
+		if errors.Is(err, os.ErrNotExist) {
+			return covered, nil
+		}
+		return nil, err
+	}
+	defer func() { _ = owners.Close() }()
+	for name := range wakeRecordedAddresses(dir, owners, caller) {
+		if !snapshot.live[name] || !snapshot.children[name] {
+			continue
+		}
+		info, statErr := dir.Lstat(name)
+		if statErr != nil {
+			return nil, statErr
+		}
+		if !info.Mode().IsRegular() {
+			continue
+		}
+		for _, agent := range wakeRecordedAgents(dir, name, info) {
+			covered[agent] = true
+		}
+	}
+	return covered, nil
 }
 
 // uncoveredWakeAgents reconciles records only after a successful live listing.
@@ -888,7 +960,7 @@ func wakeSettledWarning(agent, state string) {
 	fmt.Fprintf(platform.Stderr, "soho: wait: agent '%s' already reached a final state (%s); arming it anyway, and an --any wake can end at once on it\n", agent, state)
 }
 
-// alreadyCompleteReport names the agent's current task report when that
+// AlreadyCompleteReport names the agent's current task report when that
 // report is already complete, by the same tests a foreground wait uses to
 // settle one (report_complete.go): the recorded-role final shape
 // (reportCompleteForTask) or the atomic completion marker with its shape
@@ -898,7 +970,7 @@ func wakeSettledWarning(agent, state string) {
 // the agent's roster pane (readCollaboration) and a failed submission
 // (submitFailureState) both come before the report tests, so a stale
 // complete report in either state is never already-complete.
-func alreadyCompleteReport(sd, agent string, ctx *core.Config, workspaceEnv func() platform.Env) (string, bool) {
+func AlreadyCompleteReport(sd, agent string, ctx *core.Config, workspaceEnv func() platform.Env) (string, bool) {
 	if _, ok := readCollaboration(sd, field(strings.Split(core.RosterLine(sd, agent), "\t"), 1), ctx, workspaceEnv, "", nil); ok {
 		return "", false
 	}
@@ -913,6 +985,12 @@ func alreadyCompleteReport(sd, agent string, ctx *core.Config, workspaceEnv func
 		return report, true
 	}
 	return "", false
+}
+
+// alreadyCompleteReport keeps the package-local name used by the wake paths;
+// the exported form is the read-only entry point for the Stop hook.
+func alreadyCompleteReport(sd, agent string, ctx *core.Config, workspaceEnv func() platform.Env) (string, bool) {
+	return AlreadyCompleteReport(sd, agent, ctx, workspaceEnv)
 }
 
 // unwatchedWakeAgents names the recorded agents of stopped wakes that the

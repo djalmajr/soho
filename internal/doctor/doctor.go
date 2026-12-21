@@ -2111,6 +2111,10 @@ func checkSetup(ctx *core.Config, env platform.Env, cwd string, s *Say, memo *do
 			s.Warning(fmt.Sprintf("an older version of the hooks in %s: run '%s setup%s' to replace them", rel, entry, localArg))
 		}
 	}
+	combinedHook := settingsDoctorHook(filepath.Join(root, ".claude", "settings.json"), filepath.Join(root, ".claude", "settings.local.json"))
+	if combinedHook == "native" && len(nativeFiles) == 0 {
+		nativeFiles = append(nativeFiles, ".claude/settings.json")
+	}
 	if len(nativeFiles) > 0 {
 		s.Ok("Claude hooks present in " + strings.Join(nativeFiles, ", "))
 	} else if obsolete {
@@ -2123,60 +2127,72 @@ func checkSetup(ctx *core.Config, env platform.Env, cwd string, s *Say, memo *do
 	doctorFeedbackHookChecks(root, env, s, entry, ll || setupLocal)
 }
 
-// settingsDoctorHook classifies the SessionStart hook the settings file
-// carries: "native" when the exact current native command is present,
-// "old" for the recognized previous herdr-soho shell command, "legacy" for
-// the exact pre-rename herdr-soho native command, and "" for anything else.
-// Recognition is by exact command equality; a foreign command that merely
-// mentions herdr-soho is not a soho hook.
-func settingsDoctorHook(file string) string {
-	raw, e := platform.ReadTextFile(file)
-	if e != nil {
-		return ""
+// settingsDoctorHook classifies the generated hooks the settings file
+// carries: "native" when the current reminder, doctor and Stop commands are
+// all present, "old" or "legacy" for a recognized previous command, and ""
+// for anything else. Recognition is by exact command equality; a foreign
+// command that merely mentions herdr-soho is not a soho hook.
+func settingsDoctorHook(file string, additional ...string) string {
+	files := append([]string{file}, additional...)
+	specs := []struct {
+		event, current, previous, legacy string
+	}{
+		{"UserPromptSubmit", setuptext.SetupHookReminder(), setuptext.PreviousHookReminder(), setuptext.LegacyHookReminder()},
+		{"SessionStart", setuptext.SetupHookDoctor(), setuptext.PreviousHookDoctor(), setuptext.LegacyHookDoctor()},
+		{"Stop", setuptext.SetupHookStop(), "", ""},
 	}
-	v, e := jsonjs.Parse([]byte(raw))
-	if e != nil {
-		return ""
-	}
-	o, ok := v.(*jsonjs.Object)
-	if !ok {
-		return ""
-	}
-	hooks, _ := o.Get("hooks")
-	ho, ok := hooks.(*jsonjs.Object)
-	if !ok {
-		return ""
-	}
-	ev, _ := ho.Get("SessionStart")
-	arr, ok := ev.([]any)
-	if !ok {
-		return ""
-	}
-	native, old, legacy := false, false, false
-	for _, row := range arr {
-		ro, ok := row.(*jsonjs.Object)
+	current := make(map[string]bool)
+	old, legacy := false, false
+	for _, name := range files {
+		raw, e := platform.ReadTextFile(name)
+		if e != nil {
+			continue
+		}
+		v, e := jsonjs.Parse([]byte(raw))
+		if e != nil {
+			continue
+		}
+		o, ok := v.(*jsonjs.Object)
 		if !ok {
 			continue
 		}
-		hv, _ := ro.Get("hooks")
-		ha, ok := hv.([]any)
+		hooks, _ := o.Get("hooks")
+		ho, ok := hooks.(*jsonjs.Object)
 		if !ok {
 			continue
 		}
-		for _, h := range ha {
-			obj, ok := h.(*jsonjs.Object)
+		for _, spec := range specs {
+			ev, _ := ho.Get(spec.event)
+			arr, ok := ev.([]any)
 			if !ok {
 				continue
 			}
-			c, _ := obj.Get("command")
-			if text, ok := c.(string); ok && setuptext.HookCommandMatches(text, setuptext.SetupHookDoctor()) {
-				native = true
-			}
-			if c == setuptext.PreviousHookDoctor() {
-				old = true
-			}
-			if c == setuptext.LegacyHookDoctor() {
-				legacy = true
+			for _, row := range arr {
+				ro, ok := row.(*jsonjs.Object)
+				if !ok {
+					continue
+				}
+				hv, _ := ro.Get("hooks")
+				ha, ok := hv.([]any)
+				if !ok {
+					continue
+				}
+				for _, h := range ha {
+					obj, ok := h.(*jsonjs.Object)
+					if !ok {
+						continue
+					}
+					c, _ := obj.Get("command")
+					if text, ok := c.(string); ok && setuptext.HookCommandMatches(text, spec.current) {
+						current[spec.event] = true
+					}
+					if spec.previous != "" && c == spec.previous {
+						old = true
+					}
+					if spec.legacy != "" && c == spec.legacy {
+						legacy = true
+					}
+				}
 			}
 		}
 	}
@@ -2186,7 +2202,7 @@ func settingsDoctorHook(file string) string {
 	if legacy {
 		return "legacy"
 	}
-	if native {
+	if current["UserPromptSubmit"] && current["SessionStart"] && current["Stop"] {
 		return "native"
 	}
 	return ""

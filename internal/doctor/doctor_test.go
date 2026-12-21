@@ -382,7 +382,7 @@ func TestDoctorRecognizesNativeAndOldSessionStartHooks(t *testing.T) { // JS: "d
 			if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
 				t.Fatal(err)
 			}
-			if err := os.WriteFile(settings, []byte(`{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":`+quoteCommand(tc.command)+`}]}]}}`), 0o600); err != nil {
+			if err := os.WriteFile(settings, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"SessionStart":[{"hooks":[{"type":"command","command":`+quoteCommand(tc.command)+`}]}],"Stop":[{"hooks":[{"type":"command","command":"soho hook stop"}]}]}}`), 0o600); err != nil {
 				t.Fatal(err)
 			}
 			var out strings.Builder
@@ -421,7 +421,7 @@ func TestDoctorWarnsWhenNativeAndPreviousHooksCoexist(t *testing.T) {
 				if err := os.MkdirAll(filepath.Dir(settings), 0755); err != nil {
 					t.Fatal(err)
 				}
-				body := `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":` + quoteCommand(commands[0]) + `},{"type":"command","command":` + quoteCommand(commands[1]) + `}]}]}}`
+				body := `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"SessionStart":[{"hooks":[{"type":"command","command":` + quoteCommand(commands[0]) + `},{"type":"command","command":` + quoteCommand(commands[1]) + `}]}],"Stop":[{"hooks":[{"type":"command","command":"soho hook stop"}]}]}}`
 				if err := os.WriteFile(settings, []byte(body), 0600); err != nil {
 					t.Fatal(err)
 				}
@@ -997,5 +997,37 @@ func TestSoh549DoctorWindowsUnsupervisedWarns(t *testing.T) {
 	}
 	if got := windowsUnsupervisedWarning("linux"); got != "" {
 		t.Fatalf("linux warning=%q, want empty", got)
+	}
+}
+
+func TestDoctorStopHookPresenceAndMissingStop(t *testing.T) {
+	root := t.TempDir()
+	settings := filepath.Join(root, "settings.json")
+	current := `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"soho hook doctor"}]}],"Stop":[{"hooks":[{"type":"command","command":"soho hook stop"}]}]}}`
+	if err := os.WriteFile(settings, []byte(current), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := settingsDoctorHook(settings); got != "native" {
+		t.Fatalf("current hooks classified as %q", got)
+	}
+	missing := `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"soho hook doctor"}]}]}}`
+	if err := os.WriteFile(settings, []byte(missing), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := settingsDoctorHook(settings); got != "" {
+		t.Fatalf("missing Stop classified as %q", got)
+	}
+	shared := filepath.Join(root, "shared.json")
+	local := filepath.Join(root, "local.json")
+	sharedBody := `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}]}}`
+	localBody := `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":"soho hook doctor"}]}],"Stop":[{"hooks":[{"type":"command","command":"soho hook stop"}]}]}}`
+	if err := os.WriteFile(shared, []byte(sharedBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(local, []byte(localBody), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if got := settingsDoctorHook(shared, local); got != "native" {
+		t.Fatalf("split hooks classified as %q", got)
 	}
 }

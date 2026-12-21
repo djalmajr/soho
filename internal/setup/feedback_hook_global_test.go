@@ -221,7 +221,7 @@ func TestFeedbackHookGlobalLocalRemovalOnlyMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	root = resolvedRoot
-	localBody := "{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"" + setuptext.SetupHookReminder() + "\"}]}],\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"" + setuptext.SetupHookDoctor() + "\"}]}],\"PostToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook feedback\"}]}]}}\n"
+	localBody := "{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"" + setuptext.SetupHookReminder() + "\"}]}],\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"" + setuptext.SetupHookDoctor() + "\"}]}],\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook stop\"}]}],\"PostToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook feedback\"}]}]}}\n"
 	writeLocalSetupFixtureFile(t, root, ".claude/settings.local.json", localBody)
 	localFile := filepath.Join(root, ".claude", "settings.local.json")
 

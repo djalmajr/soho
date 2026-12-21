@@ -174,6 +174,7 @@ var setupBlockTextShort = SetupStart + "\n## Multi-agent workflow (soho)\n\n" + 
 // does not register it beside the reminder and the doctor.
 const setupHookReminderText = "soho hook reminder"
 const setupHookDoctorText = "soho hook doctor"
+const setupHookStopText = "soho hook stop"
 const setupHookFeedbackText = "soho hook feedback"
 
 // Inert recognized migration data: the exact pre-native herdr-soho shell
@@ -200,6 +201,7 @@ func SetupBlockFor(variant string) string {
 func SetupBlock() string        { return setupBlockText }
 func SetupHookReminder() string { return setupHookReminderText }
 func SetupHookDoctor() string   { return setupHookDoctorText }
+func SetupHookStop() string     { return setupHookStopText }
 
 // SetupHookFeedback is the exact user-settings PostToolUse feedback command
 // (SOH-669): the native 'soho hook feedback' PATH command. Setup also uses it
@@ -211,6 +213,7 @@ func guardHook(command string) string {
 }
 func GuardedHookReminder() string { return guardHook(SetupHookReminder()) }
 func GuardedHookDoctor() string   { return guardHook(SetupHookDoctor()) }
+func GuardedHookStop() string     { return guardHook(SetupHookStop()) }
 
 // GuardedHookFeedback is the guarded form of the feedback command, built
 // by the same guardHook the other hooks use.
@@ -1156,12 +1159,13 @@ func settingsHooksResult(content *string, guard bool) *string {
 	if !ok {
 		return nil
 	}
-	reminder, doctor := SetupHookReminder(), SetupHookDoctor()
+	reminder, doctor, stop := SetupHookReminder(), SetupHookDoctor(), SetupHookStop()
 	if guard {
-		reminder, doctor = GuardedHookReminder(), GuardedHookDoctor()
+		reminder, doctor, stop = GuardedHookReminder(), GuardedHookDoctor(), GuardedHookStop()
 	}
 	if !putHook(hooksObject, "UserPromptSubmit", reminder, []string{SetupHookReminder(), GuardedHookReminder(), PreviousHookReminder(), LegacyHookReminder()}, guard) ||
-		!putHook(hooksObject, "SessionStart", doctor, []string{SetupHookDoctor(), GuardedHookDoctor(), PreviousHookDoctor(), LegacyHookDoctor()}, guard) {
+		!putHook(hooksObject, "SessionStart", doctor, []string{SetupHookDoctor(), GuardedHookDoctor(), PreviousHookDoctor(), LegacyHookDoctor()}, guard) ||
+		!putHook(hooksObject, "Stop", stop, []string{SetupHookStop(), GuardedHookStop()}, guard) {
 		return nil
 	}
 	if _, ok := removeFeedbackHook(hooksObject); !ok {
@@ -1385,8 +1389,11 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 	preserve := false
 	guardedPresent := false
 	guardedCommand := GuardedHookReminder()
-	if event == "SessionStart" {
+	switch event {
+	case "SessionStart":
 		guardedCommand = GuardedHookDoctor()
+	case "Stop":
+		guardedCommand = GuardedHookStop()
 	}
 	generated := setupHookGeneratedCommands()
 	guardedForms := setupHookGuardedCommands()
@@ -1486,15 +1493,15 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 // forms. Feedback is deliberately absent: setup removes its old project
 // entries instead of writing them.
 func setupHookGeneratedCommands() []string {
-	return []string{SetupHookReminder(), GuardedHookReminder(), SetupHookDoctor(), GuardedHookDoctor()}
+	return []string{SetupHookReminder(), GuardedHookReminder(), SetupHookDoctor(), GuardedHookDoctor(), SetupHookStop(), GuardedHookStop()}
 }
 
 func setupHookGuardedCommands() []string {
-	return []string{GuardedHookReminder(), GuardedHookDoctor()}
+	return []string{GuardedHookReminder(), GuardedHookDoctor(), GuardedHookStop()}
 }
 
 func setupHookPlainCommands() []string {
-	return []string{SetupHookReminder(), SetupHookDoctor()}
+	return []string{SetupHookReminder(), SetupHookDoctor(), SetupHookStop()}
 }
 
 // containsHookCommand reports whether value is one of the given commands

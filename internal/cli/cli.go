@@ -958,7 +958,7 @@ var nowriteReadShapes = []nowriteReadShape{
 		// read-only refusal. The feedback nudge (SOH-669) passes in its
 		// one-argument form only; under this gate it writes nothing and
 		// stays silent (cmdHookFeedback).
-		if len(args) == 2 && args[1] == "feedback" {
+		if len(args) == 2 && (args[1] == "feedback" || args[1] == "stop") {
 			return true
 		}
 		sub := len(args) >= 2 && (args[1] == "reminder" || args[1] == "doctor" || args[1] == "inbound")

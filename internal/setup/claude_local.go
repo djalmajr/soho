@@ -30,7 +30,7 @@ var claudeHookEvents = []string{"UserPromptSubmit", "SessionStart"}
 
 // claudeMigrationHookEvents also includes PostToolUse so local setup removes
 // the old feedback entry from the shared project file during migration.
-var claudeMigrationHookEvents = []string{"UserPromptSubmit", "SessionStart", "PostToolUse"}
+var claudeMigrationHookEvents = []string{"UserPromptSubmit", "SessionStart", "Stop", "PostToolUse"}
 
 // claudeHookMaskFull is the mask with every managed event's bit set.
 func claudeHookMaskFull() uint8 {
@@ -97,6 +97,10 @@ func canonicalClaudeHooks(root string, before *string, plan bool, guards ...bool
 		if cleaned == nil && before != nil {
 			return nil, ""
 		}
+		cleaned = removeSohoHookText(cleaned, "Stop", recognizedSohoCommands("Stop"))
+		if cleaned == nil && before != nil {
+			return nil, ""
+		}
 		return cleaned, claudeLocalHooksNote
 	}
 	// Preserve the shared value of each locally managed event; merge the
@@ -126,6 +130,13 @@ func canonicalClaudeHooks(root string, before *string, plan bool, guards ...bool
 		hooks.Delete(event)
 	}
 	text := jsonjs.StringifyIndent(doc, 2) + "\n"
+	if localMask != 0 {
+		updated := removeSohoHookText(&text, "Stop", recognizedSohoCommands("Stop"))
+		if updated == nil {
+			return nil, ""
+		}
+		text = *updated
+	}
 	return &text, claudeLocalHooksNote
 }
 
@@ -436,6 +447,8 @@ func recognizedSohoCommands(event string) []string {
 		return []string{setuptext.SetupHookReminder(), setuptext.GuardedHookReminder(), setuptext.PreviousHookReminder(), setuptext.LegacyHookReminder()}
 	case "SessionStart":
 		return []string{setuptext.SetupHookDoctor(), setuptext.GuardedHookDoctor(), setuptext.PreviousHookDoctor(), setuptext.LegacyHookDoctor()}
+	case "Stop":
+		return []string{setuptext.SetupHookStop(), setuptext.GuardedHookStop()}
 	case "PostToolUse":
 		return []string{setuptext.SetupHookFeedback(), setuptext.GuardedHookFeedback()}
 	}
@@ -444,6 +457,49 @@ func recognizedSohoCommands(event string) []string {
 
 // rowsContainSoho reports whether any row of the event still carries a
 // soho-recognized command entry (exact command match only).
+// removeSohoHookText removes only the recognized soho command from one
+// event, preserving every foreign row and all other settings.
+func removeSohoHookText(content *string, event string, known []string) *string {
+	if content == nil {
+		return nil
+	}
+	parsed, err := jsonjs.Parse([]byte(*content))
+	if err != nil {
+		return nil
+	}
+	document, ok := parsed.(*jsonjs.Object)
+	if !ok {
+		return nil
+	}
+	value, _ := document.Get("hooks")
+	if value == nil {
+		return content
+	}
+	hooks, ok := value.(*jsonjs.Object)
+	if !ok {
+		return nil
+	}
+	rowsValue, exists := hooks.Get(event)
+	if !exists {
+		return content
+	}
+	rows, ok := rowsValue.([]any)
+	if !ok {
+		return nil
+	}
+	kept := rowsWithoutSoho(rows, known)
+	if len(kept) == len(rows) {
+		return content
+	}
+	if len(kept) == 0 {
+		hooks.Delete(event)
+	} else {
+		hooks.Set(event, kept)
+	}
+	text := jsonjs.StringifyIndent(document, 2) + "\n"
+	return &text
+}
+
 func rowsContainSoho(rows []any, known []string) bool {
 	for _, row := range rows {
 		object, ok := row.(*jsonjs.Object)
