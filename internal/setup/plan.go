@@ -473,6 +473,8 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 	}
 	var settingsAfter *string
 	var settingsNote string
+	var localStopBefore, localStopAfter *string
+	localStopSplit := false
 	settingsFailed := false
 	if hooks {
 		settingsAfter = setuptext.SettingsHooksResult(settingsBefore)
@@ -484,6 +486,9 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 		} else if !modeLocal {
 			settingsAfter, settingsNote = canonicalClaudeHooks(root, settingsBefore, true, guard)
 		}
+	}
+	if hooks && !modeLocal {
+		localStopBefore, localStopAfter, localStopSplit = localStopHookResult(root, true, guard)
 	}
 	_, _ = io.WriteString(platform.Stdout, "plan (nothing is written):\n\n")
 	for i, section := range sections {
@@ -523,6 +528,9 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 			} else {
 				_, _ = io.WriteString(platform.Stdout, planFileDiff(settingsFile, stringValue(settingsBefore), *settingsAfter))
 			}
+		}
+		if localStopSplit && localStopAfter != nil && (localStopBefore == nil || *localStopBefore != *localStopAfter) {
+			_, _ = io.WriteString(platform.Stdout, planFileDiff(claudeSettingsPath(root, true), stringValue(localStopBefore), *localStopAfter))
 		}
 		if modeLocal && skippedLocalHooks {
 			printSharedHooksDestinationSkipped(root, env, cache)

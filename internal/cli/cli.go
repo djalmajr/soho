@@ -950,7 +950,7 @@ var nowriteReadShapes = []nowriteReadShape{
 	{label: "'pressure --json'", command: "pressure", match: func(args []string) bool {
 		return len(args) == 2 && args[1] == "--json"
 	}},
-	{label: "'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback'", command: "hook", match: func(args []string) bool {
+	{label: "'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback', 'hook stop'", command: "hook", match: func(args []string) bool {
 		// Advisory and never blocking: an exit 2 from a UserPromptSubmit
 		// hook would block the host assistant's prompt. The --codex/--pi
 		// forms run the same check and reminder or doctor, so they pass the

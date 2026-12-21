@@ -3,6 +3,7 @@ package setup
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -200,5 +201,78 @@ func TestSetupPlanJavaScriptCases(t *testing.T) {
 		t.Run("// JS: \""+tc.name+"\"", func(t *testing.T) { // Mutation captured: changing a planned before/after value or writing during plan changes observable preview semantics.
 			tc.run(t)
 		})
+	}
+}
+
+func planStopPreviewCount(t *testing.T, out, root string) int {
+	t.Helper()
+	localFile := filepath.Join(root, ".claude", "settings.local.json")
+	index := strings.Index(out, localFile)
+	if index < 0 {
+		return stopHookFixtureCount(stopHookFixtureRead(t, root, ".claude/settings.local.json"), "soho hook stop")
+	}
+	header := "+++ b/" + localFile
+	headerIndex := strings.Index(out[index:], header)
+	if headerIndex < 0 {
+		header = "+++ b" + localFile
+		headerIndex = strings.Index(out[index:], header)
+	}
+	if headerIndex < 0 {
+		return stopHookFixtureCount(stopHookFixtureRead(t, root, ".claude/settings.local.json"), "soho hook stop")
+	}
+	section := strings.TrimPrefix(out[index+headerIndex+len(header):], "\n")
+	var content strings.Builder
+	for _, line := range strings.Split(section, "\n") {
+		if line == "" {
+			break
+		}
+		if strings.HasPrefix(line, "+++") {
+			continue
+		}
+		switch line[0] {
+		case '+':
+			content.WriteString(line[1:])
+			content.WriteByte('\n')
+		case ' ':
+			content.WriteString(line[1:])
+			content.WriteByte('\n')
+		}
+	}
+	return stopHookFixtureCount([]byte(content.String()), "soho hook stop")
+}
+
+func TestSetupPlanStopPreview(t *testing.T) {
+	for _, mode := range []string{"canonical", "local"} {
+		for _, tc := range []struct {
+			name  string
+			local map[string]string
+			want  int
+		}{
+			{name: "full split", local: map[string]string{"UserPromptSubmit": "soho hook reminder", "SessionStart": "soho hook doctor"}, want: 1},
+			{name: "partial split", local: map[string]string{"UserPromptSubmit": "soho hook reminder"}, want: 1},
+			{name: "local only Stop", local: map[string]string{"Stop": "soho hook stop"}, want: 1},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				root, env, ctx := localPlanFixture(t)
+				writeStopHookFixture(t, root, tc.local)
+				writeLocalSetupFixtureFile(t, root, ".claude/settings.json", `{}`)
+				before := setupFilesystemSnapshot(t, root)
+				args := []string{"--plan"}
+				if mode == "local" {
+					args = []string{"--local", "--plan"}
+				}
+				code, out, msg := runSetupWrite(args, ctx, env, root)
+				if code != 0 {
+					t.Fatalf("plan=%v code=%d out=%s msg=%s", args, code, out, msg)
+				}
+				got := planStopPreviewCount(t, out, root)
+				if got != tc.want {
+					t.Fatalf("plan=%v Stop count=%d want=%d; out=%s", args, got, tc.want, out)
+				}
+				if after := setupFilesystemSnapshot(t, root); !reflect.DeepEqual(before, after) {
+					t.Fatalf("plan changed filesystem: before=%v after=%v", before, after)
+				}
+			})
+		}
 	}
 }
