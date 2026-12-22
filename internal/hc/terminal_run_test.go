@@ -56,7 +56,10 @@ func runTestHcHelper() {
 		// Close stdout and exit immediately without reply
 		os.Exit(0)
 	case "hang":
-		// Hang until killed/signaled
+		// Tell the test that the run request arrived, then hang until killed.
+		if mark := os.Getenv("SOHO_HELPER_MARK"); mark != "" {
+			_ = os.WriteFile(mark, []byte("run"), 0o600)
+		}
 		time.Sleep(30 * time.Second)
 		os.Exit(0)
 	default:
@@ -1715,10 +1718,23 @@ func TestDefaultConnect_NativeProcessGlue(t *testing.T) {
 
 	t.Run("cancellation kills and reaps bridge process", func(t *testing.T) {
 		env := setupTestHcBinary(t, "hang")
+		mark := filepath.Join(t.TempDir(), "run-received")
+		env["SOHO_HELPER_MARK"] = mark
 		c := New(env)
 
-		ctx, cancel := context.WithTimeout(context.Background(), 80*time.Millisecond)
+		ctx, cancel := context.WithTimeout(context.Background(), 20*time.Second)
 		defer cancel()
+		// Cancel only after the helper read the run request: before that the
+		// outcome is known, and the error is a plain context error.
+		go func() {
+			for ctx.Err() == nil {
+				if _, statErr := os.Stat(mark); statErr == nil {
+					cancel()
+					return
+				}
+				time.Sleep(5 * time.Millisecond)
+			}
+		}()
 
 		_, err := c.RunTerminal(ctx, validTerminalRunInput())
 		if err == nil {
