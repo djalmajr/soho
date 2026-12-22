@@ -12,11 +12,11 @@ import (
 // and Reference: readers and the cited-path scan share it, in this package
 // and in internal/dispatch, so one line reads the same everywhere.
 //
-// It gives filepath.IsAbs's answer with the platform as a value
-// (startup.CurrentPlatform), so a test on macOS can prove the Windows
-// reading: there a path is absolute with a drive and a separator (D:\a or
-// D:/a) or as a share (\\server\share). A path that starts with a single
-// separator names no drive, so it is not absolute on Windows.
+// For a drive or a share path it gives filepath.IsAbs's answer, with the
+// platform as a value (startup.CurrentPlatform), so a test on macOS can prove
+// the Windows reading: there a path is absolute with a drive and a separator
+// (D:\a or D:/a) or as a share (\\server\share). A path that starts with a
+// single separator names no drive, so it is not absolute on Windows.
 func DeclaredPathAbs(value string) bool {
 	if startup.CurrentPlatform() != "win32" {
 		return strings.HasPrefix(value, "/")

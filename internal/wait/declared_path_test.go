@@ -94,15 +94,14 @@ func TestSoh979CopyEvidenceSeesWindowsPaths(t *testing.T) {
 		if got := citedAbsolutePaths("see `" + tc.cited + "`\n"); tc.want && len(got) != 1 {
 			t.Fatalf("citedAbsolutePaths(%q) = %q, want one path", tc.cited, got)
 		}
-		cited := citedAbsolutePaths("see `" + tc.cited + "`\n")
-		inside := len(cited) == 1 && citedPathInside(cited[0], `D:\Copies\one`)
-		if inside != tc.want {
-			t.Errorf("citation %q inside the copy = %v, want %v", tc.cited, inside, tc.want)
+		warnings := CopyEvidenceWarnings("worker", "see `"+tc.cited+"`\n", []core.CopyRow{{Path: `D:\Copies\one`, Owner: "worker"}})
+		if (len(warnings) == 1) != tc.want {
+			t.Errorf("citation %q inside the copy = %v, want a warning: %v", tc.cited, warnings, tc.want)
 		}
 	}
 
 	setWaitPlatform(t, "linux")
-	if got := citedAbsolutePaths("see `/copies/one/a.log` and `D:/copies/one/b.log`\n"); !reflect.DeepEqual(got, []string{"/copies/one/a.log"}) {
+	if got := citedAbsolutePaths("see `/copies/one/a.log` and `D:/copies/one/b.log`\n"); !reflect.DeepEqual(got, []string{filepath.Clean("/copies/one/a.log")}) {
 		t.Fatalf("POSIX cited paths = %q, want only the rooted one", got)
 	}
 	rows := []core.CopyRow{{Path: filepath.Join(t.TempDir(), "one"), Owner: "worker"}}

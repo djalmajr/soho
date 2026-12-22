@@ -790,7 +790,7 @@ func CopyEvidenceWarnings(agent, text string, rows []core.CopyRow) []ReportWarni
 	own := []string{}
 	seen := map[string]bool{}
 	for _, row := range rows {
-		if row.Owner != agent || !filepath.IsAbs(row.Path) {
+		if row.Owner != agent || !DeclaredPathAbs(row.Path) {
 			continue
 		}
 		clean := filepath.Clean(row.Path)

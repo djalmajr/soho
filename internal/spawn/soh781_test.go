@@ -334,6 +334,15 @@ func TestSoh781WarnsOnLegacyTransport(t *testing.T) {
 	}
 }
 
+// soh781Program is the fixture's pi as spawn resolves it: a Windows host adds
+// the extension that PATHEXT names.
+func soh781Program(bin string) string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(bin, "pi.EXE")
+	}
+	return filepath.Join(bin, "pi")
+}
+
 // TestSoh781WarnsOnWindows: on Windows the key cannot be applied — the
 // spawn warns once that it is not applied and launches the plain argv
 // (no /bin/sh wrap).
@@ -359,7 +368,7 @@ func TestSoh781WarnsOnWindows(t *testing.T) {
 	agent := hcAgentArgs(t, "implementer", res, ctx, env, cwd)
 	_, params := parseTerminalRunReq(t, conn.getWritten())
 	got := runArgv(t, params)
-	want := append([]string{filepath.Join(bin, "pi")}, agent...)
+	want := append([]string{soh781Program(bin)}, agent...)
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("argv=%q, want the unwrapped %q on Windows", got, want)
 	}
@@ -396,7 +405,7 @@ func TestSoh979PathPrependOnWindows(t *testing.T) {
 				t.Fatalf("path_prepend=%q warned %d time(s), want %d: %q", tc.value, got, tc.warnings, stderr.String())
 			}
 			_, params := parseTerminalRunReq(t, conn.getWritten())
-			want := append([]string{filepath.Join(bin, "pi")}, agent...)
+			want := append([]string{soh781Program(bin)}, agent...)
 			if got := runArgv(t, params); strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 				t.Fatalf("argv=%q, want the unwrapped %q", got, want)
 			}
