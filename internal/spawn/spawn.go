@@ -3085,11 +3085,11 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	if piExcludeTools {
 		// Like the managed asset, the deny rides only this launch's argv,
 		// never the persisted native args.
-		switch found, denied := piQuestionDeny.carried(args); {
+		switch found, denied := piExcludes(args, "ask_question"); {
 		case !found:
-			args = slices.Insert(slices.Clone(args), optionsEnd(args), piQuestionDeny.args...)
+			args = slices.Insert(slices.Clone(args), optionsEnd(args), "--exclude-tools", "ask_question")
 		case !denied:
-			warnOnce("pi-question-tool", fmt.Sprintf("spawn: the pi args already pass --exclude-tools, which soho keeps as it is; the question tool is not denied for '%s' (add ask_question to the last --exclude-tools list to deny it)", o.name), ctx, env, mustGetwd(), false, func(message string, _ *core.Config, env platform.Env, _ string) { warnHcStartup(o, env, message) })
+			warnOnce("pi-question-tool", fmt.Sprintf("spawn: the pi args already pass --exclude-tools, which soho keeps as it is; the question tool may not be denied for '%s' (add ask_question to the last --exclude-tools list to deny it)", o.name), ctx, env, mustGetwd(), false, func(message string, _ *core.Config, env platform.Env, _ string) { warnHcStartup(o, env, message) })
 		}
 	}
 	caller := svc.Runtime.Caller()
@@ -4308,12 +4308,7 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		args = append(args, "-c", "check_for_update_on_startup=false")
 	}
 	if kind == "claude" {
-		switch found, denied := claudeQuestionDeny.carried(append(strings.Fields(native), o.native...)); {
-		case !found:
-			args = append(args, claudeQuestionDeny.args...)
-		case !denied:
-			warnOnce("claude-question-tool", fmt.Sprintf("spawn: the claude args already pass --disallowedTools, which soho keeps as it is; the question tool is not denied for '%s' (add AskUserQuestion to the last --disallowedTools list to deny it)", o.name), ctx, env, cwd, admissionOnly, warn)
-		}
+		args = append(args, claudeQuestionDeny(append(strings.Fields(native), o.native...))...)
 	}
 	if native != "" {
 		tokens := strings.Fields(native)

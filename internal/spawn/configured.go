@@ -2,6 +2,8 @@ package spawn
 
 import (
 	"context"
+	"regexp"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -50,53 +52,59 @@ func resolveSpawnLaunchProfile(o spawnOptions, cwd, kind, model, effort string, 
 	return kinds.ResolveLaunch(kinds.LaunchRequest{Kind: kind, Model: model, Effort: effort, Transport: env.Get("SOHO_TRANSPORT"), TUIProfile: selector, InlineConfig: env.Get("OPENCODE_CONFIG_CONTENT"), ConfigDir: env.Get("OPENCODE_CONFIG_DIR")}, func(string) {})
 }
 
-// questionToolDeny is how one assistant denies, at launch, the tool that asks
-// the person an interactive question: nobody watches a worker's terminal, so
-// a worker at a question waits until somebody looks. args is what soho adds,
-// options are the spellings of the same option and tool is the denied name.
-type questionToolDeny struct {
-	args    []string
-	options []string
-	tool    string
-}
+// claudeQuestionTools are claude's tools that stop at a dialog until a person
+// answers. Nobody watches a worker's terminal, so soho denies them at launch.
+// ExitPlanMode stays, for a claude the user starts in the plan mode.
+var claudeQuestionTools = []string{"AskUserQuestion", "EnterPlanMode"}
 
-var (
-	// claude's option takes a list, so the value rides in the same argument:
-	// a separate value would let the option swallow the argument after it.
-	claudeQuestionDeny = questionToolDeny{args: []string{"--disallowedTools=AskUserQuestion"}, options: []string{"--disallowedTools", "--disallowed-tools"}, tool: "AskUserQuestion"}
-	piQuestionDeny     = questionToolDeny{args: []string{"--exclude-tools", "ask_question"}, options: []string{"--exclude-tools", "-xt"}, tool: "ask_question"}
-)
-
-// carried reports whether args, up to any "--", already pass the option, and
-// whether its last occurrence names the tool. Neither assistant's help proves
-// that a repeated option joins the lists, so soho adds nothing to a launch
-// that passes one; the last occurrence denies the tool either way.
-func (d questionToolDeny) carried(args []string) (found, denied bool) {
+// claudeQuestionDeny returns the argument that denies the question tools which
+// args, up to any "--", do not deny yet, and nothing when they deny them all.
+// claude 2.1.355 joins repeated options in every spelling, so soho's argument
+// adds to the user's lists (run on 2026-12-22: "--disallowedTools Bash Write
+// --disallowedTools=Edit" removed the three tools, and
+// "--disallowed-tools=Bash --disallowedTools=Edit" removed both). The names
+// ride in the same argument: a separate value would let the option swallow the
+// argument after it.
+func claudeQuestionDeny(args []string) []string {
 	end := optionsEnd(args)
+	var lists []string
 	for i := 0; i < end; i++ {
 		name, value, joined := strings.Cut(args[i], "=")
-		if !has(d.options, name) {
+		if name != "--disallowedTools" && name != "--disallowed-tools" {
 			continue
 		}
-		found, denied = true, joined && listsTool(value, d.tool)
+		if joined {
+			lists = append(lists, value)
+		}
 		for !joined && i+1 < end && !strings.HasPrefix(args[i+1], "-") {
 			i++
-			denied = denied || listsTool(args[i], d.tool)
+			lists = append(lists, args[i])
 		}
 	}
-	return found, denied
+	var missing []string
+	for _, tool := range claudeQuestionTools {
+		if !slices.ContainsFunc(lists, func(list string) bool { return claudeListNames(list, tool) }) {
+			missing = append(missing, tool)
+		}
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return []string{"--disallowedTools=" + strings.Join(missing, ",")}
 }
 
-// listsTool reports tool as one whole item of a comma or space separated
-// list. A separator inside the parentheses of a rule does not split it.
-func listsTool(list, tool string) bool {
+// claudeListNames reports tool as one whole item of a comma or space separated
+// list. A separator inside the parentheses of a rule does not split it. A ")"
+// with no "(" before it, the rest of a rule the configuration split at a
+// space, does not count.
+func claudeListNames(list, tool string) bool {
 	depth, start := 0, 0
 	for i, r := range list {
 		switch {
 		case r == '(':
 			depth++
 		case r == ')':
-			depth--
+			depth = max(depth-1, 0)
 		case depth == 0 && (r == ',' || unicode.IsSpace(r)):
 			if list[start:i] == tool {
 				return true
@@ -105,6 +113,27 @@ func listsTool(list, tool string) bool {
 		}
 	}
 	return list[start:] == tool
+}
+
+// piExcludes reports whether args, up to any "--", already pass pi's deny list
+// and whether its last occurrence covers tool. The option takes one value, as
+// pi --help shows: a comma list of tool names and "*" patterns.
+func piExcludes(args []string, tool string) (found, denied bool) {
+	end := optionsEnd(args)
+	for i := 0; i < end; i++ {
+		name, value, joined := strings.Cut(args[i], "=")
+		if name != "--exclude-tools" && name != "-xt" {
+			continue
+		}
+		if !joined && i+1 < end {
+			value = args[i+1]
+		}
+		found, denied = true, slices.ContainsFunc(strings.Split(value, ","), func(item string) bool {
+			pattern := strings.ReplaceAll(regexp.QuoteMeta(strings.TrimSpace(item)), `\*`, ".*")
+			return regexp.MustCompile("^" + pattern + "$").MatchString(tool)
+		})
+	}
+	return found, denied
 }
 
 func configuredSpawnRequest(o spawnOptions, kind string, args []string) transport.Start {

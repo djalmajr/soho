@@ -55,7 +55,7 @@ func TestSoh973ClaudeLegacySpawnAndReopen(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	want := []string{"--permission-mode", "auto", "--disallowedTools=AskUserQuestion", "--add-dir", "/extra"}
+	want := []string{"--permission-mode", "auto", "--disallowedTools=AskUserQuestion,EnterPlanMode", "--add-dir", "/extra"}
 	if got := soh973LegacyStartArgs(t, calls); !slices.Equal(got, want) {
 		t.Fatalf("spawn argv=%q, want %q", got, want)
 	}
@@ -79,6 +79,31 @@ func TestSoh973ClaudeLegacySpawnAndReopen(t *testing.T) {
 	}
 	if got := soh973LegacyStartArgs(t, calls); !slices.Equal(got, want) {
 		t.Fatalf("reopen argv=%q, want %q", got, want)
+	}
+}
+
+// A reopen that hands a deny back does not get a second one.
+func TestSoh973ClaudeReopenDoesNotRepeatTheDeny(t *testing.T) {
+	f := soh973LegacyFixture(t, "claude")
+	handed := "--disallowedTools=AskUserQuestion,EnterPlanMode"
+	code, stdout, stderr, _ := runCmdSpawn(t, f, []string{"worker", "--pane", "w0test:p0a", "--fresh", "--", handed})
+	if code != 0 {
+		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	CmdSpawnReopen([]string{"worker", "--fresh", "--kind", "claude", "--name", "worker", "--cwd", f.cwd, "--pane", "w0test:p0a", "--force", "--", handed}, f.ctx, f.env, f.cwd)
+	calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "herdr.calls.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	starts := 0
+	for _, call := range calls {
+		if len(call.Argv) >= 2 && call.Argv[0] == "agent" && call.Argv[1] == "start" {
+			starts++
+		}
+	}
+	want := []string{"--permission-mode", "auto", "--disallowedTools=AskUserQuestion,EnterPlanMode"}
+	if got := soh973LegacyStartArgs(t, calls); starts != 2 || !slices.Equal(got, want) {
+		t.Fatalf("starts=%d reopen argv=%q, want %q", starts, got, want)
 	}
 }
 
@@ -112,7 +137,7 @@ func TestSoh973ClaudeCoreSpawnAndReopen(t *testing.T) {
 	ctx.Order = []string{"args_claude"}
 	first := seededPrimaryConn(t, rpcHelloSuccess+"\n"+rpcRunSuccess+"\n")
 	spawnHcWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, first)
-	want := []string{"--permission-mode", "auto", "--disallowedTools=AskUserQuestion", "--add-dir", "/extra"}
+	want := []string{"--permission-mode", "auto", "--disallowedTools=AskUserQuestion,EnterPlanMode", "--add-dir", "/extra"}
 	if got := soh973CoreArgs(t, first); !slices.Equal(got, want) {
 		t.Fatalf("spawn argv=%q, want %q", got, want)
 	}
@@ -136,38 +161,46 @@ func TestSoh973ClaudeCoreSpawnAndReopen(t *testing.T) {
 	}, false, true)
 	// The recorded args and the configured ones both ride, as before; the deny
 	// rides once.
-	want = []string{"--permission-mode", "auto", "--disallowedTools=AskUserQuestion", "--add-dir", "/extra", "--add-dir", "/extra"}
+	want = []string{"--permission-mode", "auto", "--disallowedTools=AskUserQuestion,EnterPlanMode", "--add-dir", "/extra", "--add-dir", "/extra"}
 	if got := soh973CoreArgs(t, second); !slices.Equal(got, want) {
 		t.Fatalf("reopen argv=%q, want %q (stderr %q)", got, want, errOut.String())
 	}
 }
 
-// The user's option stays as it is in every spelling. soho warns unless the
-// last occurrence already names the tool.
+// The user's option stays as it is in every spelling, and soho adds, without
+// a warning, only the names no occurrence denies yet.
 func TestSoh973ClaudeUserOptionIsKept(t *testing.T) {
-	const deny = "--disallowedTools=AskUserQuestion"
-	const warning = "the question tool is not denied for 'w'"
+	const both = "--disallowedTools=AskUserQuestion,EnterPlanMode"
+	const onlyPlan = "--disallowedTools=EnterPlanMode"
+	const onlyAsk = "--disallowedTools=AskUserQuestion"
 	cases := []struct {
 		name   string
 		config string
 		native []string
-		want   []string
-		warns  bool
+		// add is what soho puts before the user's arguments; "" is nothing.
+		add string
 	}{
-		{name: "no option", native: []string{"--add-dir", "/x"}, want: []string{deny, "--add-dir", "/x"}},
-		{name: "camel separate", native: []string{"--disallowedTools", "Bash"}, want: []string{"--disallowedTools", "Bash"}, warns: true},
-		{name: "kebab separate", native: []string{"--disallowed-tools", "Bash"}, want: []string{"--disallowed-tools", "Bash"}, warns: true},
-		{name: "camel joined", native: []string{"--disallowedTools=Bash"}, want: []string{"--disallowedTools=Bash"}, warns: true},
-		{name: "kebab joined list", native: []string{"--disallowed-tools=Edit,Bash"}, want: []string{"--disallowed-tools=Edit,Bash"}, warns: true},
-		{name: "from the configuration", config: "--disallowedTools Bash", want: []string{"--disallowedTools", "Bash"}, warns: true},
-		{name: "joined names the tool", native: []string{"--disallowedTools=Bash,AskUserQuestion"}, want: []string{"--disallowedTools=Bash,AskUserQuestion"}},
-		{name: "second value names the tool", native: []string{"--disallowed-tools", "Edit", "AskUserQuestion"}, want: []string{"--disallowed-tools", "Edit", "AskUserQuestion"}},
-		{name: "twice, the last names the tool", native: []string{"--disallowedTools=Bash", "--disallowedTools", "AskUserQuestion"}, want: []string{"--disallowedTools=Bash", "--disallowedTools", "AskUserQuestion"}},
-		{name: "twice, only the first names the tool", native: []string{"--disallowedTools", "AskUserQuestion", "--disallowed-tools=Bash"}, want: []string{"--disallowedTools", "AskUserQuestion", "--disallowed-tools=Bash"}, warns: true},
-		{name: "a longer name", native: []string{"--disallowedTools=AskUserQuestionX"}, want: []string{"--disallowedTools=AskUserQuestionX"}, warns: true},
-		{name: "inside a rule's parentheses", native: []string{"--disallowedTools", "Bash(grep AskUserQuestion x)"}, want: []string{"--disallowedTools", "Bash(grep AskUserQuestion x)"}, warns: true},
-		{name: "a value of the next option", native: []string{"--disallowedTools", "Bash", "--add-dir", "AskUserQuestion"}, want: []string{"--disallowedTools", "Bash", "--add-dir", "AskUserQuestion"}, warns: true},
-		{name: "after the end of options", native: []string{"--", "--disallowedTools"}, want: []string{deny, "--", "--disallowedTools"}},
+		{name: "no option", native: []string{"--add-dir", "/x"}, add: both},
+		{name: "camel separate, neither name", native: []string{"--disallowedTools", "Bash"}, add: both},
+		{name: "kebab separate, neither name", native: []string{"--disallowed-tools", "Bash"}, add: both},
+		{name: "camel joined, neither name", native: []string{"--disallowedTools=Bash"}, add: both},
+		{name: "kebab joined list, neither name", native: []string{"--disallowed-tools=Edit,Bash"}, add: both},
+		{name: "from the configuration, neither name", config: "--disallowedTools Bash", add: both},
+		{name: "from the configuration, the question", config: "--disallowed-tools AskUserQuestion", add: onlyPlan},
+		{name: "configuration and spawn, one name each", config: "--disallowedTools=EnterPlanMode", native: []string{"--disallowedTools=AskUserQuestion"}},
+		{name: "camel separate, the question", native: []string{"--disallowedTools", "AskUserQuestion"}, add: onlyPlan},
+		{name: "kebab separate, the plan mode", native: []string{"--disallowed-tools", "EnterPlanMode"}, add: onlyAsk},
+		{name: "camel joined, both", native: []string{"--disallowedTools=Bash,AskUserQuestion,EnterPlanMode"}},
+		{name: "kebab joined, the plan mode", native: []string{"--disallowed-tools=EnterPlanMode"}, add: onlyAsk},
+		{name: "second and third values, both", native: []string{"--disallowed-tools", "Edit", "AskUserQuestion", "EnterPlanMode"}},
+		{name: "twice, the first names the question", native: []string{"--disallowedTools", "AskUserQuestion", "--disallowed-tools=Bash"}, add: onlyPlan},
+		{name: "twice, the last names the question", native: []string{"--disallowedTools=Bash", "--disallowedTools", "AskUserQuestion"}, add: onlyPlan},
+		{name: "twice, neither names it", native: []string{"--disallowedTools", "Bash", "--disallowed-tools=Edit"}, add: both},
+		{name: "a longer name", native: []string{"--disallowedTools=AskUserQuestionX,EnterPlanMode"}, add: onlyAsk},
+		{name: "inside a rule's parentheses", native: []string{"--disallowedTools", "Bash(grep AskUserQuestion x)"}, add: both},
+		{name: "after the rest of a split rule", config: "--disallowedTools Bash(git *),AskUserQuestion", add: onlyPlan},
+		{name: "a value of the next option", native: []string{"--disallowedTools", "Bash", "--add-dir", "AskUserQuestion"}, add: both},
+		{name: "after the end of options", native: []string{"--", "--disallowedTools", "AskUserQuestion"}, add: both},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -181,20 +214,17 @@ func TestSoh973ClaudeUserOptionIsKept(t *testing.T) {
 			platform.Stderr = &errOut
 			t.Cleanup(func() { platform.Stderr = oldErr })
 			o := spawnOptions{name: "w", role: "worker", cwd: f.cwd, approvals: "auto", mcp: "inherit", native: tc.native}
-			var args []string
-			for range 2 {
-				_, args = freshSpawnArgs(o, "", "claude", f.ctx, f.env, f.cwd, core.RoleSettings{}, false)
+			_, args := freshSpawnArgs(o, "", "claude", f.ctx, f.env, f.cwd, core.RoleSettings{}, false)
+			want := []string{"--permission-mode", "auto"}
+			if tc.add != "" {
+				want = append(want, tc.add)
 			}
-			want := append([]string{"--permission-mode", "auto"}, tc.want...)
+			want = append(append(want, strings.Fields(tc.config)...), tc.native...)
 			if !slices.Equal(args, want) {
 				t.Fatalf("argv=%q, want %q", args, want)
 			}
-			times := 0
-			if tc.warns {
-				times = 1
-			}
-			if got := strings.Count(errOut.String(), warning); got != times {
-				t.Fatalf("warnings=%d, want %d once per session: %q", got, times, errOut.String())
+			if strings.Contains(errOut.String(), "question tool") {
+				t.Fatalf("claude needs no warning: %q", errOut.String())
 			}
 		})
 	}
@@ -248,7 +278,7 @@ func soh973DenyOptions(args []string) (count int) {
 func TestSoh973PiDenyFollowsTheHelpAlreadyRead(t *testing.T) {
 	skipUnlessPiManagedChannelHost(t)
 	const withOption = "Usage: pi\n  --exclude-tools, -xt <tools>   Comma-separated denylist\n"
-	const warning = "the question tool is not denied for 'implementer'"
+	const warning = "the question tool may not be denied for 'implementer'"
 	cases := []struct {
 		name   string
 		help   string
@@ -263,7 +293,17 @@ func TestSoh973PiDenyFollowsTheHelpAlreadyRead(t *testing.T) {
 		{name: "not declared", help: "Usage: pi\n  -e, --extension <file>\n", native: []string{"--tail"}, tail: []string{"--tail"}},
 		{name: "prose only", help: "Usage: pi\nUse --exclude-tools ask_question to disable one tool.\n", native: []string{"--tail"}, tail: []string{"--tail"}},
 		{name: "user list", help: withOption, native: []string{"--exclude-tools", "bash"}, tail: []string{"--exclude-tools", "bash"}, warns: true},
+		{name: "the tool in a list", help: withOption, native: []string{"--exclude-tools", "bash,ask_question"}, tail: []string{"--exclude-tools", "bash,ask_question"}},
 		{name: "user alias names the tool", help: withOption, native: []string{"-xt", "bash,ask_question"}, tail: []string{"-xt", "bash,ask_question"}},
+		{name: "a pattern for every tool", help: withOption, native: []string{"--exclude-tools", "*"}, tail: []string{"--exclude-tools", "*"}},
+		{name: "a pattern that covers the tool", help: withOption, native: []string{"--exclude-tools", "bash,ask_*"}, tail: []string{"--exclude-tools", "bash,ask_*"}},
+		{name: "a pattern for another tool", help: withOption, native: []string{"--exclude-tools", "web_*"}, tail: []string{"--exclude-tools", "web_*"}, warns: true},
+		{name: "a dot is not a wildcard", help: withOption, native: []string{"--exclude-tools", "ask.question"}, tail: []string{"--exclude-tools", "ask.question"}, warns: true},
+		{name: "a shorter name", help: withOption, native: []string{"--exclude-tools", "ask"}, tail: []string{"--exclude-tools", "ask"}, warns: true},
+		{name: "after the end of options", help: withOption, native: []string{"--", "--exclude-tools"}, tail: []string{"--exclude-tools", "ask_question", "--", "--exclude-tools"}},
+		{name: "only one value", help: withOption, native: []string{"--exclude-tools", "bash", "ask_question"}, tail: []string{"--exclude-tools", "bash", "ask_question"}, warns: true},
+		{name: "twice, the last names the tool", help: withOption, native: []string{"--exclude-tools", "bash", "-xt", "ask_question"}, tail: []string{"--exclude-tools", "bash", "-xt", "ask_question"}},
+		{name: "twice, only the first names the tool", help: withOption, native: []string{"-xt", "ask_question", "--exclude-tools", "bash"}, tail: []string{"-xt", "ask_question", "--exclude-tools", "bash"}, warns: true},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -292,12 +332,35 @@ func TestSoh973PiDenyFollowsTheHelpAlreadyRead(t *testing.T) {
 			if options, want := soh973DenyOptions(got), soh973DenyOptions(tc.tail); options != want {
 				t.Fatalf("deny options=%d, want %d: %q", options, want, got)
 			}
-			if recorded := rosterRow(t, state, "sX")[13]; strings.Contains(recorded, "ask_question") && !slices.Contains(tc.native, "-xt") {
+			if recorded := rosterRow(t, state, "sX")[13]; recorded != "" {
 				t.Fatalf("the generated deny reached the recorded native args: %q", recorded)
 			}
 			if warned := strings.Contains(stderr.String(), warning); warned != tc.warns {
 				t.Fatalf("warned=%v, want %v: %q", warned, tc.warns, stderr.String())
 			}
 		})
+	}
+}
+
+// The pi help answers for pi alone: an installed pi does not put its option on
+// another assistant's launch.
+func TestSoh973PiHelpIsNotReadForClaude(t *testing.T) {
+	skipUnlessPiManagedChannelHost(t)
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "implementer", "claude")
+	if _, err := fakecli.Install(t, bin, "pi", []fakecli.Rule{{Argv: []string{"--help"}, Stdout: "Usage: pi\n  --exclude-tools, -xt <tools>   Comma-separated denylist\n"}}); err != nil {
+		t.Fatal(err)
+	}
+	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "implementer", "claude", "idle")})
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	conn := seededPrimaryConn(t, rpcHelloSuccess+"\n"+rpcRunSuccess+"\n")
+	spawnHcWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+	want := []string{"--permission-mode", "auto", "--disallowedTools=AskUserQuestion,EnterPlanMode"}
+	if got := soh973CoreArgs(t, conn); !slices.Equal(got, want) {
+		t.Fatalf("argv=%q, want %q", got, want)
+	}
+	if calls, err := fakecli.ReadCalls(filepath.Join(bin, "pi.calls.jsonl")); err == nil && len(calls) != 0 {
+		t.Fatalf("pi was run for a claude launch: %#v", calls)
 	}
 }
