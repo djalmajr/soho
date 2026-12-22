@@ -271,7 +271,12 @@ func hcSpawnFixture(t *testing.T, role, kind string) (cwd, bin, state string, en
 		t.Fatal(err)
 	}
 	if kind != "" {
-		if _, err := fakecli.Install(t, bin, kind, nil); err != nil {
+		var kindRules []fakecli.Rule
+		if kind == "opencode" {
+			// The pre-spawn catalog read fails and prints nothing.
+			kindRules = []fakecli.Rule{{Argv: []string{"models"}, ArgvPrefix: true, Code: 127}}
+		}
+		if _, err := fakecli.Install(t, bin, kind, kindRules); err != nil {
 			t.Fatal(err)
 		}
 	}
