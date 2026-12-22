@@ -26,6 +26,10 @@ const (
 )
 
 const soh965WarnHead = "spawn: could not list the models opencode accepts to check the model 'ai-01/mistral-5-nano' asked for worker 'writer' ("
+
+// soh965ReadHead opens the warning of a listing that was read and could not
+// confirm the model.
+const soh965ReadHead = "spawn: could not confirm the model 'ai-01/mistral-5-nano' asked for worker 'writer' in opencode's list ("
 const soh965WarnTail = "); the spawn continues and the effective model is still verified after the start"
 const soh965Refusal = "spawn: opencode does not list the model 'ai-01/mistral-5-nano' asked for worker 'writer'; models listed for provider 'ai-01': ai-01/other; opencode opens another model silently for a name it does not know, so nothing was opened"
 
@@ -115,24 +119,30 @@ func TestSoh965CatalogDecision(t *testing.T) {
 	}{
 		{name: "E1 missing once then listed", answers: []fakecli.Rule{ok(soh965NoProv), ok(soh965Listed)}, reads: 2},
 		{name: "E2 missing twice warns", answers: []fakecli.Rule{ok(soh965NoProv), ok(soh965NoProv)}, reads: 2,
-			want: soh965WarnHead + "'opencode models' listed 2 models and none of provider 'ai-01', twice; exit code 0" + soh965WarnTail},
+			want: soh965ReadHead + "'opencode models' listed 2 models and none of provider 'ai-01', twice; exit code 0" + soh965WarnTail},
 		{name: "one listed model is singular", answers: []fakecli.Rule{ok("a/b\n")}, reads: 2,
-			want: soh965WarnHead + "'opencode models' listed 1 model and none of provider 'ai-01', twice; exit code 0" + soh965WarnTail},
+			want: soh965ReadHead + "'opencode models' listed 1 model and none of provider 'ai-01', twice; exit code 0" + soh965WarnTail},
+		{name: "different counts, more in the second read", answers: []fakecli.Rule{ok(soh965NoProv), ok("a/1\na/2\na/3\na/4\na/5\n")}, reads: 2,
+			want: soh965ReadHead + "'opencode models' listed no model of provider 'ai-01' in two reads (2 models, then 5); exit code 0" + soh965WarnTail},
+		{name: "different counts, one in the second read", answers: []fakecli.Rule{ok(soh965NoProv), ok("a/1\n")}, reads: 2,
+			want: soh965ReadHead + "'opencode models' listed no model of provider 'ai-01' in two reads (2 models, then 1); exit code 0" + soh965WarnTail},
+		{name: "different counts, one in the first read", answers: []fakecli.Rule{ok("a/1\n"), ok(soh965NoProv)}, reads: 2,
+			want: soh965ReadHead + "'opencode models' listed no model of provider 'ai-01' in two reads (1 model, then 2); exit code 0" + soh965WarnTail},
 		{name: "E3 provider listed without the model", answers: []fakecli.Rule{ok(soh965NoModel), ok(soh965Listed)}, reads: 1, code: 7,
 			want: soh965Refusal + " ('opencode models' exit code 0)"},
 		{name: "E4 missing once then without the model", answers: []fakecli.Rule{ok(soh965NoProv), ok(soh965NoModel)}, reads: 2, code: 7,
 			want: soh965Refusal + " ('opencode models' exit code 0)"},
 		{name: "E5 second read fails", answers: []fakecli.Rule{ok(soh965NoProv), {Code: 3, Stderr: "boom\n"}}, reads: 2,
-			want: soh965WarnHead + "'opencode models' listed 2 models and none of provider 'ai-01', and the second try failed: 'opencode models' exited with status 3; stderr: boom" + soh965WarnTail},
+			want: soh965ReadHead + "'opencode models' listed 2 models and none of provider 'ai-01', and the second try failed: 'opencode models' exited with status 3; stderr: boom" + soh965WarnTail},
 		{name: "E5 second listing is empty", answers: []fakecli.Rule{ok(soh965NoProv), ok("")}, reads: 2,
-			want: soh965WarnHead + "'opencode models' listed 2 models and none of provider 'ai-01', and the second try failed: 'opencode models' printed no models; exit code 0" + soh965WarnTail},
+			want: soh965ReadHead + "'opencode models' listed 2 models and none of provider 'ai-01', and the second try failed: 'opencode models' printed no models; exit code 0" + soh965WarnTail},
 		{name: "E5 second listing is blank lines", answers: []fakecli.Rule{ok(soh965NoProv), ok("\r\n\n  \n")}, reads: 2,
-			want: soh965WarnHead + "'opencode models' listed 2 models and none of provider 'ai-01', and the second try failed: 'opencode models' printed no models; exit code 0" + soh965WarnTail},
+			want: soh965ReadHead + "'opencode models' listed 2 models and none of provider 'ai-01', and the second try failed: 'opencode models' printed no models; exit code 0" + soh965WarnTail},
 		{name: "CRLF listing is read", answers: []fakecli.Rule{ok("x/y\r\n"), ok("x/y\r\nai-01/mistral-5-nano\r\n")}, reads: 2},
 		{name: "another letter case is another provider", answers: []fakecli.Rule{ok("AI-01/mistral-5-nano\n")}, reads: 2,
-			want: soh965WarnHead + "'opencode models' listed 1 model and none of provider 'ai-01', twice; exit code 0" + soh965WarnTail},
+			want: soh965ReadHead + "'opencode models' listed 1 model and none of provider 'ai-01', twice; exit code 0" + soh965WarnTail},
 		{name: "a prefix of the provider is another provider", answers: []fakecli.Rule{ok("ai/mistral-5-nano\nai-011/mistral-5-nano\n")}, reads: 2,
-			want: soh965WarnHead + "'opencode models' listed 2 models and none of provider 'ai-01', twice; exit code 0" + soh965WarnTail},
+			want: soh965ReadHead + "'opencode models' listed 2 models and none of provider 'ai-01', twice; exit code 0" + soh965WarnTail},
 		{name: "model id with its own slash is listed", requested: "openrouter/meta/llama", answers: []fakecli.Rule{ok("a/b\n"), ok("openrouter/meta/llama\n")}, reads: 2},
 		{name: "model id with its own slash and provider listed", requested: "openrouter/meta/llama", answers: []fakecli.Rule{ok("openrouter/meta/other\n")}, reads: 1, code: 7,
 			want: "spawn: opencode does not list the model 'openrouter/meta/llama' asked for worker 'writer'; models listed for provider 'openrouter': openrouter/meta/other; opencode opens another model silently for a name it does not know, so nothing was opened ('opencode models' exit code 0)"},
@@ -268,6 +278,9 @@ func TestSoh965ProbeStderr(t *testing.T) {
 	}{
 		{name: "none", stderr: "", want: head + soh965WarnTail, never: []string{"stderr:"}},
 		{name: "only blank and control lines", stderr: "\n \r\n\x1b[0m\n\x07\n", want: head + soh965WarnTail, never: []string{"stderr:"}},
+		{name: "a lone carriage return breaks the line", stderr: "progress 1\rprogress 2\r", want: head + "; stderr: progress 2" + soh965WarnTail, never: []string{"progress 1"}},
+		{name: "a carriage return with a line feed", stderr: "progress 1\r\nprogress 2\r\n", want: head + "; stderr: progress 2" + soh965WarnTail, never: []string{"progress 1"}},
+		{name: "wider secret forms", stderr: `GET https://user:pass-7@host/v1?key=query-7 {"apiKey": "json-7"} API_KEY=upper-7` + "\n", want: head + `; stderr: GET https://[redacted]@host/v1?key=[redacted] {"apiKey": [redacted]} API_KEY=[redacted]` + soh965WarnTail, never: []string{"pass-7", "query-7", "json-7", "upper-7"}},
 		{name: "last non-empty line", stderr: "first line\r\nprovider load failed\r\n\r\n", want: head + "; stderr: provider load failed" + soh965WarnTail, never: []string{"first line"}},
 		{name: "escapes and controls removed", stderr: "\x1b[31mbad\x1b[0m\x00 \x1b]0;title\x07thing\u202e\u2028\there\x7f\n", want: head + "; stderr: bad thing here" + soh965WarnTail, never: []string{"title", "[31m"}},
 		{name: "secrets redacted", stderr: "auth sk-abcdefgh12345678 Bearer abc.def-123 token=hunter2\n", want: head + "; stderr: auth [redacted] Bearer [redacted] token=[redacted]" + soh965WarnTail, never: []string{"abcdefgh", "abc.def", "hunter2"}},
@@ -346,8 +359,11 @@ func TestSoh965SpawnAfterTwoMisses(t *testing.T) {
 		catalog string
 		reads   int
 		opens   bool
+		// opened is the model id the database names for the worker.
+		opened string
 	}{
-		{name: "provider missing twice", catalog: "other/x\n", reads: 2, opens: true},
+		{name: "provider missing twice", catalog: "other/x\n", reads: 2, opens: true, opened: "test-model"},
+		{name: "another model opened after two misses", catalog: "other/x\n", reads: 2, opens: true, opened: "other-model"},
 		{name: "provider listed without the model", catalog: "testprovider/one\n", reads: 1},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -355,6 +371,8 @@ func TestSoh965SpawnAfterTwoMisses(t *testing.T) {
 			rules := append(hcFixtureRules(),
 				fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: opencodePrimaryRecord("t7")},
 				opencodeInputReadyRead(),
+				fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
+				fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"address":"t7"}`},
 			)
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
@@ -362,11 +380,11 @@ func TestSoh965SpawnAfterTwoMisses(t *testing.T) {
 			if _, err := fakecli.Install(t, bin, "opencode", []fakecli.Rule{{Argv: []string{"models", "--standalone"}, Stdout: tc.catalog}}); err != nil {
 				t.Fatal(err)
 			}
-			if _, err := fakecli.Install(t, bin, "sqlite3", []fakecli.Rule{{Argv: []string{"-readonly"}, ArgvPrefix: true, Stdout: `{"id":"test-model","providerID":"testprovider"}` + "\n"}}); err != nil {
+			if _, err := fakecli.Install(t, bin, "sqlite3", []fakecli.Rule{{Argv: []string{"-readonly"}, ArgvPrefix: true, Stdout: `{"id":"` + tc.opened + `","providerID":"testprovider"}` + "\n"}}); err != nil {
 				t.Fatal(err)
 			}
 			conn := seededPrimaryConn(t, rpcHelloSuccess+"\n"+rpcRunSuccess+"\n")
-			exit, out, stderr, _ := spawnHcExitWithConn(t, bin, []string{"writer", "--kind", "opencode", "--model", model, "--approvals", "full"}, ctx, env, cwd, conn)
+			exit, out, stderr, calls := spawnHcExitWithConn(t, bin, []string{"writer", "--kind", "opencode", "--model", model, "--approvals", "full"}, ctx, env, cwd, conn)
 			reads, err := fakecli.ReadCalls(filepath.Join(bin, "opencode.calls.jsonl"))
 			if err != nil {
 				t.Fatal(err)
@@ -382,15 +400,195 @@ func TestSoh965SpawnAfterTwoMisses(t *testing.T) {
 				}
 				return
 			}
+			if got := strings.Count(stderr.String(), "none of provider 'testprovider', twice"); got != 1 {
+				t.Fatalf("warnings=%d, want one: %s", got, stderr)
+			}
+			closes := map[string]int{}
+			for _, call := range calls {
+				if len(call.Argv) > 0 {
+					closes[call.Argv[0]]++
+				}
+			}
+			if tc.opened != "test-model" {
+				const refusal = "opened model 'testprovider/other-model' where 'testprovider/test-model' was asked"
+				if exit == nil || exit.Code != 7 || !strings.Contains(stderr.String()+exit.Error(), refusal) {
+					t.Fatalf("exit=%+v stderr=%s, want 7 for the other model", exit, stderr)
+				}
+				if closes["kill"] != 1 || closes["rm"] != 1 {
+					t.Fatalf("kill=%d rm=%d, want the worker closed once", closes["kill"], closes["rm"])
+				}
+				return
+			}
 			if exit != nil {
 				t.Fatalf("exit=%+v stderr=%s", exit, stderr)
 			}
-			if got := strings.Count(stderr.String(), "none of provider 'testprovider', twice"); got != 1 {
-				t.Fatalf("warnings=%d, want one: %s", got, stderr)
+			if closes["kill"] != 0 || closes["rm"] != 0 {
+				t.Fatalf("kill=%d rm=%d, want the worker kept", closes["kill"], closes["rm"])
 			}
 			if !spawnJSONHasField(t, out.String(), `"status": "ready"`) || !spawnJSONHasField(t, out.String(), `"effective_model": "`+model+`"`) || !spawnJSONHasField(t, out.String(), `"model_verified": true`) {
 				t.Fatalf("out=%s, want ready with the verified effective model", out)
 			}
 		})
+	}
+}
+
+// TestSoh965LegacySpawnAfterTwoMisses is E2 and the boundary marker on the
+// legacy command: after two misses the effective-model check keeps the right
+// model and closes a worker that opened another one with exit 7.
+func TestSoh965LegacySpawnAfterTwoMisses(t *testing.T) {
+	soh965Pause(t, 10*time.Millisecond)
+	const model = "testprovider/test-model"
+	for _, tc := range []struct {
+		name   string
+		opened string
+		code   int
+	}{
+		{name: "the asked model", opened: "test-model"},
+		{name: "another model", opened: "other-model", code: 7},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSpawnFixture(t, freshSpawnRules())
+			if err := os.WriteFile(filepath.Join(f.root, "roles", "worker.md"), []byte("---\nkind: opencode\nmodel: "+model+"\napprovals: full\n---\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fakecli.Install(t, f.bin, "opencode", []fakecli.Rule{{Argv: []string{"models"}, Stdout: "other/x\n"}}); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := fakecli.Install(t, f.bin, "sqlite3", []fakecli.Rule{{Argv: []string{"-readonly"}, ArgvPrefix: true, Stdout: `{"id":"` + tc.opened + `","providerID":"testprovider"}` + "\n"}}); err != nil {
+				t.Fatal(err)
+			}
+			code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"worker"})
+			if code != tc.code {
+				t.Fatalf("code=%d stdout=%q stderr=%q, want %d", code, stdout, stderr, tc.code)
+			}
+			reads, err := fakecli.ReadCalls(filepath.Join(f.bin, "opencode.calls.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			// The same fake also answers the spawn's version probe.
+			var listings []fakecli.Call
+			for _, read := range reads {
+				if len(read.Argv) > 0 && read.Argv[0] == "models" {
+					listings = append(listings, read)
+				}
+			}
+			soh965AssertReads(t, listings, "legacy", 2)
+			closes := 0
+			for _, call := range calls {
+				if len(call.Argv) > 1 && call.Argv[0] == "pane" && call.Argv[1] == "close" {
+					closes++
+				}
+			}
+			if tc.code == 0 {
+				if closes != 0 || !spawnJSONHasField(t, stdout, `"model_verified": true`) {
+					t.Fatalf("closes=%d stdout=%s, want the verified worker kept", closes, stdout)
+				}
+				return
+			}
+			if closes != 1 {
+				t.Fatalf("pane closes=%d (%v), want one", closes, calls)
+			}
+		})
+	}
+}
+
+// soh965Secret is the start of every secret value of the forms below; no part
+// of it may reach a summary.
+const soh965Secret = "Zq9x"
+
+// TestSoh965SummaryHidesSecrets is E1: each secret form, alone, after other
+// text, and across the 200-character cut.
+func TestSoh965SummaryHidesSecrets(t *testing.T) {
+	forms := []struct{ name, line, want string }{
+		{"upper-case key", `API_KEY=Zq9xvalue`, `API_KEY=[redacted]`},
+		{"prefixed key", `AI_01_API_KEY=Zq9xvalue`, `AI_01_API_KEY=[redacted]`},
+		{"environment key", `AI_01_KEY=Zq9xvalue`, `AI_01_KEY=[redacted]`},
+		{"JSON", `{"apiKey": "Zq9xvalue"}`, `{"apiKey": [redacted]}`},
+		{"escaped JSON", `{\"apiKey\":\"Zq9xvalue\"}`, `{\"apiKey\":[redacted]`},
+		{"key and colon", `api_key: Zq9xvalue`, `api_key: [redacted]`},
+		{"header key", `x-api-key: Zq9xvalue`, `x-api-key: [redacted]`},
+		{"access key", `"accessKey": "Zq9xvalue"`, `"accessKey": [redacted]`},
+		{"secret key", `secretKey: Zq9xvalue`, `secretKey: [redacted]`},
+		{"private key", `private_key: Zq9xvalue`, `private_key: [redacted]`},
+		{"token", `TOKEN=Zq9xvalue`, `TOKEN=[redacted]`},
+		{"secret", `client_secret: Zq9xvalue`, `client_secret: [redacted]`},
+		{"password", `PASSWORD = Zq9xvalue`, `PASSWORD = [redacted]`},
+		{"passwd", `passwd: Zq9xvalue`, `passwd: [redacted]`},
+		{"basic", `Authorization: Basic Zq9xdXNlcjpwYXNz`, `Authorization: Basic [redacted]`},
+		{"digest", `Authorization: Digest Zq9xvalue`, `Authorization: Digest [redacted]`},
+		{"token scheme", `authorization: token Zq9xvalue`, `authorization: token [redacted]`},
+		{"apikey scheme", `"Authorization": "ApiKey Zq9xvalue"`, `"Authorization": "ApiKey [redacted]"`},
+		{"upper-case bearer", `BEARER Zq9xvalue`, `BEARER [redacted]`},
+		{"URL user info", `https://Zq9xuser:p@ss@host/v1`, `https://[redacted]@host/v1`},
+		{"URL key", `https://host/v1?key=Zq9xvalue&x=1`, `https://host/v1?key=[redacted]&x=1`},
+		{"URL later key", `https://host/v1?x=1&KEY=Zq9xvalue`, `https://host/v1?x=1&KEY=[redacted]`},
+		{"double quotes with a space", `token="Zq9x b2c"`, `token=[redacted]`},
+		{"single quotes with a space", `password='Zq9x b2c'`, `password=[redacted]`},
+		{"quote that never closes", `secret: "Zq9x b2c`, `secret: [redacted]`},
+	}
+	for _, form := range forms {
+		t.Run(form.name, func(t *testing.T) {
+			if got := openCodeStderrSummary(form.line+"\n", nil); got != form.want {
+				t.Fatalf("alone: %q, want %q", got, form.want)
+			}
+			if got, want := openCodeStderrSummary("probe failed: "+form.line+"\n", nil), "probe failed: "+form.want; got != want {
+				t.Fatalf("after text: %q, want %q", got, want)
+			}
+			// The first four characters of the secret sit before the cut.
+			pad := strings.Repeat("a", 200-len(soh965Secret)-strings.Index(form.line, soh965Secret)-1) + " "
+			got := openCodeStderrSummary(pad+form.line+"\n", nil)
+			if strings.Contains(got, soh965Secret) || len([]rune(got)) > 200 {
+				t.Fatalf("across the cut: %q (%d characters)", got, len([]rune(got)))
+			}
+		})
+	}
+}
+
+// TestSoh965SummaryKeepsOrdinaryText is E2: a line with no secret is quoted as
+// it is.
+func TestSoh965SummaryKeepsOrdinaryText(t *testing.T) {
+	for _, line := range []string{
+		"open /home/u/.config/opencode/opencode.json: permission denied",
+		"GET https://api.example.com/v1/models?limit=10: 503 Service Unavailable",
+		"fetch https://registry.example.com/@scope/pkg failed",
+		"model ai-01/mistral-5-nano not found (status 404)",
+		"token limit exceeded",
+		"key not found",
+		"api key is missing",
+		`unknown key "providers" in config`,
+		"max_tokens: 4096 is above the limit",
+		"primary key: id",
+		"authorization: failed for this provider",
+		"contact admin@example.com about the secret rotation",
+	} {
+		if got := openCodeStderrSummary(line+"\n", nil); got != line {
+			t.Fatalf("got %q, want the line unchanged %q", got, line)
+		}
+	}
+}
+
+// TestSoh965SummaryBoundsALongLine is the hostile marker: the patterns read a
+// bounded part of a huge line, and the bound never shows part of a secret.
+func TestSoh965SummaryBoundsALongLine(t *testing.T) {
+	const window = 64 * 1024
+	// The quoted value runs past the bound: the text after it is not read.
+	long := `token="` + strings.Repeat("y", window+100) + `" after-the-bound`
+	if got := openCodeStderrSummary(long, nil); got != "token=[redacted]" {
+		t.Fatalf("got %q, want only the bounded part", got)
+	}
+	// The bound falls inside the URL's user info, before the "@" its pattern
+	// needs, and the long value before it shrinks to a few characters.
+	head := `token="`
+	url := "https://Zq9xuser:pass@host"
+	fill := window - len(head) - len(`" `) - strings.Index(url, "@") + 2
+	split := head + strings.Repeat("y", fill) + `" ` + url
+	if got := openCodeStderrSummary(split, nil); got != "token=[redacted]" {
+		t.Fatalf("got %q, want the split URL left out", got)
+	}
+	// No space to go back to, and the bound falls inside a rune.
+	noSpace := "https://" + strings.Repeat("u", window-95) + "@host/" + strings.Repeat("é", 200)
+	want := "https://[redacted]@host/" + strings.Repeat("é", 40)
+	if got := openCodeStderrSummary(noSpace, nil); got != want {
+		t.Fatalf("got %q, want %q", got, want)
 	}
 }
