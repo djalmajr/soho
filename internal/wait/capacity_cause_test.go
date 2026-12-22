@@ -27,6 +27,12 @@ func installCapacityWaitFake(t *testing.T, bin, state, screen string, extra ...f
 	}
 }
 
+// capacityTimeoutMS is the deadline of the waits that must end by timeout.
+// One state probe and one screen read have to finish inside it: a loaded
+// Windows host needs more than 300 ms for them. It stays far below the
+// provider retry delay, so no continue is sent.
+const capacityTimeoutMS = 3000
+
 func runCapacityWait(t *testing.T, f *queuedProbeFixture, timeout float64) (int, string) {
 	t.Helper()
 	var out bytes.Buffer
@@ -60,7 +66,7 @@ func assertWaitFilePresent(t *testing.T, f *queuedProbeFixture, name string) {
 func TestCapacityCauseClearedOnRecovery(t *testing.T) {
 	f := newQueuedProbeFixture(t, "idle", "5", capacityCauseScreen, nil)
 
-	rc, out := runCapacityWait(t, f, 300)
+	rc, out := runCapacityWait(t, f, capacityTimeoutMS)
 	if rc != 9 {
 		t.Fatalf("capacity wait exit=%d stdout=%q, want the timeout 9 (no terminal status)", rc, out)
 	}
@@ -81,7 +87,7 @@ func TestCapacityCauseClearedOnRecovery(t *testing.T) {
 	installCapacityWaitFake(t, recoveredBin, "working", "still working on the brief\n")
 	f.env["PATH"] = recoveredBin
 	f.env["SOHO_FAKECLI_CONFIG"] = recoveredBin
-	rc, out = runCapacityWait(t, f, 300)
+	rc, out = runCapacityWait(t, f, capacityTimeoutMS)
 	if rc != 9 {
 		t.Fatalf("recovered wait exit=%d stdout=%q, want the timeout 9", rc, out)
 	}
@@ -139,7 +145,7 @@ func TestWorkingThenRefusalRewritesCause(t *testing.T) {
 	const refusal = "■ We take extra care with some cybersecurity requests\n"
 	f := newQueuedProbeFixture(t, "working", "5", refusal, nil)
 	writeWaitFile(f.sd, "worker", "provider-cause", "old cause\n")
-	rc, _ := runCapacityWait(t, f, 300)
+	rc, _ := runCapacityWait(t, f, capacityTimeoutMS)
 	if rc != 9 {
 		t.Fatalf("working wait exit=%d, want the timeout 9", rc)
 	}
