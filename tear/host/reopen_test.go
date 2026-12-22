@@ -448,7 +448,7 @@ func TestTrialEnvDropsInheritedFakehcKnobs(t *testing.T) {
 			if v, ok := value(env, "FAKECORE_DIR"); !ok || v != h.trial.coreDir {
 				t.Fatalf("the %s trial's FAKECORE_DIR = %q (ok %v), want the trial's own %q", kind, v, ok, h.trial.coreDir)
 			}
-			if v, ok := value(env, "FAKEHC_LOG"); !ok || v != h.trial.dir+"/fakehc.log" {
+			if v, ok := value(env, "FAKEHC_LOG"); !ok || v != filepath.Join(h.trial.dir, "fakehc.log") {
 				t.Fatalf("the %s trial's FAKEHC_LOG = %q (ok %v), want the trial's own", kind, v, ok)
 			}
 			h.closeTrial()

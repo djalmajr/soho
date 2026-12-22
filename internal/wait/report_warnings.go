@@ -7,7 +7,6 @@ package wait
 
 import (
 	"fmt"
-	"path/filepath"
 	"strconv"
 	"strings"
 
@@ -396,13 +395,13 @@ func declaredBriefPrevious(body string) string {
 		}
 		if rest, quoted := strings.CutPrefix(value, "`"); quoted {
 			tree, _, closed := strings.Cut(rest, "`")
-			if !closed || !filepath.IsAbs(tree) {
+			if !closed || !DeclaredPathAbs(tree) {
 				return ""
 			}
 			return tree
 		}
 		if fields := strings.Fields(value); len(fields) > 0 {
-			if filepath.IsAbs(fields[0]) {
+			if DeclaredPathAbs(fields[0]) {
 				return fields[0]
 			}
 		}

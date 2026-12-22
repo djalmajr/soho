@@ -18,6 +18,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -673,12 +674,15 @@ func TestSoh814RecordBytesMatchBaseline(t *testing.T) {
 	if err != nil || string(data) != "a3\na1\n" {
 		t.Fatalf("record=%q err=%v, want the baseline bytes a3\\na1\\n", data, err)
 	}
-	if info, err := os.Lstat(filepath.Join(f.sd, "wakes", "t9")); err != nil || info.Mode().Perm() != 0o600 {
-		t.Fatalf("record mode=%v err=%v, want 0600", info.Mode(), err)
-	}
 	sidecar, err := os.ReadFile(soh814SidecarPath(f, "t9"))
 	if err != nil || string(sidecar) != "t1\n" {
 		t.Fatalf("sidecar=%q err=%v, want the caller's address and a newline", sidecar, err)
+	}
+	if runtime.GOOS == "windows" {
+		return // no POSIX permission bits to compare there
+	}
+	if info, err := os.Lstat(filepath.Join(f.sd, "wakes", "t9")); err != nil || info.Mode().Perm() != 0o600 {
+		t.Fatalf("record mode=%v err=%v, want 0600", info.Mode(), err)
 	}
 	if info, err := os.Lstat(soh814SidecarPath(f, "t9")); err != nil || info.Mode().Perm() != 0o600 {
 		t.Fatalf("sidecar mode=%v err=%v, want 0600", info.Mode(), err)

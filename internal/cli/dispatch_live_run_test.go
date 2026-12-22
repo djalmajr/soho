@@ -13,6 +13,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -951,6 +952,16 @@ func TestSoh809LiveRunSymlinkedTreeMissingChild(t *testing.T) {
 	}
 }
 
+// liveRunWant is the path the parts name, folded as Windows compares paths:
+// with "/" and in lower case. On macOS and Linux it is the joined path.
+func liveRunWant(parts ...string) string {
+	path := filepath.Join(parts...)
+	if runtime.GOOS == "windows" {
+		return strings.ToLower(filepath.ToSlash(path))
+	}
+	return path
+}
+
 // SOH-809 review round 2 F1: the nearest-existing-ancestor walk must rejoin
 // a missing tail in its original order for any number of missing components,
 // and a missing directory before .worktrees must keep the nested-worktree
@@ -970,7 +981,7 @@ func TestSoh809LiveRunMultipleMissingTail(t *testing.T) {
 
 	t.Run("F1.2_two_missing_components_keep_order", func(t *testing.T) {
 		child := filepath.Join(link, "a", "b")
-		got, want := liveRunCanon(child, platform.Current()), filepath.Join(actual, "a", "b")
+		got, want := liveRunCanon(child, platform.Current()), liveRunWant(actual, "a", "b")
 		if got != want {
 			t.Errorf("got=%q want=%q: canonical missing tail was reordered", got, want)
 		}
@@ -978,7 +989,7 @@ func TestSoh809LiveRunMultipleMissingTail(t *testing.T) {
 
 	t.Run("F1.2_three_missing_components_keep_order", func(t *testing.T) {
 		child := filepath.Join(link, "x", "y", "z")
-		got, want := liveRunCanon(child, platform.Current()), filepath.Join(actual, "x", "y", "z")
+		got, want := liveRunCanon(child, platform.Current()), liveRunWant(actual, "x", "y", "z")
 		if got != want {
 			t.Errorf("got=%q want=%q: canonical missing tail was reordered", got, want)
 		}
@@ -986,7 +997,7 @@ func TestSoh809LiveRunMultipleMissingTail(t *testing.T) {
 
 	t.Run("F1.3_missing_directory_before_worktrees_still_warns", func(t *testing.T) {
 		child := filepath.Join(link, "foo", ".worktrees", "missing")
-		if got, want := liveRunCanon(child, platform.Current()), filepath.Join(actual, "foo", ".worktrees", "missing"); got != want {
+		if got, want := liveRunCanon(child, platform.Current()), liveRunWant(actual, "foo", ".worktrees", "missing"); got != want {
 			t.Fatalf("got=%q want=%q: canonical child was reordered", got, want)
 		}
 		if !liveRunInComparedTree(child, link, platform.Current()) {
@@ -1044,7 +1055,7 @@ func TestSoh809LiveRunDotDotSymlink(t *testing.T) {
 
 	t.Run("F1.1_child_dot-dot_through_symlink_warns", func(t *testing.T) {
 		child := root + "/link/../sub"
-		if got, want := liveRunCanon(child, platform.Current()), filepath.Join(actual, "sub"); got != want {
+		if got, want := liveRunCanon(child, platform.Current()), liveRunWant(actual, "sub"); got != want {
 			t.Fatalf("got=%q want=%q: child was cleaned before symlink resolution", got, want)
 		}
 		if !liveRunInComparedTree(child, actual, platform.Current()) {
@@ -1059,7 +1070,7 @@ func TestSoh809LiveRunDotDotSymlink(t *testing.T) {
 		tree := root + "/link/../sub"
 		child := filepath.Join(actual, "sub", "deep")
 		resolved := filepath.Join(actual, "sub")
-		if got, want := liveRunCanon(tree, platform.Current()), resolved; got != want {
+		if got, want := liveRunCanon(tree, platform.Current()), liveRunWant(resolved); got != want {
 			t.Fatalf("got=%q want=%q: tree was cleaned before symlink resolution", got, want)
 		}
 		if liveRunInComparedTree(child, tree, platform.Current()) != liveRunInComparedTree(child, resolved, platform.Current()) {

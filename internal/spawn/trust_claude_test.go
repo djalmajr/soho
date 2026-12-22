@@ -638,6 +638,9 @@ func TestSpawnHcClaudeTrustSeedUsesWorkerEnvConfigDir(t *testing.T) {
 }
 
 func TestSpawnHcClaudeTrustSeedAfterEnvDropUsesHome(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("spawn: --env-drop requires native Core on macOS or Linux")
+	}
 	f := newHcClaudeTrustFixture(t)
 	f.env["CLAUDE_CONFIG_DIR"] = f.callerDir
 	_, stderr, _ := f.run(t, "--fresh", "--env-drop", "CLAUDE_CONFIG_DIR")

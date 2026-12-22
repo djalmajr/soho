@@ -268,11 +268,11 @@ func TestSoh879WorktreeHostileGitEnv(t *testing.T) {
 		t.Fatal("the branch was not created in the project repository")
 	}
 	list := soh879GitOutput(t, f.repo, "worktree", "list", "--porcelain")
-	if !strings.Contains(list, "worktree "+w2) {
+	if !strings.Contains(list, "worktree "+gitWorktreePath(w2)) {
 		t.Fatalf("the project's worktree list lacks the new worktree:\n%s", list)
 	}
 	otherList := soh879GitOutput(t, other, "worktree", "list", "--porcelain")
-	if strings.Contains(otherList, w2) {
+	if strings.Contains(otherList, gitWorktreePath(w2)) {
 		t.Fatalf("the other repository registered the new worktree:\n%s", otherList)
 	}
 

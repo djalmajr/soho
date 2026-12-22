@@ -51,3 +51,12 @@ func TestIndexReadRefusesUnsupportedOnWindows(t *testing.T) {
 		t.Fatalf("the refused read changed the index record: %q %v", after, err)
 	}
 }
+
+// TestIndexWithoutARecordIsNotManagedOnWindows (SOH-979): soho records no
+// managed launch on Windows, so a pi worker there has no index entry and takes
+// the plain close. The refusal above is only for an entry that exists.
+func TestIndexWithoutARecordIsNotManagedOnWindows(t *testing.T) {
+	if got, err := LookupLaunch(t.TempDir(), testTerminal); got != nil || !errors.Is(err, ErrNotManaged) {
+		t.Fatalf("got=%v err=%v, want ErrNotManaged", got, err)
+	}
+}

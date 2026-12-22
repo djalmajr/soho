@@ -13,7 +13,6 @@ package wait
 
 import (
 	"bytes"
-
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -23,6 +22,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -39,6 +39,31 @@ type soh826Fixture struct {
 	agent  string
 	report string
 	env    platform.Env
+}
+
+// soh826FileMode is the recorded mode of a file the fixture wrote with 0600:
+// Windows keeps no owner, group and other bits, so Go reports 0666 for any
+// writable file there.
+func soh826FileMode() string {
+	if runtime.GOOS == "windows" {
+		return "666"
+	}
+	return "600"
+}
+
+// soh826ChangeMode changes the mode of a file and not its content: the owner
+// execute bit, or on Windows the read-only attribute, the one mode change
+// that exists there. The file is writable again before the fixture is removed.
+func soh826ChangeMode(t *testing.T, path string) {
+	t.Helper()
+	mode := os.FileMode(0o700)
+	if runtime.GOOS == "windows" {
+		mode = 0o400
+	}
+	if err := os.Chmod(path, mode); err != nil {
+		t.Skipf("chmod is unavailable: %v", err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(path, 0o600) })
 }
 
 // soh826Repo builds the fixture: main at src/ with files a-e plus other,
@@ -251,16 +276,16 @@ func TestSoh826SnapshotRecordsLiteralPaths(t *testing.T) {
 		t.Fatalf("paths=%v, want the three literal owned paths in brief order", snap.Paths)
 	}
 	sum := sha256.Sum256([]byte("package src\n// edited\n"))
-	if entry := snap.Entries["src/a.go"]; entry.Mode != "600" || entry.Content != hex.EncodeToString(sum[:]) {
+	if entry := snap.Entries["src/a.go"]; entry.Mode != soh826FileMode() || entry.Content != hex.EncodeToString(sum[:]) {
 		t.Fatalf("src/a.go entry=%#v, want mode '600' and the content SHA-256", entry)
 	}
-	if entry := snap.Entries["src/new.go"]; entry.Mode != "600" || entry.Content == "" {
+	if entry := snap.Entries["src/new.go"]; entry.Mode != soh826FileMode() || entry.Content == "" {
 		t.Fatalf("src/new.go entry=%#v, want mode '600' and a content marker", entry)
 	}
 	// The clean baseline: the untouched owned file carries its mode and
 	// its content hash.
 	cleanSum := sha256.Sum256([]byte("package src\n"))
-	if entry := snap.Entries["src/b.go"]; entry.Mode != "600" || entry.Content != hex.EncodeToString(cleanSum[:]) {
+	if entry := snap.Entries["src/b.go"]; entry.Mode != soh826FileMode() || entry.Content != hex.EncodeToString(cleanSum[:]) {
 		t.Fatalf("src/b.go entry=%#v, want mode '600' and the content SHA-256", entry)
 	}
 	if _, listed := snap.Entries["src/other.go"]; listed {
@@ -671,7 +696,7 @@ func TestSoh826SpecialModeBitChangeWarns(t *testing.T) {
 		f := soh826Repo(t)
 		f.brief(t, f.wt, "src/c.go", "src/d.go")
 		f.dispatch(t)
-		if entry := f.snapshot(t).Entries["src/c.go"]; entry.Mode != "600" {
+		if entry := f.snapshot(t).Entries["src/c.go"]; entry.Mode != soh826FileMode() {
 			t.Fatalf("snapshot entry=%#v, want mode '600' at dispatch", entry)
 		}
 		// Control before the change: the untouched owned files stay quiet.
@@ -826,7 +851,7 @@ func TestSoh826TrailingSpaceOwnedPathEditWarns(t *testing.T) {
 	f.brief(t, f.wt, "`"+rel+"`")
 	f.dispatch(t)
 	sum := sha256.Sum256([]byte("package src\n"))
-	if entry := f.snapshot(t).Entries[rel]; entry.Mode != "600" || entry.Content != hex.EncodeToString(sum[:]) {
+	if entry := f.snapshot(t).Entries[rel]; entry.Mode != soh826FileMode() || entry.Content != hex.EncodeToString(sum[:]) {
 		t.Fatalf("snapshot entry=%#v, want the raw path %q with mode 0600 and the content SHA-256", entry, rel)
 	}
 	if _, trimmed := f.snapshot(t).Entries["src/space.go"]; trimmed {
@@ -1263,9 +1288,7 @@ func TestSoh826ModeChangeOwnedFileWarns(t *testing.T) {
 	f.brief(t, f.wt, "src/c.go")
 	f.dispatch(t)
 	p := filepath.Join(f.main, "src", "c.go")
-	if err := os.Chmod(p, 0o700); err != nil {
-		t.Skipf("chmod is unavailable: %v", err)
-	}
+	soh826ChangeMode(t, p)
 	got := f.settle(t, "implementer")
 	if len(got) != 1 || !strings.Contains(got[0].Message, "(src/c.go)") {
 		t.Fatalf("warnings=%#v, want one naming the mode-changed src/c.go", got)
@@ -1357,12 +1380,10 @@ func TestSoh826F12CommittedVariantsWarn(t *testing.T) {
 		f.dispatch(t)
 		p := filepath.Join(f.main, "src", "c.go")
 		before := f.snapshot(t).Entries["src/c.go"]
-		if before.Mode != "600" {
+		if before.Mode != soh826FileMode() {
 			t.Fatalf("snapshot entry=%#v, want mode 0600 at dispatch", before)
 		}
-		if err := os.Chmod(p, 0o700); err != nil {
-			t.Skipf("chmod is unavailable: %v", err)
-		}
+		soh826ChangeMode(t, p)
 		after := f.settle(t, "implementer")
 		if len(after) != 1 || !strings.Contains(after[0].Message, "(src/c.go)") {
 			t.Fatalf("warnings=%#v, want one for the mode-only edit of recorded dirt", after)
@@ -1373,9 +1394,7 @@ func TestSoh826F12CommittedVariantsWarn(t *testing.T) {
 		f.brief(t, f.wt, "src/c.go")
 		f.dispatch(t)
 		p := filepath.Join(f.main, "src", "c.go")
-		if err := os.Chmod(p, 0o700); err != nil {
-			t.Skipf("chmod is unavailable: %v", err)
-		}
+		soh826ChangeMode(t, p)
 		got := f.settle(t, "implementer")
 		if len(got) != 1 || !strings.Contains(got[0].Message, "(src/c.go)") {
 			t.Fatalf("warnings=%#v, want one for the post-dispatch mode change", got)

@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -498,11 +499,18 @@ func TestSoh811LegacyGivenPaneClearLineMessage(t *testing.T) {
 	if code != 7 {
 		t.Fatalf("exit=%d want=7 stdout=%q stderr=%q", code, out, stderr)
 	}
-	if !strings.Contains(stderr, "a clear-line character (Ctrl-U) was sent before the assistant started and nothing was typed into the dialog") {
-		t.Fatalf("blocked message does not name the clear-line: %s", stderr)
+	// The spawn never sends the clear-line on Windows, so there the blocked
+	// message says that no input was sent, and nothing was.
+	clearLine := "a clear-line character (Ctrl-U) was sent before the assistant started and nothing was typed into the dialog"
+	wantClaim, otherClaim := clearLine, "no input was sent"
+	if runtime.GOOS == "windows" {
+		wantClaim, otherClaim = otherClaim, clearLine
 	}
-	if strings.Contains(stderr, "no input was sent") {
-		t.Fatalf("blocked message still claims no input was sent: %s", stderr)
+	if !strings.Contains(stderr, wantClaim) {
+		t.Fatalf("blocked message does not say %q: %s", wantClaim, stderr)
+	}
+	if strings.Contains(stderr, otherClaim) {
+		t.Fatalf("blocked message claims %q: %s", otherClaim, stderr)
 	}
 	sent := false
 	for _, call := range calls {
@@ -510,8 +518,8 @@ func TestSoh811LegacyGivenPaneClearLineMessage(t *testing.T) {
 			sent = true
 		}
 	}
-	if !sent {
-		t.Fatalf("the fixture did not record the clear-line send: %+v", calls)
+	if sent != (runtime.GOOS != "windows") {
+		t.Fatalf("clear-line sent=%v on %s: %+v", sent, runtime.GOOS, calls)
 	}
 }
 
@@ -543,11 +551,18 @@ func TestSoh811LegacyBusyRetryClearLineMessage(t *testing.T) {
 	if code != 7 {
 		t.Fatalf("exit=%d want=7 stdout=%q stderr=%q", code, out, stderr)
 	}
-	if !strings.Contains(stderr, "a clear-line character (Ctrl-U) was sent before the assistant started and nothing was typed into the dialog") {
-		t.Fatalf("blocked message does not name the clear-line: %s", stderr)
+	// The spawn never sends the clear-line on Windows, so there the blocked
+	// message says that no input was sent, and nothing was.
+	clearLine := "a clear-line character (Ctrl-U) was sent before the assistant started and nothing was typed into the dialog"
+	wantClaim, otherClaim := clearLine, "no input was sent"
+	if runtime.GOOS == "windows" {
+		wantClaim, otherClaim = otherClaim, clearLine
 	}
-	if strings.Contains(stderr, "no input was sent") {
-		t.Fatalf("blocked message still claims no input was sent: %s", stderr)
+	if !strings.Contains(stderr, wantClaim) {
+		t.Fatalf("blocked message does not say %q: %s", wantClaim, stderr)
+	}
+	if strings.Contains(stderr, otherClaim) {
+		t.Fatalf("blocked message claims %q: %s", otherClaim, stderr)
 	}
 	sent := false
 	for _, call := range calls {
@@ -555,8 +570,8 @@ func TestSoh811LegacyBusyRetryClearLineMessage(t *testing.T) {
 			sent = true
 		}
 	}
-	if !sent {
-		t.Fatalf("the retry did not record the clear-line send: %+v", calls)
+	if sent != (runtime.GOOS != "windows") {
+		t.Fatalf("clear-line sent by the retry=%v on %s: %+v", sent, runtime.GOOS, calls)
 	}
 }
 

@@ -83,7 +83,7 @@ func soh562dRoundSidecarIn(t *testing.T, sd, dir, sliceKey, agent, stamp string,
 	t.Helper()
 	body := `{"version": 1, "kind": "grok", "submission": "accepted", "slice": {"key": "` + sliceKey +
 		`", "declared": true}, "round": ` + strconv.Itoa(round) + ", \"role_kind\": \"" + roleKind +
-		"\", \"report\": \"" + filepath.ToSlash(reportPath) + "\"}"
+		"\", \"report\": " + strconv.Quote(reportPath) + "}"
 	path := filepath.Join(sd, dir, agent+"-"+stamp+".dispatch.json")
 	if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 		t.Fatal(err)

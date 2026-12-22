@@ -17,6 +17,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -126,8 +127,12 @@ func TestSoh826DispatchWritesEscapeSnapshot(t *testing.T) {
 	if !ok {
 		t.Fatalf("snapshot misses the owned dirty path: %s", raw)
 	}
-	if entry.Mode != "600" {
-		t.Fatalf("entry mode=%q, want '600'", entry.Mode)
+	wantMode := "600"
+	if runtime.GOOS == "windows" {
+		wantMode = "666" // no owner, group and other bits there
+	}
+	if entry.Mode != wantMode {
+		t.Fatalf("entry mode=%q, want '%s'", entry.Mode, wantMode)
 	}
 	sum := sha256.Sum256([]byte("package src\n// dirty\n"))
 	if entry.Content != hex.EncodeToString(sum[:]) {

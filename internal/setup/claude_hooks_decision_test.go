@@ -72,7 +72,7 @@ func claudeDecisionHookSnapshot(t *testing.T, root string) map[string]string {
 	snapshot := setupFilesystemSnapshot(t, root)
 	out := make(map[string]string, 2)
 	for _, rel := range []string{".claude/settings.json", claudeLocalHookRel} {
-		if value, ok := snapshot[rel]; ok {
+		if value, ok := snapshot[filepath.FromSlash(rel)]; ok {
 			out[rel] = value
 		}
 	}

@@ -14,6 +14,7 @@ package main
 import (
 	"errors"
 	"os"
+	"path/filepath"
 	"syscall"
 )
 
@@ -43,6 +44,11 @@ func detachedAttr() *syscall.SysProcAttr {
 // life: on Windows that is the sidecar pid itself (supervisorSettled reads
 // it), so there is nothing to lock and the release is a no-op.
 func holdSupervisorLock(dir, name string) (func(), error) {
+	// The Unix half creates the directory for its lock file, and the caller
+	// writes the supervisor's identity there next.
+	if err := os.MkdirAll(filepath.Join(dir, "terminals"), 0o700); err != nil {
+		return nil, err
+	}
 	return func() {}, nil
 }
 

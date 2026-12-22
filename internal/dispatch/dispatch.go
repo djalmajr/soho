@@ -573,7 +573,7 @@ func DeclaredWorktree(body string) string {
 		} else if fields := strings.Fields(value); len(fields) > 0 {
 			tree = fields[0]
 		}
-		if filepath.IsAbs(tree) {
+		if wait.DeclaredPathAbs(tree) {
 			return tree
 		}
 		return ""
@@ -650,7 +650,7 @@ func declaredReviewValue(body string) (value string, found bool) {
 // decides.
 func DeclaredReview(body string) string {
 	value, _ := declaredReviewValue(body)
-	if filepath.IsAbs(value) {
+	if wait.DeclaredPathAbs(value) {
 		return value
 	}
 	return ""
@@ -689,7 +689,7 @@ func declaredReferences(body string) ([]Reference, []int) {
 			continue
 		}
 		m := referenceLineRE.FindStringSubmatch(line)
-		if m == nil || !filepath.IsAbs(m[1]) || strings.ContainsAny(m[1], "\x00\r\n") {
+		if m == nil || !wait.DeclaredPathAbs(m[1]) || strings.ContainsAny(m[1], "\x00\r\n") {
 			malformed = append(malformed, i+1)
 			continue
 		}

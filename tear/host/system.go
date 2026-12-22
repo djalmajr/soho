@@ -530,7 +530,7 @@ func (t *trial) systemSpawn(id int, a systemAction) (*Reply, error) {
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}
-	out, code, err := t.sohoAs([]string{"spawn", "implementer", "--kind", "pi", "--name", a.Name}, systemOverrides(c)...)
+	out, errs, code, err := t.sohoStreams([]string{"spawn", "implementer", "--kind", "pi", "--name", a.Name}, systemOverrides(c)...)
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}
@@ -539,7 +539,7 @@ func (t *trial) systemSpawn(id int, a systemAction) (*Reply, error) {
 	// roster-diff record would simply hold nothing — vacuously green. The
 	// lane-full refusal (exit 10 with the busy status line) is expected.
 	if assertName := actSpawnVerdict(code, out); assertName != "" {
-		return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("spawn", a.Name, code, out), 0, code), nil
+		return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("spawn", a.Name, code, out+errs), 0, code), nil
 	}
 	after, err := rosterIn(c.stateDir)
 	if err != nil {
@@ -577,7 +577,7 @@ func (t *trial) systemRelease(id int, a systemAction, deadline time.Time) (*Repl
 	if a.Close {
 		args = append(args, "--close")
 	}
-	out, code, err := t.sohoAs(args, systemOverrides(c)...)
+	out, errs, code, err := t.sohoStreams(args, systemOverrides(c)...)
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}
@@ -587,7 +587,7 @@ func (t *trial) systemRelease(id int, a systemAction, deadline time.Time) (*Repl
 	// expected nonzero: the name stays live and the guard's other-worker
 	// set unchanged, which owned-close-only checks.
 	if assertName := actReleaseVerdict(a.Close, code); assertName != "" {
-		return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("release", a.Name, code, out), 0, code), nil
+		return newReply(id, []string{nodeName}).failAssert(assertName, actFailureMessage("release", a.Name, code, out+errs), 0, code), nil
 	}
 	if code == 0 && a.Close {
 		// The closed worker is gone: every wake watching it ends on the gone
