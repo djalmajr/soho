@@ -344,3 +344,34 @@ func TestSetupTextCases(t *testing.T) {
 		}
 	})
 }
+
+func TestSettingsHooksResultStopHook(t *testing.T) {
+	seed := `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo foreign"}]},{"hooks":[{"type":"command","command":"soho hook stop","marker":"old"}]}]}}`
+	first := SettingsHooksResult(&seed)
+	if first == nil {
+		t.Fatal("merge refused Stop settings")
+	}
+	var document struct {
+		Hooks map[string][]struct {
+			Hooks []struct {
+				Command string `json:"command"`
+				Marker  string `json:"marker"`
+			} `json:"hooks"`
+		} `json:"hooks"`
+	}
+	if err := json.Unmarshal([]byte(*first), &document); err != nil {
+		t.Fatal(err)
+	}
+	rows := document.Hooks["Stop"]
+	if len(rows) != 2 || len(rows[0].Hooks) != 1 || rows[0].Hooks[0].Command != "echo foreign" || len(rows[1].Hooks) != 1 || rows[1].Hooks[0].Command != "soho hook stop" || rows[1].Hooks[0].Marker != "old" {
+		t.Fatalf("Stop merge rows=%#v", rows)
+	}
+	second := SettingsHooksResult(first)
+	if second == nil || *second != *first {
+		t.Fatal("second Stop merge was not stable")
+	}
+	guarded := SettingsHooksGuardedResult(nil)
+	if guarded == nil || !strings.Contains(*guarded, `sh -c 'command -v soho >/dev/null 2>&1 || exit 0; exec soho hook stop'`) || strings.Contains(*guarded, `"command": "soho hook stop"`) {
+		t.Fatalf("guarded Stop settings=%v", guarded)
+	}
+}

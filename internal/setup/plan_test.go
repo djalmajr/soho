@@ -3,6 +3,7 @@ package setup
 import (
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -200,5 +201,179 @@ func TestSetupPlanJavaScriptCases(t *testing.T) {
 		t.Run("// JS: \""+tc.name+"\"", func(t *testing.T) { // Mutation captured: changing a planned before/after value or writing during plan changes observable preview semantics.
 			tc.run(t)
 		})
+	}
+}
+
+func planPreviewCommandCount(t *testing.T, out, root, rel, command string) int {
+	t.Helper()
+	file := filepath.Join(root, filepath.FromSlash(rel))
+	index := strings.Index(out, file)
+	if index < 0 {
+		return stopHookFixtureCount(stopHookFixtureRead(t, root, rel), command)
+	}
+	header := "+++ b/" + file
+	headerIndex := strings.Index(out[index:], header)
+	if headerIndex < 0 {
+		header = "+++ b" + file
+		headerIndex = strings.Index(out[index:], header)
+	}
+	if headerIndex < 0 {
+		return stopHookFixtureCount(stopHookFixtureRead(t, root, rel), command)
+	}
+	section := strings.TrimPrefix(out[index+headerIndex+len(header):], "\n")
+	var content strings.Builder
+	for _, line := range strings.Split(section, "\n") {
+		if line == "" {
+			break
+		}
+		if strings.HasPrefix(line, "+++") {
+			continue
+		}
+		switch line[0] {
+		case '+':
+			content.WriteString(line[1:])
+			content.WriteByte('\n')
+		case ' ':
+			content.WriteString(line[1:])
+			content.WriteByte('\n')
+		}
+	}
+	return stopHookFixtureCount([]byte(content.String()), command)
+}
+
+func planStopPreviewCount(t *testing.T, out, root string) int {
+	t.Helper()
+	return planPreviewCommandCount(t, out, root, ".claude/settings.local.json", "soho hook stop")
+}
+
+func TestSetupPlanStopDuplicateOnly(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shared string
+	}{
+		{name: "stop only", shared: `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"soho hook stop"}]}]}}`},
+		{name: "foreign row", shared: `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo user stop"},{"type":"command","command":"soho hook stop"}]}]},"custom":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, env, ctx := localPlanFixture(t)
+			writeStopHookFixture(t, root, map[string]string{"Stop": "soho hook stop"})
+			writeLocalSetupFixtureFile(t, root, ".claude/settings.json", tc.shared)
+			before := setupFilesystemSnapshot(t, root)
+			code, out, msg := runSetupWrite([]string{"--plan"}, ctx, env, root)
+			if code != 0 {
+				t.Fatalf("plan=%d out=%s msg=%s", code, out, msg)
+			}
+			for _, command := range []string{"soho hook reminder", "soho hook doctor", "soho hook stop"} {
+				got := planPreviewCommandCount(t, out, root, ".claude/settings.json", command) + planPreviewCommandCount(t, out, root, ".claude/settings.local.json", command)
+				if got != 1 {
+					t.Fatalf("%s preview count=%d want=1; out=%s", command, got, out)
+				}
+			}
+			if strings.Contains(out, "hooks run twice") {
+				t.Fatalf("Stop-only duplicate warning remains: %s", out)
+			}
+			if after := setupFilesystemSnapshot(t, root); !reflect.DeepEqual(before, after) {
+				t.Fatalf("plan changed filesystem: before=%v after=%v", before, after)
+			}
+		})
+	}
+}
+
+func TestPreviewHooksIncludesCanonicalLocalStopDecision(t *testing.T) {
+	root, env, _ := tm5LocalFixture(t)
+	writeStopHookFixture(t, root, map[string]string{"UserPromptSubmit": "soho hook reminder"})
+	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", `{}`)
+	decisions := PreviewHooks(env, root, false, &SetupTracking{})
+	for _, decision := range decisions {
+		if decision.Rel == claudeLocalHookRel {
+			if decision.Action != HookFileWrites {
+				t.Fatalf("local Stop decision=%v want writes: %+v", decision.Action, decision)
+			}
+			return
+		}
+	}
+	t.Fatalf("no local Stop decision in %+v", decisions)
+}
+
+func TestPreviewHooksLocalStopRefusal(t *testing.T) {
+	root, env, _ := tm5LocalFixture(t)
+	writeLocalSetupFixtureFile(t, root, claudeLocalHookRel, `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"Stop":{}}}`)
+	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", `{}`)
+	decisions := PreviewHooks(env, root, false, &SetupTracking{})
+	for _, decision := range decisions {
+		if decision.Rel == claudeLocalHookRel {
+			if decision.Action != HookFileRefused || decision.Reason == "" {
+				t.Fatalf("local Stop decision=%+v, want a refusal with a reason", decision)
+			}
+			return
+		}
+	}
+	t.Fatalf("no local Stop decision in %+v", decisions)
+}
+
+func TestPreviewHooksUnreadableLocalStopRefusal(t *testing.T) {
+	root, env, _ := tm5LocalFixture(t)
+	writeLocalSetupFixtureFile(t, root, claudeLocalHookRel, `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}]}}`)
+	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", `{}`)
+	localFile := filepath.Join(root, ".claude", "settings.local.json")
+	if err := os.Chmod(localFile, 0o000); err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = os.Chmod(localFile, 0o600) })
+	decisions := PreviewHooks(env, root, false, &SetupTracking{})
+	for _, decision := range decisions {
+		if decision.Rel == claudeLocalHookRel {
+			if decision.Action != HookFileRefused || !strings.Contains(decision.Reason, "could not read") {
+				t.Fatalf("local Stop decision=%+v, want an unreadable-file refusal", decision)
+			}
+			return
+		}
+	}
+	t.Fatalf("no local Stop decision in %+v", decisions)
+}
+
+func TestSetupPlanLocalStopRefusalIsReported(t *testing.T) {
+	root, env, ctx := tm5LocalFixture(t)
+	writeLocalSetupFixtureFile(t, root, claudeLocalHookRel, `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"Stop":{}}}`)
+	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", `{}`)
+	code, out, msg := runSetupWrite([]string{"--plan"}, ctx, env, root)
+	if code != 0 || !strings.Contains(out, "# would refuse ") || !strings.Contains(out, "settings.local.json") || !strings.Contains(out, "(setup would leave it untouched)") {
+		t.Fatalf("code=%d out=%s msg=%q; want the local refusal row and a continuing plan", code, out, msg)
+	}
+}
+
+func TestSetupPlanStopPreview(t *testing.T) {
+	for _, mode := range []string{"canonical", "local"} {
+		for _, tc := range []struct {
+			name  string
+			local map[string]string
+			want  int
+		}{
+			{name: "full split", local: map[string]string{"UserPromptSubmit": "soho hook reminder", "SessionStart": "soho hook doctor"}, want: 1},
+			{name: "partial split", local: map[string]string{"UserPromptSubmit": "soho hook reminder"}, want: 1},
+			{name: "local only Stop", local: map[string]string{"Stop": "soho hook stop"}, want: 1},
+		} {
+			t.Run(mode+"/"+tc.name, func(t *testing.T) {
+				root, env, ctx := localPlanFixture(t)
+				writeStopHookFixture(t, root, tc.local)
+				writeLocalSetupFixtureFile(t, root, ".claude/settings.json", `{}`)
+				before := setupFilesystemSnapshot(t, root)
+				args := []string{"--plan"}
+				if mode == "local" {
+					args = []string{"--local", "--plan"}
+				}
+				code, out, msg := runSetupWrite(args, ctx, env, root)
+				if code != 0 {
+					t.Fatalf("plan=%v code=%d out=%s msg=%s", args, code, out, msg)
+				}
+				got := planStopPreviewCount(t, out, root)
+				if got != tc.want {
+					t.Fatalf("plan=%v Stop count=%d want=%d; out=%s", args, got, tc.want, out)
+				}
+				if after := setupFilesystemSnapshot(t, root); !reflect.DeepEqual(before, after) {
+					t.Fatalf("plan changed filesystem: before=%v after=%v", before, after)
+				}
+			})
+		}
 	}
 }

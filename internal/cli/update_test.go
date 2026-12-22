@@ -1426,7 +1426,7 @@ func TestUpdateAllIsRefusedUnderNowritePinsTheFullMessage(t *testing.T) {
 	if code != 2 {
 		t.Fatalf("code=%d, want 2", code)
 	}
-	want := "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'config set <key> <value> --dry-run [--json]', 'inventory --json', 'pressure --json', 'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback', 'report <agent>|--file <path> [--json]', 'job status|wait|events|collect --id <id> [flags]', 'job list [--state <state>]', 'review-context <range> [--cwd <dir>] without --out', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes [--older-than <hours>] [--include-unregistered] [--verbose], 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]', 'handoff --plan <terminal>'; rejected: update (1 extra argument not allowed) — unset SOHO_NOWRITE to write\n"
+	want := "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'config set <key> <value> --dry-run [--json]', 'inventory --json', 'pressure --json', 'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback', 'hook stop', 'report <agent>|--file <path> [--json]', 'job status|wait|events|collect --id <id> [flags]', 'job list [--state <state>]', 'review-context <range> [--cwd <dir>] without --out', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes [--older-than <hours>] [--include-unregistered] [--verbose], 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]', 'handoff --plan <terminal>'; rejected: update (1 extra argument not allowed) — unset SOHO_NOWRITE to write\n"
 	if errOut != want {
 		t.Fatalf("stderr mismatch:\n got: %q\nwant: %q", errOut, want)
 	}
@@ -2168,7 +2168,8 @@ func TestUpdatePlanCountsMissingSelectedHookFiles(t *testing.T) {
 // TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision proves the
 // hooks row follows the canonical writer's split decision: when the local
 // settings file already carries soho events, the canonical writer leaves
-// the shared file untouched, so the row is unchanged — both for a local
+// the shared file untouched and adds only the managed Stop to the local file
+// (SOH-920); a second plan then reports the row unchanged — both for a local
 // reminder with a shared doctor and for the reverse — and the apply keeps
 // the shared file byte-identical while it reports the writer's own note.
 // The feedback hook lives only in the user's Claude settings (SOH-896),
@@ -2206,8 +2207,10 @@ func TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision(t *testing.T) {
 			}
 			hooksLine := fix523bHooksLine(planOut)
 			t.Logf("plan hooks row: %q", hooksLine)
-			if !strings.Contains(hooksLine, "  unchanged  ") {
-				t.Errorf("plan reports a difference although the canonical writer leaves the split shared/local hooks unchanged: %q", hooksLine)
+			// A pre-Stop split: the canonical writer adds only the local Stop
+			// (SOH-920), so the row names the local file as differing.
+			if !strings.Contains(hooksLine, "  differs  ") || !strings.HasSuffix(hooksLine, filepath.Join(".claude", "settings.local.json")) {
+				t.Errorf("plan does not report the local Stop write the canonical writer performs: %q", hooksLine)
 			}
 			code, out, errOut := runUpdateIn(t, root, env, "--all", "--project")
 			if code != 0 {
@@ -2216,11 +2219,46 @@ func TestUpdateHooksRowUsesTheCanonicalWritersLocalHookDecision(t *testing.T) {
 			if after, err := os.ReadFile(filepath.Join(root, ".claude", "settings.json")); err != nil || string(after) != shared {
 				t.Errorf("canonical writer changed the shared settings: %q, %v", after, err)
 			}
-			if !strings.Contains(out, "hooks stay in .claude/settings.local.json") {
-				t.Errorf("canonical writer did not report the local-hook decision: %s", out)
+			if !strings.Contains(out, "Stop stays in .claude/settings.local.json") || !strings.Contains(out, "settings.local.json (Stop)") {
+				t.Errorf("canonical writer did not report the local Stop decision and write: %s", out)
 			}
 			t.Logf("post-apply hooks row: %q", fix523bHooksLine(out))
+			againCode, againOut, againErr := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
+			if againCode != 0 {
+				t.Fatalf("second plan failed: code=%d stderr=%q", againCode, againErr)
+			}
+			if again := fix523bHooksLine(againOut); !strings.Contains(again, "  unchanged  ") {
+				t.Errorf("plan after the apply still reports a hooks difference: %q", again)
+			}
 		})
+	}
+}
+
+func TestUpdatePlanLocalStopRefusalIsReported(t *testing.T) {
+	root := t.TempDir()
+	gitBin := fix523bGitInit(t, root)
+	fix523bWriteFile(t, root, "AGENTS.md", "# Project\n\n"+setuptext.SetupBlock())
+	fix523bWriteFile(t, root, ".agents/soho.conf", "setup_target=canonical\n")
+	fix523bWriteFile(t, root, ".claude/settings.json", `{}`)
+	fix523bWriteFile(t, root, ".claude/settings.local.json", `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"Stop":{}}}`)
+	if out, err := exec.Command(gitBin, "-C", root, "add", "AGENTS.md", ".agents/soho.conf", ".claude/settings.json", ".claude/settings.local.json").CombinedOutput(); err != nil {
+		t.Fatalf("git add: %v: %s", err, out)
+	}
+	home := fix523bHomeWithSkill(t)
+	f := updateFixtureServer(t, "v0.3.1")
+	env := f.env(t, home)
+	env["PATH"] = filepath.Dir(gitBin) + string(os.PathListSeparator) + env["PATH"]
+	setBuildVersion(t, "v0.3.1")
+	setSelfExecutable(t, filepath.Join(t.TempDir(), installBinaryName()))
+	code, out, errOut := runUpdateIn(t, root, env, "--plan", "--version", "v0.3.1")
+	if code != 0 {
+		t.Fatalf("plan code=%d stdout=%q stderr=%q", code, out, errOut)
+	}
+	if !strings.Contains(out, "hooks  refused") || !strings.Contains(out, "settings.local.json") {
+		t.Fatalf("plan does not report the local Stop refusal: %q", out)
+	}
+	if strings.Contains(errOut, "could not merge Stop hook") {
+		t.Fatalf("preview escaped as a process refusal: %q", errOut)
 	}
 }
 

@@ -577,17 +577,17 @@ func TestSoh669HookHelpLine(t *testing.T) {
 	if code != 0 || stderr != "" {
 		t.Fatalf("hook --help: code=%d stderr=%q", code, stderr)
 	}
-	for _, want := range []string{"soho hook reminder|doctor|inbound|feedback", "PostToolUse(Bash)", "30 minutes"} {
+	for _, want := range []string{"soho hook reminder|doctor|inbound|feedback|stop", "PostToolUse(Bash)", "30 minutes"} {
 		if !strings.Contains(out, want) {
 			t.Fatalf("hook --help missing %q in %q", want, out)
 		}
 	}
 	code, out, stderr = runIn(t, []string{"hook", "feedback", "--codex"}, env, cwd)
-	if code != 2 || out != "" || !strings.Contains(stderr, "usage: hook reminder|doctor|inbound|feedback") {
+	if code != 2 || out != "" || !strings.Contains(stderr, "usage: hook reminder|doctor|inbound|feedback|stop") {
 		t.Fatalf("hook feedback --codex: code=%d out=%q stderr=%q; want the usage refusal", code, out, stderr)
 	}
 	code, out, stderr = runIn(t, []string{"hook", "bogus"}, env, cwd)
-	if code != 2 || out != "" || !strings.Contains(stderr, "usage: hook reminder|doctor|inbound|feedback") {
+	if code != 2 || out != "" || !strings.Contains(stderr, "usage: hook reminder|doctor|inbound|feedback|stop") {
 		t.Fatalf("hook bogus: code=%d out=%q stderr=%q; want the usage refusal", code, out, stderr)
 	}
 }

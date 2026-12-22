@@ -477,7 +477,7 @@ func TestHookInboundReadsAtMost4MiB(t *testing.T) {
 func TestHookUsageNamesInbound(t *testing.T) {
 	env, cwd := commandFixture(t)
 	code, _, stderr := runIn(t, []string{"hook", "other"}, env, cwd)
-	if code != 2 || !strings.Contains(stderr, "usage: hook reminder|doctor|inbound") {
+	if code != 2 || !strings.Contains(stderr, "usage: hook reminder|doctor|inbound|feedback|stop") {
 		t.Fatalf("code=%d stderr=%q", code, stderr)
 	}
 }
