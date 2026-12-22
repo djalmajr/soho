@@ -112,7 +112,6 @@ type HookFileDecision struct {
 	EventsAdded      []string
 	EventsRemoved    []string
 	ReadFailure      bool
-	ParseFailure     bool
 	FeedbackRemoved  bool
 	FeedbackOnly     bool
 	SohoHooksRemoved bool

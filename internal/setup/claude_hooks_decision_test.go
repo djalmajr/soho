@@ -189,15 +189,56 @@ func TestClaudeHooksPlanRefusalAndDryRunGuard(t *testing.T) {
 			}
 		})
 	}
-	t.Run("local dry-run refusal guard", func(t *testing.T) {
+	t.Run("local dry-run refuses like the write", func(t *testing.T) {
 		root, env, ctx := tm5LocalFixture(t)
 		seedClaudeDecisionVariant(t, root, "V7")
 		code, out, msg := runSetupWrite([]string{"--local", "--dry-run"}, ctx, env, root)
-		localFile := filepath.Join(root, ".claude", "settings.local.json")
-		if code != 0 || strings.Contains(out, "would remove soho hooks") || strings.Contains(out, "would merge into "+localFile) {
-			t.Fatalf("local dry-run guard: code=%d out=%q msg=%q", code, out, msg)
+		if code != 4 || !strings.Contains(msg, "could not merge hooks into ") || !strings.HasSuffix(strings.TrimSpace(msg), filepath.FromSlash("/.claude/settings.local.json")) || out != "" {
+			t.Fatalf("local dry-run refusal: code=%d out=%q msg=%q", code, out, msg)
 		}
 	})
+}
+
+// TestClaudeHooksSameFileUnderBothNames covers a project whose two Claude
+// settings names reach one file. Both modes keep every soho hook and the
+// user's keys, and a second run changes nothing.
+func TestClaudeHooksSameFileUnderBothNames(t *testing.T) {
+	const seed = `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}]},"custom":true}`
+	links := map[string]map[string]string{
+		"shared links to local": {".claude/settings.json": "settings.local.json"},
+		"local links to shared": {claudeLocalHookRel: "settings.json"},
+		"both link to a third":  {".claude/settings.json": "team.json", claudeLocalHookRel: "team.json"},
+	}
+	for name, byRel := range links {
+		for _, args := range [][]string{nil, {"--local"}} {
+			t.Run(fmt.Sprintf("%s/args=%v", name, args), func(t *testing.T) {
+				root, env, ctx := tm5LocalFixture(t)
+				for rel, target := range byRel {
+					writeLocalSetupFixtureFile(t, root, ".claude/"+target, seed)
+					if err := os.Symlink(target, filepath.Join(root, filepath.FromSlash(rel))); err != nil {
+						t.Skipf("symlinks unavailable: %v", err)
+					}
+				}
+				var first string
+				for run := 1; run <= 2; run++ {
+					if code, out, msg := runSetupWrite(args, ctx, env, root); code != 0 {
+						t.Fatalf("run %d: code=%d out=%s msg=%q", run, code, out, msg)
+					}
+					got := string(stopHookFixtureRead(t, root, ".claude/settings.json"))
+					for _, want := range []string{"soho hook reminder", "soho hook doctor", "soho hook stop", `"custom": true`} {
+						if !strings.Contains(got, want) {
+							t.Fatalf("run %d lost %q: %s", run, want, got)
+						}
+					}
+					if run == 1 {
+						first = got
+					} else if got != first {
+						t.Fatalf("the second run changed the file: %s", got)
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestClaudeHooksWriteRefusalOrder(t *testing.T) {

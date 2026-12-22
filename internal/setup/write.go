@@ -659,7 +659,7 @@ func CmdSetupNoMigration(env platform.Env, cwd string) {
 	// runs the local one): an unreadable destination or settings file, or an
 	// unpaired marker, refuses before anything is written. With no migrations
 	// it can never be preceded by a change.
-	before, preview := setupPreflight(target.Root, target.Ctx, env, cwd, modeLocal, dest, true, false, false, target.Cache, false, false, false)
+	before, preview := setupPreflight(target.Root, target.Ctx, env, cwd, modeLocal, dest, true, false, false, target.Cache, false, false)
 	if modeLocal {
 		if _, note := trackedClaudeBlock(target.Root, target.Ctx, env, target.Cache); note != "" {
 			_, _ = fmt.Fprintln(platform.Stdout, note)
@@ -857,7 +857,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	// the git exclude directory, so a refusal there precedes no write at
 	// all. The second pass may probe (active=!dry), and only as the last
 	// preflight step, after the destination and settings are validated.
-	before, preview := setupPreflight(root, ctx, env, cwd, modeLocal, dest, hooks, false, false, cache, guard, dry, true)
+	before, preview := setupPreflight(root, ctx, env, cwd, modeLocal, dest, hooks, false, false, cache, guard, true)
 	// The former-name migration may bring a new setup.block value from a
 	// legacy config (review F2): refuse an unsupported one before the
 	// migration renames anything, so this refusal keeps promising that no
@@ -886,7 +886,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	if modeLocal {
 		dest = localTarget(root)
 	}
-	before, preview = setupPreflight(root, ctx, env, cwd, modeLocal, dest, hooks, !dry, true, cache, guard, dry, true)
+	before, preview = setupPreflight(root, ctx, env, cwd, modeLocal, dest, hooks, !dry, true, cache, guard, true)
 	if dry {
 		if panes != "" {
 			_, _ = fmt.Fprintf(platform.Stdout, "# would set panes=%s and the preset lanes in %s\n", panes, conf)
@@ -937,7 +937,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 			} else {
 				local := decision.Local
 				skippedLocalHooks := local.Action == HookFileSkipped
-				if local.Action == HookFileRefused && local.ReadFailure {
+				if local.Action == HookFileRefused {
 					refuseLocalClaudeHookWrite(local)
 				}
 				if skippedLocalHooks {
@@ -1115,23 +1115,19 @@ func setupPreflight(root string, ctx *core.Config, env platform.Env, cwd string,
 		if len(guards) > 0 {
 			guard = guards[0]
 		}
-		dryRun := len(guards) > 1 && guards[1]
 		migrate := true
-		if len(guards) > 2 {
-			migrate = guards[2]
+		if len(guards) > 1 {
+			migrate = guards[1]
 		}
 		decision := DecideClaudeHooks(root, modeLocal, guard, env, cache, migrate)
 		if decision.Shared.Action == HookFileRefused {
 			refuseSharedClaudeHookWrite(decision.Shared)
 		}
 		if decision.Local.Action == HookFileRefused {
-			mergeRefusal := !decision.Local.ReadFailure && !decision.Local.ParseFailure
-			if !(modeLocal && dryRun && mergeRefusal) {
-				if modeLocal {
-					refuseLocalClaudeHookWrite(decision.Local)
-				} else {
-					refuseLocalStopClaudeHookWrite(decision.Local)
-				}
+			if modeLocal {
+				refuseLocalClaudeHookWrite(decision.Local)
+			} else {
+				refuseLocalStopClaudeHookWrite(decision.Local)
 			}
 		}
 	}

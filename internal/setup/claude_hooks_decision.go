@@ -3,6 +3,7 @@ package setup
 import (
 	"errors"
 	"io/fs"
+	"os"
 	"strings"
 
 	"github.com/djalmajr/soho/internal/jsonjs"
@@ -27,6 +28,16 @@ func DecideClaudeHooks(root string, local, guard bool, env platform.Env, cache *
 	localFile := claudeSettingsPath(root, true)
 	sharedBefore, sharedReadReason := readClaudeHookDecisionFile(sharedFile)
 	localBefore, localReadReason := readClaudeHookDecisionFile(localFile)
+	// One file under both names (a symlink from one to the other, or both to a
+	// third file) has no split: the second write would undo the first. Only the
+	// name that this mode manages counts, and the other one is left out.
+	if sameClaudeHookFile(sharedFile, localFile) {
+		if local {
+			sharedBefore, sharedReadReason = nil, ""
+		} else {
+			localBefore, localReadReason = nil, ""
+		}
+	}
 	decision := ClaudeHooksDecision{
 		Shared: newClaudeHookFileDecision(".claude/settings.json", sharedFile, sharedBefore, sharedReadReason),
 		Local:  newClaudeHookFileDecision(claudeLocalHookRel, localFile, localBefore, localReadReason),
@@ -39,6 +50,12 @@ func DecideClaudeHooks(root string, local, guard bool, env platform.Env, cache *
 		return decideLocalClaudeHooks(decision, root, guard, env, cache, migrateShared)
 	}
 	return decideCanonicalClaudeHooks(decision, sharedBefore, localBefore, guard)
+}
+
+func sameClaudeHookFile(a, b string) bool {
+	infoA, errA := os.Stat(a)
+	infoB, errB := os.Stat(b)
+	return errA == nil && errB == nil && os.SameFile(infoA, infoB)
 }
 
 func readClaudeHookDecisionFile(file string) (*string, string) {
@@ -244,11 +261,6 @@ func decideLocalClaudeHooks(decision ClaudeHooksDecision, root string, guard boo
 		merged = setuptext.SettingsHooksGuardedResult(local.Before)
 	}
 	if merged == nil {
-		if local.Before != nil {
-			if _, err := jsonjs.Parse([]byte(*local.Before)); err != nil {
-				local.ParseFailure = true
-			}
-		}
 		if skip, note := wouldSkipLocalChange(root, claudeLocalHookRel, env, local.Before, nil, cache); skip {
 			local.Action = HookFileSkipped
 			local.After = local.Before
