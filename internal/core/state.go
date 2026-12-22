@@ -405,7 +405,7 @@ func RosterE2EPort(fields []string) string {
 
 func RosterAppend(dir string, fields []string) {
 	WithRosterLock(dir, func() {
-		lines := tsvLines(dir)
+		lines := mustRosterLinesForWrite(dir)
 		additions := []string{}
 		// Append a schema comment rather than rewrite any existing row/header.
 		// Off-mode keeps the original bytes and column count exactly.
@@ -494,7 +494,7 @@ func atomicRoster(file string, lines []string) {
 
 func RosterRemove(dir, name string) {
 	WithRosterLock(dir, func() {
-		lines := tsvLines(dir)
+		lines := mustRosterLinesForWrite(dir)
 		out := make([]string, 0, len(lines))
 		for _, line := range lines {
 			if strings.Split(line, "\t")[0] != name {
@@ -507,7 +507,7 @@ func RosterRemove(dir, name string) {
 
 func RosterSetRole(dir, name, role string) {
 	WithRosterLock(dir, func() {
-		lines := tsvLines(dir)
+		lines := mustRosterLinesForWrite(dir)
 		for i, line := range lines {
 			f := strings.Split(line, "\t")
 			if f[0] != name {
@@ -548,7 +548,7 @@ func RosterSetRole(dir, name, role string) {
 // than that column are expanded without touching any other field.
 func RosterSetModel(dir, name, model, effort string) {
 	WithRosterLock(dir, func() {
-		lines := tsvLines(dir)
+		lines := mustRosterLinesForWrite(dir)
 		for i, line := range lines {
 			f := strings.Split(line, "\t")
 			if f[0] != name {
@@ -569,7 +569,7 @@ func RosterReplacePane(dir, oldPane, newPane string) {
 		return
 	}
 	WithRosterLock(dir, func() {
-		lines := tsvLines(dir)
+		lines := mustRosterLinesForWrite(dir)
 		for i, line := range lines {
 			f := strings.Split(line, "\t")
 			if len(f) > 1 && f[1] == oldPane {
@@ -660,7 +660,7 @@ func RosterEffortEffective(fields []string) string {
 // it just appended). Rows older than that column keep every other field.
 func RosterRecordEffortEffective(dir, name, effort string) {
 	WithRosterLock(dir, func() {
-		lines := tsvLines(dir)
+		lines := mustRosterLinesForWrite(dir)
 		for i, line := range lines {
 			f := strings.Split(line, "\t")
 			if f[0] != name {
@@ -682,7 +682,7 @@ func RosterRecordEffortEffective(dir, name, effort string) {
 // keeps its width and reads as empty.
 func RosterUpdateEffortEffective(dir, name, effort string) {
 	WithRosterLock(dir, func() {
-		lines := tsvLines(dir)
+		lines := mustRosterLinesForWrite(dir)
 		for i, line := range lines {
 			f := strings.Split(line, "\t")
 			if f[0] != name || len(f) <= effortEffectiveColumn {

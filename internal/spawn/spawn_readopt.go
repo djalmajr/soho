@@ -225,3 +225,32 @@ func readoptEvalPath(p string) string {
 	}
 	return p
 }
+
+func removeStaleRosterRow(sd, stale string, ctx *core.Config, env platform.Env) {
+	fields := strings.Split(stale, "\t")
+	name, pane := fieldAt(fields, 0), fieldAt(fields, 1)
+	removed, removeErr := core.RosterRemoveAllIf(sd, pane, stale)
+	if removeErr != nil {
+		Warn(fmt.Sprintf("spawn: stale roster row for '%s' changed; leaving it in place (%s)", name, text.SanitizeCause(removeErr.Error())), ctx, env, "spawn")
+		return
+	}
+	if !removed {
+		return
+	}
+	Warn(fmt.Sprintf("replaced the stale roster line of '%s' (pane %s)", name, pane), ctx, env, "spawn")
+}
+
+func removeJailRosterRow(sd string, o spawnOptions, row []string, ctx *core.Config, env platform.Env) {
+	if _, removeErr := core.RosterRemoveAllIf(sd, o.pane, strings.Join(row, "\t")); removeErr != nil {
+		Warn(fmt.Sprintf("spawn: jail roster row for '%s' changed; leaving it in place (%s)", o.name, text.SanitizeCause(removeErr.Error())), ctx, env, "spawn")
+	}
+}
+
+func removePiReadyRosterRow(sd string, o spawnOptions, row []string, ctx *core.Config, env platform.Env) {
+	if strings.Join(row, "\t") == "" {
+		return
+	}
+	if _, removeErr := core.RosterRemoveAllIf(sd, o.pane, strings.Join(row, "\t")); removeErr != nil {
+		Warn(fmt.Sprintf("spawn: pi readiness row for '%s' changed; leaving it in place (%s)", o.name, text.SanitizeCause(removeErr.Error())), ctx, env, "spawn")
+	}
+}

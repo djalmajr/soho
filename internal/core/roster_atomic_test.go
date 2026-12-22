@@ -299,6 +299,40 @@ func TestRosterRemoveIfRerunsTheCallbackUnderTheLock(t *testing.T) {
 	}
 }
 
+func TestRosterWritersRefuseUnreadableRoster(t *testing.T) {
+	tests := []struct {
+		name  string
+		write func(string)
+	}{
+		{"append", func(dir string) { RosterAppend(dir, []string{"new", "p-new"}) }},
+		{"remove", func(dir string) { RosterRemove(dir, "sub-orch") }},
+		{"set-role", func(dir string) { RosterSetRole(dir, "sub-orch", "reviewer") }},
+		{"set-model", func(dir string) { RosterSetModel(dir, "sub-orch", "model", "high") }},
+		{"replace-pane", func(dir string) { RosterReplacePane(dir, "ws:pS", "ws:pT") }},
+		{"record-effort", func(dir string) { RosterRecordEffortEffective(dir, "sub-orch", "high") }},
+		{"update-effort", func(dir string) { RosterUpdateEffortEffective(dir, "sub-orch", "high") }},
+	}
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := rosterAtomicFixture(t)
+			before := rosterAtomicRead(t, dir)
+			releaseReadDenial := makeUnreadable(t, filepath.Join(dir, "agents.tsv"))
+			var recovered any
+			func() {
+				defer func() { recovered = recover() }()
+				tc.write(dir)
+			}()
+			releaseReadDenial()
+			if recovered == nil {
+				t.Fatal("an unreadable roster must refuse the rewrite instead of returning success")
+			}
+			if got := rosterAtomicRead(t, dir); got != before {
+				t.Fatalf("an unreadable roster was rewritten:\n%q\nwant:\n%q", got, before)
+			}
+		})
+	}
+}
+
 func TestStrictRosterLines(t *testing.T) {
 	t.Run("an absent roster is an empty roster", func(t *testing.T) {
 		dir := t.TempDir()
