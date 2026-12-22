@@ -288,6 +288,22 @@ jobs:
           if ($formatting.Count -ne 0) { throw "gofmt failed: $formatting" }
           go vet ./...
           if ($LASTEXITCODE -ne 0) { throw "go vet failed" }
+      # The card job runs on Linux only. A cross vet also type-checks the test
+      # files for the other platforms, so a build error there fails the card
+      # and not the release matrix (SOH-978). It runs without cgo: the runner
+      # has no C cross compiler, and the module uses no cgo.
+      - name: Vet for Windows and macOS
+        shell: pwsh
+        env:
+          CGO_ENABLED: 0
+          GOARCH: amd64
+        run: |
+          foreach ($goos in @('windows', 'darwin')) {
+            $env:GOOS = $goos
+            go vet ./...
+            if ($LASTEXITCODE -ne 0) { throw "go vet failed for $goos" }
+            Write-Host "go vet passed for $goos"
+          }
       - name: Scoped tests
         shell: pwsh
         run: |
