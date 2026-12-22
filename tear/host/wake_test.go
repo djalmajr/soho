@@ -21,6 +21,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil"
 )
 
@@ -1790,7 +1791,7 @@ func writeCoreRecParented(t *testing.T, coreDir, name, state, parent string) {
 		t.Error(err)
 		return
 	}
-	if err := os.Rename(tmp, final); err != nil {
+	if err := platform.RenameReplacing(tmp, final); err != nil {
 		t.Error(err)
 	}
 }
