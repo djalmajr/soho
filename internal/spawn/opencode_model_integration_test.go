@@ -100,6 +100,7 @@ const (
 func TestOpenCodeEffectiveModelSources(t *testing.T) {
 	cases := []struct {
 		name          string
+		requested     string
 		sqlite        bool
 		dbOut         string
 		dbCode        int
@@ -119,7 +120,9 @@ func TestOpenCodeEffectiveModelSources(t *testing.T) {
 		{name: "sqlite failure falls to the footer", sqlite: true, dbCode: 1, screen: modelFooterMismatch, wantState: openCodeModelMismatch, wantEffective: "DeepSeek V4.1 Flash 1017 OpenCode Go"},
 		{name: "sqlite absent and no footer", screen: "hello\n", wantState: openCodeModelUnreadable},
 		{name: "sqlite fails and the read fails", sqlite: true, dbCode: 1, screenFail: true, wantState: openCodeModelUnreadable},
-		{name: "footer without the requested tokens", sqlite: true, dbCode: 1, screen: "Build auto · Hy4 Flash Free OpenCode Go · high\n", wantState: openCodeModelMismatch, wantEffective: "Hy4 Flash Free OpenCode Go"},
+		{name: "provider display tail is unreadable", requested: "opencode/hy4-flash-free", sqlite: true, dbCode: 1, screen: "Build auto · Hy4 Flash Free OpenCode Go · high\n", wantState: openCodeModelUnreadable},
+		{name: "provider-less display tail is unreadable", requested: "hy4-flash-free", sqlite: true, dbCode: 1, screen: "Build auto · Hy4 Flash Free OpenCode Go · high\n", wantState: openCodeModelUnreadable},
+		{name: "ministral catalog display is unreadable", requested: "mistral/ministral-8b-latest", sqlite: true, dbCode: 1, screen: "Build auto · Ministral 3 8B (latest) · high\n", wantState: openCodeModelUnreadable},
 		{name: "footer cut with no model segment", sqlite: true, dbCode: 1, screen: "Build auto · \n", wantState: openCodeModelUnreadable},
 		{name: "footer match with a variant", sqlite: true, dbCode: 1, screen: "Build auto · Test Model Testprovider · xhigh\n", wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider", wantVariant: "xhigh"},
 		{name: "footer match without a variant", sqlite: true, dbCode: 1, screen: "Build auto · Test Model Testprovider\n", wantState: openCodeModelVerified, wantEffective: "Test Model Testprovider"},
@@ -133,7 +136,11 @@ func TestOpenCodeEffectiveModelSources(t *testing.T) {
 				t.Fatal(err)
 			}
 			rt := &screenStubTransport{screens: []string{tc.screen}, fail: tc.screenFail}
-			check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model", time.Now().Add(-time.Second), time.Now().Add(time.Minute))
+			requested := tc.requested
+			if requested == "" {
+				requested = "testprovider/test-model"
+			}
+			check := verifyOpenCodeStartModel(rt, env, "t7", cwd, requested, time.Now().Add(-time.Second), time.Now().Add(time.Minute))
 			if check.state != tc.wantState || check.effective != tc.wantEffective || check.variant != tc.wantVariant {
 				t.Fatalf("check=%+v want state=%d effective=%q variant=%q", check, tc.wantState, tc.wantEffective, tc.wantVariant)
 			}
@@ -164,6 +171,7 @@ func TestOpenCodeEffectiveModelSourcesDBMatchFooter(t *testing.T) {
 		{name: "agreeing footer reports its variant", screen: "┃  Build auto · Test Model Testprovider · high\n", wantVariant: "high"},
 		{name: "agreeing footer without a variant", screen: "Build auto · Test Model Testprovider\n"},
 		{name: "disagreeing footer never overrides the database", screen: modelFooterMismatch},
+		{name: "unknown footer adds no variant", screen: "Build auto · Test Model Display Suffix · high\n"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -226,8 +234,8 @@ func countSqliteCalls(t *testing.T, bin string) int {
 func TestOpenCodeStartModelRetry(t *testing.T) {
 	// The production bounds are part of the contract, pinned before the
 	// retry tests shrink them.
-	if openCodeModelRetryInterval != 150*time.Millisecond || openCodeModelRetryWindow != 2*time.Second || openCodeModelFooterReadCap != 150*time.Millisecond {
-		t.Fatalf("observation bounds = %s/%s/%s, want the 150ms/2s/150ms contract", openCodeModelRetryInterval, openCodeModelRetryWindow, openCodeModelFooterReadCap)
+	if openCodeModelRetryInterval != 150*time.Millisecond || openCodeModelRetryWindow != 12*time.Second || openCodeModelFooterReadCap != 150*time.Millisecond || openCodeModelMismatchStable != 5*time.Second {
+		t.Fatalf("observation bounds = %s/%s/%s/%s, want the 150ms/12s/150ms/5s contract", openCodeModelRetryInterval, openCodeModelRetryWindow, openCodeModelFooterReadCap, openCodeModelMismatchStable)
 	}
 	savedInterval, savedWindow := openCodeModelRetryInterval, openCodeModelRetryWindow
 	openCodeModelRetryInterval, openCodeModelRetryWindow = 5*time.Millisecond, 40*time.Millisecond
@@ -476,6 +484,9 @@ func TestOpenCodeFooterModel(t *testing.T) {
 		{name: "empty model segment", screen: "Build auto ·  · high\n"},
 		{name: "partial redraw after a complete footer is unreadable", screen: "Build auto · Old Model · high\nBuild auto · · high\n"},
 		{name: "partial redraw with a leading separator dot", screen: "Build auto · · high\n"},
+		{name: "provider selection placeholder is unreadable", screen: "Build auto · No provider selected Connect a provider\n"},
+		{name: "bare provider selection placeholder is unreadable", screen: "No provider selected Connect a provider\n"},
+		{name: "placeholder after a valid footer is unreadable", screen: "Build auto · Test Model Testprovider · high\nNo provider selected Connect a provider\n"},
 		{name: "trailing separator stays in the model segment", screen: "Build auto · New Model · \n", wantModel: "New Model ·"},
 		{name: "variant redraw in progress is not a variant", screen: "Build auto · New Model · ·\n", wantModel: "New Model"},
 	}
@@ -546,7 +557,8 @@ func TestHcOpencodeEffectiveModel(t *testing.T) {
 		{name: "footer without a variant reports none", sqlite: true, dbCode: 1, footer: "Build auto · Test Model Testprovider\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"effective_model": "Test Model Testprovider"`},
 		{name: "requested effort is not the observed variant", sqlite: true, dbCode: 1, footer: "Build auto · Test Model Testprovider · high\n/repo  3.2K (1%)  ctrl+p commands\n", effort: "low", wantOut: `"effective_model": "Test Model Testprovider"`, wantVariant: "high"},
 		{name: "footer mismatch refused", sqlite: false, footer: modelFooterMismatch, wantFail: true, wantErr: "opened model 'DeepSeek V4.1 Flash 1017 OpenCode Go' where 'testprovider/test-model' was asked"},
-		{name: "both unreadable", sqlite: true, dbCode: 1, footer: "hello\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"model_verified": false`, wantErr: "could not read the effective model"},
+		{name: "both unreadable", sqlite: true, dbCode: 1, footer: "hello\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"model_verified": false`, wantErr: `no "Build auto · <model>" footer on its screen`},
+		{name: "unknown footer warning names the observed footer", sqlite: true, dbCode: 1, footer: "Build auto · Test Model Display Suffix\n/repo  3.2K (1%)  ctrl+p commands\n", wantOut: `"model_verified": false`, wantErr: "Test Model Display Suffix"},
 		{name: "other kinds keep the keys away", kind: "pi", sqlite: true, dbCode: 1, footer: "pi model • high\n", gateControl: true},
 	}
 	for _, tc := range cases {
@@ -1186,8 +1198,10 @@ func TestLegacyOpencodeEffectiveVariantUnreadable(t *testing.T) {
 			t.Fatalf("stdout lacks %s: %s", field, stdout)
 		}
 	}
-	if !strings.Contains(stderr, "could not read the effective model") {
-		t.Fatalf("stderr lacks the existing unverified diagnostic: %s", stderr)
+	for _, want := range []string{"could not read the effective model", `no "Build auto · <model>" footer on its screen`} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr lacks %q: %s", want, stderr)
+		}
 	}
 	for _, c := range calls {
 		if len(c.Argv) > 1 && c.Argv[0] == "pane" && c.Argv[1] == "close" {
@@ -1200,6 +1214,48 @@ func TestLegacyOpencodeEffectiveVariantUnreadable(t *testing.T) {
 	}
 	if !strings.Contains(string(roster), "worker") {
 		t.Fatalf("the unreadable check left no roster row: %s", roster)
+	}
+}
+
+// TestOpenCodeLegacyUnknownFooterWarning proves the legacy call site keeps
+// the observed Unknown footer in its warning while leaving the worker ready.
+func TestOpenCodeLegacyUnknownFooterWarning(t *testing.T) {
+	const model = "testprovider/test-model"
+	savedInterval, savedWindow := openCodeModelRetryInterval, openCodeModelRetryWindow
+	// The window must outlast one fake-CLI screen read under a loaded host
+	// (nice, -cpu=1): an Unknown footer keeps the loop until the window ends,
+	// so the run costs the window, and 500ms lost the read under -count=20.
+	openCodeModelRetryInterval, openCodeModelRetryWindow = 5*time.Millisecond, 3*time.Second
+	defer func() { openCodeModelRetryInterval, openCodeModelRetryWindow = savedInterval, savedWindow }()
+	f := newSpawnFixture(t, freshSpawnRules(
+		fakecli.Rule{Argv: []string{"agent", "read"}, ArgvPrefix: true, Stdout: "Build auto · Test Model Display Suffix\n"},
+	))
+	if err := os.WriteFile(filepath.Join(f.root, "roles", "worker.md"), []byte("---\nkind: opencode\nmodel: "+model+"\napprovals: full\n---\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := fakecli.Install(t, f.bin, "sqlite3", []fakecli.Rule{{
+		Argv: []string{"-readonly"}, ArgvPrefix: true, Code: 1, Stderr: "Error: unable to open database file",
+	}}); err != nil {
+		t.Fatal(err)
+	}
+	code, stdout, stderr, calls := runCmdSpawn(t, f, []string{"worker"})
+	if code != 0 {
+		t.Fatalf("code=%d stdout=%q stderr=%q", code, stdout, stderr)
+	}
+	for _, field := range []string{`"status": "ready"`, `"model_verified": false`} {
+		if !spawnJSONHasField(t, stdout, field) {
+			t.Fatalf("stdout lacks %s: %s", field, stdout)
+		}
+	}
+	for _, want := range []string{"Test Model Display Suffix", "could not be matched to the requested model"} {
+		if !strings.Contains(stderr, want) {
+			t.Fatalf("stderr lacks %q: %s", want, stderr)
+		}
+	}
+	for _, c := range calls {
+		if len(c.Argv) > 1 && c.Argv[0] == "pane" && c.Argv[1] == "close" {
+			t.Fatalf("the unreadable check closed the worker: %v", c.Argv)
+		}
 	}
 }
 

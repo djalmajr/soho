@@ -26,7 +26,7 @@ func TestCommandHelpFirstPositionOnly(t *testing.T) {
 	}
 
 	t.Run("run --help prints the lint, worktree and wake lines", func(t *testing.T) {
-		const want = "  soho run <role> <brief.md> [spawn/dispatch options] [-- <agent args>]\n" +
+		const want = "  soho run <role> <brief.md> [spawn/dispatch options] [--format concise|detailed] [-- <agent args>]\n" +
 			"                                             # lints the brief before spawning (a brief_lint=strict refusal spawns nothing), creates the brief's declared Worktree: when it is missing and spawns there, then dispatches; with --no-wait on native Core it arms soho wait <agent> --wake --any after the dispatch, and without --no-wait it collects\n"
 		code, out, errOut := runIn(t, []string{"run", "--help"}, env, cwd)
 		if code != 0 || out != want || errOut != "" {

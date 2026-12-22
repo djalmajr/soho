@@ -872,21 +872,24 @@ func TestSoh769FormatWakeInterruptedLineBothFormats(t *testing.T) {
 		return out.String()
 	}
 
-	defaultOut := run(t, "")
-	conciseOut := run(t, "concise")
-	if defaultOut != conciseOut {
-		t.Fatalf("the interrupted line differs between formats:\ndefault=%s\nconcise=%s", defaultOut, conciseOut)
-	}
-	lines := strings.Split(strings.TrimSpace(defaultOut), "\n")
-	if len(lines) != 1 {
-		t.Fatalf("stdout=%q, want exactly one interrupted line", defaultOut)
-	}
-	got := wakeJSON(t, lines[0])
-	want := map[string]any{
-		"wake": "interrupted", "signal": "SIGTERM",
-		"agents": []any{"w1"}, "rearm": "soho wait w1 --wake --timeout 600000",
-	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("interrupted JSON %v, want %v", got, want)
+	// The concise writer keeps the structural line whole; only the rearm
+	// differs, because SOH-799 makes it carry the caller's --format.
+	for _, tc := range []struct{ format, rearm string }{
+		{"", "soho wait w1 --wake --timeout 600000"},
+		{"concise", "soho wait w1 --wake --timeout 600000 --format concise"},
+	} {
+		out := run(t, tc.format)
+		lines := strings.Split(strings.TrimSpace(out), "\n")
+		if len(lines) != 1 {
+			t.Fatalf("format=%q stdout=%q, want exactly one interrupted line", tc.format, out)
+		}
+		got := wakeJSON(t, lines[0])
+		want := map[string]any{
+			"wake": "interrupted", "signal": "SIGTERM",
+			"agents": []any{"w1"}, "rearm": tc.rearm,
+		}
+		if !reflect.DeepEqual(got, want) {
+			t.Fatalf("format=%q interrupted JSON %v, want %v", tc.format, got, want)
+		}
 	}
 }

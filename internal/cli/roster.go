@@ -223,10 +223,10 @@ func cmdRoster(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 	}
 	// The four values of the last text line, read once for the text and the
 	// JSON output.
-	layoutValue := core.Cfg(ctx, "layout", "split", env)
-	reuseWorkersValue := core.Cfg(ctx, "reuse_workers", "on", env)
-	multiRoleValue := core.Cfg(ctx, "multi_role", "on", env)
-	autoApproveValue := core.Cfg(ctx, "auto_approve", "off", env)
+	layoutValue := core.CfgDefault(ctx, "layout", env)
+	reuseWorkersValue := core.CfgDefault(ctx, "reuse_workers", env)
+	multiRoleValue := core.CfgDefault(ctx, "multi_role", env)
+	autoApproveValue := core.CfgDefault(ctx, "auto_approve", env)
 	rosterPanes := map[string]bool{}
 	if jsonMode {
 		agents := []any{}

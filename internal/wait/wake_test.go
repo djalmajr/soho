@@ -243,7 +243,7 @@ func TestWakeArmsOneChildTerminal(t *testing.T) {
 		wantArgs []string
 	}{
 		{"explicit timeout", []string{"w1", "--wake", "--timeout", "600000"}, []string{"wait", "w1", "--timeout", "600000", "--observe"}},
-		{"default timeout is the foreground default", []string{"w1", "--wake"}, []string{"wait", "w1", "--timeout", "123000", "--observe"}},
+		{"default timeout is the wake checkpoint", []string{"w1", "--wake"}, []string{"wait", "w1", "--timeout", "1800000", "--observe"}},
 		{"unit timeout is passed in milliseconds", []string{"w1", "--wake", "--timeout", "10m"}, []string{"wait", "w1", "--timeout", "600000", "--observe"}},
 		{"--any rides along before --observe", []string{"w1", "--wake", "--any", "--timeout", "600000"}, []string{"wait", "w1", "--timeout", "600000", "--any", "--observe"}},
 		{"flag order does not matter", []string{"--wake", "--timeout", "600000", "w1"}, []string{"wait", "w1", "--timeout", "600000", "--observe"}},
@@ -444,8 +444,8 @@ func TestWakeMembershipReconciliation(t *testing.T) {
 		wantWarning, stale bool
 	}{
 		{"same agent", []string{"w1", "--wake"}, []string{"w1", "--wake", "--add"}, live, 1, nil, true, false},
-		{"partial any", []string{"w1", "--wake"}, []string{"w1", "w2", "--any", "--wake", "--add"}, live, 2, []string{"wait", "w2", "--timeout", "123000", "--any", "--observe"}, true, false},
-		{"stale child", []string{"w1", "--wake"}, []string{"w1", "--wake", "--add"}, `{"terminals":[]}`, 2, []string{"wait", "w1", "--timeout", "123000", "--observe"}, false, true},
+		{"partial any", []string{"w1", "--wake"}, []string{"w1", "w2", "--any", "--wake", "--add"}, live, 2, []string{"wait", "w2", "--timeout", "1800000", "--any", "--observe"}, true, false},
+		{"stale child", []string{"w1", "--wake"}, []string{"w1", "--wake", "--add"}, `{"terminals":[]}`, 2, []string{"wait", "w1", "--timeout", "1800000", "--observe"}, false, true},
 		{"hashed membership", []string{"w1", "w2", "--any", "--wake"}, []string{"w2", "--wake", "--add"}, live, 1, nil, true, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -791,7 +791,12 @@ func TestWakeOtherCallerPreservesLiveRecord(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer root.Close()
-	remaining, err := uncoveredWakeAgents(wakeServices(f.env), "t2", root, []string{"w1"})
+	owners, err := openWakeOwnerStorage(f.sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer owners.Close()
+	remaining, err := uncoveredWakeAgents(wakeServices(f.env), "t2", root, owners, []string{"w1"})
 	if err != nil || !reflect.DeepEqual(remaining, []string{"w1"}) {
 		t.Fatalf("other caller: %v %v", remaining, err)
 	}

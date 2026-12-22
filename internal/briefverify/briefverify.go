@@ -98,13 +98,27 @@ func parseVerifyExpectation(line int, command, expected string, malformed *[]Mal
 }
 
 // IsUnfilteredSuite reports whether command runs a whole Go test suite: a
-// 'go test' command with an ./... argument and no -run filter. Only Go is
-// read in this stage; other ecosystems are a follow-up.
+// 'go test' command with an ./... argument and no -run filter. A monorepo
+// line may run the suite from a subdirectory with 'go -C <dir> test ...'
+// (SOH-807), or the 'go -C=<dir> test ...' form the go command also
+// accepts: the -C pair sits between go and test, so it is skipped when the
+// pair is read — the directory itself is never resolved or read here, and a
+// '-C' without its directory or without a test after it is no go test
+// command. Only Go is read in this stage; other ecosystems are a follow-up.
 func IsUnfilteredSuite(command string) bool {
 	fields := strings.Fields(command)
 	goTest := false
-	for i := 0; i+1 < len(fields); i++ {
-		if fields[i] == "go" && fields[i+1] == "test" {
+	for i := 0; i < len(fields); i++ {
+		if fields[i] != "go" {
+			continue
+		}
+		j := i + 1
+		if j < len(fields) && fields[j] == "-C" && j+1 < len(fields) {
+			j += 2
+		} else if j < len(fields) && strings.HasPrefix(fields[j], "-C=") {
+			j++
+		}
+		if j < len(fields) && fields[j] == "test" {
 			goTest = true
 			break
 		}

@@ -23,7 +23,7 @@ func TestGuardHooksSetup(t *testing.T) {
 		path     string
 		commands []string
 	}{
-		{".claude/settings.json", []string{"sh -c 'command -v soho >/dev/null 2>&1 || exit 0; exec soho hook reminder'", "sh -c 'command -v soho >/dev/null 2>&1 || exit 0; exec soho hook doctor'"}},
+		{".claude/settings.json", []string{"sh -c 'command -v soho >/dev/null 2>&1 || exit 0; exec soho hook reminder'", "sh -c 'command -v soho >/dev/null 2>&1 || exit 0; exec soho hook doctor'", "sh -c 'command -v soho >/dev/null 2>&1 || exit 0; exec soho hook stop'"}},
 		{".codex/hooks.json", []string{"sh -c 'command -v soho >/dev/null 2>&1 || exit 0; exec soho hook reminder --codex'", "sh -c 'command -v soho >/dev/null 2>&1 || exit 0; exec soho hook doctor --codex'"}},
 	}
 	before := make([]string, len(files))
@@ -168,7 +168,7 @@ func TestGuardHooksUpgradeAndPlan(t *testing.T) {
 		path  string
 		plain []string
 	}{
-		{".claude/settings.json", []string{setuptext.SetupHookReminder(), setuptext.SetupHookDoctor()}},
+		{".claude/settings.json", []string{setuptext.SetupHookReminder(), setuptext.SetupHookDoctor(), "soho hook stop"}},
 		{".codex/hooks.json", []string{setuptext.SetupHookCodexReminder(), setuptext.SetupHookCodexDoctor()}},
 	} {
 		raw, err := os.ReadFile(filepath.Join(root, item.path))

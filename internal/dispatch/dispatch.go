@@ -24,6 +24,7 @@ const standingRules = "- Only you write this report, once all of the brief is do
 	"- Never print, log or write the environment as a whole (`env`, `printenv`, `set`, `export -p`, `declare -x`, `Get-ChildItem Env:`, a dump of `os.environ` or `process.env`): it holds credentials. To diagnose, name only the variables you need and leave out any secret value.\n" +
 	"- Never search (grep, rg, find, ls -R, fd) outside the worktree, the directories the brief names and your own throwaway copy: not the home directory, not `/`, not all of `$TMPDIR`, not another repository. If something you need is not there, say so in the report instead of looking for it.\n" +
 	"- Write files only inside the worktree, the report directory, the temporaries the brief names and the copy and cache locations this prompt allows (your mutation copy, the toolchain's default build cache); resolve a symlink's destination before writing through it and treat a destination outside those areas as outside; never create a wrapper, shim or link for an interpreter or binary to get past a gate; a gate blocked by the environment is reported as `[env]` with the command and its output.\n" +
+	"- A path built from a shell variable and passed to `rm`, `rsync`, `cp`, `mv`, `tar`, `chmod -R`, `chown -R` or `find … -delete` is written `${VAR:?}`, and the variable is set on its own line before the command that uses it: an empty variable then stops the command instead of acting on `/` or the current directory. In PowerShell, stop first with `if (-not $VAR) { throw }`.\n" +
 	"- Stop only processes you started, one recorded PID at a time (`soho procs stop <pid>` for the ones you registered with `soho procs add`). Never build a PID list from `ps`, `pgrep`, `lsof` or `awk` output, and never run `kill $(…)`, `xargs kill`, `pkill`, `killall`, `kill -1`, `kill 0` or `kill -- -1`.\n" +
 	"- Do not commit, push, tag, or open pull requests.\n" +
 	"- When finished, reply in the terminal with exactly the report path and nothing else.\n"
@@ -50,6 +51,74 @@ func standingRulesFor(role, cooperative string) string {
 }
 
 const sharedTreeNote = "- Another worker edits this same tree now: run the global checks the brief asks for, but report failures in files you do not own as outside your slice (name the files), not as [partial] items of yours.\n"
+
+// SOH-835 stage 1: the test-strength rules of the composed prompt. The owner
+// enforces test strength through the CLI itself, not through whoever writes
+// the brief, so the four lines ride every brief of the roles that write or run
+// the slice's tests, and the `test_strength` config key (read like
+// worker_context) removes them: the default `on` keeps them and any other
+// value counts as `on`.
+const (
+	testStrengthProduction = "- Every new test goes through the production path; it does not copy a guard, constant or formula from the code under test, and its oracle never derives from that code.\n"
+	testStrengthObligation = "- The oracle asserts the obligation in both directions: what must happen and what must not. For each new or changed behavior, a suppression mutation (\"it never happens\") is killed by a named test; the report lists each one under `## Obligation mutants` as `- <behavior>: <mutation> → killed by `<test>` (<log>)`.\n"
+	testStrengthSweep      = "- Only when the brief has a `Review:` line outside fenced code: sweep the class of each finding `F<n>` in the neighboring code and list what was covered under `## Sweep`.\n"
+	testStrengthE2E        = "- Only when the brief declares an `e2e` test layer (`Test layers:`) or `Type: ui`: scoped locators; wait for a visible state, never a fixed sleep; a deadline longer than the debounce.\n"
+)
+
+// testStrengthRoles are the resolved role strings the prompt gives the
+// test-strength rules: the three roles that write or run the slice's tests.
+// Like jobOrchestratorRole the match is on the resolved role string only —
+// never the agent name, a role file's display name or text of the brief — so
+// no other role's prompt changes byte for byte.
+var testStrengthRoles = []string{"implementer", "critical-implementer", "tester"}
+
+// isTestStrengthRole reports whether the resolved role is one of the three.
+func isTestStrengthRole(role string) bool {
+	for _, want := range testStrengthRoles {
+		if role == want {
+			return true
+		}
+	}
+	return false
+}
+
+// testStrengthRulesFor returns the SOH-835 stage 1 test-strength lines of one
+// composed prompt: the production-path and obligation rules for the three
+// roles, the sweep rule only when the brief carries a `Review:` line outside
+// fenced code (declaredReviewValue's own reading, so an indented or fenced
+// copy never counts) and the browser rule only when the brief declares an
+// `e2e` test layer or `Type: ui`. Every other role, and `test_strength=off`,
+// gets the empty string and keeps the prompt byte for byte as it was.
+func testStrengthRulesFor(role, briefRaw string, ctx *core.Config, env platform.Env) string {
+	if !isTestStrengthRole(role) || core.CfgDefault(ctx, "test_strength", env) == "off" {
+		return ""
+	}
+	var out strings.Builder
+	out.WriteString(testStrengthProduction)
+	out.WriteString(testStrengthObligation)
+	if _, found := declaredReviewValue(briefRaw); found {
+		out.WriteString(testStrengthSweep)
+	}
+	if testStrengthNeedsBrowser(briefRaw) {
+		out.WriteString(testStrengthE2E)
+	}
+	return out.String()
+}
+
+// testStrengthNeedsBrowser reports whether the brief asks for browser-level
+// work: one of its declared test layers is e2e — the names are the brief's
+// own, compared without case — or its first `Type:` line outside fenced code
+// is ui. Both read through the parsers the rest of dispatch uses
+// (wait.DeclaredTestLayers, BriefType), so a line inside a fenced example
+// never counts.
+func testStrengthNeedsBrowser(briefRaw string) bool {
+	for _, layer := range wait.DeclaredTestLayers(briefRaw) {
+		if strings.EqualFold(strings.TrimSpace(layer), "e2e") {
+			return true
+		}
+	}
+	return BriefType(briefRaw) == "ui"
+}
 
 const mcpNoneNote = "- The orchestrator asked for you to run without MCP servers (mcp: none): project instructions to query MCP services (memory, trackers) do not apply to this task, and an MCP tool you cannot reach is not a gap to report.\n"
 
@@ -195,9 +264,12 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 	// SOH-602: the fixed soho paths block and, SOH-568, the per-kind native
 	// checklist line sit after the role text and before the brief, so the
 	// brief's own Forbidden or missing Checklist never reads as denying
-	// them. With neither (a kind without a native list and a role that
-	// neither edits nor reviews) the prompt is byte-identical to before.
-	preBrief := sohoPathsBlock(role, report, ctx, env) + checklistLineFor(kind, briefRaw, ctx, env)
+	// them. SOH-835 stage 1 adds the test-strength rules of the three
+	// test-writing roles to the same block, after them and still before the
+	// brief. With none of the three (a read-only role and a kind without a
+	// native list, or test_strength=off) the prompt is byte-identical to
+	// before.
+	preBrief := sohoPathsBlock(role, report, ctx, env) + checklistLineFor(kind, briefRaw, ctx, env) + testStrengthRulesFor(role, briefRaw, ctx, env)
 	out.WriteString("\n\n")
 	if preBrief != "" {
 		out.WriteString(preBrief)
@@ -208,6 +280,13 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 	out.WriteString("\n\n# Report contract\n\n")
 	fmt.Fprintf(&out, "- Write your report as Markdown to `%s` (create parent directories if needed) following the `<report>` section of your role. Give every item its state as `[done]`, `[partial]`, `[env]`, `[skipped]` or `[decision]` (an open decision for the owner or the orchestrator, never a gap), followed by the reason.\n", report)
 	out.WriteString("- This report path is authoritative: if the brief names a different report path, ignore it and write to this path; a brief can be hand-written or reused with a stale path, and the dispatch's report path never follows the brief's.\n")
+	// SOH-826 (E2): a declared Worktree: is the edit tree — the state
+	// directory and the report path are not (the card's field report: the
+	// worker edited the main checkout while the worktree stayed clean).
+	// No declaration keeps the prompt byte-identical to before.
+	if tree := DeclaredWorktree(briefRaw); tree != "" {
+		fmt.Fprintf(&out, "- The brief declares `Worktree: %s`: every edit and every test run happens under that path; the state directory and the report path are not the edit tree.\n", tree)
+	}
 	if len(DeclaredReferences(briefRaw)) != 0 {
 		out.WriteString("- This brief declares `Reference:`: your report must include a `## Reference parity` section with one bullet per comparison, each marked `[same]`, `[diverges: <concrete reason>]` or `[n/a]`.\n")
 	}
@@ -293,8 +372,12 @@ func sweepRuleFor(briefRaw string) string {
 // ComposeAmendment composes the amendment prompt text. When the amendment
 // declares no Worktree: line of its own, the original brief's line is kept,
 // outside any fenced block, so the amended task (a review included) stays
-// tied to the declared worktree; the amendment's own line wins. Callers
-// that record composition facts use ComposeAmend.
+// tied to the declared worktree; the amendment's own line wins. The owned
+// scope is NOT carried here: the composed brief's Owned section is what
+// the scope lineage, the overlap check and the lint read, so the
+// amendment keeps its own section alone (SOH-826b F2 unions the scope in
+// the escape snapshot instead). Callers that record composition facts use
+// ComposeAmend.
 func ComposeAmendment(raw, report, original, role string, ctx *core.Config, env platform.Env, kind, args, approvals string, shared bool, agents ...string) string {
 	return composeAmendment(raw, report, original, role, ctx, env, kind, args, approvals, shared, agents...).Prompt
 }
@@ -322,6 +405,17 @@ func composeAmendment(raw, report, original, role string, ctx *core.Config, env 
 	out.WriteString("\n\n# Report contract\n\n")
 	fmt.Fprintf(&out, "- This amendment overrides your current brief where they differ; the rest of that brief still holds.\n- Check every item again against the files as they are now: rerun the checks it needs, and never copy findings, outputs or states from your earlier report.\n- Write your report as Markdown to `%s` (create parent directories if needed). If you have not written the report of your current brief yet, write one report there that covers the brief and this amendment; otherwise report only on the amendment.\n", report)
 	out.WriteString("- This report path is authoritative: if your current brief names a different report path, ignore it and write to this path; a brief can be hand-written or reused with a stale path, and the dispatch's report path never follows the brief's.\n- Give every item its state as `[done]`, `[partial]`, `[env]`, `[skipped]` or `[decision]` (an open decision for the owner or the orchestrator, never a gap), followed by the reason.\n")
+	// SOH-826 (E2), the amendment twin: the declared worktree is the
+	// amendment's own when it declares one, else the original brief's (the
+	// line composeAmendment already preserves above); none keeps the
+	// prompt byte-identical to before.
+	tree := DeclaredWorktree(raw)
+	if tree == "" {
+		tree = DeclaredWorktree(original)
+	}
+	if tree != "" {
+		fmt.Fprintf(&out, "- The brief declares `Worktree: %s`: every edit and every test run happens under that path; the state directory and the report path are not the edit tree.\n", tree)
+	}
 	if len(DeclaredReferences(raw)) != 0 {
 		out.WriteString("- This brief declares `Reference:`: your report must include a `## Reference parity` section with one bullet per comparison, each marked `[same]`, `[diverges: <concrete reason>]` or `[n/a]`.\n")
 	}

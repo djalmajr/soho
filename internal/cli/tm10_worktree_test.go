@@ -84,6 +84,7 @@ func TestTM10WorktreeCommandsReadMainState(t *testing.T) {
 		env = withFakeCLI(env, fakeDir)
 		env["SOHO_DIR"] = ""
 		env["HERDR_WORKSPACE_ID"], env["HERDR_ENV"] = "ws", "1"
+		env["SOHO_TEST_STRENGTH"] = "off" // SOH-835 warnings are not this test's subject
 		old, err := os.Getwd()
 		if err != nil {
 			t.Fatal(err)
@@ -175,6 +176,7 @@ func TestTM10RosterGitProcessBound(t *testing.T) {
 		env["SOHO_FAKECLI_CONFIG"] = fakeDir
 		env["HERDR_SOCKET_PATH"] = filepath.Join(t.TempDir(), "missing.sock")
 		env["HERDR_ENV"], env["SOHO_DIR"], env["HERDR_WORKSPACE_ID"] = "1", filepath.Join(t.TempDir(), "state"), "ws"
+		env["SOHO_TEST_STRENGTH"] = "off" // SOH-835 warnings are not this test's subject
 		oldOut, oldErr := platform.Stdout, platform.Stderr
 		var out, stderr bytes.Buffer
 		platform.Stdout, platform.Stderr = &out, &stderr

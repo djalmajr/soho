@@ -244,10 +244,13 @@ func TestLoadLocalConfigReadOnlyUnsearchableProjectDirIsAnError(t *testing.T) {
 	}
 }
 
-// TestLoadLocalConfigReadOnlyLinkedWorktreeLookupError: in a linked worktree,
-// a project config whose lookup fails (unsearchable .agents) is an unreadable
-// layer, not a reason to read the main checkout's config; only a missing
-// local file falls back to the main checkout (review round 4, F1).
+// TestLoadLocalConfigReadOnlyLinkedWorktreeLookupError: in a linked
+// worktree the main checkout's config is the project layer (the preference
+// ProjectConfigFileUsed applies, O44): it wins when both roots have a file,
+// and the worktree's searchability is irrelevant while the main file reads.
+// Only a missing main file falls back to the worktree, where a failed lookup
+// (unsearchable .agents) is still an unreadable layer error, not a silent
+// skip (review round 4, F1, reversed for the main-checkout preference).
 func TestLoadLocalConfigReadOnlyLinkedWorktreeLookupError(t *testing.T) {
 	if runtime.GOOS == "windows" || os.Geteuid() == 0 {
 		t.Skip("directory search permission is not enforced here")
@@ -285,24 +288,38 @@ func TestLoadLocalConfigReadOnlyLinkedWorktreeLookupError(t *testing.T) {
 		ctx, err := core.LoadLocalConfigReadOnly(env, linked)
 		return ctx.Entries["state_dir"].Value, err
 	}
-	if got, err := stateDir(); err != nil || got != "linked-state" {
-		t.Fatalf("readable linked config: state_dir=%q err=%v, want linked-state", got, err)
+	if got, err := stateDir(); err != nil || got != "main-state" {
+		t.Fatalf("readable configs in both roots: state_dir=%q err=%v, want the main checkout's main-state", got, err)
 	}
 	if err := os.Chmod(linkedAgents, 0); err != nil {
 		t.Fatal(err)
 	}
 	t.Cleanup(func() { _ = os.Chmod(linkedAgents, 0o700) })
+	if got, err := stateDir(); err != nil || got != "main-state" {
+		t.Fatalf("unsearchable linked .agents with a readable main file: state_dir=%q err=%v, want main-state without an error", got, err)
+	}
+	mainConf := filepath.Join(mainDir, ".agents", "soho.conf")
+	if err := os.Remove(mainConf); err != nil {
+		t.Fatal(err)
+	}
 	if got, err := stateDir(); err == nil || !strings.Contains(err.Error(), "project configuration layer") {
-		t.Fatalf("unsearchable linked .agents: state_dir=%q err=%v, want a project layer error", got, err)
+		t.Fatalf("missing main config, unsearchable linked .agents: state_dir=%q err=%v, want a project layer error", got, err)
 	}
 	if err := os.Chmod(linkedAgents, 0o700); err != nil {
 		t.Fatal(err)
 	}
+	if got, err := stateDir(); err != nil || got != "linked-state" {
+		t.Fatalf("missing main config: state_dir=%q err=%v, want the worktree's linked-state fallback", got, err)
+	}
 	if err := os.Remove(filepath.Join(linkedAgents, "soho.conf")); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := stateDir(); err != nil || got != "main-state" {
-		t.Fatalf("missing linked config: state_dir=%q err=%v, want the main checkout's main-state", got, err)
+	roCtx, err := core.LoadLocalConfigReadOnly(env, linked)
+	if err != nil {
+		t.Fatalf("no config in either root: %v", err)
+	}
+	if src := roCtx.Entries["state_dir"].Source; src == "project" {
+		t.Fatalf("no config in either root: state_dir source = %q, want no project layer", src)
 	}
 }
 

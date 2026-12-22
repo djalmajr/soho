@@ -168,6 +168,52 @@ func TestConfigGetMatchesTheListingValueColumn(t *testing.T) {
 	}
 }
 
+func TestConfigGetTestStrength(t *testing.T) {
+	// test_strength is an on-by-default switch: unset prints the fallback the
+	// prompt composition uses ("on"), and every layer that turns it off
+	// prints off, read with the same precedence (environment first).
+	t.Run("unset_prints_on", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		code, out, errOut := runIn(t, []string{"config", "get", "test_strength"}, env, cwd)
+		if code != 0 || out != "on\n" || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q, want on", code, out, errOut)
+		}
+	})
+	t.Run("project_file_off", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		writeConfigFile(t, filepath.Join(cwd, ".agents", "soho.conf"), "test_strength=off\n")
+		code, out, errOut := runIn(t, []string{"config", "get", "test_strength"}, env, cwd)
+		if code != 0 || out != "off\n" || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q, want off", code, out, errOut)
+		}
+	})
+	t.Run("env_off", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		env["SOHO_TEST_STRENGTH"] = "off"
+		code, out, errOut := runIn(t, []string{"config", "get", "test_strength"}, env, cwd)
+		if code != 0 || out != "off\n" || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q, want off", code, out, errOut)
+		}
+	})
+	t.Run("empty_value_falls_back_to_on", func(t *testing.T) {
+		// The boundary: an empty entry is no value, so the fallback prints.
+		env, cwd := commandFixture(t)
+		writeConfigFile(t, filepath.Join(cwd, ".agents", "soho.conf"), "test_strength=\n")
+		code, out, errOut := runIn(t, []string{"config", "get", "test_strength"}, env, cwd)
+		if code != 0 || out != "on\n" || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q, want on", code, out, errOut)
+		}
+	})
+	t.Run("user_file_off", func(t *testing.T) {
+		env, cwd := commandFixture(t)
+		writeConfigFile(t, platform.UserConfigPath(platform.Current(), env), "test_strength=off\n")
+		code, out, errOut := runIn(t, []string{"config", "get", "test_strength"}, env, cwd)
+		if code != 0 || out != "off\n" || errOut != "" {
+			t.Fatalf("code=%d out=%q err=%q, want off", code, out, errOut)
+		}
+	})
+}
+
 func TestConfigGetUnknownKeyAndUsage(t *testing.T) {
 	env, cwd := commandFixture(t)
 	code, out, errOut := runIn(t, []string{"config", "get", "nope"}, env, cwd)
@@ -264,7 +310,7 @@ func TestNowriteConfigGet(t *testing.T) {
 	if code != 0 || out != "\n" || errOut != "" {
 		t.Fatalf("config get job_wake_cmd code=%d out=%q err=%q", code, out, errOut)
 	}
-	const messagePrefix = "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'config set <key> <value> --dry-run [--json]', 'inventory --json', 'pressure --json', 'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback', 'report <agent>|--file <path> [--json]', 'job status|wait|events|collect --id <id> [flags]', 'job list [--state <state>]', 'review-context <range> [--cwd <dir>] without --out', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes [--older-than <hours>] [--include-unregistered] [--verbose], 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]', 'handoff --plan <terminal>'; rejected: "
+	const messagePrefix = "soho: soho: SOHO_NOWRITE=1 is read-only: only these invocations run (the plugin's reads): 'doctor', 'roster [--scope workspace|server] [--json]', 'explain', 'config [get <key>]', 'config set <key> <value> --dry-run [--json]', 'inventory --json', 'pressure --json', 'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback', 'hook stop', 'report <agent>|--file <path> [--json]', 'job status|wait|events|collect --id <id> [flags]', 'job list [--state <state>]', 'review-context <range> [--cwd <dir>] without --out', 'roles [--json]', 'friction' with the read options --since, --level, --command, --agent, --summary, --patterns, --json, 'collect <agent> [--lines N] [--verify]', 'copies', 'procs', 'status [agents...]', 'gc' without --yes [--older-than <hours>] [--include-unregistered] [--verbose], 'collaborate status <assignment> [--json]', 'capabilities --json', 'update --check [--json] [--channel stable|rc]', 'update --plan [--json] [--channel stable|rc] [--version vTAG]', 'release-status [--json] [--branch <name>] [--no-pr]', 'handoff --plan <terminal>'; rejected: "
 	const messageTail = " — unset SOHO_NOWRITE to write\n"
 	for _, c := range []struct {
 		argv     []string

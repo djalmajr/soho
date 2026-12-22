@@ -511,10 +511,26 @@ func cmdCompact(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 	if agent == "" {
 		core.DieFriction("compact: <agent> [--timeout MS]", 2, frictionLogPath, "compact")
 	}
-	sd := core.StateDirPath(ctx, env, cwd)
+	// Run's read-only probe records an existing state directory in the
+	// friction log path. Keep that result; only a missing directory needs the
+	// read-only environment so this path cannot append to .gitignore.
+	stateDirExists := frictionLogPath != ""
+	stateEnv := env
+	if !stateDirExists {
+		stateEnv = env.Clone()
+		stateEnv["SOHO_NOWRITE"] = "1"
+	}
+	sd := core.StateDirPath(ctx, stateEnv, cwd)
+	if _, err := os.Stat(sd); os.IsNotExist(err) {
+		message := fmt.Sprintf("agent '%s' is not in the roster (state dir: %s)", agent, sd)
+		message += "; " + releaseCwdRule(cwd)
+		core.DieFriction(message, 3, frictionLogPath, "compact")
+	}
 	line := core.RosterLine(sd, agent)
 	if line == "" {
-		core.DieFriction(fmt.Sprintf("agent '%s' is not in this skill's roster (spawn it first, or pass a name you spawned)", agent), 3, frictionLogPath, "compact")
+		message := fmt.Sprintf("agent '%s' is not in this skill's roster (spawn it first, or pass a name you spawned)", agent)
+		message += "; " + releaseCwdRule(cwd)
+		core.DieFriction(message, 3, frictionLogPath, "compact")
 	}
 	cols := strings.Split(line, "\t")
 	at := func(i int) string {

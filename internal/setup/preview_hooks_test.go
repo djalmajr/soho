@@ -53,7 +53,7 @@ func hookFileContents(rel string, stale bool) string {
 	case stale:
 		return "{\"hooks\":{}}\n"
 	case rel == claudeLocalHookRel || rel == ".claude/settings.json":
-		// The current generation carries the PostToolUse feedback hook (SOH-669).
+		// The current project generation carries only reminder and doctor.
 		return *setuptext.SettingsHooksResult(nil)
 	case rel == codexHookRel:
 		return *setuptext.CodexHooksResult(nil)
@@ -103,9 +103,8 @@ func TestPreviewHooksLocalTrackedFilesSkip(t *testing.T) {
 // TestPreviewHooksLocalStates covers the remaining local states: a current
 // file is Unchanged, a missing file is one the refresh Writes, an unmarked
 // pi extension is the writer's own warning-leave-alone (Unchanged), and a
-// tracked unmergeable settings file keeps the row's refusal (the refusal
-// claims no write; the writer's skip note is the TestTrackedMalformed-
-// ManagedFiles fixture's own behavior, unchanged).
+// tracked unmergeable settings file follows the writer's skip note (the
+// TestTrackedMalformedManagedFiles fixture's own behavior).
 func TestPreviewHooksLocalStates(t *testing.T) {
 	t.Run("current unchanged", func(t *testing.T) {
 		root, env, _ := setupWriteFixture(t)
@@ -135,16 +134,16 @@ func TestPreviewHooksLocalStates(t *testing.T) {
 			t.Fatalf("unmarked pi: action=%d, want Unchanged (the writer warns and leaves it untouched)", d.Action)
 		}
 	})
-	t.Run("tracked unmergeable settings stays refused", func(t *testing.T) {
+	t.Run("tracked unmergeable settings follows the writer skip", func(t *testing.T) {
 		root, env, _ := setupWriteFixture(t)
 		stageFixtureFile(t, root, claudeLocalHookRel, "{ broken\n", env)
 		stageFixtureFile(t, root, codexHookRel, "{ broken\n", env)
 		decisions := PreviewHooks(env, root, true, &setupTracking{})
-		for _, rel := range []string{claudeLocalHookRel, codexHookRel} {
-			d := previewDecision(t, decisions, rel)
-			if d.Action != HookFileRefused || !strings.Contains(d.Reason, "unreadable or unpaired") {
-				t.Fatalf("%s: action=%d reason=%q, want the refusal the row has always named", rel, d.Action, d.Reason)
-			}
+		if d := previewDecision(t, decisions, claudeLocalHookRel); d.Action != HookFileSkipped || !strings.Contains(d.Reason, "is tracked") {
+			t.Fatalf("tracked settings: action=%d reason=%q, want the writer's tracked skip", d.Action, d.Reason)
+		}
+		if d := previewDecision(t, decisions, codexHookRel); d.Action != HookFileRefused || !strings.Contains(d.Reason, "unreadable or unpaired") {
+			t.Fatalf("codex: action=%d reason=%q, want the refusal the row has always named", d.Action, d.Reason)
 		}
 	})
 }
@@ -169,17 +168,23 @@ func TestPreviewHooksCanonicalHasNoSkip(t *testing.T) {
 	})
 	t.Run("canonical split unchanged", func(t *testing.T) {
 		root, env, _ := setupWriteFixture(t)
-		// The shared side of a current split carries the two events it manages
-		// plus the PostToolUse feedback hook (SOH-669); the local side the
-		// SessionStart doctor.
+		// The shared side of a current split carries the reminder event; the
+		// local side carries the SessionStart doctor. Feedback is user-only.
 		shared := jsonjs.StringifyIndent(jsonjs.O("hooks", jsonjs.O(
 			"UserPromptSubmit", []any{jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookReminder())})},
-			"PostToolUse", []any{jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookFeedback())})},
 		)), 2) + "\n"
 		writeLocalSetupFixtureFile(t, root, ".claude/settings.json", shared)
 		writeLocalSetupFixtureFile(t, root, claudeLocalHookRel, settingsFixtureWithEvent("SessionStart", setuptext.SetupHookDoctor()))
 		if d := previewDecision(t, PreviewHooks(env, root, false, &setupTracking{}), ".claude/settings.json"); d.Action != HookFileUnchanged {
 			t.Fatalf("canonical split: action=%d, want Unchanged (the writer keeps the split as it is)", d.Action)
+		}
+	})
+	t.Run("missing shared file with full local hooks", func(t *testing.T) {
+		root, env, _ := setupWriteFixture(t)
+		writeLocalSetupFixtureFile(t, root, claudeLocalHookRel, *setuptext.SettingsHooksResult(nil))
+		decisions := PreviewHooks(env, root, false, &setupTracking{})
+		if d := previewDecision(t, decisions, ".claude/settings.json"); d.Action != HookFileUnchanged {
+			t.Fatalf("missing shared file: action=%d, want Unchanged when both managed events are local", d.Action)
 		}
 	})
 }

@@ -8,6 +8,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -110,7 +111,11 @@ func insideGitRepo(root string, env platform.Env) bool {
 		return false
 	}
 	cmd := exec.Command(git, "-C", root, "rev-parse", "--git-dir")
-	cmd.Env = env.List()
+	// SOH-879: the scrubbed environment (gitenv.ScrubList) — an inherited
+	// GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_PARAMETERS or
+	// GIT_CEILING_DIRECTORIES would answer for the caller's repository or
+	// stop discovery, moving the migration out of this repository.
+	cmd.Env = gitenv.ScrubList(env.List())
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	return cmd.Run() == nil
@@ -126,7 +131,10 @@ func confAlreadyIgnored(root string, env platform.Env) bool {
 		return false
 	}
 	cmd := exec.Command(git, "-C", root, "check-ignore", "-q", "--no-index", "--", ".agents/soho.conf")
-	cmd.Env = env.List()
+	// SOH-879: the scrubbed environment (gitenv.ScrubList) — under an
+	// inherited GIT_DIR or config injection the check-ignore answer would
+	// come from the caller's repository, skipping the rule here.
+	cmd.Env = gitenv.ScrubList(env.List())
 	cmd.Stdout = io.Discard
 	cmd.Stderr = io.Discard
 	return cmd.Run() == nil

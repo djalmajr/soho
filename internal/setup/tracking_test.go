@@ -105,8 +105,14 @@ func TestSetupHookTrackingStates(t *testing.T) {
 			t.Fatalf("untracked %s=%v", rel, got)
 		}
 	}
-	// A real Git index read error must not authorize exclusions.
-	env["GIT_INDEX_FILE"] = root
+	// A real Git index read error must not authorize exclusions. The index
+	// is corrupted in place: an inherited GIT_INDEX_FILE no longer reaches
+	// Git, because the probe scrubs the repository-local variables (SOH-879).
+	index := filepath.Join(root, ".git", "index")
+	saved, readErr := os.ReadFile(index)
+	if err := os.WriteFile(index, []byte("not a git index"), 0o600); err != nil {
+		t.Fatal(err)
+	}
 	for _, rel := range rels {
 		if got := trackingStatus(root, rel, env); got != trackingUnknown {
 			t.Fatalf("failed-index %s=%v", rel, got)
@@ -115,7 +121,13 @@ func TestSetupHookTrackingStates(t *testing.T) {
 	if got := untrackedLocalHooks(root, rels, env); len(got) != 0 {
 		t.Fatalf("failed query excludes=%v", got)
 	}
-	delete(env, "GIT_INDEX_FILE")
+	if readErr == nil {
+		if err := os.WriteFile(index, saved, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	} else if err := os.Remove(index); err != nil {
+		t.Fatal(err)
+	}
 	env["PATH"] = t.TempDir()
 	if got := untrackedLocalHooks(root, rels, env); len(got) != 0 {
 		t.Fatalf("missing git excludes=%v", got)

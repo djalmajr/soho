@@ -16,6 +16,7 @@ import (
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/doctor"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/layout"
 	"github.com/djalmajr/soho/internal/ompevents"
@@ -66,6 +67,16 @@ func piCloseBounds(env platform.Env) (deadline, poll time.Duration) {
 	}
 	return deadline, poll
 }
+
+// piCloseRequest issues one managed Pi shutdown request. The variable is the
+// test-only seam SOH-810 F1 adds: a deadline outcome leaves no second request
+// file to count — pishutdown.Request returns OutcomeDeadline before writing
+// one when its context is already expired (internal/pishutdown/channel.go:
+// 244-245, 258-259) — so release_soh810_test.go wraps the variable to observe
+// how many attempts the close really issues. Production always goes through
+// pishutdown.Request, and every test that replaces the seam restores it via
+// t.Cleanup.
+var piCloseRequest = pishutdown.Request
 
 // tryManagedPiClose is the Core-local graceful close. It reports handled=false
 // when the exact terminal is a genuine legacy or non-managed worker. A handled attempt
@@ -139,11 +150,33 @@ func tryManagedPiClose(sd, agent, pane, kind string, env platform.Env, svc trans
 		return removeManagedRecord(sd, pane, ctx, target, call, mc, recoveredLaunch)
 	}
 
-	outcome, requestErr := pishutdown.Request(ctx, launch, pane)
+	outcome, requestErr := piCloseRequest(ctx, launch, pane)
 	if requestErr != nil {
 		return true, false, fmt.Errorf("managed Pi request failed (%v)", requestErr)
 	}
+	if outcome == pishutdown.OutcomeRefused && ctx.Err() == nil {
+		// SOH-810: a refusal — Pi busy or its session rotated — gets exactly
+		// one more attempt inside the same deadline budget, re-reading the
+		// launch identity the first attempt used so a rotated session is
+		// addressed. An already-expired budget does not retry — including a
+		// refusal read at or after expiry, the awaitReceipt refused branch
+		// (internal/pishutdown/channel.go:312-313) has no context check of
+		// its own — and a deadline outcome has spent the budget, so it is
+		// never retried; permanent identity and terminal-state errors never
+		// reach this point. The retry reuses piCloseRequest (pishutdown.
+		// Request in production), which removes its own request file on
+		// every outcome, so the first attempt leaves no request behind.
+		if retryLaunch, retryErr := piCloseReloadLaunch(sd, pane, recoveredLaunch); retryErr == nil {
+			outcome, requestErr = piCloseRequest(ctx, retryLaunch, pane)
+			if requestErr != nil {
+				return true, false, fmt.Errorf("managed Pi request failed (%v)", requestErr)
+			}
+		}
+	}
 	if outcome != pishutdown.OutcomeCompleted {
+		if outcome == pishutdown.OutcomeRefused {
+			return true, false, fmt.Errorf("managed Pi request was %s; terminal %s was left open: Pi was busy or its session changed; run 'soho release %s --close' again once it is idle, or pass --force to close the terminal without Pi's acknowledgement", outcome, pane, agent)
+		}
 		return true, false, fmt.Errorf("managed Pi request was %s; terminal %s was left open", outcome, pane)
 	}
 
@@ -173,6 +206,18 @@ func tryManagedPiClose(sd, agent, pane, kind string, env platform.Env, svc trans
 		}
 	}
 	return removeManagedRecord(sd, pane, ctx, target, call, mc, recoveredLaunch)
+}
+
+// piCloseReloadLaunch re-reads the launch identity for the SOH-810 retry the
+// same way the first attempt resolved it: the index lookup for an indexed
+// launch, or the verified recovery for one recovered from the Core record.
+// Both are bounded reads. A failed reload skips the retry: the first
+// refusal stays the reported outcome.
+func piCloseReloadLaunch(sd, pane string, recovered *pishutdown.Launch) (*pishutdown.Launch, error) {
+	if recovered != nil {
+		return pishutdown.RecoverLaunch(sd, recovered.LaunchID)
+	}
+	return pishutdown.LookupLaunch(sd, pane)
 }
 
 func removeManagedRecord(sd, pane string, ctx context.Context, target transport.Target, call transport.Call, mc transport.ManagedCore, recovered *pishutdown.Launch) (bool, bool, error) {
@@ -223,6 +268,10 @@ func exitDisplay(code *int) string {
 // the client parser and the backend stay in the delivery path.
 var newReleaseServices = backend.New
 
+func releaseCwdRule(cwd string) string {
+	return fmt.Sprintf("the session comes from the current directory (%s); run it from the project that spawned the worker", cwd)
+}
+
 func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env, cwd string, expected releaseTarget) int {
 	if len(argv) == 0 {
 		platform.Die("agent: Parameter not set", 1)
@@ -243,11 +292,21 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 			core.DieFriction("release: unknown option "+arg, 2, frictionLogPath, "release")
 		}
 	}
+	sd := core.StateDirPath(ctx, env, cwd)
+	if expected.row == "" {
+		if _, err := os.Stat(sd); os.IsNotExist(err) {
+			// There is no roster row or orphan in a missing state dir. Refuse
+			// before constructing a transport or taking the lifecycle lock.
+			message := fmt.Sprintf("agent '%s' is not in the roster (state dir: %s)", agent, sd)
+			message += "; " + releaseCwdRule(cwd)
+			core.DieFriction(message, 3, frictionLogPath, "release")
+		}
+	}
+
 	// One transport per release, before the first Herdr call.
 	svc := newReleaseServices(env)
 	hcMode := env.Get("SOHO_TRANSPORT") == "hc"
 
-	sd := core.StateDirPath(ctx, env, cwd)
 	if hcMode && !core.WorkerLifecycleHeld(sd, agent) {
 		unlock, err := workerLifecycleLock(sd, agent)
 		if err != nil {
@@ -265,6 +324,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 		message := fmt.Sprintf("agent '%s' is not in the roster (state dir: %s)", agent, sd)
 		message += waitpkg.RosterRefusalHint(agent, ctx, env, cwd)
+		message += "; " + releaseCwdRule(cwd)
 		core.DieFriction(message, 3, frictionLogPath, "release")
 	}
 	fields := strings.Split(line, "\t")
@@ -320,6 +380,11 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 
+	// Verify the row in a short lock before any destructive work.
+	if err := core.RosterCheckIf(sd, pane, line); err != nil {
+		releaseCheckError(err, agent, closes)
+	}
+
 	// A registry held by another soho never fails the release (as on main):
 	// the worker is released and its copies stay, with a warning, for gc.
 	// An unreadable queue or registry still refuses before any side effect.
@@ -346,12 +411,24 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 			if row.Owner != agent {
 				continue
 			}
-			if _, _, cause := checkedCopy(row.Path, env, cwd); cause != "" {
+			resolved, _, cause := checkedCopy(row.Path, env, cwd)
+			if cause != "" {
 				continue
 			}
 			if _, err := copyDeletionGuard(row.Path, agent, sd, env, cwd); err != nil {
 				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %v\n", row.Path, err)
 				return 4
+			}
+			// The same live-core checks the removal phase below runs
+			// (SOH-865 F4): the preflight reports the same keep the
+			// destructive run will, instead of staying silent.
+			if scan := liveHerdrCoreScan(resolved); scan.kept() {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, scan.keptLine(resolved))
+				continue
+			}
+			if cause := liveNestedCoreKept(row.Path, rows, nil); cause != "" {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, cause)
+				continue
 			}
 		}
 	}
@@ -446,7 +523,19 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		_, _ = fmt.Fprintln(platform.Stderr, err)
 		return 4
 	}
-	core.RosterRemove(sd, agent)
+	if !closes && pane != "" && created == "1" {
+		if err := core.ReleasedPanesRecordErr(ctx, env, cwd, agent, pane, field(2), line); err != nil {
+			core.DieFriction(fmt.Sprintf("release: could not record the released pane of '%s': %s", agent, text.SanitizeCause(err.Error())), 4, frictionLogPath, "release")
+		}
+	}
+	removed, removeErr := core.RosterRemoveIf(sd, pane, line)
+	releaseRemoveError(removeErr, agent, closes)
+	if !removed && core.RosterLine(sd, agent) != "" {
+		if closes {
+			releaseClosedRowKept(agent)
+		}
+		core.DieFriction(fmt.Sprintf("release: roster row for '%s' changed before removal; retry", agent), 4, frictionLogPath, "release")
+	}
 	// Every release drops the recorded opencode session id: without --close
 	// nothing else consumes it, and a record left behind could only be read
 	// as a later worker's session (SOH-619). The closed opencode path below
@@ -458,6 +547,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	releaseProcs(sd, agent, keepProcs, env)
 	spawn.RemoveJailReadOnlySidecar(sd, agent)
 	_ = os.Remove(core.LastReportPath(sd, agent))
+	// SOH-826b: the dispatch-time escape snapshot lives next to the marker
+	// and dies with it.
+	_ = os.Remove(waitpkg.EscapeSnapshotPath(sd, agent))
 	_ = os.Remove(filepath.Join(sd, "task-"+agent))
 	waitDir := filepath.Join(sd, "wait")
 	if entries, err := os.ReadDir(waitDir); err == nil {
@@ -474,7 +566,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	// hc has no layout to fix (herdr-app owns it): the regrid and the herd
 	// tab relabel are skipped without a warning, like the other no-ops.
 	if !hcMode {
-		if closes && core.Cfg(ctx, "regrid", "on", env) == "on" {
+		if closes && core.CfgDefault(ctx, "regrid", env) == "on" {
 			releaseAutoRegrid(ctx, env, cwd)
 		} else {
 			func() {
@@ -488,11 +580,6 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 	if !closes && pane != "" && created == "1" {
-		// The pane stays alive outside the roster: register it, like the
-		// other state files, so the orphan commands know this project
-		// released it. A pane the skill did not create (spawn --pane) is
-		// never registered: release --close must never close it later.
-		core.ReleasedPanesRecord(ctx, env, cwd, agent, pane, field(2), line)
 		if hcMode {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho: release: terminal %s stays open outside the roster; close it later with: soho release %s --close\n", pane, agent)
 		} else {
@@ -580,6 +667,10 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 		core.DieFriction(fmt.Sprintf("agent '%s' is not in the roster and is %s; pass --force to close its pane", name, state), 10, frictionLogPath, "release")
 	}
 	sd := core.StateDirPath(ctx, env, cwd)
+	// SOH-802: the same --close open-findings warning the roster path
+	// prints before it closes the terminal; warn-only here too, it never
+	// refuses and never changes the exit code.
+	releaseOpenFindingsWarning(sd, name)
 	kind := ""
 	for _, row := range core.ReleasedPanes(ctx, env, cwd) {
 		if row.Name == name && row.Pane == orphan.Pane {
@@ -928,7 +1019,27 @@ func releaseCopies(sd, agent string, keepCopies bool, env platform.Env, cwd stri
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, held)
 			continue
 		}
-		if err := removeCopy(resolved, parentInfo); err != nil {
+		if scan := liveHerdrCoreScan(resolved); scan.kept() {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, scan.keptLine(resolved))
+			continue
+		}
+		// The claim makes every registration inside the copy fail from the
+		// last nested check on, until the removal finishes or is abandoned
+		// (SOH-865 slice 2).
+		if err := claimRemoving(sd, row.Path, env); err != nil {
+			_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (%v)\n", row.Path, err)
+			continue
+		}
+		// A registered copy nested under this one hosts its own core: the
+		// recursive removal would delete it with the parent (SOH-865 F3).
+		// The read is fresh at removal time and the containment runs by
+		// filesystem identity (SOH-865 review round 2 F1).
+		if cause := liveNestedCoreKeptFresh(row.Path, sd, rows, nil); cause != "" {
+			clearRemovingClaim(sd, row.Path)
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, cause)
+			continue
+		}
+		if err := removeCopy(resolved, parentInfo, removalGate{sd: sd, snapshot: rows}); err != nil {
 			if errors.Is(err, errCopyChanged) {
 				_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (changed after the check)\n", row.Path)
 			} else {
@@ -1031,7 +1142,25 @@ func releaseUnregisteredCopies(sd, agent string, env platform.Env, cwd string, s
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, held)
 			return true
 		}
-		if err := removeCopy(copyResolved, parentInfo); err != nil {
+		if scan := liveHerdrCoreScan(copyResolved); scan.kept() {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, scan.keptLine(copyResolved))
+			return true
+		}
+		// The claim makes every registration inside the copy fail from the
+		// last nested check on, until the removal finishes or is abandoned
+		// (SOH-865 slice 2).
+		if err := claimRemoving(sd, path, env); err != nil {
+			_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (%v)\n", path, err)
+			return true
+		}
+		// Fresh at removal time, identity containment as the registered
+		// removals run (SOH-865 review round 2 F1).
+		if cause := liveNestedCoreKeptFresh(copyResolved, sd, rows, nil); cause != "" {
+			clearRemovingClaim(sd, path)
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, cause)
+			return true
+		}
+		if err := removeCopy(copyResolved, parentInfo, removalGate{sd: sd, snapshot: rows}); err != nil {
 			if errors.Is(err, errCopyChanged) {
 				_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (changed after the check)\n", path)
 			} else {
@@ -1100,7 +1229,10 @@ func (e releaseWorktreeEntry) row() string {
 // carry the real path. A failing Git read returns none, as before.
 func releaseWorktreeList(wdir string, env platform.Env) []string {
 	cmd := exec.Command("git", "-C", wdir, "worktree", "list", "--porcelain", "-z")
-	cmd.Env = env.List()
+	// SOH-879: the listing environment is scrubbed, so an inherited
+	// GIT_DIR/GIT_WORK_TREE redirect or a config-injection pair cannot make
+	// the listing answer from the caller's repository instead of wdir's.
+	cmd.Env = gitenv.ScrubList(env.List())
 	output, err := cmd.Output()
 	if err != nil {
 		return nil
@@ -1141,6 +1273,9 @@ func releaseWorktreeList(wdir string, env platform.Env) []string {
 // each with its removal command, the path quoted for a POSIX shell. Nothing
 // is removed; a failing Git read lists nothing, as before.
 func releaseLeftoverWorktrees(wdir string, env platform.Env) {
+	// Both listings read Git with the scrubbed environment (SOH-879): the
+	// integration listing must describe the same repository as the first.
+	env = platform.Env(gitenv.Scrub(env))
 	leftovers := releaseWorktreeList(wdir, env)
 	if len(leftovers) == 0 {
 		return
@@ -1268,4 +1403,29 @@ func releaseCanonicalDir(p string) string {
 		resolved = eval
 	}
 	return platform.CanonPath(resolved, platform.Current())
+}
+
+func releaseCheckError(err error, agent string, closes bool) {
+	var conflict *core.RosterConflictError
+	if errors.As(err, &conflict) && closes {
+		core.DieFriction(fmt.Sprintf("release: roster row for '%s' changed before removal; retry", agent), 4, frictionLogPath, "release")
+	}
+	core.DieFriction(fmt.Sprintf("release: could not remove the verified roster row of '%s': %s", agent, text.SanitizeCause(err.Error())), 4, frictionLogPath, "release")
+}
+
+func releaseRemoveError(removeErr error, agent string, closes bool) {
+	if removeErr == nil {
+		return
+	}
+	var conflict *core.RosterConflictError
+	if errors.As(removeErr, &conflict) && closes {
+		releaseClosedRowKept(agent)
+	}
+	core.DieFriction(fmt.Sprintf("release: could not remove the verified roster row of '%s': %s", agent, text.SanitizeCause(removeErr.Error())), 4, frictionLogPath, "release")
+}
+
+// releaseClosedRowKept refuses a release whose roster row changed while the
+// terminal was closing: the close cannot be undone, so the message says so.
+func releaseClosedRowKept(agent string) {
+	core.DieFriction(fmt.Sprintf("release: the terminal was closed and the row was kept: the roster row for '%s' changed while it closed; retry", agent), 4, frictionLogPath, "release")
 }

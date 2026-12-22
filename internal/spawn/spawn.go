@@ -41,6 +41,12 @@ var busyRetryDelay = time.Second
 const (
 	herdrStartTimeout = 30 * time.Second
 	startPollWindow   = 5 * time.Second
+	// firstRunReadWindow is how long after its first screen read each hc
+	// SOH-811b first-run gate re-reads before deciding (F5): the second
+	// read is the decision, and the first read is the fallback only when
+	// the second read fails. The piThinkingReadWindow pattern, one second
+	// instead of pi's two.
+	firstRunReadWindow = time.Second
 	// mcpCodexListTimeoutMs caps the `codex mcp list --json` run the
 	// per-server MCP-off translation needs (DJA-392 fatia 2 R2).
 	mcpCodexListTimeoutMs = 10000
@@ -174,6 +180,10 @@ func piManagedLaunch(ctx *core.Config, env platform.Env, kind, stateDir, cwd str
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
 		return nil
 	}
+	// SOH-860 round 2 (F1): the capability probe observes the exact pi the
+	// worker runs with the worker's effective environment — the caller's,
+	// then the family, the snapshot and the profile, the final start's
+	// order — which the caller hands over already built.
 	if !piSupportsExplicitExtension(env, cwd) {
 		return nil
 	}
@@ -777,7 +787,7 @@ func lastRosterRows(rows []string) []string {
 // Return the exact row that passed selection, so emission can verify it again.
 func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wantMcp, wantEffort, ompPolicy string, ctx *core.Config, env platform.Env, cwd, sd string) (string, string, bool) {
 	svc := backend.New(env)
-	multi := core.Cfg(ctx, "multi_role", "on", env)
+	multi := core.CfgDefault(ctx, "multi_role", env)
 	blockedName, blockedCause, crossHit := "", "", ""
 	for _, line := range lastRosterRows(core.RosterRows(sd)) {
 		if line == "" {
@@ -1003,8 +1013,18 @@ func fieldAt(values []string, i int) string {
 
 // warnStartupBlocked prints the reason the start was refused and leaves the
 // pane open for the operator. The retired kinds never reach a start, so the
-// only refusing verdicts here come from the Agy and pi sign-in selectors.
-func warnStartupBlocked(name, kind, state, terminal string, ev startup.Evaluation, ctx *core.Config, env platform.Env) {
+// refusing verdicts here come from the Agy and pi sign-in selectors and the
+// SOH-811 claude first-run and agy folder-trust screens; cwd names the
+// worker's directory in the trust screen's fixed next step. clearLineSent
+// carries SOH-811b F4: when the legacy given-pane or busy-retry path
+// already sent the \x15 clear-line before the start, the SOH-811 blocked
+// messages say what was sent instead of "no input was sent"; every other
+// path never types, and keeps the claim.
+func warnStartupBlocked(name, kind, state, terminal, cwd string, ev startup.Evaluation, clearLineSent bool, ctx *core.Config, env platform.Env) {
+	inputClaim := "no input was sent"
+	if clearLineSent {
+		inputClaim = "a clear-line character (Ctrl-U) was sent before the assistant started and nothing was typed into the dialog"
+	}
 	if kind == "pi" && ev.Reason == startup.ReasonSignInRequired {
 		if terminal == "" {
 			terminal = "<terminal>"
@@ -1012,11 +1032,31 @@ func warnStartupBlocked(name, kind, state, terminal string, ev startup.Evaluatio
 		Warn(fmt.Sprintf("agent '%s' (pi) startup is blocked: pi is asking how to sign in (authentication selector); no input was sent; press Escape in the worker terminal (hc keys %s esc) to dismiss it, or sign in yourself, then dispatch again", name, terminal), ctx, env, "spawn")
 		return
 	}
+	if kind == "claude" && ev.Reason == startup.ReasonSignInRequired {
+		Warn(fmt.Sprintf("agent '%s' (claude) startup is blocked: claude is asking whether to use ANTHROPIC_API_KEY from the environment; unset ANTHROPIC_API_KEY (or ANTHROPIC_AUTH_TOKEN) for this worker, or answer the question once in a manual claude session; %s; the worker's terminal is left open for you", name, inputClaim), ctx, env, "spawn")
+		return
+	}
+	if kind == "claude" && ev.Reason == startup.ReasonFirstUseWizard {
+		Warn(fmt.Sprintf("agent '%s' (claude) startup is blocked: claude has not finished its first-run setup for this config dir; run claude once in a terminal with the same config dir, then spawn again; %s; the worker's terminal is left open for you", name, inputClaim), ctx, env, "spawn")
+		return
+	}
+	if kind == "agy" && ev.Reason == startup.ReasonWorkspaceTrust {
+		Warn(fmt.Sprintf("agent '%s' (agy) startup is blocked: agy is asking to trust %s; open agy once in that folder and accept, then spawn again; %s; the worker's terminal is left open for you", name, cwd, inputClaim), ctx, env, "spawn")
+		return
+	}
 	if ev.Reason == startup.ReasonSignInRequired {
 		Warn(fmt.Sprintf("agent '%s' (%s) startup is not ready: Agy requires Google OAuth sign-in (state %s); no input was sent; complete sign-in in the pane", name, kind, state), ctx, env, "spawn")
 		return
 	}
 	Warn(fmt.Sprintf("agent '%s' (%s) startup is not ready: the startup is unverified (state %s); no input was sent — read the pane (herdr agent read %s --source visible) and answer it yourself (herdr agent send-keys %s <keys>; herdr agent wait %s --timeout 60000)", name, kind, state, name, name, name), ctx, env, "spawn")
+}
+
+// soh811FirstRunRead is one bounded visible read of the worker's terminal
+// for the SOH-811b first-run gates: the same read shape the gates already
+// spent (source visible, 40 lines), on the spawned terminal only.
+func soh811FirstRunRead(svc transport.Services, pane string) (string, bool) {
+	reply := svc.Runtime.Read(context.Background(), transport.Target{ID: pane}, transport.Read{Source: "visible", Lines: intPtr(40)}, transport.Call{})
+	return reply.Value, reply.Err == nil && reply.Valid
 }
 
 // gateReuse assesses the visible screen before an eligible reuse emits ready.
@@ -1080,7 +1120,7 @@ func gateReuseRow(svc transport.Services, name, role, kind, sd, line string, ctx
 	}
 	out.Set("startup_evidence", jsonjs.O(startup.FieldState, state, startup.FieldReason, ev.Reason, startup.FieldSource, ev.Source))
 	w.line(out)
-	warnStartupBlocked(name, kind, state, "", ev, ctx, env)
+	warnStartupBlocked(name, kind, state, "", cwd, ev, false, ctx, env)
 	_, _ = fmt.Fprint(platform.Stdout, screen)
 	platform.Die("", 7)
 }
@@ -1183,6 +1223,12 @@ type spawnOptions struct {
 	// worker's PATH at exec; nil when the key is absent or not applied (the
 	// legacy transport and Windows warn instead).
 	pathPrepend []string
+	// workerEnv is the resolved worker.env.<NAME> family (SOH-860): the
+	// environment entries the native Core backend merges into the worker's
+	// environment at exec, below the --env-from snapshot and the launch
+	// profile's overrides; nil when the family is absent or not applied (the
+	// legacy transport warns instead).
+	workerEnv map[string]string
 	// ompLaunch pins the legacy agent.start terminal until startup confirms
 	// the session. The confirmed observation supplies the reuse receipt.
 	ompLaunch         *ompStartupAgent
@@ -1195,6 +1241,20 @@ type spawnOptions struct {
 	piStartScreen      string
 	piStartScreenOK    bool
 	piStartScreenTried bool
+	// agyStartScreen is hc's post-ready screen read of a fresh agy terminal,
+	// the same bounded start-window read the pi gate uses (piStartScreen);
+	// SOH-811's folder-trust gate decides on it.
+	agyStartScreen      string
+	agyStartScreenOK    bool
+	agyStartScreenTried bool
+	// agyStartScreenAt stamps that first read so the SOH-811b gate can take
+	// its second read about firstRunReadWindow after it (F5).
+	agyStartScreenAt time.Time
+	// startInput records what startAgent typed into the pane before the
+	// start (SOH-811b F4); a pointer field, so startAgent's value copy
+	// still writes it. Nil when the caller does not need the record (the
+	// hc path never types).
+	startInput *startInput
 	// SOH-548: the effective-model check of a fresh opencode worker.
 	// modelCheckRan gates the spawn JSON keys; modelVerified is false when
 	// neither the database nor the footer could be read.
@@ -1563,7 +1623,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if kind == "" {
 		core.DieFriction(fmt.Sprintf("role %s has no default kind; pass --kind", o.role), 3, "", "")
 	}
-	warnBeforeAdmission(func() { warnDistributedKind(o.role, res) })
+	warnBeforeAdmission(func() { warnDistributedKind(o.role, res); warnDroppedConfigDir(res, ctx, env, warn) })
 	// R316: login_shell=on starts a native worker through the caller's login
 	// shell. Refused here, before any warning, reuse or terminal; the roster
 	// and the JSON keep the agent's own argv.
@@ -1574,6 +1634,13 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// warning, reuse or terminal; the legacy transport and Windows warn once
 	// that the key is not applied.
 	o.pathPrepend = resolvePathPrepend(ctx, env, warn)
+	// SOH-860: worker.env.<NAME> entries reach the native worker's own
+	// environment at exec, without --env-from or --fresh. Resolved and
+	// validated here, before any warning, reuse or terminal; {repo_root}
+	// expands to the git top-level of the worker's cwd and refuses the spawn
+	// outside a repository; the legacy transport warns once that the family
+	// is not applied.
+	o.workerEnv = resolveWorkerEnv(ctx, env, o.cwd, warn)
 	var sources laneReuseSources
 	kindSetting := sources.changeSetting("kind", o.role, res)
 	if _, ok := platform.FindExecutable(kinds.KindExe(kind), env, platform.Current()); !ok {
@@ -1660,7 +1727,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		o.reuse = "off"
 	}
 	if o.reuse == "" {
-		o.reuse = core.Cfg(ctx, "reuse_workers", "on", env)
+		o.reuse = core.CfgDefault(ctx, "reuse_workers", env)
 	}
 	native, argsSource := configNativeArgsSource(kind, lane, o.role, ctx, env, cwd, nil)
 	sources.args = argsSource
@@ -1865,7 +1932,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		for _, row := range goneRows {
 			fields := strings.Split(row, "\t")
 			gone := fieldAt(fields, 0)
-			removed, err := core.RosterRemoveIf(sd, fieldAt(fields, 1), row)
+			removed, err := core.RosterRemoveAllIf(sd, fieldAt(fields, 1), row)
 			if err != nil {
 				core.DieFriction(fmt.Sprintf("spawn: could not remove stale worker '%s': %s", gone, text.SanitizeCause(err.Error())), 4, "", "")
 			}
@@ -2057,7 +2124,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}()
 	created, placement, autoRegrid := false, "given", false
 	configuredOwned := false
-	layoutMode := core.Cfg(ctx, "layout", "split", env)
+	layoutMode := core.CfgDefault(ctx, "layout", env)
 	focusBefore := ""
 	if env.Get("SOHO_TRANSPORT") != "hc" {
 		focusBefore = layout.UIFocusedPane(env)
@@ -2179,7 +2246,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// The query also gets the absolute worker executable this spawn
 		// resolved, so the Core's own PATH cannot divert it to a different
 		// harness than the one the worker runs.
-		outcome := grokWorkerCatalog(svc, o.pane, created, o.cwd, sd, env, o.loginShell, o.envDrop, o.workerExe)
+		outcome := grokWorkerCatalogWithEnv(svc, o.pane, created, o.cwd, sd, env, o.loginShell, o.envDrop, o.workerExe, effectivePreSpawnEnv(env, &o))
 		if message := kinds.GrokEffortCatalogWarning(o.model, o.effort, outcome); message != "" {
 			warn(message, ctx, env, "spawn")
 		}
@@ -2215,6 +2282,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		if kind == "omp" {
 			o.ompLaunch = &ompStartupAgent{}
 		}
+		o.startInput = &startInput{}
 		blocked = startAgent(o, kind, env, created, agentArgs)
 	}
 	layout.RestoreFocusIfStolen(focusBefore, o.pane, o.direction, env)
@@ -2268,7 +2336,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// unverified.
 	if !blocked && env.Get("SOHO_TRANSPORT") != "hc" && kind == "opencode" && o.model != "" {
 		o.modelCheckRan = true
-		check := verifyOpenCodeStartModel(svc.Runtime, env, o.name, o.cwd, o.model, launchAt, openCodeStartDeadline(launchAt, o.timeout))
+		check := verifyOpenCodeStartModelLegacy(svc.Runtime, env, o.name, o.cwd, o.model, launchAt, openCodeStartDeadline(launchAt, o.timeout))
 		switch check.state {
 		case openCodeModelMismatch:
 			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: o.name}, transport.Call{})
@@ -2277,7 +2345,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			}
 			core.DieFriction(o.outputText(openCodeModelMismatchMessage(o.name, o.model, check.effective, env)), 7, "", "spawn")
 		case openCodeModelUnreadable:
-			Warn(openCodeModelUnreadableMessage(o.name, env), ctx, env, "spawn")
+			Warn(openCodeModelUnreadableMessage(o.name, env, check.footer), ctx, env, "spawn")
 		default:
 			o.modelVerified = true
 			o.effectiveModel = check.effective
@@ -2285,8 +2353,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 	}
 	for _, stale := range staleRosterLines(sd, o.name, o.pane) {
-		core.RosterRemove(sd, stale[0])
-		Warn(fmt.Sprintf("replaced the stale roster line of '%s' (pane %s)", stale[0], stale[1]), ctx, env, "spawn")
+		removeStaleRosterRow(sd, stale, ctx, env)
+		// The helper compares the full row under the roster lock.
 	}
 	// DJA-392 fatia 2 R2: the effective MCP choice (inherit, none or a
 	// canonical list, DJA-693) has a fixed column. Reopen passes it to the
@@ -2337,7 +2405,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			if closed.Err != nil || !closed.Value {
 				Warn(fmt.Sprintf("spawn: could not close '%s' after the worker jail read-only sidecar could not be written; it may still hold the name '%s'", o.pane, o.name), ctx, env, "spawn")
 			}
-			core.RosterRemove(sd, o.name)
+			removeJailRosterRow(sd, o, row, ctx, env)
 			RemoveJailReadOnlySidecar(sd, o.name)
 			core.DieFriction("spawn: worker jail read-only sidecar could not be written; closed the just-launched worker", 4, "", "spawn")
 		}
@@ -2425,7 +2493,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			}
 			agyLoginScreen = reply.Value
 			startupGate, startupGateEv, blocked = true, ev, true
-			warnStartupBlocked(o.name, kind, lastState, o.pane, ev, ctx, env)
+			warnStartupBlocked(o.name, kind, lastState, o.pane, cwd, ev, o.clearLineSentAt(), ctx, env)
 		}
 	}
 	// SOH-685: a fresh hc pi can report ready while pi's authentication
@@ -2440,7 +2508,64 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		if ev := startup.EvaluatePiLogin(o.piStartScreen, o.piStartScreenOK); ev.Refuses() {
 			piLoginScreen = o.piStartScreen
 			startupGate, startupGateEv, blocked = true, ev, true
-			warnStartupBlocked(o.name, kind, lastState, o.pane, ev, ctx, env)
+			warnStartupBlocked(o.name, kind, lastState, o.pane, cwd, ev, o.clearLineSentAt(), ctx, env)
+		}
+	}
+	// SOH-811: a fresh claude can report ready while its first-run API-key
+	// question or onboarding theme screen owns its frame, and a fresh hc agy
+	// while its folder-trust screen is up. Both refuse through the same
+	// blocked path as the selectors above — the worker's terminal stays
+	// open for the operator. The gate order: the hc claude folder-trust
+	// dialog already refused inside the start window, and the legacy Agy
+	// sign-in selector above keeps its earlier gate; these two run after
+	// them, before the pi readiness proof below. The hc claude read is one
+	// bounded visible read (the fx gate's pattern); the legacy claude gate
+	// decides on the start window's screen and spends no read.
+	claudeFirstRunScreen := ""
+	if kind == "claude" && !blocked {
+		screen, screenOK := lastScreen, strings.TrimSpace(lastScreen) != ""
+		if env.Get("SOHO_TRANSPORT") == "hc" {
+			// SOH-811b E2 (F5): the latest screen decides. One bounded
+			// visible read, then a second about firstRunReadWindow after the
+			// first (the piThinkingReadWindow pattern); the second read is
+			// the decision, and the first is the fallback only when the
+			// second read fails.
+			firstReadAt := time.Now()
+			screen, screenOK = soh811FirstRunRead(svc, o.pane)
+			if remaining := firstRunReadWindow - time.Since(firstReadAt); remaining > 0 {
+				time.Sleep(remaining)
+			}
+			if second, secondOK := soh811FirstRunRead(svc, o.pane); secondOK {
+				screen, screenOK = second, true
+			}
+		}
+		if ev := startup.EvaluateClaudeFirstRun(screen, screenOK); ev.Refuses() {
+			claudeFirstRunScreen = screen
+			startupGate, startupGateEv, blocked = true, ev, true
+			warnStartupBlocked(o.name, kind, lastState, o.pane, cwd, ev, o.clearLineSentAt(), ctx, env)
+		}
+	}
+	// SOH-811: the hc agy gate decides on the start-window read the start
+	// spends (agyStartScreen, the same window read the pi gate uses) plus
+	// the SOH-811b re-read below. The legacy Agy selector above never runs
+	// on hc.
+	agyTrustScreen := ""
+	if kind == "agy" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked && o.agyStartScreenTried {
+		// SOH-811b E2 (F5): the start-window read above is the first read;
+		// the gate takes the second about firstRunReadWindow after it and
+		// decides on the second, falling back to the first only when the
+		// second read fails.
+		screen, screenOK := o.agyStartScreen, o.agyStartScreenOK
+		if remaining := firstRunReadWindow - time.Since(o.agyStartScreenAt); remaining > 0 {
+			time.Sleep(remaining)
+		}
+		if second, secondOK := soh811FirstRunRead(svc, o.pane); secondOK {
+			screen, screenOK = second, true
+		}
+		if ev := startup.EvaluateAgyTrust(screen, screenOK); ev.Refuses() {
+			agyTrustScreen = screen
+			startupGate, startupGateEv, blocked = true, ev, true
+			warnStartupBlocked(o.name, kind, lastState, o.pane, cwd, ev, o.clearLineSentAt(), ctx, env)
 		}
 	}
 	// SOH-779: after the login gate, a fresh hc pi proves its readiness
@@ -2534,6 +2659,26 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			warnOnce("pi-thinking:"+o.model+":"+o.effort, fmt.Sprintf("spawn: pi shows thinking '%s' for '%s' where '%s' was asked; this model may not offer '%s'", effortEffective, o.name, o.effort, o.effort), ctx, env, cwd, admissionOnly, warn)
 		}
 	}
+	if kind == "opencode" && env.Get("SOHO_TRANSPORT") == "hc" && o.modelCheckRan && o.modelVerified {
+		base, configuredVariant := splitOpenCodeModelRef(o.model)
+		requestedVariant := configuredVariant
+		if requestedVariant == "" {
+			requestedVariant = o.effort
+		}
+		if kinds.EffortRank(o.effectiveVariant) > 0 {
+			effortEffective = o.effectiveVariant
+		}
+		if requestedVariant != "" && o.effectiveVariant != requestedVariant {
+			shown := openCodeWarningVariant(o.effectiveVariant)
+			message := ""
+			if shown == "" {
+				message = fmt.Sprintf("spawn: opencode model '%s' may not offer variant '%s'; it runs at its default", base, requestedVariant)
+			} else {
+				message = fmt.Sprintf("spawn: opencode model '%s' opened variant '%s' where '%s' was asked; a choice stored in opencode for this model can win; use /variants in the worker to change it", base, shown, requestedVariant)
+			}
+			warnOnce("opencode-variant:"+base+":"+requestedVariant, message, ctx, env, cwd, admissionOnly, warn)
+		}
+	}
 	out := jsonjs.O("name", o.name, "pane_id", o.pane, "kind", kind, "role", o.role, "family", family, "created_pane", created, "layout", layoutMode, "placement", placement, "effort", defaultValue(o.effort, "default"), "model", defaultValue(o.model, "default"), "model_spec", modelSpec, "model_choice", modelChoice, "approvals", defaultValue(o.approvals, "auto"), "agent_args", strings.Join(agentArgs, " "), "status", func() string {
 		if blocked {
 			return "blocked_at_startup"
@@ -2595,7 +2740,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		out.Set("startup_evidence", jsonjs.O(startup.FieldState, lastState, startup.FieldReason, startupGateEv.Reason, startup.FieldSource, startupGateEv.Source))
 	}
 	o.jsonWriter.line(o.outputObject(out))
-	if autoRegrid && core.Cfg(ctx, "regrid", "on", env) == "on" {
+	if autoRegrid && core.CfgDefault(ctx, "regrid", env) == "on" {
 		layout.AutoRegrid(ctx, env, cwd, "regrid after spawn failed; panes left as inserted (see friction)")
 	}
 	if blocked {
@@ -2613,6 +2758,12 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			screen = agyLoginScreen
 		} else if piLoginScreen != "" {
 			screen = piLoginScreen
+		} else if claudeFirstRunScreen != "" || agyTrustScreen != "" {
+			// SOH-811 (correction F2): the blocked path prints no screen
+			// text at all — the warning above carries the fixed text, the
+			// dialog's reason, the next step and the cwd, and the screen
+			// may hold the API key's echo, so nothing of it is printed.
+			screen = ""
 		} else if env.Get("SOHO_TRANSPORT") == "hc" {
 			reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible", Lines: lines}, transport.Call{})
 			if reply.Err != nil || !reply.Valid {
@@ -2772,7 +2923,12 @@ func launchArgs(kind, approvals, model, effort string, ctx *core.Config, env pla
 	} else {
 		out = append(out, profile.ModelArgs...)
 	}
-	out = append(out, kinds.KindEffortArgs(kind, effort, model, env, warn)...)
+	if kind == "opencode" && env.Get("SOHO_TRANSPORT") == "hc" && profile.Name == kinds.OpenCodePrimaryProfile {
+		// The native profile carries the effort as a model variant; there is
+		// no TUI effort flag to warn about on this path.
+	} else {
+		out = append(out, kinds.KindEffortArgs(kind, effort, model, env, warn)...)
+	}
 	out = append(out, profile.ExtraArgs...)
 	return out
 }
@@ -2844,6 +3000,20 @@ func busyLane(lane, name, hint, role string, ctx *core.Config, env platform.Env,
 	core.Warn(public.outputText(hint), filepath.Join(core.StateDirPath(ctx, env, cwd), "friction.log"), "spawn")
 	platform.Die("", 10)
 }
+
+// startInput is the record of the input startAgent sends before the start
+// (SOH-811b F4).
+type startInput struct {
+	// clearLineSent is true when the legacy \x15 clear-line was sent.
+	clearLineSent bool
+}
+
+// clearLineSentAt reports whether startAgent sent the legacy \x15
+// clear-line before this start (given pane or busy retry, SOH-811b F4).
+func (o spawnOptions) clearLineSentAt() bool {
+	return o.startInput != nil && o.startInput.clearLineSent
+}
+
 func startAgent(o spawnOptions, kind string, env platform.Env, created bool, args []string) bool {
 	svc := backend.New(env)
 	if o.launchProfile.Name != "" {
@@ -2854,7 +3024,12 @@ func startAgent(o spawnOptions, kind string, env platform.Env, created bool, arg
 		if kind != "omp" && startup.CurrentPlatform() != "win32" && (!created || tries > 0) {
 			// Send the raw character as text: a key event can still be
 			// encoded by a departing agent's kitty keyboard mode.
-			_ = rt.SendText(context.Background(), transport.Target{ID: o.pane}, "\x15", transport.Call{})
+			if sent := rt.SendText(context.Background(), transport.Target{ID: o.pane}, "\x15", transport.Call{}); sent.Err == nil && sent.Value && o.startInput != nil {
+				// SOH-811b F4: record the clear-line so the SOH-811
+				// blocked messages say what was sent instead of claiming
+				// "no input was sent".
+				o.startInput.clearLineSent = true
+			}
 		}
 		rep := rt.Start(context.Background(), transport.Start{Name: o.name, Kind: kind, PaneID: o.pane, Timeout: o.timeout, Args: args, HooksOff: o.hooksOff}, transport.Call{Timeout: time.Duration(startWrapperTimeoutMs(o.timeout)) * time.Millisecond})
 		out := rep.Value
@@ -2918,7 +3093,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	// private state dir, and is attached only to this launch's actual argv.
 	// The persisted roster native args and the user's saved argv never see
 	// the generated -e path.
-	managed := piManagedLaunch(ctx, env, kind, o.registryDir, o.cwd)
+	managed := piManagedLaunch(ctx, effectivePreSpawnEnv(env, o), kind, o.registryDir, o.cwd)
 	caller := svc.Runtime.Caller()
 	// The jailed opt-in stages only the worker's own report directory here,
 	// after every gate has refused what cannot launch and before the
@@ -3008,7 +3183,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 			// persisted native args or the user's configured argv.
 			attemptArgs = append(append([]string(nil), args...), "-e", managed.AssetPath)
 		}
-		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvFrom: envFrom, EnvDrop: o.envDrop, PathPrepend: o.pathPrepend, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
+		start := transport.Start{Name: o.name, Kind: kind, Cwd: o.cwd, Timeout: o.timeout, Args: attemptArgs, LaunchProfile: o.launchProfile.Name, EnvOverrides: overrides, EnvFrom: envFrom, EnvDrop: o.envDrop, WorkerEnv: o.workerEnv, PathPrepend: o.pathPrepend, HooksOff: o.hooksOff, LoginShell: o.loginShell, RegistryDir: o.registryDir, Agent: o.name}
 		if kind == "grok" {
 			start.ResolvedExecutable = o.workerExe
 		}
@@ -3148,6 +3323,21 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 					platform.Die("", 7)
 				}
 			}
+			if kind == "agy" {
+				// SOH-811: the folder-trust gate needs one start-screen read;
+				// this is the same bounded start-window read the pi gate
+				// spends above, once per fresh agy start. SOH-811b (F5) stamps
+				// it: the gate takes its second read about
+				// firstRunReadWindow later and decides on that one, this read
+				// being the fallback only when the second fails. An
+				// unreadable screen never refuses.
+				o.agyStartScreenAt = time.Now()
+				reply := svc.Runtime.Read(context.Background(), transport.Target{ID: rep.Value}, transport.Read{Source: "visible", Lines: intPtr(40)}, transport.Call{})
+				o.agyStartScreenTried = true
+				if reply.Err == nil {
+					o.agyStartScreen, o.agyStartScreenOK = reply.Value, true
+				}
+			}
 			if kind == "opencode" && o.model != "" {
 				// SOH-548: verify before the spawn says ready that opencode
 				// opened the requested model and not the one its recents
@@ -3157,7 +3347,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				// unverified. The refusal runs before the worker-exit join
 				// so it leaves no live registration behind.
 				o.modelCheckRan = true
-				check := verifyOpenCodeStartModel(svc.Runtime, env, rep.Value, o.cwd, o.model, startAt, openCodeStartDeadline(startAt, o.timeout))
+				check := verifyOpenCodeStartModel(svc.Runtime, env, rep.Value, o.cwd, kinds.OpenCodeLaunchModel(o.model, o.effort), startAt, openCodeStartDeadline(startAt, o.timeout))
 				switch check.state {
 				case openCodeModelMismatch:
 					closed := svc.Runtime.Close(context.Background(), transport.Target{ID: rep.Value}, transport.Call{})
@@ -3170,7 +3360,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 					warnHcStartup(o, env, openCodeModelMismatchMessage(o.name, o.model, check.effective, env))
 					platform.Die("", 7)
 				case openCodeModelUnreadable:
-					warnHcStartup(o, env, openCodeModelUnreadableMessage(o.name, env))
+					warnHcStartup(o, env, openCodeModelUnreadableMessage(o.name, env, check.footer))
 				default:
 					o.modelVerified = true
 					o.effectiveModel = check.effective
@@ -3743,21 +3933,21 @@ func lastLines(s string, n int) string {
 	}
 	return strings.Join(lines, " / ")
 }
-func staleRosterLines(sd, name, pane string) [][2]string {
-	seen := map[string]bool{}
-	var out [][2]string
+func staleRosterLines(sd, name, pane string) []string {
+	var out = staleRosterLinesHookOutput()
+	seen := make(map[string]bool)
 	for _, line := range core.RosterRows(sd) {
-		if line == "" {
+		if line == "" || seen[line] {
 			continue
 		}
+		seen[line] = true
 		f := strings.Split(line, "\t")
 		nm, pn := fieldAt(f, 0), fieldAt(f, 1)
-		if nm == "" || seen[nm] {
+		if nm == "" {
 			continue
 		}
 		if nm == name || pane != "" && pn == pane {
-			seen[nm] = true
-			out = append(out, [2]string{nm, pn})
+			out = append(out, line)
 		}
 	}
 	return out
@@ -4043,10 +4233,13 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		// so every listing of this spawn (initial, neutral and the override
 		// check, plus codexProjectAbove) runs with that same home. The clone
 		// keeps the caller's environment untouched; without a config dir the
-		// env passes through byte-identical.
-		mcpEnv := env
+		// env passes through byte-identical. SOH-860 round 2 (F1): the
+		// listing runs in the worker's effective environment — caller, then
+		// the family, the --env-from snapshot and the profile, the final
+		// start's order — and this explicit flag channel stays above them.
+		mcpEnv := effectivePreSpawnEnv(env, &o)
 		if o.configDir != "" {
-			mcpEnv = env.Clone()
+			mcpEnv = mcpEnv.Clone()
 			mcpEnv["CODEX_HOME"] = o.configDir
 		}
 		mcpArgs, ok, reason, stayOn, projectOnly, missing := codexMcpTranslate(mcpEnv, o.cwd, keep)
@@ -4078,7 +4271,10 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		keyNames := strings.Join(names, ",")
 		switch kind {
 		case "pi":
-			present, reason := mcpPiListNames(env, o.cwd)
+			// SOH-860 round 2 (F1): the listing runs in the worker's
+			// effective environment — caller, family, snapshot, profile, the
+			// final start's order.
+			present, reason := mcpPiListNames(effectivePreSpawnEnv(env, &o), o.cwd)
 			if reason != "" {
 				warn(fmt.Sprintf("spawn: pi could not list its MCP servers (%s); '%s' keeps the user's MCP servers", reason, o.name), ctx, env, "spawn")
 			} else if !mcpNamePresent(core.McpNames(o.mcp), present) {
@@ -4128,7 +4324,7 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 	if resume := ResumeArg(kind, agentArgs); resume != "" {
 		core.DieFriction(fmt.Sprintf("spawn: '%s' would make %s resume an earlier session instead of starting a new one (for claude, -c is --continue: it resumes the orchestrator's conversation in this cwd). Remove it from the native args; codex-only flags belong in args.codex", resume, kind), 2, "", "")
 	}
-	return native, agentArgs
+	return native, claudeTrustArgs(o, kind, ctx, env, admissionOnly, agentArgs)
 }
 
 // CmdSpawnReopen starts the replacement worker. Its recorded name does not
@@ -4248,4 +4444,14 @@ func codexSpawnModelEnv(env platform.Env, kind, configDir string) platform.Env {
 	clone := env.Clone()
 	clone["CODEX_HOME"] = configDir
 	return clone
+}
+
+// staleRosterLinesHook is a nil-by-default test interleaving seam.
+var staleRosterLinesHook func()
+
+func staleRosterLinesHookOutput() []string {
+	if staleRosterLinesHook != nil {
+		staleRosterLinesHook()
+	}
+	return []string{}
 }

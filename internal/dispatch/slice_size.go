@@ -1,12 +1,16 @@
 package dispatch
 
-// SOH-585 (stage a): the slice size of a dispatch brief. An edit-role brief
-// whose Owned files section names more paths or more directories than the
-// configured limits is refused with exit 2 — in brief_lint=warn and strict
-// alike — unless the brief declares the exception 'Slice size: large —
-// <reason>' outside fenced code with a non-empty reason. The counts are
-// recorded in the dispatch sidecar for every measured brief. The settle-time
-// warning and the skill/setup text are stage b and are not implemented here.
+// SOH-846: the slice size of a dispatch brief. An edit-role brief whose
+// Owned files section names more paths or more directories than the
+// configured limits is never refused: the limits are advisory, and the brief
+// gets one warning naming the counts and the limits and pointing at the
+// domain criterion — slice by domain, keep one subject in one slice, split
+// only across domains (front and back, code and docs, infra). The exception
+// 'Slice size: large — <reason>' outside fenced code with a non-empty reason
+// silences the warning and records its reason; an empty reason is a malformed
+// line (warn warns, strict refuses), not a size refusal. The counts are
+// recorded in the dispatch sidecar for every measured brief. The skill and
+// setup text are stage 2 and are not changed here.
 
 import (
 	"fmt"
@@ -215,16 +219,20 @@ func sliceParseExceptionRest(rest string) (reason string, ok bool) {
 	return "", false
 }
 
-// sliceSizeRefusal is the decision 3 refusal: the numbers, the limits and the
-// two ways out — break the slice into stages, each with a few files and its
-// own proof and review, or declare the exception line.
-func sliceSizeRefusal(brief string, facts sliceSizeFacts, maxPaths, maxDirs int) string {
-	return fmt.Sprintf("brief %s: Owned files declares %d paths in %d directories, over the slice size limits of %d paths and %d directories; split the slice into stages, each with a few files and its own proof and review, or declare the exception with one 'Slice size: large — <reason>' line outside fenced code", brief, facts.Paths, facts.Dirs, maxPaths, maxDirs)
+// sliceSizeAdvisory is the SOH-846 advisory: the numbers and the limits, and
+// the domain guidance — a slice is cut by domain, never refused for its size.
+func sliceSizeAdvisory(brief string, facts sliceSizeFacts, maxPaths, maxDirs int) string {
+	return fmt.Sprintf("brief %s: Owned files declares %d paths in %d directories, over the advisory slice size limits of %d paths and %d directories; slice by domain — keep one subject in one slice, split only across domains (front and back, code and docs, infra)", brief, facts.Paths, facts.Dirs, maxPaths, maxDirs)
 }
 
-// sliceSizeReasonRequired is the mention appended to the refusal when the
-// brief declares the exception with an empty or whitespace-only reason.
-const sliceSizeReasonRequired = "; the exception reason is required"
+// sliceSizeReasonRequiredFault is the malformed-line fault of SOH-846: a
+// 'Slice size: large' line with an empty or whitespace-only reason is a
+// malformed line, not a size refusal. It carries the numbers and the
+// required-reason mention on the fault channel (warn warns, strict refuses),
+// like the malformed Verify lines.
+func sliceSizeReasonRequiredFault(brief string, facts sliceSizeFacts) string {
+	return fmt.Sprintf("brief %s: Owned files declares %d paths in %d directories and the 'Slice size: large' line has no reason; the exception reason is required", brief, facts.Paths, facts.Dirs)
+}
 
 // sliceSizeExceptionWarning is the one-line warning of decision 4: with a
 // valid exception the dispatch passes and the numbers are printed.
@@ -232,27 +240,53 @@ func sliceSizeExceptionWarning(brief string, facts sliceSizeFacts, maxPaths, max
 	return fmt.Sprintf("brief %s: slice size exception declared: %d paths in %d directories (limits %d paths and %d directories)", brief, facts.Paths, facts.Dirs, maxPaths, maxDirs)
 }
 
-// SliceSizeRefusal reports the refusal the lint gives an edit brief body over
-// the slice size limits, or "" when it passes: brief_lint=off, within the
-// limits, or a valid exception. reopen calls it before it closes a worker, so
-// a redispatch the lint would refuse never leaves the replacement without its
-// brief. It records nothing in the dispatch sidecar.
-func SliceSizeRefusal(brief, body, tree string, ctx *core.Config, env platform.Env) string {
-	if core.Cfg(ctx, "brief_lint", "warn", env) == "off" {
-		return ""
+// sliceReviewRound reports whether the brief is a correction round: it carries
+// a Review: line outside fenced code, read by the reader the dispatch already
+// uses for the review path (declaredReviewValue), so an indented or fenced
+// line is no round. SOH-815: a correction round answers a review of the slice
+// it keeps, so its Owned files keep the reviewed slice's scope and its size is
+// accepted with a warning instead of refusing the dispatch.
+func sliceReviewRound(body string) bool {
+	// Only an absolute review path is a round (SOH-815 review F1): an empty
+	// or relative Review: value reads as absent, as DeclaredReview reads it.
+	return DeclaredReview(body) != ""
+}
+
+// sliceSizeReviewWarning is the SOH-815 warning of a correction round: the
+// brief passes with the numbers and the reason the exemption stands on.
+func sliceSizeReviewWarning(brief string, facts sliceSizeFacts, maxPaths, maxDirs int) string {
+	return fmt.Sprintf("brief %s: slice size accepted for a correction round: %d paths in %d directories (limits %d paths and %d directories); the brief carries a Review: line, so the reviewed slice keeps its scope", brief, facts.Paths, facts.Dirs, maxPaths, maxDirs)
+}
+
+// SliceSizeAdvisory reports the advisory the lint gives an edit brief body
+// over the slice size limits, or "" when the lint stays silent: brief_lint=off,
+// within the limits, a valid exception, or a correction round carrying a
+// Review: line (SOH-815). SOH-846: the limits are advisory — the string never
+// carries a refusal and no caller exits on the size. malformed is true when
+// the brief declares the exception with an empty or whitespace-only reason:
+// that line is malformed, not a size refusal, and the lint treats it as such
+// (warn warns, strict refuses). reopen prints the advisory before it
+// redispatches. It records nothing in the dispatch sidecar.
+func SliceSizeAdvisory(brief, body, tree string, ctx *core.Config, env platform.Env) (advisory string, malformed bool) {
+	if core.CfgDefault(ctx, "brief_lint", env) == "off" {
+		return "", false
 	}
 	aliases, _ := ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
 	facts := briefSliceSizeFacts(body, aliases, tree)
 	maxPaths, maxDirs := sliceSizeLimits(ctx, env)
 	if facts.Paths <= maxPaths && facts.Dirs <= maxDirs {
-		return ""
+		return "", false
 	}
 	if facts.Exception.Declared && facts.Exception.Reason != "" {
-		return ""
+		return "", false
 	}
-	message := sliceSizeRefusal(brief, facts, maxPaths, maxDirs)
+	// A malformed exception (no reason) stays malformed even in a correction
+	// round (SOH-815 review round 2 F1): the empty-reason rule comes first.
 	if facts.Exception.Declared {
-		message += sliceSizeReasonRequired
+		return sliceSizeReasonRequiredFault(brief, facts), true
 	}
-	return message
+	if sliceReviewRound(body) {
+		return "", false
+	}
+	return sliceSizeAdvisory(brief, facts, maxPaths, maxDirs), false
 }

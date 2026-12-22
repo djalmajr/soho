@@ -18,6 +18,7 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"reflect"
 	"strings"
 	"testing"
 
@@ -41,9 +42,135 @@ const (
 // soh769Report is the held-stamp report path the goldens name.
 const soh769Report = "$ROOT/state/ws/reports/worker-20260929T000000.md"
 
+// soh769Normalize folds one dispatch JSON line into the comparison form
+// the goldens carry (SOH-806). The baseline replaced the fixture root
+// with $ROOT in the raw line, and the comparison stays byte for byte
+// outside the root's path strings: no scalar is parsed or respelled, so
+// a line differing from the golden only in number spelling fails, and
+// the Windows port is text folding only — inside a string that carries
+// the root, the product's JSON-escaped backslash separators fold to
+// slashes and the root alone becomes $ROOT as the baseline did.
 func soh769Normalize(t *testing.T, root, out string) string {
 	t.Helper()
-	return strings.ReplaceAll(strings.TrimSpace(out), root, "$ROOT")
+	trimmed := strings.TrimSpace(out)
+	return soh769FoldRootPaths(trimmed, soh769RootVariants(root))
+}
+
+// soh769RootVariants returns the root in the forms a JSON line carries
+// it: the slash form for every non-empty root, and — only for a Windows
+// root, one whose raw form carries a backslash separator or a drive
+// letter (SOH-806 correction round 2, review F1) — the JSON-escaped
+// backslash form the product's Windows JSON emits (deduplicated, the
+// same string on POSIX when the root has no slash left to escape). A
+// POSIX root keeps only its slash form: its lines never carry the
+// escaped spelling, so generating that variant would let the comparison
+// accept a path representation the baseline rejected. Trailing
+// separators trimmed, so the root alone still matches.
+func soh769RootVariants(root string) []string {
+	slash := strings.ReplaceAll(filepath.ToSlash(root), "\\", "/")
+	slash = strings.TrimRight(slash, "/\\")
+	if slash == "" {
+		return nil
+	}
+	if !soh769WindowsRoot(root) {
+		return []string{slash}
+	}
+	escaped := strings.ReplaceAll(slash, "/", `\\`)
+	if escaped == slash {
+		return []string{slash}
+	}
+	return []string{slash, escaped}
+}
+
+// soh769WindowsRoot reports whether the raw root is a Windows path: it
+// carries a backslash separator or a drive-letter prefix (C:\... or
+// C:/...). A POSIX root — no backslash, no drive letter — carries only
+// the slash form in its JSON lines.
+func soh769WindowsRoot(root string) bool {
+	if strings.ContainsRune(root, '\\') {
+		return true
+	}
+	if len(root) >= 2 && root[1] == ':' {
+		c := root[0]
+		return ('A' <= c && c <= 'Z') || ('a' <= c && c <= 'z')
+	}
+	return false
+}
+
+// soh769FoldRootPaths folds the root's paths inside one raw dispatch
+// line: inside a JSON string, an occurrence of one of the variants that
+// ends the line, is followed by a separator or ends the string becomes
+// $ROOT, and the rest of that string — the path's remaining escaped
+// Windows separators — folds to slashes. Every other string and every
+// byte outside the strings is copied byte for byte, escapes included.
+func soh769FoldRootPaths(line string, variants []string) string {
+	var b strings.Builder
+	b.Grow(len(line))
+	inString := false
+	path := false // inside a string, past a replaced root: fold its separators
+	start := -1   // index of the current string's first byte
+	for i := 0; i < len(line); {
+		c := line[i]
+		if !inString {
+			if c == '"' {
+				inString = true
+				start = i + 1
+			}
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		if c == '"' {
+			inString, path = false, false
+			b.WriteByte(c)
+			i++
+			continue
+		}
+		if path && c == '\\' && i+1 < len(line) && line[i+1] == '\\' {
+			b.WriteByte('/')
+			i += 2
+			continue
+		}
+		if !path {
+			for _, v := range variants {
+				if !strings.HasPrefix(line[i:], v) {
+					continue
+				}
+				next := i + len(v)
+				if next < len(line) && line[next] != '/' && line[next] != '\\' && line[next] != '"' {
+					continue // a sibling continues the root's name
+				}
+				// A root-only match — the whole string is the root and at
+				// most one trailing separator — consumes that separator
+				// (SOH-843): "<root>/" and "<root>" fold alike whether the
+				// fixture root was spelled with a trailing separator or not,
+				// POSIX and drive roots included. A match after a prefix
+				// keeps the baseline fold (review F1).
+				if i != start {
+					// not a root-only string: no consumption
+				} else if next+1 < len(line) && line[next] == '/' && line[next+1] == '"' {
+					next++
+				} else if next+2 < len(line) && line[next] == '\\' && line[next+1] == '\\' && line[next+2] == '"' {
+					next += 2
+				}
+				b.WriteString("$ROOT")
+				path = true
+				i = next
+				break
+			}
+			if path {
+				continue
+			}
+		}
+		if c == '\\' && i+1 < len(line) {
+			b.WriteString(line[i : i+2]) // any other escape pair stays
+			i += 2
+			continue
+		}
+		b.WriteByte(c)
+		i++
+	}
+	return b.String()
 }
 
 // soh769RequireLine fails unless the normalized stdout is exactly want.
@@ -51,6 +178,283 @@ func soh769RequireLine(t *testing.T, root, out, want, path string) {
 	t.Helper()
 	if got := soh769Normalize(t, root, out); got != want {
 		t.Fatalf("%s JSON line=%s, want %s", path, got, want)
+	}
+}
+
+// TestSoh769NormalizeKeepsScalarSpelling is the F1.1 guard (SOH-806
+// correction round): the comparison is byte for byte outside the root's
+// path strings, so a line whose number differs from the golden only in
+// spelling — 2.0, 2e0 or 2.00 for the golden's 2 — does not normalize to
+// the golden and fails the comparison soh769RequireLine makes.
+func TestSoh769NormalizeKeepsScalarSpelling(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "fixture root")
+	line := `{"wait_status":"done","agent":"worker","env":2,"report":"` + filepath.ToSlash(root) + `/state/ws/reports/w.md"}`
+	want := `{"wait_status":"done","agent":"worker","env":2,"report":"$ROOT/state/ws/reports/w.md"}`
+	if got := soh769Normalize(t, root, line); got != want {
+		t.Fatalf("normalized=%s, want %s", got, want)
+	}
+	for _, spelling := range []string{"2.0", "2e0", "2.00"} {
+		variant := strings.Replace(line, `"env":2,`, `"env":`+spelling+`,`, 1)
+		if variant == line {
+			t.Fatalf("the fixture never carried the env scalar: %s", line)
+		}
+		if got := soh769Normalize(t, root, variant); got == want {
+			t.Fatalf("env %s equalized the golden's 2: %s", spelling, got)
+		}
+	}
+}
+
+// TestSoh769NormalizeRootBoundary is the F1.2 guard: the root alone and
+// the root as a path prefix both become $ROOT (the baseline replaced
+// both), and a sibling whose name merely starts with the root's stays
+// byte for byte.
+func TestSoh769NormalizeRootBoundary(t *testing.T) {
+	root := filepath.Join(t.TempDir(), "root")
+	slash := filepath.ToSlash(root)
+	for _, tc := range []struct{ name, in, want string }{
+		{
+			name: "root alone",
+			in:   `{"report":"` + slash + `"}`,
+			want: `{"report":"$ROOT"}`,
+		},
+		{
+			name: "root as prefix",
+			in:   `{"report":"` + slash + `/state/ws/reports/w.md"}`,
+			want: `{"report":"$ROOT/state/ws/reports/w.md"}`,
+		},
+		{
+			name: "root twice on one line",
+			in:   `{"report":"` + slash + `/a.md","duplicate_of":"` + slash + `/b.md"}`,
+			want: `{"report":"$ROOT/a.md","duplicate_of":"$ROOT/b.md"}`,
+		},
+		{
+			name: "sibling directory",
+			in:   `{"report":"` + slash + `2/state/w.md"}`,
+			want: `{"report":"` + slash + `2/state/w.md"}`,
+		},
+		{
+			name: "sibling name",
+			in:   `{"report":"` + slash + `rootx.md"}`,
+			want: `{"report":"` + slash + `rootx.md"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := soh769Normalize(t, root, tc.in); got != tc.want {
+				t.Fatalf("normalized=%s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSoh769NormalizeEscapedBackslashVariantsStayWindowsOnly is the F1
+// guard (SOH-806 correction round 2): the JSON-escaped backslash root
+// variant exists only for a Windows root. On a POSIX root the escaped
+// spelling of a child path (F1.1) and of the root alone (F1.2) is not
+// the fixture root's JSON form, so it stays byte for byte — the
+// baseline's raw replacement left it unchanged — while a Windows root's
+// escaped child still folds (F1.3). F1.4 covers the boundary roots:
+// `/` folds nothing, a trailing-separator root behaves as its kind says,
+// and the drive root `C:\` folds its escaped children. The last call
+// goes through soh769RequireLine, the golden consumer the review's probe
+// showed accepting $ROOT/state for the escaped POSIX line.
+func TestSoh769NormalizeEscapedBackslashVariantsStayWindowsOnly(t *testing.T) {
+	const posixRoot = "/tmp/root"
+	for _, tc := range []struct{ name, root, in, want string }{
+		{
+			name: "F1.1 posix escaped child stays",
+			root: posixRoot,
+			in:   `{"report":"\\tmp\\root\\state"}`,
+			want: `{"report":"\\tmp\\root\\state"}`,
+		},
+		{
+			name: "F1.2 posix escaped root alone stays",
+			root: posixRoot,
+			in:   `{"report":"\\tmp\\root"}`,
+			want: `{"report":"\\tmp\\root"}`,
+		},
+		{
+			name: "F1.1 control posix plain child folds",
+			root: posixRoot,
+			in:   `{"report":"/tmp/root/state"}`,
+			want: `{"report":"$ROOT/state"}`,
+		},
+		{
+			name: "F1.3 windows escaped child folds",
+			root: `C:\x`,
+			in:   `{"report":"C:\\x\\state"}`,
+			want: `{"report":"$ROOT/state"}`,
+		},
+		{
+			name: "F1.4 root / folds nothing",
+			root: `/`,
+			in:   `{"report":"/tmp/x"}`,
+			want: `{"report":"/tmp/x"}`,
+		},
+		{
+			name: "F1.4 posix trailing separator root folds its slash child",
+			root: "/tmp/root/",
+			in:   `{"report":"/tmp/root/state"}`,
+			want: `{"report":"$ROOT/state"}`,
+		},
+		{
+			name: "F1.4 posix trailing separator root keeps escaped child",
+			root: "/tmp/root/",
+			in:   `{"report":"\\tmp\\root\\state"}`,
+			want: `{"report":"\\tmp\\root\\state"}`,
+		},
+		{
+			name: "F1.4 windows trailing separator root folds escaped child",
+			root: `C:\x\`,
+			in:   `{"report":"C:\\x\\state"}`,
+			want: `{"report":"$ROOT/state"}`,
+		},
+		{
+			// The drive root's only variant is the trimmed "C:"; the
+			// escaped form's trailing separator pair folds like any
+			// other separator inside a root path.
+			name: "F1.4 drive root C:\\ folds escaped child",
+			root: `C:\`,
+			in:   `{"report":"C:\\x"}`,
+			want: `{"report":"$ROOT/x"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := soh769Normalize(t, tc.root, tc.in); got != tc.want {
+				t.Fatalf("normalized=%s, want %s", got, tc.want)
+			}
+		})
+	}
+	soh769RequireLine(t, posixRoot, `{"report":"\\tmp\\root\\state"}`, `{"report":"\\tmp\\root\\state"}`, "escaped POSIX root stays")
+}
+
+// TestSoh769RootVariantsPerKind is the E2 sweep: every variant the
+// normalizer can generate, the root kind that justifies it and the input
+// line that justifies generating it. The slash variant belongs to every
+// non-empty root; the escaped-backslash variant to a Windows root only;
+// a root that trims to empty generates none. Each row's input runs
+// through soh769Normalize, and a wrong-kind generation fails this table
+// or the behavioral guards TestSoh769NormalizeRootBoundary and
+// TestSoh769NormalizeFoldsWindowsSeparators.
+func TestSoh769RootVariantsPerKind(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		root     string
+		variants []string
+		in       string
+		want     string
+	}{
+		{
+			name:     "posix root keeps the slash form only",
+			root:     "/tmp/fixture root",
+			variants: []string{"/tmp/fixture root"},
+			in:       `{"report":"/tmp/fixture root/state"}`,
+			want:     `{"report":"$ROOT/state"}`,
+		},
+		{
+			name: "windows root carries the slash and escaped forms",
+			root: `C:\Users\w\AppData\Local\Temp\soh806\fixture root`,
+			variants: []string{
+				"C:/Users/w/AppData/Local/Temp/soh806/fixture root",
+				`C:\\Users\\w\\AppData\\Local\\Temp\\soh806\\fixture root`,
+			},
+			in:   `{"report":"C:\\Users\\w\\AppData\\Local\\Temp\\soh806\\fixture root\\state"}`,
+			want: `{"report":"$ROOT/state"}`,
+		},
+		{
+			name:     "root / trims to empty and generates none",
+			root:     `/`,
+			variants: nil,
+			in:       `{"report":"/tmp/x"}`,
+			want:     `{"report":"/tmp/x"}`,
+		},
+		{
+			name:     "drive root C:\\ keeps one form, the escaped identical",
+			root:     `C:\`,
+			variants: []string{"C:"},
+			in:       `{"report":"C:\\x"}`,
+			want:     `{"report":"$ROOT/x"}`,
+		},
+		{
+			name:     "slash drive-letter root is windows by the drive letter",
+			root:     "C:/x",
+			variants: []string{"C:/x", `C:\\x`},
+			in:       `{"report":"C:\\x\\state"}`,
+			want:     `{"report":"$ROOT/state"}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := soh769RootVariants(tc.root); !reflect.DeepEqual(got, tc.variants) {
+				t.Fatalf("variants=%q, want %q", got, tc.variants)
+			}
+			if got := soh769Normalize(t, tc.root, tc.in); got != tc.want {
+				t.Fatalf("normalized=%s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSoh769NormalizeFoldsWindowsSeparators is the F1.3 guard: a
+// Windows fixture root and the product's JSON-escaped backslash paths
+// fold to the goldens' slash form on any host — the root alone included
+// — while a backslash sibling of the root keeps its own name and an
+// escaped backslash outside a root path stays byte for byte.
+func TestSoh769NormalizeFoldsWindowsSeparators(t *testing.T) {
+	root := `C:\Users\w\AppData\Local\Temp\soh806\fixture root`
+	escaped := `C:\\Users\\w\\AppData\\Local\\Temp\\soh806\\fixture root`
+	for _, tc := range []struct{ name, in, want string }{
+		{
+			name: "backslash child path",
+			in:   `{"report":"` + escaped + `\\state\\ws\\reports\\w.md"}`,
+			want: `{"report":"$ROOT/state/ws/reports/w.md"}`,
+		},
+		{
+			name: "backslash root alone",
+			in:   `{"report":"` + escaped + `"}`,
+			want: `{"report":"$ROOT"}`,
+		},
+		{
+			name: "backslash sibling keeps its bytes",
+			in:   `{"report":"` + escaped + `2\\state\\w.md"}`,
+			want: `{"report":"` + escaped + `2\\state\\w.md"}`,
+		},
+		{
+			name: "escapes outside a root path stay",
+			in:   `{"raw":"a\\b","report":"` + escaped + `/x.md","note":"say \"hi\""}`,
+			want: `{"raw":"a\\b","report":"$ROOT/x.md","note":"say \"hi\""}`,
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := soh769Normalize(t, root, tc.in); got != tc.want {
+				t.Fatalf("normalized=%s, want %s", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSoh769NormalizeRootTrailingSeparator is the SOH-843 guard: a root
+// spelled with or without a trailing separator folds the root alone, with
+// or without the separator, to the same $ROOT, for a POSIX root, a C:\
+// drive root and a C:/ drive root; a child path keeps its separator.
+func TestSoh769NormalizeRootTrailingSeparator(t *testing.T) {
+	for _, tc := range []struct{ name, root, in, want string }{
+		{"posix root with separator, line with separator", "/tmp/root/", `{"r":"/tmp/root/"}`, `{"r":"$ROOT"}`},
+		{"posix root with separator, line without", "/tmp/root/", `{"r":"/tmp/root"}`, `{"r":"$ROOT"}`},
+		{"posix root without separator, line with separator", "/tmp/root", `{"r":"/tmp/root/"}`, `{"r":"$ROOT"}`},
+		{"posix root without separator, line without", "/tmp/root", `{"r":"/tmp/root"}`, `{"r":"$ROOT"}`},
+		{"posix child path keeps its separator", "/tmp/root/", `{"r":"/tmp/root/a.md"}`, `{"r":"$ROOT/a.md"}`},
+		{"backslash drive root alone, escaped separator", `C:\`, `{"r":"C:\\"}`, `{"r":"$ROOT"}`},
+		{"backslash drive root alone, no separator", `C:\`, `{"r":"C:"}`, `{"r":"$ROOT"}`},
+		{"slash drive root alone, separator", "C:/", `{"r":"C:/"}`, `{"r":"$ROOT"}`},
+		{"slash drive root alone, no separator", "C:/", `{"r":"C:"}`, `{"r":"$ROOT"}`},
+		{"drive child path", `C:\`, `{"r":"C:\\a\\b.md"}`, `{"r":"$ROOT/a/b.md"}`},
+		{"prefixed posix match keeps its separator", "/tmp/root", `{"r":"/prefix/tmp/root/"}`, `{"r":"/prefix$ROOT/"}`},
+		{"prefixed drive match keeps its separator", "C:/", `{"r":"x/C:/"}`, `{"r":"x/$ROOT/"}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := soh769FoldRootPaths(tc.in, soh769RootVariants(tc.root)); got != tc.want {
+				t.Fatalf("root %q: folded %s, want %s", tc.root, got, tc.want)
+			}
+		})
 	}
 }
 

@@ -106,9 +106,10 @@ func TestResolveLaunchProfile_NativeOpencodeExact(t *testing.T) {
 	}
 	cfg := profile.EnvOverrides["OPENCODE_CONFIG_CONTENT"]
 	// Empty inline config is the empty object, so the merged config is
-	// exactly the three pinned entries. Map keys marshal sorted, so the
-	// exact bytes are deterministic.
-	want := `{"agents":{"build":{"model":"` + model + `"}},"default_agent":"build","model":"` + model + `"}`
+	// exactly the three pinned entries. The effort is launch-only and is
+	// appended to both model references; the stored model remains separate.
+	launchModel := model + "#high"
+	want := `{"agents":{"build":{"model":"` + launchModel + `"}},"default_agent":"build","model":"` + launchModel + `"}`
 	if cfg != want {
 		t.Fatalf("empty-inline config bytes:\n got %s\nwant %s", cfg, want)
 	}
@@ -116,8 +117,8 @@ func TestResolveLaunchProfile_NativeOpencodeExact(t *testing.T) {
 	if len(parsed) != 3 {
 		t.Fatalf("expected exactly 3 root entries, got %v", parsed)
 	}
-	if parsed["model"] != model {
-		t.Fatalf("root model: expected %q, got %v", model, parsed["model"])
+	if parsed["model"] != launchModel {
+		t.Fatalf("root model: expected %q, got %v", launchModel, parsed["model"])
 	}
 	if parsed["default_agent"] != "build" {
 		t.Fatalf("default_agent: expected build, got %v", parsed["default_agent"])
@@ -127,11 +128,28 @@ func TestResolveLaunchProfile_NativeOpencodeExact(t *testing.T) {
 		t.Fatalf("agents must be an object, got %T", agents)
 	}
 	build := configModel(t, parsed, "agents", "build")
-	if m, ok := build.(map[string]any); !ok || m["model"] != model {
-		t.Fatalf("agents.build.model: expected %q, got %v", model, build)
+	if m, ok := build.(map[string]any); !ok || m["model"] != launchModel {
+		t.Fatalf("agents.build.model: expected %q, got %v", launchModel, build)
 	}
 	if len(warns) != 0 {
 		t.Fatalf("native path must not warn, got %v", warns)
+	}
+}
+
+func TestOpenCodeLaunchModelEffortAndVariant(t *testing.T) {
+	cases := []struct {
+		name, model, effort, want string
+	}{
+		{name: "effort is appended at the end", model: "provider/group/model", effort: "max", want: "provider/group/model#max"},
+		{name: "no effort leaves the reference unchanged", model: "provider/model", effort: "", want: "provider/model"},
+		{name: "configured variant wins over effort", model: "provider/model#low", effort: "max", want: "provider/model#low"},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := OpenCodeLaunchModel(tc.model, tc.effort); got != tc.want {
+				t.Fatalf("got %q, want %q", got, tc.want)
+			}
+		})
 	}
 }
 

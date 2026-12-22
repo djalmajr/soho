@@ -90,7 +90,7 @@ func TestDJA659RenamedDispatchControls(t *testing.T) {
 		// byte for byte.
 		f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 		code, out, stderr := f.run(t, "old", f.brief, "--no-wait")
-		want := "soho: agent 'old' is not in this skill's roster (spawn it first, or pass a name you spawned)\n"
+		want := "soho: agent 'old' is not in this skill's roster (spawn it first, or pass a name you spawned)" + "; " + releaseCwdRuleWant(f.root) + "\n"
 		if code != 3 || out != "" || stderr != want {
 			t.Fatalf("code=%d out=%q stderr=%q, want code 3, exactly empty stdout, stderr=%q", code, out, stderr, want)
 		}

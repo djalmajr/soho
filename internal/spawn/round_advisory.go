@@ -13,15 +13,16 @@ package spawn
 // path already reads (lastRosterRows/core.RosterRows and agentGetState), the
 // dispatch sidecars that record the slice keys — walked once per spawn in a
 // single pass, never once per slice key — and the read-only ledger of
-// internal/rounds, which is read only for a slice whose last-round worker
-// passes the roster and idle checks. Only live idle workers count — a roster
-// row in this state dir whose transport state the reuse path accepts as
-// idle ("idle" or "done", the states eligible() reads) — and a ledger that
-// cannot be read is skipped silently. Spawn status, the JSON result and the
-// exit code do not change: the lines go to stderr and nothing else is
-// written. The role kind comes from the role's own rule, the same one the
-// dispatch round identity uses: an edit role is the slice's author, a review
-// role its reviewer; a role that is neither gets no advisory.
+// internal/rounds, built from the rounds that pass already read
+// (rounds.LedgerFrom, SOH-803) and read only for a slice whose last-round
+// worker passes the roster and idle checks. Only live idle workers count:
+// a roster row in this state dir whose transport state the reuse path
+// accepts as idle ("idle" or "done", the states eligible() reads) — and a
+// ledger that cannot be read is skipped silently. Spawn status, the JSON
+// result and the exit code do not change: the lines go to stderr and nothing
+// else is written. The role kind comes from the role's own rule, the same one
+// the dispatch round identity uses: an edit role is the slice's author, a
+// review role its reviewer; a role that is neither gets no advisory.
 
 import (
 	"fmt"
@@ -69,7 +70,9 @@ func roundAdvisoryHolders(sd, role string, rt transport.Transport, env platform.
 	}
 	// The sidecars are read once per spawn: the single pass indexes every
 	// recorded round by slice key, so no slice key costs another walk of the
-	// state dir (the correction round's F1).
+	// state dir (the correction round's F1), and the ledger of an idle holder's
+	// slice is built from those recorded rounds instead of re-listing the state
+	// dir (SOH-803).
 	index := roundAdvisoryIndex(sd)
 	if len(index) == 0 {
 		return
@@ -100,10 +103,10 @@ func roundAdvisoryHolders(sd, role string, rt transport.Transport, env platform.
 		if state != "idle" && state != "done" {
 			continue
 		}
-		// The read-only ledger: an unreadable one is skipped silently
-		// (decision 2), and a slice without open P0–P2 findings needs no
-		// correction pointer.
-		ledger, err := rounds.LedgerOf(sd, key)
+		// The read-only ledger, from the rounds the single pass already read:
+		// an unreadable one is skipped silently (decision 2), and a slice without
+		// open P0–P2 findings needs no correction pointer.
+		ledger, err := rounds.LedgerFrom(roundAdvisoryLedgerRounds(index[key]), key)
 		if err != nil || len(ledger.Open) == 0 {
 			continue
 		}
@@ -124,11 +127,15 @@ func roundAdvisoryHolders(sd, role string, rt transport.Transport, env platform.
 var roundAdvisoryReadSidecar = core.ReadScratchReport
 
 // roundAdvisoryRound is one dispatch round the advisory's single pass
-// recorded for a slice key: the round's role kind, the worker the sidecar
-// name carries (empty when the name carries none) and the name's ordering
-// pieces.
+// recorded for a slice key: the round's number and role kind, the report path
+// it records, the worker the sidecar name carries (empty when the name carries
+// none) and the name's ordering pieces. The number, kind and report are what
+// rounds.LedgerFrom reads, so the ledger of an idle holder's slice needs no
+// sidecar read of its own.
 type roundAdvisoryRound struct {
+	number   int
 	roleKind string
+	report   string
 	worker   string
 	stamp    string
 	suffix   int
@@ -218,9 +225,12 @@ func roundAdvisoryReadRound(path string) (roundAdvisoryIndexed, bool) {
 	if !isNum || number < 1 || number != float64(int(number)) {
 		return roundAdvisoryIndexed{}, false
 	}
-	rec := roundAdvisoryRound{sidecar: path}
+	rec := roundAdvisoryRound{number: int(number), sidecar: path}
 	if roleValue, ok := obj.Get("role_kind"); ok {
 		rec.roleKind, _ = roleValue.(string)
+	}
+	if reportValue, ok := obj.Get("report"); ok {
+		rec.report, _ = reportValue.(string)
 	}
 	if m := roundAdvisorySidecarRE.FindStringSubmatch(filepath.Base(path)); m != nil {
 		rec.worker = m[1]
@@ -252,6 +262,19 @@ func roundAdvisoryRoundBefore(r, o roundAdvisoryRound) bool {
 		return r.suffix < o.suffix
 	}
 	return r.sidecar < o.sidecar
+}
+
+// roundAdvisoryLedgerRounds turns the rounds the index recorded for one slice
+// key into the round records rounds.LedgerFrom reads: the round number, the
+// role kind and the report path, in the order rounds.List returns them, so the
+// ledger of that slice comes out the same as rounds.LedgerOf's without a second
+// walk of the state dir.
+func roundAdvisoryLedgerRounds(recorded []roundAdvisoryRound) []rounds.Round {
+	rs := make([]rounds.Round, 0, len(recorded))
+	for _, rec := range recorded {
+		rs = append(rs, rounds.Round{Round: rec.number, RoleKind: rec.roleKind, Report: rec.report})
+	}
+	return rs
 }
 
 // roundAdvisoryLastRoundWorker names the worker of the slice's last round of

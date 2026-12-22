@@ -374,7 +374,7 @@ func cmdInitHc(ctx *core.Config, env platform.Env, cwd string) {
 		"pane_id", caller.PaneID,
 		"tab_id", caller.TabID,
 		"workspace_id", session,
-		"layout", core.Cfg(ctx, "layout", "split", env),
+		"layout", core.CfgDefault(ctx, "layout", env),
 		"state_dir", filepath.Join(stateBase, session),
 		"first_run", ProjectIsFirstRun(ctx, env, cwd),
 		"title", "",

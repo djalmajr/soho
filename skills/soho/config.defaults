@@ -177,11 +177,20 @@ brief_lint_aliases=Expected result=Aceite,Owned files=Arquivos próprios|Arquivo
 # Example: brief_lint_placeholders=MY_SLOT
 brief_lint_placeholders=
 
-# Slice size limits for an edit-role brief (SOH-585): the Owned files section
-# may name at most brief_max_owned paths (a glob counts as one) in at most
-# brief_max_owned_dirs distinct directories. Over either limit dispatch exits 2
-# and sends nothing (any brief_lint value but off), unless the brief has one
-# 'Slice size: large — <reason>' line outside fenced code. Positive integers.
+# Advisory slice size limits for an edit-role brief (limits from SOH-585,
+# advisory since SOH-846): the slicing criterion is the domain of the
+# change, not the counts — one subject stays in one slice even across many
+# directories, and a slice splits only across domains (front and back, code
+# and docs, infra). The Owned files section may name at most
+# brief_max_owned paths (a glob counts as one) in at most
+# brief_max_owned_dirs distinct directories; over either limit dispatch
+# warns once naming the counts, the limits and the domain rule and still
+# dispatches (any brief_lint value but off), unless the brief has one
+# 'Slice size: large — <reason>' line outside fenced code, which records
+# its reason and gives a shorter warning without the domain rule; a
+# correction brief with a Review: line warns with its own line. A declared
+# exception with no reason is a malformed line (warn warns, strict
+# refuses). Positive integers.
 brief_max_owned=8
 brief_max_owned_dirs=3
 
@@ -419,6 +428,7 @@ caller_check=refuse
 # spawn ends blocked_at_startup (exit 7), dispatch blocked (exit 7), send
 # refused as a dialog (exit 17). An invalid value counts as block. Codex only.
 hooks_review=trust
+# Codex gets a session-only root override; Claude gets projects[<root>].hasTrustDialogAccepted=true in .claude.json.
 trust_cwd=on
 
 # Worker-to-worker messages: off (default) | policy. With policy, named

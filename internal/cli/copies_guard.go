@@ -3,9 +3,12 @@ package cli
 import (
 	"fmt"
 	"io/fs"
+	"net"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
+	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
@@ -164,4 +167,287 @@ func copyDeletionGuardsMode(path, owner, sd string, env platform.Env, cwd string
 		}
 	}
 	return blockers, nil
+}
+
+// liveHerdrCoreDialBound bounds the liveness dial: a core that does not
+// answer within it reads as gone, like a socket file no listener holds.
+const liveHerdrCoreDialBound = 500 * time.Millisecond
+
+// liveCoreScanRel is the fixed e2e layout below a copy root
+// (<copy>/.tmp/e2e/home/.local/state/herdr-core, e2e/scripts/run.sh:39).
+// The scan enumerates these components literally — no glob over the root,
+// so a root whose spelling contains glob metacharacters stays a literal
+// directory name (SOH-865 F2) — one profile directory deep below
+// herdr-core, never a recursive walk of the copy.
+var liveCoreScanRel = []string{".tmp", "e2e", "home", ".local", "state", "herdr-core"}
+
+// liveCoreScan is one copy root's liveness scan. socket is the path of
+// a control socket that answered the liveness dial after being proved to
+// sit inside the resolved copy root. refused lists the candidates never
+// dialed: a symlink component, or a resolved path outside the copy root,
+// keeps their location unproven (SOH-865 F1). A refused candidate is
+// treated as live — the copy is kept — so a hostile link never lets a live
+// core be deleted.
+//
+// A socket counts as live only when a unix dial to it succeeds within
+// liveHerdrCoreDialBound, so a stale socket file reads as none and never
+// blocks a removal. The dial runs on the resolved path: a link swapped in
+// after the proof cannot redirect it outside the copy.
+type liveCoreScan struct {
+	socket  string
+	refused []string
+}
+
+// kept reports whether the scan keeps the copy: a live socket answered, or
+// a candidate could not be proved inside the copy.
+func (s liveCoreScan) kept() bool { return s.socket != "" || len(s.refused) > 0 }
+
+// keptLine is the kept-line cause of the scan under copyRoot.
+func (s liveCoreScan) keptLine(copyRoot string) string {
+	if s.socket != "" {
+		return liveHerdrCoreKept(copyRoot, s.socket)
+	}
+	return fmt.Sprintf("control socket path(s) %s could not be proven inside the copy; the copy is kept so a live Herdr Core is never deleted",
+		strings.Join(s.refused, ", "))
+}
+
+// liveHerdrCoreSocket returns the control socket of a Herdr Core still
+// listening inside the copy root, or "" when none is. Candidates that fail
+// the inside-the-copy proof are refused and read as none here; the removal
+// paths use liveHerdrCoreScan, which also keeps on a refusal.
+func liveHerdrCoreSocket(copyRoot string) string {
+	return liveHerdrCoreScan(copyRoot).socket
+}
+
+func liveHerdrCoreScan(copyRoot string) liveCoreScan {
+	root, err := filepath.EvalSymlinks(copyRoot)
+	if err != nil {
+		return liveCoreScan{}
+	}
+	scan := liveCoreScan{}
+	dir := root
+	for _, component := range liveCoreScanRel {
+		dir = filepath.Join(dir, component)
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return scan
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			return liveCoreScan{refused: []string{dir}}
+		}
+		if !info.IsDir() {
+			return scan
+		}
+	}
+	profiles, err := os.ReadDir(dir)
+	if err != nil {
+		return scan
+	}
+	for _, profile := range profiles {
+		profilePath := filepath.Join(dir, profile.Name())
+		info, err := os.Lstat(profilePath)
+		if err != nil {
+			continue
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			scan.refused = append(scan.refused, profilePath)
+			continue
+		}
+		if !info.IsDir() {
+			continue
+		}
+		sockets, err := os.ReadDir(profilePath)
+		if err != nil {
+			continue
+		}
+		for _, entry := range sockets {
+			if !strings.HasSuffix(entry.Name(), ".sock") {
+				continue
+			}
+			socketPath := filepath.Join(profilePath, entry.Name())
+			info, err := os.Lstat(socketPath)
+			if err != nil {
+				continue
+			}
+			if info.Mode()&os.ModeSymlink != 0 {
+				scan.refused = append(scan.refused, socketPath)
+				continue
+			}
+			resolved, err := filepath.EvalSymlinks(socketPath)
+			if err != nil || !pathInsideCleanRoot(root, resolved) {
+				scan.refused = append(scan.refused, socketPath)
+				continue
+			}
+			conn, err := net.DialTimeout("unix", resolved, liveHerdrCoreDialBound)
+			if err != nil {
+				continue
+			}
+			_ = conn.Close()
+			scan.socket = socketPath
+			return scan
+		}
+	}
+	return scan
+}
+
+// pathInsideCleanRoot reports whether path sits strictly below root.
+func pathInsideCleanRoot(root, path string) bool {
+	rel, err := filepath.Rel(root, path)
+	return err == nil && rel != "." && rel != ".." && !strings.HasPrefix(rel, ".."+string(filepath.Separator))
+}
+
+// liveNestedCoreKept returns the kept-line cause when a copy registered
+// under parent hosts a live Herdr Core: the recursive removal of parent
+// would delete that core with it (SOH-865 F3), so the parent is kept and
+// the line names the child. remap, when not nil, translates a registered
+// child path to its current spelling — the copies release phase two renames
+// the whole tree to a discard name before removing it.
+//
+// Containment is by filesystem identity, not by spelling (SOH-865 review
+// round 2 F1): a child registered through a symlink alias, the macOS
+// /tmp → /private/tmp system alias or a case alias is nested too, and the
+// lexical compare that missed it let the parent's removal delete its live
+// core.
+func liveNestedCoreKept(parent string, rows []core.CopyRow, remap func(string) string) string {
+	parentCanonical, parentOK := canonicalCopyPath(parent)
+	for _, row := range rows {
+		if row.Path == parent || !nestedCopyInside(parent, parentCanonical, parentOK, row.Path) {
+			continue
+		}
+		child := row.Path
+		if remap != nil {
+			child = remap(row.Path)
+		}
+		if scan := liveHerdrCoreScan(child); scan.kept() {
+			return fmt.Sprintf("nested copy %s: %s", row.Path, scan.keptLine(child))
+		}
+	}
+	return ""
+}
+
+// liveNestedCoreKeptFresh runs liveNestedCoreKept on a registry read taken
+// at removal time, so a child registered after the run's first snapshot
+// still keeps its parent (SOH-865 review round 2 F1). The lock discipline
+// is the caller's: a path that holds the registry lock reads under it, and
+// the others read the way they read elsewhere at removal time
+// (copyDeletionGuard). When the fresh read fails the caller's snapshot rows
+// stay: the check runs on the best registry the run can read.
+func liveNestedCoreKeptFresh(parent, sd string, snapshot []core.CopyRow, remap func(string) string) string {
+	rows, err := core.ReadCopies(sd)
+	if err != nil {
+		rows = snapshot
+	}
+	return liveNestedCoreKept(parent, rows, remap)
+}
+
+// removalGate is the last check a removal runs right before the recursive
+// removal, after the hook window (SOH-865 slice 2): the claim a removal
+// path wrote before its nested check makes every registration inside the
+// parent fail (core.UpsertCopies), and the gate closes what is left — a
+// registered child nested in the target with a live core on a fresh
+// registry read, or a registration the claim refused inside the target
+// (recorded in the sidecar): either keeps the copy, the removal is
+// abandoned and the gate's caller clears the claim. sd is the state dir;
+// snapshot are the rows the run read before (the fallback of the fresh
+// read); remap translates a registered child path to its current spelling
+// when the tree moved (the copies release phase two, the gc idle discard).
+type removalGate struct {
+	sd       string
+	snapshot []core.CopyRow
+	remap    func(string) string
+}
+
+// keepCause returns the kept-line cause when the removal of target must be
+// abandoned: a live claim covers target and the fresh registry read finds
+// a nested live core, or a refusal was recorded inside target. "" lets the
+// removal run. A claim or registry read that fails keeps the copy: the
+// gate cannot prove the window is clean.
+func (g removalGate) keepCause(target string) string {
+	unlock, err := core.LockCopies(g.sd)
+	if err != nil {
+		return fmt.Sprintf("cannot lock the registry for the removal check (%v)", err)
+	}
+	claims, refusals, readErr := core.ReadCopiesRemovingHeld(g.sd)
+	unlock()
+	if readErr != nil {
+		return fmt.Sprintf("cannot read the removing claims (%v)", readErr)
+	}
+	covered := false
+	for _, claim := range claims {
+		if core.RemovingClaimStale(claim.PID, claim.Started) {
+			continue
+		}
+		if removalClaimCovers(claim.Path, target) {
+			covered = true
+			break
+		}
+	}
+	if !covered {
+		return ""
+	}
+	rows, err := core.ReadCopies(g.sd)
+	if err != nil {
+		return fmt.Sprintf("cannot read copy registry %s (%v)", core.CopiesFile(g.sd), err)
+	}
+	if cause := liveNestedCoreKept(target, rows, g.remap); cause != "" {
+		return cause
+	}
+	for _, refusal := range refusals {
+		if removalClaimCovers(target, refusal.Target) {
+			return fmt.Sprintf("registration of %s was refused while the copy was being removed; the removal is abandoned", refusal.Target)
+		}
+	}
+	return ""
+}
+
+// removalClaimCovers reports whether candidate sits at or below parent by
+// filesystem identity — the containment the nested checks run (canonical
+// spellings, case folded on darwin and Windows), so a claim, a row or a
+// refused target spelled through an alias, the macOS system alias or a
+// case alias is covered too.
+func removalClaimCovers(parent, candidate string) bool {
+	parentCanonical, parentOK := canonicalCopyPath(parent)
+	return nestedCopyInside(parent, parentCanonical, parentOK, candidate)
+}
+
+// nestedCopyInside reports whether the registered copy candidate sits under
+// parent by filesystem identity: the canonical spellings of both —
+// canonicalCopyPath, the resolution copies add and release already apply,
+// so a row spelled through a symlink alias or the macOS /tmp → /private/tmp
+// system alias compares as the path it names — and, when a canonical form
+// is unavailable, the spellings themselves.
+func nestedCopyInside(parent, parentCanonical string, parentOK bool, candidate string) bool {
+	if copyPathSpelledInside(parent, candidate) {
+		return true
+	}
+	if !parentOK {
+		return false
+	}
+	childCanonical, ok := canonicalCopyPath(candidate)
+	if !ok {
+		return false
+	}
+	return copyPathSpelledInside(parentCanonical, childCanonical)
+}
+
+// copyPathSpelledInside is inside with the case folding of
+// mutationPathContains: darwin and Windows compare case-insensitively,
+// because EvalSymlinks keeps the case a macOS volume reports and a
+// case-alias row would stay invisible to a lexical compare (SOH-865
+// review round 2 F1).
+func copyPathSpelledInside(parent, candidate string) bool {
+	if runtime.GOOS == "darwin" || runtime.GOOS == "windows" {
+		return inside(strings.ToLower(parent), strings.ToLower(candidate))
+	}
+	return inside(parent, candidate)
+}
+
+// liveHerdrCoreKept is the kept-line cause of a copy hosting a live core:
+// the socket and the command that stops the core under the fake home the
+// e2e suite started it in. The home goes through the POSIX shell-quoting
+// rule so a copy root with spaces or shell metacharacters keeps the home
+// one shell word (SOH-865 F6). soho never runs the command itself.
+func liveHerdrCoreKept(copyRoot, socket string) string {
+	return fmt.Sprintf("live Herdr Core control socket %s; stop it with: env -i HOME=%s PATH=/usr/bin:/bin:/usr/sbin:/sbin hc server stop",
+		socket, reopenShellQuote(filepath.Join(copyRoot, ".tmp", "e2e", "home")))
 }

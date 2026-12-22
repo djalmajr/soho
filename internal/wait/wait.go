@@ -445,7 +445,7 @@ func retiredWorkerBlocked(sd, agent string) bool {
 
 func TryAutoApprove(sd, agent string, ctx *core.Config, env platform.Env) bool {
 	svc := backend.New(env)
-	if core.Cfg(ctx, "auto_approve", "off", env) != "on" {
+	if core.CfgDefault(ctx, "auto_approve", env) != "on" {
 		return false
 	}
 	maxRaw := core.Cfg(ctx, "max_auto_approvals", "20", env)
@@ -922,15 +922,15 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 	queuedText, queuedExists := readWaitFile(sd, agent, "queued")
 	queuedPending, queuedTerminal := false, false
 	if queuedExists {
-		if st.State == "working" {
-			if MarkerSeqChanged(queuedText, st.Seq) {
-				_ = os.Remove(queuedFile)
-				_ = os.Remove(retryFile)
-				queuedExists = false
-			}
-		} else if st.State == "blocked" {
+		// SOH-847: the pending decision is wait's shared QueuedMarkerPending.
+		switch {
+		case st.State == "blocked":
 			queuedTerminal = true
-		} else {
+		case !QueuedMarkerPending(queuedText, st.State, st.Seq):
+			_ = os.Remove(queuedFile)
+			_ = os.Remove(retryFile)
+			queuedExists = false
+		case st.State != "working":
 			queuedPending = true
 		}
 	}
@@ -1095,7 +1095,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 					if env.Get("SOHO_TRANSPORT") == "hc" {
 						inspect = "hc read " + agent
 					}
-					sendWarning(fmt.Sprintf("agent '%s' has shown the same screen (apart from counters) for %d min while working; it may be stuck in one tool call. Inspect: %s", agent, mins, inspect) + foregroundProcessHint(text))
+					sendWarning(fmt.Sprintf("agent '%s' has shown the same screen (apart from counters) for %d min while working; it may be stuck in one tool call. Inspect: %s", agent, mins, inspect) + foregroundProcessHint(text) + visibleCommandHint(text))
 					writeWaitFile(sd, agent, "stuck-warned", "")
 				}
 			}
@@ -1527,6 +1527,11 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 			// rename-resolve or complete on it; every historical form passes
 			// through unchanged.
 			report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
+			if row := waitRosterLine(sd, agent); row == "" {
+				if complete, ok := completeTaskReportForMissingRoster(sd, agent); ok {
+					report = complete
+				}
+			}
 			report = observeReport(sd, agent, report, ctx, env, cwd)
 			renamedReport, renameWarn := resolveRenamedReport(sd, agent, report, env)
 			if renameWarn != "" {
@@ -1698,7 +1703,10 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				checkReferenceParity(sd, agent, report, text, line)
 				role := TaskRole(sd, agent)
 				checkTestLayers(sd, agent, report, text, line, role)
-				checkFindingMarks(sd, agent, report, text, header, line)
+				checkFindingMarks(sd, agent, report, text, header, line, cwd, env)
+				// SOH-835 stage 2: the test-strength sections of the settled
+				// report of the three roles, warnings only, once per report.
+				checkTestStrength(sd, agent, report, text, role, ctx, env)
 				checkReviewResponses(sd, agent, report, text, line, role, env, cwd)
 				pointer := taskreport.ReadTaskReportPointer(sd, agent)
 				if pointer != nil {
@@ -1820,6 +1828,13 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 					}
 				}
 				for _, warning := range BlockedOwnedWarnings(agent, text, OwnedFilesFromBrief(composedBriefBody(sd, report))) {
+					sendWarning(warning.Message)
+				}
+				// SOH-826: an edit-role report whose declared worktree
+				// stayed clean while the main checkout changed an owned
+				// file during the task: the edits may have landed outside
+				// the worktree. Warnings only, once per settle.
+				for _, warning := range SettledWorktreeEscapeWarnings(agent, role, sd, report, env) {
 					sendWarning(warning.Message)
 				}
 				// SOH-430: evidence cited inside the worker's own registered
@@ -2506,6 +2521,46 @@ func mirrorReport(sd, agent, report string, ctx *core.Config, env platform.Env, 
 	}
 }
 
+const wakeCheckpointDefaultMinutes = 30
+
+// wakeCheckpointTimeout resolves the timeout used by a --wake child. The
+// global key supplies the default; a role override supplies that role's
+// checkpoint, and the largest value wins when several agents are watched.
+// Invalid values fall back to 30 minutes with one warning for this command.
+func wakeCheckpointTimeout(agents []string, sd string, ctx *core.Config, env platform.Env) float64 {
+	var timeout = math.NaN()
+	warned := false
+	maxMinutes := uint64(^uint64(0)>>1) / 60000
+	for _, agent := range agents {
+		role := TaskRole(sd, agent)
+		key := "wake_checkpoint_minutes"
+		raw := ""
+		if role != "" {
+			roleKey := "role_" + strings.ReplaceAll(role, "-", "_") + "_wake_checkpoint_minutes"
+			raw = core.Cfg(ctx, roleKey, "", env)
+			if raw != "" {
+				key = "role." + role + ".wake_checkpoint_minutes"
+			}
+		}
+		if raw == "" {
+			raw = core.Cfg(ctx, "wake_checkpoint_minutes", "30", env)
+		}
+		minutes, err := strconv.ParseUint(raw, 10, 64)
+		if err != nil || !uintPattern.MatchString(raw) || minutes == 0 || minutes > maxMinutes {
+			if !warned {
+				fmt.Fprintf(platform.Stderr, "soho: warning: invalid value '%s' for %s; using the default 30\n", raw, key)
+				warned = true
+			}
+			minutes = wakeCheckpointDefaultMinutes
+		}
+		milliseconds := minutes * 60000
+		if math.IsNaN(timeout) || float64(milliseconds) > timeout {
+			timeout = float64(milliseconds)
+		}
+	}
+	return timeout
+}
+
 func CmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	return cmdWait(argv, ctx, env, cwd, nil)
 }
@@ -2515,6 +2570,30 @@ func CmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string) int 
 // is passed as a value; a nil matcher keeps CmdWait's behavior exactly.
 func CmdWaitWithGuardOrigin(argv []string, ctx *core.Config, env platform.Env, cwd string, matches gittree.GuardOriginMatcher) int {
 	return cmdWait(argv, ctx, env, cwd, matches)
+}
+
+// completeTaskReportForMissingRoster returns the task pointer's current
+// report when its bytes already carry the completion contract. A roster row
+// is not needed for this evidence check: RecordedTaskRole and the report
+// readers use the pointer and its approved report roots.
+func completeTaskReportForMissingRoster(sd, agent string) (string, bool) {
+	pointer := taskreport.ReadTaskReportPointer(sd, agent)
+	if pointer == nil {
+		return "", false
+	}
+	current, ok := pointer.Get("current")
+	path, ok := current.(string)
+	if !ok || path == "" || path != core.LastReport(sd, agent) {
+		return "", false
+	}
+	report := core.FollowReportPointer(sd, agent, path)
+	if report == "" || strings.HasSuffix(report, ".part") {
+		return "", false
+	}
+	if reportCompleteForTask(sd, agent, report) || atomicReportFinished(sd, agent, report) {
+		return report, true
+	}
+	return "", false
 }
 
 func cmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string, matches gittree.GuardOriginMatcher) int {
@@ -2590,7 +2669,10 @@ func cmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string, matc
 		sd = core.StateDir(ctx, env, cwd)
 	}
 	for _, agent := range agents {
-		if core.RosterLine(sd, agent) == "" {
+		if row := waitRosterLine(sd, agent); row == "" {
+			if _, complete := completeTaskReportForMissingRoster(sd, agent); complete {
+				continue
+			}
 			message := "agent '" + agent + "' is not in the roster (state dir: " + sd + ")"
 			advice := ParentRosterHint("wait", agent, env)
 			cause := RosterRefusalHint(agent, ctx, env, cwd)
@@ -2602,7 +2684,7 @@ func cmdWait(argv []string, ctx *core.Config, env platform.Env, cwd string, matc
 			core.DieFriction(message+cause, 3, "", "wait")
 		}
 	}
-	if math.IsNaN(timeout) {
+	if math.IsNaN(timeout) && !wake {
 		for _, agent := range agents {
 			role := TaskRole(sd, agent)
 			if ms := core.RoleTimeoutMs(role, ctx, env, cwd); float64(ms) > timeout || math.IsNaN(timeout) {
@@ -2798,6 +2880,99 @@ func releasedChildReason(name string, ctx *core.Config, env platform.Env, cwd st
 
 var chromiumLogLine = regexp.MustCompile(`^\[\d+:\d+:\d{4}/[\d.]+:(ERROR|WARNING):`)
 
+// commandProgramRE is the only shape of a program token the hint prints
+// (SOH-819 stage 1, round 2): a whitelisted token of at most 128 characters.
+// The class carries no "=" and no shell metacharacter, so an assignment such
+// as NAME=value, a control rune and a quoted or escaped token all fail it.
+// Screen text is untrusted: only the base name of a token that matches whole
+// ever reaches the warning.
+var commandProgramRE = regexp.MustCompile(`^[A-Za-z0-9._+/-]{1,128}$`)
+
+// The recognised command-row markers (SOH-819 stage 1, round 2), matched
+// literally as the trimmed line's prefix: commandPromptPrefix is the
+// pi/codex/plain-shell prompt line, commandRanPrefix and commandRunningPrefix
+// the codex rows, commandStarCallPrefix and commandCallPrefix the claude
+// tool-call row with and without its bullet. There is no parsing behind a
+// row: the program is the first whitespace-separated token of the row's
+// command text, never an argument, an assignment value or a wrapper operand.
+const (
+	commandPromptPrefix   = "$ "
+	commandRanPrefix      = "\u2022 Ran "
+	commandRunningPrefix  = "\u2022 Running "
+	commandStarCallPrefix = "\u23fa Bash("
+	commandCallPrefix     = "Bash("
+)
+
+// visibleCommandHint names the program of the newest command row in the
+// frame the warnings already sampled (SOH-819): it scans the whole frame
+// bottom-up, takes the newest row only and reads nothing new. Only the
+// program is printed, never the arguments, so there is nothing to redact.
+// Screen text is untrusted: the whitelisted token's base name is all that is
+// returned. It returns "" when no row matches, and also when the newest row
+// has no printable program token — an older row is never a fallback.
+func visibleCommandHint(frame string) string {
+	lines := strings.Split(strings.TrimSpace(idleANSI.ReplaceAllString(frame, "")), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		cmd, ok := commandRowText(strings.TrimSpace(lines[i]))
+		if !ok {
+			continue
+		}
+		if program := commandProgramName(cmd); program != "" {
+			return "; last visible command: " + program + " (read the terminal for its arguments)"
+		}
+		return ""
+	}
+	return ""
+}
+
+// commandRowText returns the command text of one recognised command row and
+// whether the trimmed line is such a row. The line must start with one of the
+// markers, so output text that merely contains "Bash(" is not a row. A claude
+// call keeps its text only when the line carries the closing parenthesis, so
+// an incomplete newer call does not replace the last complete command; the
+// parenthesis is stripped, never parsed.
+func commandRowText(line string) (string, bool) {
+	prefixes := [...]string{commandPromptPrefix, commandRanPrefix, commandRunningPrefix, commandStarCallPrefix, commandCallPrefix}
+	for _, prefix := range prefixes {
+		if !strings.HasPrefix(line, prefix) {
+			continue
+		}
+		cmd := line[len(prefix):]
+		if strings.HasSuffix(prefix, "(") {
+			if !strings.HasSuffix(cmd, ")") {
+				return "", false
+			}
+			cmd = cmd[:len(cmd)-1]
+		}
+		return cmd, true
+	}
+	return "", false
+}
+
+// commandProgramName returns the base name of the row's first token, or ""
+// when the row has no token or the token is not a whitelisted program name.
+// The whole token is validated before its base name is taken, so a control
+// rune in a path directory is rejected too. Only ASCII whitespace separates
+// tokens: a Unicode space rune (U+0085 and friends) inside a token makes the
+// token unprintable, so the row gives no hint.
+func commandProgramName(cmd string) string {
+	cmd = strings.TrimLeft(cmd, " \t\n\r\v\f")
+	token := cmd
+	if i := strings.IndexAny(cmd, " \t\n\r\v\f"); i >= 0 {
+		token = cmd[:i]
+	}
+	if !commandProgramRE.MatchString(token) {
+		return ""
+	}
+	if i := strings.LastIndex(token, "/"); i >= 0 {
+		token = token[i+1:]
+	}
+	if token == "" {
+		return ""
+	}
+	return token
+}
+
 // foregroundProcessHint looks for recent process output on an already stuck
 // screen. The text is advisory and the screen does not establish ownership.
 func foregroundProcessHint(screen string) string {
@@ -2925,4 +3100,27 @@ func backgroundTaskSnippet(text string, loc []int) string {
 // identity source settledCitationRoot and the evidence audit share.
 func settledReportPointer(sd, agent string) *jsonjs.Object {
 	return taskreport.ReadTaskReportPointer(sd, agent)
+}
+
+// waitRosterLine distinguishes an absent row from an unreadable roster. The
+// legacy reader returns an empty row for both; the strict read is needed only
+// after that empty result so ordinary waits keep their existing fast path.
+func waitRosterLine(sd, agent string) string {
+	if row := core.RosterLine(sd, agent); row != "" {
+		return row
+	}
+	lines, err := core.StrictRosterLines(sd)
+	if err != nil {
+		core.DieFriction(err.Error(), 4, "", "wait")
+	}
+	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.HasPrefix(lines[i], "#") {
+			continue
+		}
+		fields := strings.Split(lines[i], "\t")
+		if len(fields) > 0 && fields[0] == agent {
+			return lines[i]
+		}
+	}
+	return ""
 }

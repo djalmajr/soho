@@ -571,3 +571,34 @@ func TestConfigDirCodexModelFromConfigDirCache(t *testing.T) {
 		t.Fatal("the spawn mutated the caller's environment with CODEX_HOME")
 	}
 }
+
+func TestConfigDirPreflightRejectsMalformedPaths(t *testing.T) {
+	dir := configDirFixtureDir(t)
+	unclean := dir + string(filepath.Separator) + "."
+	longPath := filepath.Join(t.TempDir(), strings.Repeat("a", configDirMarkerSize))
+	for _, tc := range []struct {
+		name       string
+		path       string
+		want       string
+		wantSuffix string
+	}{
+		{name: "invalid character", path: dir + "\x00", want: "spawn: config_dir " + dir + ": invalid characters"},
+		{name: "unclean path", path: unclean, want: "spawn: config_dir " + unclean + ": invalid characters"},
+		{name: "overlong marker", path: longPath, wantSuffix: ": invalid characters"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			code, msg := configuredExit(func() {
+				preflightSpawnConfigDir(spawnOptions{configDir: tc.path}, "claude", kinds.LaunchProfile{}, platform.Env{"SOHO_TRANSPORT": "hc"})
+			})
+			if code != 2 {
+				t.Fatalf("code=%d msg=%q, want exit 2", code, msg)
+			}
+			if tc.want != "" && msg != tc.want {
+				t.Fatalf("msg=%q, want %q", msg, tc.want)
+			}
+			if tc.wantSuffix != "" && !strings.HasSuffix(msg, tc.wantSuffix) {
+				t.Fatalf("msg=%q, want suffix %q", msg, tc.wantSuffix)
+			}
+		})
+	}
+}

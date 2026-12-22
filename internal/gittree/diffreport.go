@@ -1256,16 +1256,16 @@ func OwnedPlainPaths(item string) []string {
 
 // OwnedQuotedPaths filters the backticked tokens of one Owned item: a token
 // counts when it is path-shaped, and an item that is only one backticked token
-// keeps it even without a shape, because a bare name such as Makefile or
-// README means the file at the worktree root. A token that is not path-shaped
-// still counts when root carries an entry of exactly that name, or when the
-// recorded root names carry it (the settled audit's dispatch snapshot and Git
-// baseline); root "" and nil names (a reader without them) apply the shape
-// rule and the live root only. Every Owned reader (the audit, the lint and the
-// dispatch overlap warning) goes through this rule.
+// keeps it even without a shape when that token holds no whitespace, because a
+// bare name such as Makefile or README means the file at the worktree root
+// while a phrase ("ask the owner") is prose (SOH-815). A token that is not
+// path-shaped still counts when root carries an entry of exactly that name, or
+// when the recorded root names carry it (the settled audit's dispatch snapshot
+// and Git baseline); root "" and nil names apply the shape rule and the live
+// root only. Every Owned reader (audit, lint, overlap warning) reads this rule.
 func OwnedQuotedPaths(item string, tokens []string, root string, recordedRoots map[string]bool) []string {
 	out := make([]string, 0, len(tokens))
-	only := len(tokens) == 1 && ownedQuotedAlone(item)
+	only := len(tokens) == 1 && ownedQuotedAlone(item) && ownedQuotedAloneName(tokens[0])
 	for _, token := range tokens {
 		if only || ownedTokenIsPath(token) || ownedRootEntryExists(root, recordedRoots, token) {
 			out = append(out, token)
@@ -1349,6 +1349,14 @@ func ownedRootEntryExists(root string, recordedRoots map[string]bool, name strin
 func ownedQuotedAlone(item string) bool {
 	item = diffOwnedItemLabelRE.ReplaceAllString(strings.TrimSpace(item), "")
 	return strings.Trim(diffTokenRE.ReplaceAllString(item, ""), " \t.,;:") == ""
+}
+
+// ownedQuotedAloneName reports whether one backticked token can stand alone as
+// the name of a path (SOH-815): it holds no whitespace at all — a space, a tab
+// or a non-breaking space included — because a token that carries whitespace
+// is a phrase ("ask the owner") and not the name of one file.
+func ownedQuotedAloneName(token string) bool {
+	return !strings.ContainsFunc(token, unicode.IsSpace)
 }
 
 // diffOwnedNoFilesWords are the empty-scope words the dispatch lint already

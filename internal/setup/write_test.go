@@ -86,7 +86,7 @@ func runSetupWrite(args []string, ctx *core.Config, env platform.Env, cwd string
 	defer func() {
 		if value := recover(); value != nil {
 			if e, ok := value.(*platform.ExitError); ok {
-				code, message = e.Code, e.Msg
+				code, message, stdout = e.Code, e.Msg, out.String()
 				return
 			}
 			panic(value)

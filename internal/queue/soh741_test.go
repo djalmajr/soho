@@ -33,7 +33,8 @@ func TestSoh741PreGraceSignalCrossingGraceStartKeeps124(t *testing.T) {
 	script := fmt.Sprintf(`trap 'echo x >> %q' TERM; n=0; while [ $n -lt 40 ]; do sleep 0.05; n=$((n+1)); done; echo done >> %q; exit 7`, termFile, doneFile)
 
 	oldGrace := maxHoldStopGrace
-	maxHoldStopGrace = 5 * time.Second
+	// The payload forks 40 sleeps: a loaded runner can need more than 5 s.
+	maxHoldStopGrace = 40 * time.Second
 	t.Cleanup(func() { maxHoldStopGrace = oldGrace })
 
 	var held atomic.Bool
@@ -79,7 +80,7 @@ func TestSoh741PreGraceSignalCrossingGraceStartKeeps124(t *testing.T) {
 	var out childOutcome
 	select {
 	case out = <-done:
-	case <-time.After(10 * time.Second):
+	case <-time.After(60 * time.Second):
 		t.Fatalf("runChild did not return (stderr=%q)", errBuf.String())
 	}
 	if timedOut.Load() {

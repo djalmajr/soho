@@ -81,6 +81,34 @@ func TestVerifyWholeSuiteWarnsAndStrictNeverRefuses(t *testing.T) {
 	}
 }
 
+func TestVerifyGoCDirWholeSuiteWarns(t *testing.T) {
+	// SOH-807: a monorepo Verify line runs the suite from a subdirectory
+	// with `go -C sub test ./...` — and the `go -C=sub test ./...` form the
+	// go command also accepts: the whole-suite warning fires like the plain
+	// form in warn and strict alike, a -run filter silences it, and the
+	// boundary forms that are no go test command warn nothing.
+	root := t.TempDir()
+	brief := writeVerifyBrief(t, root,
+		"Verify: go -C sub test ./... → ok",
+		"Verify: go -C=sub test ./... → ok",
+		"Verify: go -C sub test -run X ./... → ok",
+		"Verify: go -C sub test ./internal/briefverify/ -count=1 → ok",
+		"Verify: go -C → ok")
+	want := []string{
+		fmt.Sprintf("brief %s: Verify line 12 runs a whole suite (go -C sub test ./...); name the packages or add a -run filter", brief),
+		fmt.Sprintf("brief %s: Verify line 13 runs a whole suite (go -C=sub test ./...); name the packages or add a -run filter", brief),
+	}
+	for _, mode := range []string{"warn", "strict"} {
+		result := verifyTestLint(brief, mode, BriefLintOptions{})
+		if len(result.Warnings) != 2 || result.Warnings[0] != want[0] || result.Warnings[1] != want[1] {
+			t.Errorf("%s: Warnings = %q, want %q", mode, result.Warnings, want)
+		}
+		if result.MissingMessage != "" {
+			t.Errorf("%s: the suite warning must never refuse, MissingMessage = %q", mode, result.MissingMessage)
+		}
+	}
+}
+
 func TestVerifyAbsentBriefUnchanged(t *testing.T) {
 	root := t.TempDir()
 	brief := writeVerifyBrief(t, root)

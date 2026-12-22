@@ -206,7 +206,7 @@ func CmdInit(ctx *core.Config, env platform.Env, cwd string) {
 		}
 	}
 	first := ProjectIsFirstRun(ctx, env, cwd)
-	layoutName := core.Cfg(ctx, "layout", "split", env)
+	layoutName := core.CfgDefault(ctx, "layout", env)
 	session := core.WorkspaceID(ctx, env, cwd)
 	// The auxiliary private orchestrator registration (DJA-611 D4): it
 	// warns on every refusal and never changes the init's output.
@@ -216,8 +216,10 @@ func CmdInit(ctx *core.Config, env platform.Env, cwd string) {
 }
 
 func ProjectIsFirstRun(ctx *core.Config, env platform.Env, cwd string) bool {
-	root := platform.ProjectRoot(env, cwd)
-	file := filepath.Join(root, ".agents", "soho.conf")
+	// The first-run answer reads the one resolved project config file
+	// (ProjectConfigPath): in a linked worktree the main checkout's file,
+	// the same file the project layer loads.
+	file := core.ProjectConfigPath(env, cwd)
 	if raw, e := platform.ReadTextFile(file); e == nil {
 		for _, line := range strings.Split(raw, "\n") {
 			line = inlineComment.ReplaceAllString(line, "")
@@ -290,6 +292,12 @@ func doctorFix(where, panes string, ctx *core.Config, env platform.Env, cwd stri
 		root := platform.ProjectRoot(env, cwd)
 		if skill := core.StatePathInSkill(env, root); skill != "" {
 			platform.DieFriction(core.StateInSkillMessage("doctor --fix", root, skill), 2)
+		}
+		// The project config write carries the same refusal against its
+		// resolved destination (a config symlink into the skill), before any
+		// file or herdr call.
+		if skill, path := core.ProjectConfigSkillRefusal(env, cwd); skill != "" {
+			platform.DieFriction(core.StateInSkillMessage("doctor --fix", path, skill), 2)
 		}
 	}
 	dest := core.ConfigFileFor(where, env, cwd)
@@ -618,17 +626,17 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	for _, w := range core.LegacyLeftovers(env, cwd, platform.Current()) {
 		s.Warning(w)
 	}
-	layoutName := core.Cfg(ctx, "layout", "split", env)
+	layoutName := core.CfgDefault(ctx, "layout", env)
 	if layoutName == "split" || layoutName == "tab" {
-		s.Ok(fmt.Sprintf("config: layout=%s approvals=%s auto_approve=%s reuse_workers=%s multi_role=%s worker_context=%s", layoutName, core.Cfg(ctx, "approvals", "", env), core.Cfg(ctx, "auto_approve", "", env), core.Cfg(ctx, "reuse_workers", "", env), core.Cfg(ctx, "multi_role", "on", env), core.Cfg(ctx, "worker_context", "", env)))
+		s.Ok(fmt.Sprintf("config: layout=%s approvals=%s auto_approve=%s reuse_workers=%s multi_role=%s worker_context=%s", layoutName, core.Cfg(ctx, "approvals", "", env), core.CfgDefault(ctx, "auto_approve", env), core.CfgDefault(ctx, "reuse_workers", env), core.CfgDefault(ctx, "multi_role", env), core.Cfg(ctx, "worker_context", "", env)))
 	} else {
 		s.Warning(fmt.Sprintf("config: invalid layout '%s' (split|tab)", layoutName))
 	}
-	mr := core.Cfg(ctx, "multi_role", "on", env)
+	mr := core.CfgDefault(ctx, "multi_role", env)
 	if mr != "on" && mr != "off" {
 		s.Warning(fmt.Sprintf("config: multi_role='%s' is not on|off (cross-role reuse stays off until it is)", mr))
 	}
-	if hr := core.Cfg(ctx, "hooks_review", "trust", env); !core.HooksReviewModeOk(hr) {
+	if hr := core.CfgDefault(ctx, "hooks_review", env); !core.HooksReviewModeOk(hr) {
 		s.Warning(fmt.Sprintf("config: hooks_review='%s' is not trust|block (it applies as block)", hr))
 	}
 	trustCwdCheck(ctx, env, s)
@@ -669,10 +677,10 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 		s.Warning(fmt.Sprintf("config: pane_column_rows='%s' must be a row count from 1 to 9 (using 3 with pane_columns=auto)", rowsRaw))
 	}
 	if paneColumnsSet {
-		if core.Cfg(ctx, "layout", "split", env) == "tab" {
+		if core.CfgDefault(ctx, "layout", env) == "tab" {
 			s.Warning("config: pane_columns has no effect with layout=tab")
 		}
-		if core.Cfg(ctx, "regrid", "on", env) == "off" {
+		if core.CfgDefault(ctx, "regrid", env) == "off" {
 			s.Warning("config: pane_columns is set but regrid=off; workers are placed by split only, not in the declared columns")
 		}
 	}
@@ -693,6 +701,9 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	// SOH-780: one warning per project-layer key of the settled families
 	// that hides a user value, next to the lanes check it extends.
 	doctorConfigOverrides(ctx, env, cwd, s)
+	// SOH-860 stage b: one warning per worker.env key of the project and
+	// user files the family refuses or mis-spells (worker_env.go).
+	doctorWorkerEnv(ctx, env, s)
 	doctorProjectRoles(env, cwd, s)
 	doctorOrphans(ctx, svc, env, cwd, s)
 	doctorNativeOrphanChildren(ctx, svc, env, cwd, s)
@@ -769,7 +780,7 @@ func doctorUpdateNotice(ctx *core.Config, env platform.Env, cwd string, out io.W
 	if _, err := update.ParseVersion(BuildVersion); err != nil {
 		return
 	}
-	if core.Cfg(ctx, "update_check", "on", env) == "off" {
+	if core.CfgDefault(ctx, "update_check", env) == "off" {
 		return
 	}
 	if env.Get(update.EnvNoUpdateCheck) == "1" {
@@ -1274,8 +1285,8 @@ func doctorCanRepairPreset(dest, where string, env platform.Env, cwd string) boo
 
 func doctorLaneWarnings(ctx *core.Config, env platform.Env, cwd string, s *Say) {
 	src := core.CfgSource(ctx, "panes", env)
-	p := core.Cfg(ctx, "panes", "4", env)
-	if v := core.Cfg(ctx, "lanes", "on", env); v != "on" && v != "off" {
+	p := core.CfgDefault(ctx, "panes", env)
+	if v := core.CfgDefault(ctx, "lanes", env); v != "on" && v != "off" {
 		s.Warning(fmt.Sprintf("config: lanes='%s' is not on|off", v))
 	}
 	entry := entryScript(env)
@@ -1967,6 +1978,72 @@ func doctorCodexNetwork(ctx *core.Config, env platform.Env, cwd string, s *Say) 
 	}
 }
 
+// claudeUserSettingsPath resolves only the explicit fixture/production
+// environment. An empty HOME or USERPROFILE means there is no fallback to
+// the process-global home directory.
+func claudeUserSettingsPath(env platform.Env) string {
+	if config := env.Get("CLAUDE_CONFIG_DIR"); config != "" && filepath.IsAbs(config) {
+		return filepath.Join(config, "settings.json")
+	}
+	home := env.Get("HOME")
+	if home == "" {
+		home = env.Get("USERPROFILE")
+	}
+	if home == "" {
+		return ""
+	}
+	return filepath.Join(home, ".claude", "settings.json")
+}
+
+// doctorFeedbackHookChecks reads, but never writes, the user and project
+// Claude settings. The user hook is the only place feedback belongs now.
+func doctorFeedbackHookChecks(root string, env platform.Env, s *Say, entry string, setupLocal bool) {
+	if userFile := claudeUserSettingsPath(env); userFile != "" {
+		raw, err := platform.ReadTextFile(userFile)
+		if err != nil || !setuptext.FeedbackHookPresent(&raw) {
+			entry := jsonjs.Stringify(jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookFeedback())}))
+			display := userFile
+			if !filepath.IsAbs(env.Get("CLAUDE_CONFIG_DIR")) {
+				// Keep the usual home-relative spelling when the variable is
+				// empty or relative; it names the file without leaking the
+				// machine's absolute home path.
+				display = "~/.claude/settings.json"
+			}
+			s.Warning(fmt.Sprintf("user feedback hook missing in %s: add %s to PostToolUse", display, entry))
+		}
+	}
+	for _, rel := range []string{".claude/settings.json", ".claude/settings.local.json"} {
+		file := filepath.Join(root, filepath.FromSlash(rel))
+		raw, err := platform.ReadTextFile(file)
+		if err == nil && setuptext.FeedbackHookPresent(&raw) {
+			if rel == ".claude/settings.local.json" {
+				localSkipped := false
+				for _, decision := range setupcmd.PreviewHooks(env, root, true, new(setupcmd.SetupTracking)) {
+					if decision.Rel == rel && decision.Action == setupcmd.HookFileSkipped {
+						localSkipped = true
+						break
+					}
+				}
+				if localSkipped {
+					s.Warning(fmt.Sprintf("project feedback hook remains in %s: remove the feedback entry by hand; setup leaves this file untouched when it is tracked or its tracking is unknown", file))
+					continue
+				}
+			}
+			if rel == ".claude/settings.json" && setupLocal {
+				if warning := setupcmd.SharedHooksTrackingWarning(root, env); warning != "" {
+					s.Warning(fmt.Sprintf("project feedback hook remains in %s: %s", file, warning))
+					continue
+				}
+			}
+			localArg := ""
+			if setupLocal || strings.HasSuffix(rel, "settings.local.json") {
+				localArg = " --local"
+			}
+			s.Warning(fmt.Sprintf("project feedback hook remains in %s: run '%s setup%s' to remove it", file, entry, localArg))
+		}
+	}
+}
+
 func checkSetup(ctx *core.Config, env platform.Env, cwd string, s *Say, memo *doctorSetupMemo) {
 	root := platform.ProjectRoot(env, cwd)
 	target := ""
@@ -2034,94 +2111,150 @@ func checkSetup(ctx *core.Config, env platform.Env, cwd string, s *Say, memo *do
 			s.Warning(fmt.Sprintf("an older version of the hooks in %s: run '%s setup%s' to replace them", rel, entry, localArg))
 		}
 	}
+	sharedSettings := filepath.Join(root, ".claude", "settings.json")
+	localSettings := filepath.Join(root, ".claude", "settings.local.json")
+	combinedStatus := settingsDoctorHookStatus(sharedSettings, localSettings)
+	if combinedStatus.class == "native" && len(nativeFiles) == 0 {
+		nativeFiles = append(nativeFiles, ".claude/settings.json")
+	}
 	if len(nativeFiles) > 0 {
 		s.Ok("Claude hooks present in " + strings.Join(nativeFiles, ", "))
 	} else if obsolete {
 		// Each obsolete file already has its own migration warning.
-	} else if ln || setupLocal {
-		s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup --local' (UserPromptSubmit reminder + SessionStart doctor + PostToolUse feedback)", entry))
 	} else {
-		s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup' (UserPromptSubmit reminder + SessionStart doctor + PostToolUse feedback)", entry))
+		localSplit := settingsDoctorHookStatus(localSettings).hasSoho()
+		remedy := ""
+		if ln || setupLocal || localSplit {
+			remedy = " --local"
+		}
+		hookList := "UserPromptSubmit reminder + SessionStart doctor + Stop"
+		missing := combinedStatus.missingEvents()
+		switch {
+		case len(missing) == 3:
+			s.Warning(fmt.Sprintf("no soho hooks in .claude/settings.json: run '%s setup%s' (%s)", entry, remedy, hookList))
+		case len(missing) == 1:
+			s.Warning(fmt.Sprintf("missing soho hook: %s; run '%s setup%s' (%s)", missing[0], entry, remedy, hookList))
+		default:
+			s.Warning(fmt.Sprintf("missing soho hooks: %s; run '%s setup%s' (%s)", strings.Join(missing, ", "), entry, remedy, hookList))
+		}
 	}
+	doctorFeedbackHookChecks(root, env, s, entry, ll || setupLocal)
 }
 
-// settingsDoctorHook classifies the SessionStart hook the settings file
-// carries: "native" when the exact current native command is present,
-// "old" for the recognized previous herdr-soho shell command, "legacy" for
-// the exact pre-rename herdr-soho native command, and "" for anything else.
-// Recognition is by exact command equality; a foreign command that merely
-// mentions herdr-soho is not a soho hook.
-func settingsDoctorHook(file string) string {
-	raw, e := platform.ReadTextFile(file)
-	if e != nil {
-		return ""
+// settingsDoctorStatus is the parsed state of the generated hooks in one or
+// more settings files. The class keeps the old doctor contract; current and
+// the missing event list let checkSetup distinguish a partial install from an
+// empty one. Recognition is by exact command equality; a foreign command that
+// merely mentions herdr-soho is not a soho hook.
+type settingsDoctorStatus struct {
+	class   string
+	current map[string]bool
+	old     bool
+	legacy  bool
+}
+
+func settingsDoctorHookStatus(files ...string) settingsDoctorStatus {
+	specs := []struct {
+		event, current, previous, legacy string
+	}{
+		{"UserPromptSubmit", setuptext.SetupHookReminder(), setuptext.PreviousHookReminder(), setuptext.LegacyHookReminder()},
+		{"SessionStart", setuptext.SetupHookDoctor(), setuptext.PreviousHookDoctor(), setuptext.LegacyHookDoctor()},
+		{"Stop", setuptext.SetupHookStop(), "", ""},
 	}
-	v, e := jsonjs.Parse([]byte(raw))
-	if e != nil {
-		return ""
-	}
-	o, ok := v.(*jsonjs.Object)
-	if !ok {
-		return ""
-	}
-	hooks, _ := o.Get("hooks")
-	ho, ok := hooks.(*jsonjs.Object)
-	if !ok {
-		return ""
-	}
-	ev, _ := ho.Get("SessionStart")
-	arr, ok := ev.([]any)
-	if !ok {
-		return ""
-	}
-	native, old, legacy := false, false, false
-	for _, row := range arr {
-		ro, ok := row.(*jsonjs.Object)
+	status := settingsDoctorStatus{current: make(map[string]bool)}
+	for _, name := range files {
+		raw, e := platform.ReadTextFile(name)
+		if e != nil {
+			continue
+		}
+		v, e := jsonjs.Parse([]byte(raw))
+		if e != nil {
+			continue
+		}
+		o, ok := v.(*jsonjs.Object)
 		if !ok {
 			continue
 		}
-		hv, _ := ro.Get("hooks")
-		ha, ok := hv.([]any)
+		hooks, _ := o.Get("hooks")
+		ho, ok := hooks.(*jsonjs.Object)
 		if !ok {
 			continue
 		}
-		for _, h := range ha {
-			obj, ok := h.(*jsonjs.Object)
+		for _, spec := range specs {
+			ev, _ := ho.Get(spec.event)
+			arr, ok := ev.([]any)
 			if !ok {
 				continue
 			}
-			c, _ := obj.Get("command")
-			if text, ok := c.(string); ok && setuptext.HookCommandMatches(text, setuptext.SetupHookDoctor()) {
-				native = true
-			}
-			if c == setuptext.PreviousHookDoctor() {
-				old = true
-			}
-			if c == setuptext.LegacyHookDoctor() {
-				legacy = true
+			for _, row := range arr {
+				ro, ok := row.(*jsonjs.Object)
+				if !ok {
+					continue
+				}
+				hv, _ := ro.Get("hooks")
+				ha, ok := hv.([]any)
+				if !ok {
+					continue
+				}
+				for _, h := range ha {
+					obj, ok := h.(*jsonjs.Object)
+					if !ok {
+						continue
+					}
+					c, _ := obj.Get("command")
+					if text, ok := c.(string); ok && setuptext.HookCommandMatches(text, spec.current) {
+						status.current[spec.event] = true
+					}
+					if spec.previous != "" && c == spec.previous {
+						status.old = true
+					}
+					if spec.legacy != "" && c == spec.legacy {
+						status.legacy = true
+					}
+				}
 			}
 		}
 	}
-	if old {
-		return "old"
+	if status.old {
+		status.class = "old"
+	} else if status.legacy {
+		status.class = "legacy"
+	} else if status.current["UserPromptSubmit"] && status.current["SessionStart"] && status.current["Stop"] {
+		status.class = "native"
 	}
-	if legacy {
-		return "legacy"
+	return status
+}
+
+// settingsDoctorHook classifies the generated hooks the settings file
+// carries: "native" when the current reminder, doctor and Stop commands are
+// all present, "old" or "legacy" for a recognized previous command, and ""
+// for anything else.
+func settingsDoctorHook(file string, additional ...string) string {
+	return settingsDoctorHookStatus(append([]string{file}, additional...)...).class
+}
+
+func (status settingsDoctorStatus) missingEvents() []string {
+	missing := make([]string, 0, 3)
+	for _, event := range []string{"UserPromptSubmit", "SessionStart", "Stop"} {
+		if !status.current[event] {
+			missing = append(missing, event)
+		}
 	}
-	if native {
-		return "native"
-	}
-	return ""
+	return missing
+}
+
+func (status settingsDoctorStatus) hasSoho() bool {
+	return len(status.current) > 0 || status.old || status.legacy
 }
 
 func trustCwdCheck(ctx *core.Config, env platform.Env, s *Say) {
-	raw := core.Cfg(ctx, "trust_cwd", "on", env)
+	raw := core.CfgDefault(ctx, "trust_cwd", env)
 	if raw != "on" && raw != "off" {
 		s.Warning(fmt.Sprintf("config: trust_cwd='%s' is not on|off (it applies as off)", raw))
 	}
-	description := "codex workers trust their repository root for the session; set trust_cwd=off to keep codex's folder dialog"
+	description := "codex and claude workers trust their repository root; codex uses a session override and claude writes its trust file; set trust_cwd=off to keep their folder dialogs"
 	if core.TrustCwdMode(ctx, env) == "off" {
-		description = "codex workers keep codex's folder dialog"
+		description = "codex and claude workers keep their folder dialogs"
 	}
 	s.Ok(fmt.Sprintf("trust_cwd: %s (%s) [%s]", core.TrustCwdMode(ctx, env), description, core.CfgSource(ctx, "trust_cwd", env)))
 }

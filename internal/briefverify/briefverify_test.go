@@ -137,6 +137,22 @@ func TestIsUnfilteredSuite(t *testing.T) {
 		{"go test ./internal/briefverify/ -count=1", false},
 		{"go vet ./...", false},
 		{"go test", false},
+		// SOH-807: a monorepo Verify line runs the suite from a
+		// subdirectory; the -C pair between go and test is skipped when
+		// reading the pair, and the directory is never resolved or read.
+		{"go -C sub test ./...", true},
+		{"go -C sub test -run X ./...", false},
+		{"go -C sub test ./internal/wait/", false},
+		{"go -C=sub test ./...", true},
+		{"go -C=sub test -run X ./...", false},
+		{"go test -C sub ./...", true},
+		{"go -C ../.. test ./...", true},
+		// Boundary forms: -C without its directory or without a test
+		// after it is no go test command, and warns nothing.
+		{"go -C", false},
+		{"go -C=sub", false},
+		{"go -C sub", false},
+		{"go -C test ./...", false},
 	}
 	for _, tc := range tests {
 		if got := IsUnfilteredSuite(tc.command); got != tc.want {

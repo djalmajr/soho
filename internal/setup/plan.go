@@ -10,6 +10,7 @@ import (
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setuptext"
 )
@@ -243,7 +244,10 @@ func writePair(raw, key, value string) string {
 // CmdPlan simulates config/session writes in memory and emits the instruction/hook diffs; it never mutates the checkout.
 func CmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	cache := &setupTracking{}
-	implicitLocal := implicitLocalSetup(platform.ProjectRoot(env, cwd), args, ctx, env, cache)
+	// The implicit-local probe asks the root that holds the project config
+	// file (ProjectConfigRoot): in a linked worktree that is the main
+	// checkout, whose tracked .agents/soho.conf decides the setup mode.
+	implicitLocal := implicitLocalSetup(core.ProjectConfigRoot(env, cwd), args, ctx, env, cache)
 	cmdPlan(args, ctx, env, cwd, cache, implicitLocal)
 }
 
@@ -260,7 +264,12 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 	projectFile := core.ConfigFileFor("project", env, cwd)
 	userFile := core.ConfigFileFor("user", env, cwd)
 	var migratedProjectSrc, migratedUserSrc string
-	if core.StatePathInSkill(env, platform.ProjectRoot(env, cwd)) == "" {
+	// Inside the skill the previews never run: they would call herdr, and
+	// the plan's own writes keep the refusal that follows. The gate sees the
+	// checkout root and the resolved project-config destination (a config
+	// symlink into the skill), the same two targets the write guards check.
+	planSkill, _ := core.ProjectConfigSkillRefusal(env, cwd)
+	if core.StatePathInSkill(env, platform.ProjectRoot(env, cwd)) == "" && planSkill == "" {
 		steps := migrateNameSteps(ctx, env, cwd, true)
 		for _, line := range linesOf(steps) {
 			_, _ = fmt.Fprintln(platform.Stdout, line)
@@ -316,10 +325,22 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 			}
 			k, v := args[i+1], args[i+2]
 			i += 2
+			// SOH-870: a worker.env key spelled outside the family's own
+			// spelling is refused with the spawn's fixed message, ahead of the
+			// key gate, so it never falls through to an "unknown key"
+			// message; the message names the key, never a value.
+			if refusal := core.WorkerEnvSpellingRefusal(k); refusal != "" {
+				platform.DieFriction("setup --plan: "+refusal, 2)
+			}
 			if !core.ConfigKeyOk(k) {
 				platform.DieFriction(fmt.Sprintf("setup --plan: unknown key '%s'", k), 2)
 			}
 			if !core.ConfigValueOk(k, v, env, cwd) {
+				// SOH-870: the family's refusals carry no value, so an
+				// invalid value under a worker.env key names the key only.
+				if _, family := core.WorkerEnvNameFromKey(k); family {
+					platform.DieFriction(fmt.Sprintf("setup --plan: invalid value for %s", k), 2)
+				}
 				platform.DieFriction(fmt.Sprintf("setup --plan: invalid value '%s' for %s", v, k), 2)
 			}
 			switch a {
@@ -445,24 +466,9 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 	if instrAfter == nil && !(modeLocal && protectedLocalFile(root, localInstructionFile, env, cache)) {
 		platform.DieFriction(fmt.Sprintf("setup --plan: %s has an unpaired soho marker (setup would refuse it and leave the file untouched)", target), 4)
 	}
-	settingsFile := claudeSettingsPath(root, modeLocal)
-	var settingsBefore *string
+	var hookDecision ClaudeHooksDecision
 	if hooks {
-		settingsBefore = readOrRefuse(settingsFile, true)
-	}
-	var settingsAfter *string
-	var settingsNote string
-	settingsFailed := false
-	if hooks {
-		settingsAfter = setuptext.SettingsHooksResult(settingsBefore)
-		if guard {
-			settingsAfter = setuptext.SettingsHooksGuardedResult(settingsBefore)
-		}
-		if settingsAfter == nil && !(modeLocal && protectedLocalFile(root, claudeLocalHookRel, env, cache)) {
-			settingsFailed = true
-		} else if !modeLocal {
-			settingsAfter, settingsNote = canonicalClaudeHooks(root, settingsBefore, true, guard)
-		}
+		hookDecision = DecideClaudeHooks(root, modeLocal, guard, env, cache, true)
 	}
 	_, _ = io.WriteString(platform.Stdout, "plan (nothing is written):\n\n")
 	for i, section := range sections {
@@ -484,36 +490,64 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 		_, _ = io.WriteString(platform.Stdout, planFileDiff(target, stringValue(instrBefore), *instrAfter))
 	}
 	if hooks && !modeLocal {
-		warnTrackedCanonical(root, settingsFile, env, settingsBefore, settingsAfter, cache)
-	}
-	if settingsFailed {
-		platform.DieFriction("setup --plan: could not merge hooks into "+settingsFile+" (setup would refuse it and leave the file untouched)", 4)
-	}
-	if hooks {
-		if settingsNote != "" {
-			_, _ = fmt.Fprintln(platform.Stdout, settingsNote)
+		shared := hookDecision.Shared
+		if hookDecision.Local.Action != HookFileRefused {
+			warnTrackedCanonical(root, shared.File, env, shared.Before, shared.After, cache)
 		}
-		skippedLocalHooks := false
-		if settingsNote == "" || (settingsAfter != nil && (settingsBefore == nil || *settingsAfter != *settingsBefore)) {
-			if modeLocal && trackedLocalChange(root, claudeLocalHookRel, env, settingsBefore, settingsAfter, cache) {
-				skippedLocalHooks = true
-			} else if settingsBefore != nil && *settingsBefore == *settingsAfter {
-				fmt.Fprintf(platform.Stdout, "# no change: %s\n", settingsFile)
+		if shared.Action == HookFileRefused {
+			if shared.ReadFailure {
+				platform.DieFriction("setup --plan: "+shared.Reason+" (setup would refuse it and leave the file untouched)", 4)
 			} else {
-				_, _ = io.WriteString(platform.Stdout, planFileDiff(settingsFile, stringValue(settingsBefore), *settingsAfter))
+				platform.DieFriction("setup --plan: could not merge hooks into "+shared.File+" (setup would refuse it and leave the file untouched)", 4)
 			}
 		}
-		if modeLocal && skippedLocalHooks {
-			printSharedHooksDestinationSkipped(root, env, cache)
-		} else if modeLocal {
-			shared, after := sharedHooksMigration(root)
-			if after != nil {
-				if warning := sharedHooksTrackingWarning(cache.status(root, ".claude/settings.json", env)); warning != "" {
-					_, _ = io.WriteString(platform.Stdout, "# "+warning+"\n")
-				} else if sharedHooksMigrationEmpties(after) {
-					_, _ = io.WriteString(platform.Stdout, "# would remove "+shared+" (it holds only soho-managed hooks)\n")
+		if hookDecision.Local.Action == HookFileRefused {
+			local := hookDecision.Local
+			// The line already starts with the path, so the reason does not repeat it.
+			reason := strings.TrimSuffix(local.Reason, ": "+local.File)
+			reason = strings.Replace(reason, "could not read "+local.File+": ", "could not read it: ", 1)
+			_, _ = fmt.Fprintf(platform.Stdout, "# would refuse %s: %s (setup would leave it untouched)\n", local.File, reason)
+		} else {
+			if shared.Note != "" {
+				_, _ = fmt.Fprintln(platform.Stdout, shared.Note)
+			}
+			if shared.Action == HookFileWrites {
+				_, _ = io.WriteString(platform.Stdout, planFileDiff(shared.File, stringValue(shared.Before), stringValue(shared.After)))
+			} else if shared.Before != nil && shared.After != nil && *shared.Before == *shared.After && shared.Note == "" {
+				fmt.Fprintf(platform.Stdout, "# no change: %s\n", shared.File)
+			}
+			local := hookDecision.Local
+			if local.Action == HookFileWrites {
+				_, _ = io.WriteString(platform.Stdout, planFileDiff(local.File, stringValue(local.Before), stringValue(local.After)))
+			}
+		}
+	} else if hooks {
+		local := hookDecision.Local
+		if local.Action == HookFileRefused {
+			if local.ReadFailure {
+				platform.DieFriction("setup --plan: "+local.Reason+" (setup would refuse it and leave the file untouched)", 4)
+			} else {
+				platform.DieFriction("setup --plan: could not merge hooks into "+local.File+" (setup would refuse it and leave the file untouched)", 4)
+			}
+		} else if local.Action == HookFileSkipped {
+			_, _ = fmt.Fprintln(platform.Stdout, local.Reason)
+			if hookDecision.Shared.DestinationSkipNote != "" {
+				_, _ = fmt.Fprint(platform.Stdout, hookDecision.Shared.DestinationSkipNote)
+			}
+		} else {
+			if local.Action == HookFileWrites {
+				_, _ = io.WriteString(platform.Stdout, planFileDiff(local.File, stringValue(local.Before), stringValue(local.After)))
+			} else if local.Before != nil && local.After != nil && *local.Before == *local.After {
+				fmt.Fprintf(platform.Stdout, "# no change: %s\n", local.File)
+			}
+			shared := hookDecision.Shared
+			if shared.Note != "" {
+				_, _ = fmt.Fprintln(platform.Stdout, "# "+shared.Note)
+			} else if shared.Action == HookFileWrites {
+				if shared.Remove {
+					_, _ = fmt.Fprintf(platform.Stdout, "# would remove %s (it holds only soho-managed hooks)\n", shared.File)
 				} else {
-					_, _ = io.WriteString(platform.Stdout, planFileDiff(shared, readOrEmpty(shared), *after))
+					_, _ = io.WriteString(platform.Stdout, planFileDiff(shared.File, stringValue(shared.Before), stringValue(shared.After)))
 				}
 			}
 		}
@@ -539,7 +573,11 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 		rels := canonicalIgnoreRels(ctx, env, cwd, root)
 		if len(rels) > 0 {
 			cmd := exec.Command("git", "-C", root, "rev-parse", "--is-inside-work-tree")
-			cmd.Env = env.List()
+			// SOH-879 F1: scrubbed like the root probe — an inherited
+			// GIT_WORK_TREE, GIT_DIR, config injection or trace variable
+			// must not answer for the caller's repository or write trace
+			// output to its file.
+			cmd.Env = gitenv.ScrubList(env.List())
 			if cmd.Run() == nil {
 				file := filepath.Join(root, ".gitignore")
 				needed := []string{}

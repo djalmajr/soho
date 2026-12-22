@@ -7,11 +7,13 @@ import (
 	"strconv"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/text"
 	"github.com/djalmajr/soho/internal/transport"
 )
 
@@ -33,12 +35,11 @@ import (
 // The database is read once; a verified match is authoritative for the model
 // and allows one short footer read for the observed variant, while unreadable
 // database evidence falls back to the footer, read immediately and retried
-// while the worker has not drawn a usable footer yet. SOH-574: a footer of
-// another model decides only when the same other model has been seen on
-// every read for at least openCodeModelMismatchStable, because opencode
-// can show its last-used model for about 0.6 s until a slow provider
-// catalog loads (fix round 1: the earlier two-read count at 150 ms spacing
-// still confirmed a 0.3-0.6 s stale footer).
+// while the worker has not drawn a usable footer yet. SOH-574 and SOH-938: a
+// footer of another model decides only when the same other model has been
+// seen on every read for at least openCodeModelMismatchStable. OpenCode 2.6.6
+// can show a placeholder or last-used model for about 2 s until the configured
+// model loads, so the stability bound is 5 s and the retry window is 12 s.
 
 const (
 	openCodeModelQueryTimeoutMS = 5000
@@ -51,6 +52,7 @@ const (
 	openCodeStandaloneCatalogTimeoutMS = 15000
 	openCodeModelFooterPrefix          = "Build auto · "
 	openCodeModelFooterSep             = " · "
+	openCodeModelPlaceholder           = "No provider selected"
 	// openCodeModelFooterGutter is the left gutter the OpenCode TUI draws
 	// before its footer text (the Core-rendered form).
 	openCodeModelFooterGutter = "┃"
@@ -63,10 +65,11 @@ const (
 	// override the canonical database model.
 	openCodeModelFooterReadCap = 150 * time.Millisecond
 	// openCodeModelMismatchStable is how long the same other-model footer
-	// must be seen on every read before it counts as a mismatch (SOH-574):
-	// opencode shows its last-used model for about 0.6 s, so two reads
-	// 150 ms apart cannot tell a stale footer from a stable wrong model.
-	openCodeModelMismatchStable = time.Second
+	// must be seen on every read before it counts as a mismatch (SOH-574 and
+	// SOH-938): OpenCode 2.6.6 can show a placeholder or last-used model for
+	// about 2 s, so the bound is 5 s; two reads 150 ms apart cannot tell a
+	// stale footer from a stable wrong model.
+	openCodeModelMismatchStable = 5 * time.Second
 )
 
 var (
@@ -74,8 +77,12 @@ var (
 	// just-opened worker is still drawing its footer.
 	openCodeModelRetryInterval = 150 * time.Millisecond
 	// openCodeModelRetryWindow bounds those retries; the startup budget can
-	// shorten it further. Variables so tests can shrink them.
-	openCodeModelRetryWindow = 2 * time.Second
+	// shorten it further. SOH-938 uses 12 s for the OpenCode 2.6.6 startup
+	// placeholder. Variables so tests can shrink them.
+	openCodeModelRetryWindow = 12 * time.Second
+	// openCodeVariantWait bounds the wait for a requested variant after a
+	// matching model footer. It is a variable so tests can shorten the bound.
+	openCodeVariantWait = 3 * time.Second
 )
 
 type openCodeModelState int
@@ -95,6 +102,8 @@ type openCodeModelCheck struct {
 	state     openCodeModelState
 	effective string
 	variant   string
+	// footer is the last Unknown footer, retained for the unreadable warning.
+	footer string
 }
 
 // verifyOpenCodeStartModel reads the effective model of the just-opened
@@ -104,13 +113,26 @@ type openCodeModelCheck struct {
 // deadline, the caller's launch instant plus its startup budget: the database
 // is read once, and the footer is read immediately, then retried while it
 // yields no usable model or only an other-model footer not yet seen for
-// openCodeModelMismatchStable (SOH-574 fix round 1).
+// openCodeModelMismatchStable (SOH-574 and SOH-938).
 // A window or deadline shorter than that stability bound can never confirm
 // a mismatch, so it ends unreadable instead.
 // Each footer read uses the shorter of
 // openCodeModelRetryWindow and the budget left, and a reply received after
 // that bound is discarded.
 func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, cwd, requested string, launchedAt time.Time, deadline time.Time) openCodeModelCheck {
+	base, variant := splitOpenCodeModelRef(requested)
+	return verifyOpenCodeStartModelInternal(rt, env, target, cwd, base, variant, launchedAt, deadline)
+}
+
+// verifyOpenCodeStartModelLegacy keeps the historical single variant read on
+// the legacy transport. Native Core uses verifyOpenCodeStartModel with the
+// launch reference, whose optional #variant requests the bounded wait.
+func verifyOpenCodeStartModelLegacy(rt transport.Transport, env platform.Env, target, cwd, requested string, launchedAt time.Time, deadline time.Time) openCodeModelCheck {
+	base, _ := splitOpenCodeModelRef(requested)
+	return verifyOpenCodeStartModelInternal(rt, env, target, cwd, base, "", launchedAt, deadline)
+}
+
+func verifyOpenCodeStartModelInternal(rt transport.Transport, env platform.Env, target, cwd, requested, requestedVariant string, launchedAt time.Time, deadline time.Time) openCodeModelCheck {
 	providerWanted, idWanted := splitOpenCodeModelID(requested)
 	// The database answers at most once: a verified mismatch refuses
 	// immediately, and a match is authoritative for the model.
@@ -118,10 +140,13 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 		if !openCodeDBModelMatches(providerWanted, idWanted, dbModel) {
 			return openCodeModelCheck{state: openCodeModelMismatch, effective: dbModel}
 		}
-		// The canonical database identity wins; the one short footer read can
-		// only report the variant of a footer that agrees with it.
+		// The canonical database identity wins; a matching footer can only
+		// report its variant. A requested variant gets the bounded retry
+		// window; the legacy path keeps its single short read.
 		variant := ""
-		if footer, observed := openCodeFooterRead(rt, target, deadline, openCodeModelFooterReadCap); openCodeFooterModelMatches(providerWanted, idWanted, footer) {
+		if requestedVariant != "" {
+			variant = readOpenCodeVariantUntil(rt, target, providerWanted, idWanted, requestedVariant, deadline, openCodeModelFooterReadCap)
+		} else if footer, observed := openCodeFooterRead(rt, target, deadline, openCodeModelFooterReadCap); openCodeFooterModelMatches(providerWanted, idWanted, footer) {
 			variant = observed
 		}
 		return openCodeModelCheck{state: openCodeModelVerified, effective: dbModel, variant: variant}
@@ -131,7 +156,7 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 	// is only a candidate (SOH-574): opencode briefly shows its last-used
 	// model until a slow provider catalog loads, so a mismatch needs the
 	// same other model on every read for at least
-	// openCodeModelMismatchStable (1 s, past the ~0.6 s stale footer),
+	// openCodeModelMismatchStable (5 s, past the ~2 s placeholder),
 	// measured from the first read that showed it; a changed footer or an
 	// unreadable read restarts that clock. A matching footer verifies at
 	// once, and a candidate the window ends on stays unreadable — so a
@@ -145,35 +170,67 @@ func verifyOpenCodeStartModel(rt transport.Transport, env platform.Env, target, 
 	}
 	candidate := ""
 	var candidateSince time.Time
+	unknownFooter := ""
+	// The first matching footer without the requested variant opens one last
+	// wait of openCodeVariantWait, inside the startup deadline. It replaces the
+	// window above and no later frame restarts it. The answer is the last frame
+	// read: a frame of another model, or an unreadable one, drops the match, so
+	// its variant never leaks and the model ends as unreadable, not as verified.
+	variantWait := false
+	matchFooter, matchVariant := "", ""
 	for {
 		footer, variant := openCodeFooterRead(rt, target, retryUntil, 0)
-		if footer != "" {
-			if openCodeFooterModelMatches(providerWanted, idWanted, footer) {
-				return openCodeModelCheck{state: openCodeModelVerified, effective: footer, variant: variant}
+		if footer == "" {
+			// A read cut by the bound says nothing about the last match.
+			if matchFooter == "" || time.Now().Before(retryUntil) {
+				matchFooter, matchVariant = "", ""
 			}
-			readAt := time.Now()
-			if footer != candidate {
-				// A new other model (candidate is empty here when the
-				// empty footer took the else branch below): its
-				// stability clock starts at this read.
-				candidate = footer
-				candidateSince = readAt
-			} else if readAt.Sub(candidateSince) >= openCodeModelMismatchStable {
-				return openCodeModelCheck{state: openCodeModelMismatch, effective: footer}
-			}
-		} else {
 			candidate = ""
 			candidateSince = time.Time{}
-		}
-		now := time.Now()
-		if !now.Before(retryUntil) {
-			return openCodeModelCheck{state: openCodeModelUnreadable}
+		} else {
+			switch classifyOpenCodeFooterModel(providerWanted, idWanted, footer) {
+			case openCodeFooterVerified:
+				if requestedVariant == "" || variant == requestedVariant {
+					return openCodeModelCheck{state: openCodeModelVerified, effective: footer, variant: variant}
+				}
+				if !variantWait {
+					variantWait = true
+					retryUntil = time.Now().Add(openCodeVariantWait)
+					if deadline.Before(retryUntil) {
+						retryUntil = deadline
+					}
+				}
+				matchFooter, matchVariant = footer, variant
+				candidate = ""
+				candidateSince = time.Time{}
+			case openCodeFooterUnknown:
+				// Unknown display text is unreadable, never a mismatch candidate.
+				unknownFooter = footer
+				matchFooter, matchVariant = "", ""
+				candidate = ""
+				candidateSince = time.Time{}
+			case openCodeFooterOther:
+				matchFooter, matchVariant = "", ""
+				readAt := time.Now()
+				if footer != candidate {
+					// A new other model (candidate is empty here when the
+					// empty footer took the branch above): its
+					// stability clock starts at this read.
+					candidate = footer
+					candidateSince = readAt
+				} else if readAt.Sub(candidateSince) >= openCodeModelMismatchStable {
+					return openCodeModelCheck{state: openCodeModelMismatch, effective: footer}
+				}
+			}
 		}
 		// Keep the cadence only while the next sample can start before the
 		// window ends: a pause truncated to the boundary would start no
 		// valid observation, so returning now avoids the redundant sleep.
-		if retryUntil.Sub(now) <= openCodeModelRetryInterval {
-			return openCodeModelCheck{state: openCodeModelUnreadable}
+		if time.Until(retryUntil) <= openCodeModelRetryInterval {
+			if matchFooter != "" {
+				return openCodeModelCheck{state: openCodeModelVerified, effective: matchFooter, variant: matchVariant}
+			}
+			return openCodeModelCheck{state: openCodeModelUnreadable, footer: unknownFooter}
 		}
 		time.Sleep(openCodeModelRetryInterval)
 	}
@@ -208,6 +265,39 @@ func openCodeFooterRead(rt transport.Transport, target string, deadline time.Tim
 	return opencodeFooter(reply.Value)
 }
 
+// readOpenCodeVariantUntil reads only footers that agree with the verified
+// model. A requested variant returns on the first matching read; otherwise
+// the last matching observation is returned at the 3 s (or startup) bound.
+// Other-model and unreadable frames clear the observation, never supply a
+// variant of their own.
+func readOpenCodeVariantUntil(rt transport.Transport, target, providerWanted, idWanted, requestedVariant string, deadline time.Time, cap time.Duration) string {
+	until := time.Now().Add(openCodeVariantWait)
+	if deadline.Before(until) {
+		until = deadline
+	}
+	observed := ""
+	for {
+		footer, variant := openCodeFooterRead(rt, target, until, cap)
+		if footer != "" && openCodeFooterModelMatches(providerWanted, idWanted, footer) {
+			observed = variant
+			if variant == requestedVariant {
+				return variant
+			}
+		} else {
+			observed = ""
+		}
+		now := time.Now()
+		if !now.Before(until) {
+			return observed
+		}
+		pause := until.Sub(now)
+		if pause > openCodeModelRetryInterval {
+			pause = openCodeModelRetryInterval
+		}
+		time.Sleep(pause)
+	}
+}
+
 // openCodeStartDeadline is the startup deadline of one launch: the actual
 // launch instant plus the caller's parsed startup timeout, or the existing
 // 60 s fallback when it does not parse or is not positive.
@@ -219,9 +309,39 @@ func openCodeStartDeadline(launchedAt time.Time, rawTimeout string) time.Time {
 	return launchedAt.Add(time.Duration(ms) * time.Millisecond)
 }
 
+// splitOpenCodeModelRef separates the optional launch variant from the
+// provider/model identity. The variant is never part of catalog, database or
+// footer comparisons.
+func splitOpenCodeModelRef(model string) (base, variant string) {
+	base = model
+	if before, after, ok := strings.Cut(model, "#"); ok {
+		return before, after
+	}
+	return base, ""
+}
+
+// openCodeWarningVariant keeps worker-provided footer text to one printable,
+// shortened line before it reaches a warning.
+func openCodeWarningVariant(variant string) string {
+	cleaned := text.SanitizeCause(variant)
+	runes := []rune(cleaned)
+	if len(runes) > 40 {
+		runes = runes[:40]
+	}
+	return string(runes)
+}
+
 // splitOpenCodeModelID splits a provider/model request. A request without a
 // provider keeps the whole value as the model id, so only the id is compared.
 func splitOpenCodeModelID(model string) (provider, id string) {
+	model, _ = splitOpenCodeModelRef(model)
+	return splitOpenCodeModelIDRaw(model)
+}
+
+// splitOpenCodeModelIDRaw is the catalog's literal provider/model split. The
+// catalog contains no variant suffix; callers must pass the base reference so
+// a launch-only suffix cannot be mistaken for a listed model id.
+func splitOpenCodeModelIDRaw(model string) (provider, id string) {
 	if p, rest, ok := strings.Cut(model, "/"); ok && p != "" && rest != "" {
 		return p, rest
 	}
@@ -361,10 +481,14 @@ func openCodeDBModelMatches(providerWanted, idWanted, dbModel string) bool {
 // left gutter): the text up to the final " · " is the model and the text after
 // it the variant, or the whole remainder is the model when the footer carries
 // no variant separator. A line that merely contains "Build auto" mid-line is
-// not a footer.
+// not a footer. A provider-selection placeholder is unreadable even when it
+// lacks the Build auto prefix, so it cannot become an effective model.
 func opencodeFooter(screen string) (model, variant string) {
 	lines := strings.Split(strings.ReplaceAll(screen, "\r\n", "\n"), "\n")
 	for i := len(lines) - 1; i >= 0; i-- {
+		if strings.Contains(lines[i], openCodeModelPlaceholder) {
+			return "", ""
+		}
 		value, ok := opencodeFooterText(lines[i])
 		if !ok {
 			continue
@@ -404,47 +528,166 @@ func opencodeFooterText(line string) (string, bool) {
 	return strings.TrimSpace(strings.TrimPrefix(line, openCodeModelFooterPrefix)), true
 }
 
-// openCodeFooterModelMatches decides on tokens: opencode names models on the
-// footer with their display text, so the footer matches when its tokens hold
-// every token of the requested model id (and of the provider, when one was
-// named). A footer that drops a requested token names another model.
-func openCodeFooterModelMatches(providerWanted, idWanted, footer string) bool {
-	have := modelTokens(footer)
-	wanted := modelTokens(idWanted)
-	if len(wanted) == 0 {
+type openCodeFooterClass int
+
+const (
+	openCodeFooterOther openCodeFooterClass = iota
+	openCodeFooterUnknown
+	openCodeFooterVerified
+)
+
+// classifyOpenCodeFooterModel returns one of three footer classifications.
+// Verified requires the exact id pieces followed by the provider id pieces.
+// Unknown means the footer carries every letter piece of the id, in any
+// position, unless the positional digit-swap check proves a different model;
+// this includes a provider-less tail, a provider or brand written first, and
+// display names with extra digits.
+// Other is the only classification that can feed the mismatch candidate.
+// The flat Verified comparison intentionally accepts the id/provider boundary
+// shift (for example b-c/a with "A B C"): display text cannot preserve that
+// boundary. Punctuation only separates pieces, so qwen3-8b still matches
+// "Qwen 3.8B" without merging digit runs.
+func classifyOpenCodeFooterModel(providerWanted, idWanted, footer string) openCodeFooterClass {
+	idPieces := modelPieces(idWanted)
+	if len(idPieces) == 0 {
+		return openCodeFooterOther
+	}
+	providerPieces := modelPieces(providerWanted)
+	if providerWanted != "" && len(providerPieces) == 0 {
+		return openCodeFooterOther
+	}
+	wanted := make([]string, 0, len(idPieces)+len(providerPieces))
+	wanted = append(wanted, idPieces...)
+	wanted = append(wanted, providerPieces...)
+	footerPieces := modelPieces(footer)
+	if modelPiecesEqual(footerPieces, wanted) {
+		return openCodeFooterVerified
+	}
+	idLetters := modelLetterPieces(idPieces)
+	if len(idLetters) > 0 && modelDigitSwap(idPieces, footerPieces) {
+		return openCodeFooterOther
+	}
+	if modelPiecesContainAll(modelLetterPieces(footerPieces), idLetters) {
+		return openCodeFooterUnknown
+	}
+	return openCodeFooterOther
+}
+
+// modelDigitSwap reports whether the first idPieces worth of footerPieces
+// keeps the same piece kinds and letters while at least one digit run changed.
+// The caller requires an id letter piece so an all-digit id keeps the
+// fail-safe Unknown fallback instead of becoming a mismatch by vacuity.
+func modelDigitSwap(idPieces, footerPieces []string) bool {
+	if len(footerPieces) < len(idPieces) {
 		return false
 	}
-	for token := range wanted {
-		if !have[token] {
+	digitChanged := false
+	for i, idPiece := range idPieces {
+		footerPiece := footerPieces[i]
+		idKind := modelPieceKind([]rune(idPiece)[0])
+		if modelPieceKind([]rune(footerPiece)[0]) != idKind {
 			return false
 		}
-	}
-	if providerWanted != "" {
-		for token := range modelTokens(providerWanted) {
-			if !have[token] {
+		if idKind == 1 {
+			if footerPiece != idPiece {
 				return false
 			}
+		} else if footerPiece != idPiece {
+			digitChanged = true
+		}
+	}
+	return digitChanged
+}
+
+// openCodeFooterModelMatches reports only the Verified classification.
+func openCodeFooterModelMatches(providerWanted, idWanted, footer string) bool {
+	return classifyOpenCodeFooterModel(providerWanted, idWanted, footer) == openCodeFooterVerified
+}
+
+func modelPiecesEqual(left, right []string) bool {
+	if len(left) != len(right) {
+		return false
+	}
+	for i := range left {
+		if left[i] != right[i] {
+			return false
 		}
 	}
 	return true
 }
 
-func modelTokens(value string) map[string]bool {
-	out := map[string]bool{}
-	for _, token := range strings.FieldsFunc(strings.ToLower(value), func(r rune) bool {
-		return !(r >= 'a' && r <= 'z' || r >= '0' && r <= '9')
-	}) {
-		out[token] = true
+// modelPiecesContainAll reports whether value holds every wanted piece, each
+// repeat included. Position is ignored on purpose: Other closes the worker,
+// so a footer that still names the whole id is unverified, not another model.
+func modelPiecesContainAll(value, wanted []string) bool {
+	have := make(map[string]int, len(value))
+	for _, piece := range value {
+		have[piece]++
 	}
-	return out
+	for _, piece := range wanted {
+		if have[piece] == 0 {
+			return false
+		}
+		have[piece]--
+	}
+	return true
+}
+
+// modelLetterPieces returns only the letter runs of a piece sequence. Digit
+// runs are deliberately ignored for the letter-based Unknown fallback.
+func modelLetterPieces(pieces []string) []string {
+	letters := make([]string, 0, len(pieces))
+	for _, piece := range pieces {
+		if piece != "" && modelPieceKind([]rune(piece)[0]) == 1 {
+			letters = append(letters, piece)
+		}
+	}
+	return letters
+}
+
+// modelPieces splits value after lowercasing it. A piece is one run of
+// letters or one run of digits; punctuation and every letter/digit transition
+// start a new piece.
+func modelPieces(value string) []string {
+	runes := []rune(strings.ToLower(value))
+	var pieces []string
+	for start := 0; start < len(runes); {
+		kind := modelPieceKind(runes[start])
+		if kind == 0 {
+			start++
+			continue
+		}
+		end := start + 1
+		for end < len(runes) && modelPieceKind(runes[end]) == kind {
+			end++
+		}
+		pieces = append(pieces, string(runes[start:end]))
+		start = end
+	}
+	return pieces
+}
+
+func modelPieceKind(r rune) int {
+	switch {
+	case unicode.IsLetter(r):
+		return 1
+	case unicode.IsDigit(r):
+		return 2
+	default:
+		return 0
+	}
 }
 
 func openCodeModelMismatchMessage(name, requested, effective string, env platform.Env) string {
 	return fmt.Sprintf("spawn: opencode worker '%s' opened model '%s' where '%s' was asked; opencode can open its recents model instead of --model (%s): clear that file or the entry and respawn; the worker was closed", name, effective, requested, OpenCodeRecentsPath(env))
 }
 
-func openCodeModelUnreadableMessage(name string, env platform.Env) string {
-	return fmt.Sprintf("spawn: could not read the effective model of opencode worker '%s' (no session row in %s and no \"Build auto · <model>\" footer on its screen); the requested model is unverified", name, filepath.Join(opencodeDataDir(env), "opencode", "opencode.db"))
+func openCodeModelUnreadableMessage(name string, env platform.Env, footer ...string) string {
+	db := filepath.Join(opencodeDataDir(env), "opencode", "opencode.db")
+	if len(footer) > 0 && footer[0] != "" {
+		return fmt.Sprintf("spawn: could not read the effective model of opencode worker '%s' (no session row in %s; saw footer %q which could not be matched to the requested model); the requested model is unverified", name, db, footer[0])
+	}
+	return fmt.Sprintf("spawn: could not read the effective model of opencode worker '%s' (no session row in %s and no \"Build auto · <model>\" footer on its screen); the requested model is unverified", name, db)
 }
 
 // SOH-548 part 2: opencode does not refuse an unknown --model: it silently
@@ -492,18 +735,19 @@ func guardOpenCodeListedModel(o *spawnOptions, ctx *core.Config, env platform.En
 	if kind != "opencode" || o.model == "" {
 		return
 	}
-	listed := checkOpenCodeListedModel(o.cwd, o.model, openCodeCatalogFor(env, o.launchProfile))
+	base, _ := splitOpenCodeModelRef(o.model)
+	listed := checkOpenCodeListedModel(o.cwd, base, openCodeCatalogFor(effectivePreSpawnEnv(env, o), o.launchProfile))
 	hc := env.Get("SOHO_TRANSPORT") == "hc"
 	switch listed.state {
 	case openCodeModelNotListed:
-		message := openCodeModelNotListedMessage(o.name, o.model, listed.listedModels)
+		message := openCodeModelNotListedMessage(o.name, base, listed.listedModels)
 		if hc {
 			warnHcStartup(o, env, message)
 			platform.Die("", 7)
 		}
 		core.DieFriction(o.outputText(message), 7, "", "spawn")
 	case openCodeModelListUnknown:
-		message := openCodeModelListUnknownMessage(o.name, o.model, listed.reason)
+		message := openCodeModelListUnknownMessage(o.name, base, listed.reason)
 		if hc {
 			warnHcStartup(o, env, message)
 		} else {
@@ -527,7 +771,10 @@ type openCodeCatalog struct {
 // itself carries (OPENCODE_DISABLE_AUTOUPDATE, the configuration document and
 // the optional configuration directory), and the listing budget. An empty
 // profile is the legacy launch and keeps the historical bare `models` in the
-// spawn environment.
+// spawn environment. The caller hands over the environment with the
+// worker.env family already applied (SOH-860 F5), the base layer under the
+// profile's overrides, the same precedence the final start gives it: the
+// catalog process sees the environment the worker itself will run in.
 func openCodeCatalogFor(env platform.Env, profile kinds.LaunchProfile) openCodeCatalog {
 	catalog := openCodeCatalog{env: env}
 	if profile.Name == "" {
@@ -610,7 +857,7 @@ func checkOpenCodeListedModel(cwd, requested string, catalog openCodeCatalog) op
 	if len(models) == 0 {
 		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode models' printed no models"}
 	}
-	provider, id := splitOpenCodeModelID(requested)
+	provider, id := splitOpenCodeModelIDRaw(requested)
 	for _, model := range models {
 		lineProvider, lineID, _ := strings.Cut(model, "/")
 		if lineID == id && (provider == "" || lineProvider == provider) {

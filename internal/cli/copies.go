@@ -249,12 +249,77 @@ var gcBeforeBatchHook func()
 // verified directory too.
 var removeMarkerHook func(parent string)
 
-// removeCopy runs the (test-only) hook and the descriptor-bound removal.
-func removeCopy(resolved string, parentInfo fs.FileInfo) error {
+// nestedKeepError is the removal error of a copy the removal gate kept: a
+// nested copy with a live core reached the registry after the check that
+// ran before the removal, or a registration was refused inside the parent
+// while it was being removed, and the recursive removal must not delete it
+// with the parent (SOH-865 review round 2 F1, slice 2). cause is the kept
+// line.
+type nestedKeepError struct{ cause string }
+
+func (e *nestedKeepError) Error() string { return e.cause }
+
+// removeCopy runs the (test-only) hook and the descriptor-bound removal,
+// gated by the removal claim check (SOH-865 slice 2): after the hook —
+// the window a concurrent registration lands in — the gate keeps the copy
+// when a live claim on it finds a nested live core or a refused
+// registration inside it, and the claim is cleared either way: a removal
+// that ran or was abandoned must not leave the path claimed.
+func removeCopy(resolved string, parentInfo fs.FileInfo, gate removalGate) error {
 	if removeCopyHook != nil {
 		removeCopyHook(resolved)
 	}
-	return removeVerifiedCopy(resolved, parentInfo)
+	if cause := gate.keepCause(resolved); cause != "" {
+		clearRemovingClaim(gate.sd, resolved)
+		return &nestedKeepError{cause: cause}
+	}
+	err := removeVerifiedCopy(resolved, parentInfo)
+	clearRemovingClaim(gate.sd, resolved)
+	return err
+}
+
+// removingIdentity is the start identity the removal claims record for
+// their own process, the way the procs registry identifies one; "" when
+// the platform cannot read it, and the claim is then judged on liveness
+// alone.
+func removingIdentity(env platform.Env) string {
+	identity, _, live := platform.ProcStartIdentity(os.Getpid(), env)
+	if live != platform.ProcRunning {
+		return ""
+	}
+	return identity
+}
+
+// claimRemoving records the removal claim of path (its canonical spelling)
+// under the registry lock: from here on every registration inside path is
+// refused (core.UpsertCopies) until the removal finishes or is abandoned
+// and the claim is cleared. A claim that cannot be written fails the
+// removal shut: the caller keeps the copy.
+func claimRemoving(sd, path string, env platform.Env) error {
+	canonical, ok := canonicalCopyPath(path)
+	if !ok {
+		return fmt.Errorf("cannot resolve %s for the removal claim", path)
+	}
+	return core.ClaimCopiesRemoving(sd, canonical, os.Getpid(), removingIdentity(env))
+}
+
+// claimRemovingHeld is claimRemoving for a caller that already holds the
+// registry lock (the copies release phase one and the gc idle section).
+func claimRemovingHeld(sd, path string, env platform.Env) error {
+	canonical, ok := canonicalCopyPath(path)
+	if !ok {
+		return fmt.Errorf("cannot resolve %s for the removal claim", path)
+	}
+	return core.ClaimCopiesRemovingHeld(sd, canonical, os.Getpid(), removingIdentity(env))
+}
+
+// clearRemovingClaim releases the claim on path, best effort: the claim's
+// process is the clearer, so a claim it could not clear dies with it
+// instead of blocking a registration forever.
+func clearRemovingClaim(sd, path string) {
+	if canonical, ok := canonicalCopyPath(path); ok {
+		_ = core.ClearCopiesRemoving(sd, canonical)
+	}
 }
 
 // removeVerifiedCopy deletes the copy directory relative to a descriptor of
@@ -959,7 +1024,20 @@ func gcRemoveIdleOwnerCopy(cand gcCandidate, sd string, env platform.Env, svc tr
 		_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", discard, held)
 		return false
 	}
-	if err := removeCopy(resolved, parentInfo); err != nil {
+	// The copy moved to its discard name after the first check (the
+	// registry section above): a core started in between reads here and
+	// keeps the copy, left at the discard (SOH-865 F5).
+	if scan := liveHerdrCoreScan(resolved); scan.kept() {
+		clearRemovingClaim(sd, discard)
+		gcDiscardLeft(discard, scan.keptLine(resolved), env, cwd)
+		return false
+	}
+	if err := removeCopy(resolved, parentInfo, removalGate{sd: sd, remap: func(p string) string { return discard + strings.TrimPrefix(p, cand.path) }}); err != nil {
+		var nested *nestedKeepError
+		if errors.As(err, &nested) {
+			gcDiscardLeft(discard, nested.cause, env, cwd)
+			return false
+		}
 		gcDiscardLeft(discard, copyErrorCause(err), env, cwd)
 		return false
 	}
@@ -1015,6 +1093,17 @@ func gcDiscardIdleOwnerCopy(cand gcCandidate, sd string, env platform.Env, cwd s
 	}
 	discard, err := renameToDiscard(resolved, parentInfo)
 	if err != nil {
+		keptCopyError(cand.path, err)
+		return ""
+	}
+	// The tree moved to its discard name: from here the removal claims the
+	// discard itself (SOH-865 slice 2), so a registration spelled through
+	// the discard fails like one inside the original path, and the phase
+	// two of the removal finds the claim it must keep on.
+	if err := claimRemovingHeld(sd, discard, env); err != nil {
+		if restoreErr := restoreDiscard(discard, resolved, parentInfo); restoreErr != nil {
+			gcDiscardLeft(discard, "removal claim failed; restore failed: "+restoreErr.Error(), env, cwd)
+		}
 		keptCopyError(cand.path, err)
 		return ""
 	}
@@ -1167,6 +1256,14 @@ func copiesAdd(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	}
 	row := core.CopyRow{Path: resolved, Owner: owner, Pane: pane, Created: core.FrictionISO(platform.Now()), Source: "-", Origin: "add", Task: task, Report: report}
 	if err := upsertCopies(sd, row); err != nil {
+		var removing *core.CopiesRemovingError
+		if errors.As(err, &removing) {
+			// A removal path claims its copy and every registration inside
+			// it while the claim is live (SOH-865 slice 2): the same
+			// refusal line and exit code as the path checks above.
+			_, _ = fmt.Fprintf(platform.Stderr, "copies add: refusing '%s': %s\n", path, removing.Cause)
+			return 2
+		}
 		if err = queueCopy("copies add", sd, row, err, env); err == nil {
 			finishCopiesAdd(sd, owner, caller, pane, resolved, env)
 			return 0
@@ -1627,6 +1724,19 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 						keptCount++
 						return
 					}
+					// The same live-core checks the removal phase runs
+					// (SOH-865 F4): the preview promises nothing --yes
+					// keeps.
+					if scan := liveHerdrCoreScan(cand.path); scan.kept() {
+						_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", cand.path, scan.keptLine(cand.path))
+						keptCount++
+						return
+					}
+					if cause := liveNestedCoreKept(cand.path, rows, nil); cause != "" {
+						_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", cand.path, cause)
+						keptCount++
+						return
+					}
 				} else {
 					dropLines++
 					plannedRemovals = append(plannedRemovals, cand.path)
@@ -1684,6 +1794,16 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 							_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s)\n", entry.path, gcDependsCause)
 							return
 						}
+					}
+					// The same live-core checks the removal phase runs
+					// (SOH-865 F4).
+					if scan := liveHerdrCoreScan(entry.path); scan.kept() {
+						_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", entry.path, scan.keptLine(entry.path))
+						return
+					}
+					if cause := liveNestedCoreKept(entry.path, rows, nil); cause != "" {
+						_, _ = fmt.Fprintf(platform.Stdout, "%s: kept: %s\n", entry.path, cause)
+						return
 					}
 					eligible = true
 					plannedRemovals = append(plannedRemovals, entry.path)
@@ -1747,9 +1867,13 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		if err != nil {
 			return nil
 		}
+		parentCanonical, parentOK := canonicalCopyPath(parent)
 		var paths []string
 		for _, other := range candidates {
-			if other.missing || other.path == parent || !inside(parent, other.path) || copyAncestorGuard(other.path, env, cwd) != "" {
+			// Containment by filesystem identity, as the nested live-core
+			// check runs it (SOH-865 review round 2 F1): an alias- or
+			// case-spelled child leaves the registry with its parent.
+			if other.missing || other.path == parent || !nestedCopyInside(parent, parentCanonical, parentOK, other.path) || copyAncestorGuard(other.path, env, cwd) != "" {
 				continue
 			}
 			leaf, err := os.Lstat(other.path)
@@ -1798,6 +1922,30 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			}
 		}
 		if cand.idle != nil {
+			// A live Herdr Core in the copy (its e2e fake home still
+			// listens) keeps it, as a guard-kept copy does: the copy and
+			// its line stay, the rest of the run proceeds. A registered
+			// copy nested under it is checked too: the recursive removal
+			// would delete that core with the parent (SOH-865 F3).
+			if scan := liveHerdrCoreScan(cand.path); scan.kept() {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, scan.keptLine(cand.path))
+				keptCount++
+				continue
+			}
+			// The claim makes every registration inside the copy fail from
+			// the last nested check on, until the removal finishes or is
+			// abandoned (SOH-865 slice 2).
+			if err := claimRemoving(sd, cand.path, env); err != nil {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %v\n", cand.path, err)
+				keptCount++
+				continue
+			}
+			if cause := liveNestedCoreKeptFresh(cand.path, sd, rows, nil); cause != "" {
+				clearRemovingClaim(sd, cand.path)
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, cause)
+				keptCount++
+				continue
+			}
 			children := descendants(cand.path)
 			// The line's drop runs in a short section under the registry
 			// lock, apart from the batch below.
@@ -1810,6 +1958,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			} else {
 				keptCount++
 			}
+			clearRemovingClaim(sd, cand.path)
 			continue
 		}
 		resolved, parentInfo, cause := checkedCopyFor(cand.path, env, cwd, cand.allowEmptyGit)
@@ -1827,8 +1976,31 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, held)
 			continue
 		}
+		if scan := liveHerdrCoreScan(cand.path); scan.kept() {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, scan.keptLine(cand.path))
+			continue
+		}
+		// The claim makes every registration inside the copy fail from the
+		// last nested check on, until the removal finishes or is abandoned
+		// (SOH-865 slice 2).
+		if err := claimRemoving(sd, cand.path, env); err != nil {
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %v\n", cand.path, err)
+			keptCount++
+			continue
+		}
+		if cause := liveNestedCoreKeptFresh(cand.path, sd, rows, nil); cause != "" {
+			clearRemovingClaim(sd, cand.path)
+			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, cause)
+			continue
+		}
 		children := descendants(cand.path)
-		if err := removeCopy(resolved, parentInfo); err != nil {
+		if err := removeCopy(resolved, parentInfo, removalGate{sd: sd, snapshot: rows}); err != nil {
+			var nested *nestedKeepError
+			if errors.As(err, &nested) {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, nested.cause)
+				keptCount++
+				continue
+			}
 			keptCopyError(cand.path, err)
 			keptCount++
 			continue
@@ -1901,7 +2073,30 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, held)
 					continue
 				}
-				if err := removeCopy(resolved, parentInfo); err != nil {
+				if scan := liveHerdrCoreScan(entry.path); scan.kept() {
+					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, scan.keptLine(entry.path))
+					continue
+				}
+				// The claim makes every registration inside the copy fail
+				// from the last nested check on, until the removal finishes
+				// or is abandoned (SOH-865 slice 2).
+				if err := claimRemoving(sd, entry.path, env); err != nil {
+					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %v\n", entry.path, err)
+					keptCount++
+					continue
+				}
+				if cause := liveNestedCoreKeptFresh(entry.path, sd, rows, nil); cause != "" {
+					clearRemovingClaim(sd, entry.path)
+					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, cause)
+					continue
+				}
+				if err := removeCopy(resolved, parentInfo, removalGate{sd: sd, snapshot: rows}); err != nil {
+					var nested *nestedKeepError
+					if errors.As(err, &nested) {
+						_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, nested.cause)
+						keptCount++
+						continue
+					}
 					keptCopyError(entry.path, err)
 					keptCount++
 					continue

@@ -10,6 +10,7 @@ import (
 	"unicode/utf8"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setuptext"
 )
@@ -37,7 +38,11 @@ func trackingStatus(root, rel string, env platform.Env) fileTracking {
 		return trackingUnknown
 	}
 	cmd := exec.Command(git, "-C", root, "ls-files", "--error-unmatch", "--", rel)
-	cmd.Env = append(env.List(), "LC_ALL=C", "LANG=C")
+	// SOH-879: the scrubbed environment (gitenv.ScrubList) — an inherited
+	// GIT_DIR, GIT_WORK_TREE, GIT_CONFIG_PARAMETERS or GIT_CEILING_DIRECTORIES
+	// would answer the tracking lookup for the caller's repository; the locale
+	// variables the code sets on purpose stay.
+	cmd.Env = append(gitenv.ScrubList(env.List()), "LC_ALL=C", "LANG=C")
 	var stderr strings.Builder
 	cmd.Stderr = &stderr
 	if err := cmd.Run(); err != nil {
@@ -243,7 +248,13 @@ func gitOutput(env platform.Env, root string, args ...string) (string, bool) {
 	}
 	argv := append([]string{"-C", root}, args...)
 	cmd := exec.Command(git, argv...)
-	cmd.Env = env.List()
+	// SOH-879: every Git run behind gitOutput (worktree list, the exclude and
+	// git-dir rev-parse probes, symbolic-ref, show-ref) uses the scrubbed
+	// environment (gitenv.ScrubList): an inherited GIT_DIR, GIT_WORK_TREE,
+	// GIT_CONFIG_PARAMETERS or GIT_CEILING_DIRECTORIES would answer for the
+	// caller's repository, and an inherited GIT_TRACE would write trace output
+	// to a caller-chosen file.
+	cmd.Env = gitenv.ScrubList(env.List())
 	var out strings.Builder
 	cmd.Stdout = &out
 	cmd.Stderr = nil
@@ -609,7 +620,10 @@ func checkedExcludeStatus(root, rel string, env platform.Env) (int, bool) {
 		return -1, false
 	}
 	cmd := exec.Command(git, "-C", root, "check-ignore", "-q", "--", rel)
-	cmd.Env = env.List()
+	// SOH-879: the scrubbed environment (gitenv.ScrubList) — under an
+	// inherited GIT_DIR or config injection the answer would come from the
+	// caller's repository, flipping the exclude verification.
+	cmd.Env = gitenv.ScrubList(env.List())
 	err := cmd.Run()
 	if err == nil {
 		return 0, true

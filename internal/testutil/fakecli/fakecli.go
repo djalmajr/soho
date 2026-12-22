@@ -469,6 +469,10 @@ func Main() {
 		return
 	}
 	started := time.Now()
+	// The OS start instant of this very process, beside the Main time: the
+	// kernel set it at fork, so unlike `started` it carries none of the
+	// image-load and runtime-init noise of the re-executed binary (SOH-869).
+	created, createdMargin, _ := procStart()
 	if info, statErr := os.Stat(configPath); statErr == nil && info.IsDir() {
 		name := configName(filepath.Base(os.Args[0]))
 		configPath = filepath.Join(configPath, name+".json")
@@ -523,7 +527,7 @@ func Main() {
 		fmt.Fprintln(os.Stderr, err)
 		os.Exit(126)
 	}
-	recordStart(cfg.Log, started)
+	recordStart(cfg.Log, started, created, createdMargin)
 	callNumber := 0
 	if calls, readErr := ReadCalls(cfg.Log); readErr == nil {
 		for _, c := range calls {
@@ -558,20 +562,35 @@ func Main() {
 }
 
 // startsFile is the file beside the call log that holds the start time of
-// each call, one line per log line and in the log's order.
+// each call, one line per log line and in the log's order. A line holds the
+// Main time (UnixNano) and, when the platform reports it, the OS creation
+// instant of the call's process (UnixNano) and its margin (nanoseconds) after
+// spaces.
 func startsFile(log string) string { return log + ".starts" }
 
-// recordStart appends the time the fake began running (UnixNano) to the
+// procStartPlausible reports whether wall is a process start instant of the
+// last 400 days and not more than a minute in the future (clock-skew room).
+func procStartPlausible(wall, now time.Time) bool {
+	return !wall.Before(now.AddDate(0, 0, -400)) && !wall.After(now.Add(time.Minute))
+}
+
+// recordStart appends the time the fake began running (UnixNano), and the OS
+// creation instant of its process when the platform reports one, to the
 // starts file. It runs inside the call log's lock, right after the call's log
 // line, so both files list the calls in the same order. It is best effort: a
 // failed write leaves the starts short, which ReadCallStarts callers see as
-// fewer starts than calls.
-func recordStart(log string, started time.Time) {
+// fewer starts than calls. A creation instant is followed by the margin of
+// the reading that produced it, in nanoseconds.
+func recordStart(log string, started, created time.Time, margin time.Duration) {
 	f, err := os.OpenFile(startsFile(log), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o600)
 	if err != nil {
 		return
 	}
-	_, _ = f.WriteString(strconv.FormatInt(started.UnixNano(), 10) + "\n")
+	line := strconv.FormatInt(started.UnixNano(), 10)
+	if !created.IsZero() {
+		line += " " + strconv.FormatInt(created.UnixNano(), 10) + " " + strconv.FormatInt(margin.Nanoseconds(), 10)
+	}
+	_, _ = f.WriteString(line + "\n")
 	_ = f.Close()
 }
 
@@ -615,7 +634,8 @@ func ReadCalls(file string) ([]Call, error) {
 // ReadCallStarts returns when each call of the log began running, in the log's
 // order: the fake takes the time as soon as the re-executed process reaches
 // Main, so it is the call's own start and does not depend on when, or how
-// late, the test reads the log.
+// late, the test reads the log. A line's optional creation and margin fields
+// (ReadCallProcStartsWithMargin) do not change this value.
 func ReadCallStarts(log string) ([]time.Time, error) {
 	b, err := os.ReadFile(startsFile(log))
 	if err != nil {
@@ -626,11 +646,76 @@ func ReadCallStarts(log string) ([]time.Time, error) {
 		if line == "" {
 			continue
 		}
-		nano, err := strconv.ParseInt(line, 10, 64)
+		fields := strings.Fields(line)
+		if len(fields) == 0 {
+			return nil, fmt.Errorf("fakecli: starts line %q has no time", line)
+		}
+		nano, err := strconv.ParseInt(fields[0], 10, 64)
 		if err != nil {
 			return nil, err
 		}
 		starts = append(starts, time.Unix(0, nano))
+	}
+	return starts, nil
+}
+
+// ProcStartRecord pairs a call's OS creation instant with the margin of the
+// reading that produced it. Margin is zero when no instant was available.
+type ProcStartRecord struct {
+	At     time.Time
+	Margin time.Duration
+}
+
+// ReadCallProcStartsWithMargin returns when the OS created each call's
+// process and its reading margin, in the log's order. New lines carry the
+// margin as the third starts-file field. A legacy line with a creation instant
+// but no margin reads with the platform minimum; a line without a creation
+// instant reads as a zero record.
+func ReadCallProcStartsWithMargin(log string) ([]ProcStartRecord, error) {
+	b, err := os.ReadFile(startsFile(log))
+	if err != nil {
+		return nil, err
+	}
+	var starts []ProcStartRecord
+	for _, line := range strings.Split(strings.TrimSpace(string(b)), "\n") {
+		if line == "" {
+			continue
+		}
+		fields := strings.Fields(line)
+		if len(fields) < 2 {
+			starts = append(starts, ProcStartRecord{})
+			continue
+		}
+		nano, err := strconv.ParseInt(fields[1], 10, 64)
+		if err != nil {
+			return nil, err
+		}
+		margin := time.Duration(ProcStartResolution)
+		if len(fields) >= 3 {
+			marginNano, err := strconv.ParseInt(fields[2], 10, 64)
+			if err != nil {
+				return nil, err
+			}
+			margin = time.Duration(marginNano)
+			if margin < 0 {
+				return nil, fmt.Errorf("fakecli: starts line %q has a negative creation margin", line)
+			}
+		}
+		starts = append(starts, ProcStartRecord{At: time.Unix(0, nano), Margin: margin})
+	}
+	return starts, nil
+}
+
+// ReadCallProcStarts returns only the creation instants, retaining the
+// original reader for callers that do not need the margin.
+func ReadCallProcStarts(log string) ([]time.Time, error) {
+	records, err := ReadCallProcStartsWithMargin(log)
+	if err != nil {
+		return nil, err
+	}
+	starts := make([]time.Time, 0, len(records))
+	for _, record := range records {
+		starts = append(starts, record.At)
 	}
 	return starts, nil
 }

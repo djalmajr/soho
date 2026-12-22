@@ -120,12 +120,13 @@ func snapshotGitIndexContext(ctx context.Context, env platform.Env, cwd, index s
 	if err := ctx.Err(); err != nil {
 		return "", err
 	}
-	clean := platform.Env{}
-	for k, v := range env {
-		if k != "GIT_DIR" && k != "GIT_WORK_TREE" && k != "GIT_COMMON_DIR" && k != "GIT_INDEX_FILE" {
-			clean[k] = v
-		}
-	}
+	// SOH-879: the full repository-local scrub (cliGitEnv, gitenv), not the
+	// four-variable filter it replaces: GIT_CONFIG_PARAMETERS, a
+	// GIT_CONFIG_COUNT pair, GIT_OBJECT_DIRECTORY, the discovery guards and
+	// the trace family cannot answer from the caller's repository or write
+	// trace output. A variable the snapshot sets on purpose (the private
+	// index below) is set after the scrub, not removed by it.
+	clean := cliGitEnv(env)
 	if index != "" {
 		clean["GIT_INDEX_FILE"] = index
 	}

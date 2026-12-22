@@ -35,16 +35,18 @@ const designBullet = "- **Design**: when the project has a root `DESIGN.md`, rea
 // peer-bullet upgrade.
 const designBulletAnchor = "- **Briefs are contracts**: goal, expected result, acceptance criteria with\n"
 
-// sliceSizeBullet is the small-slice rule text of SOH-585 stage b2: it
-// describes what the tool already enforces — the chained stages (each with
-// a few files, its own proof and review, the next starting only after the
-// previous one is accepted) and the dispatch refusal of an oversized
-// edit-role brief (internal/dispatch/slice_size.go) with its
-// 'Slice size: large — <reason>' exception line. It is the single source of
-// the full block's item, spliced after the "Briefs are contracts" item;
-// the short variant carries the same rule as one physical line
-// (setupBlockShortBody).
-const sliceSizeBullet = "- **Small slices**: break a large slice into chained stages, each with a\n  few files, its own proof and its own review; the next stage starts only\n  after the previous one is accepted. Unless brief_lint=off, dispatch\n  refuses an edit-role brief whose Owned files exceed the slice size\n  limits, unless the brief carries one `Slice size: large — <reason>` line\n  with a non-empty reason outside fenced code.\n"
+// sliceSizeBullet is the small-slice rule text (SOH-585 stage b2, SOH-846):
+// it describes what the tool already enforces — the domain criterion (slice
+// by domain, not by counts; one subject stays in one slice, split only
+// across domains), the chained stages (each with a few files, its own proof
+// and review, the next starting only after the previous one is accepted)
+// and the advisory size warning of an oversized edit-role brief
+// (internal/dispatch/slice_size.go), never a refusal for its size, with its
+// 'Slice size: large — <reason>' exception line and the malformed empty-
+// reason line. It is the single source of the full block's item, spliced
+// after the "Briefs are contracts" item; the short variant carries the same
+// rule as one physical line (setupBlockShortBody).
+const sliceSizeBullet = "- **Small slices**: break a large slice into chained stages, each with a\n  few files, its own proof and its own review; the next stage starts only\n  after the previous one is accepted. Slice by domain, not by counts: one\n  subject stays in one slice even across many directories, and a slice\n  splits only across domains (front and back, code and docs, infra).\n  Unless brief_lint=off, an edit-role brief over the slice size limits is\n  never refused for its size: dispatch warns once, naming the counts, the\n  limits and the domain rule, and still sends it — unless the brief\n  carries one `Slice size: large — <reason>` line with a non-empty reason\n  outside fenced code, which records the reason and turns the warning\n  into a shorter one without the domain rule; a correction brief with a\n  `Review:` line warns with its own line. A declared exception with no\n  reason is a malformed line: warn warns, strict refuses before it spawns\n  or closes.\n"
 
 // sliceSizeBulletAnchor is the exact opening line of the generated
 // "Workers never commit" item, the line the Small slices bullet precedes:
@@ -80,21 +82,26 @@ const scratchRuleItem = "- How many panes, which assistant and model run each ro
 	"  `.soho/` (git-ignored)."
 
 // nativeBullet is the native Herdr Core line of the current generation
-// (hc standard v7, 2026-11-19; H6, 2026-12-05; H6 fix, 2026-12-05; H6 dash
-// fix, 2026-12-05): how workers and long runs are parented, that a child's
-// output stays visible and its exit status is preserved (bash -o pipefail
-// under tee, the command's exit code kept in the note — dash does not
-// implement set -o pipefail), how the orchestrator is woken, and that its
-// prompt never blocks. It is the single source of the bullet text, spliced
-// into the block before the Quota item and installed in place by the legacy
-// migration when the block predates it.
-const nativeBullet = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- bash -o\n  pipefail -c '<cmd> 2>&1 | tee <log>'`):\n  its exit note wakes the orchestrator. Keep a child's output visible: pipe\n  it through `tee <log>` under `bash -o pipefail`, so the note keeps the\n  command's exit code and a failing command or collector fails the pipeline\n  instead of redirecting it to a file, and have polling scripts print one\n  timestamped state line per round. The\n  orchestrator's prompt never blocks: a soho worker stays alive after its\n  report and sends no note, so dispatch with `--no-wait`, arm `soho wait\n  <agent> --wake` and end the turn. When the note says done, run `soho wait\n  <agent>` once; on a checkpoint or timeout (exit 9), arm `--wake` again. No\n  foreground `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n"
+// (hc standard v7 plus the SOH-920 dispatch wake of 2026-12-21): how workers
+// and long runs are parented, that a child's output stays visible and its
+// exit status is preserved (bash -o pipefail under tee, the command's exit
+// code kept in the note — dash does not implement set -o pipefail), how the
+// orchestrator's wake is armed and that its prompt never blocks. It is the
+// single source of the bullet text, spliced into the block before the Quota
+// item and installed in place by the legacy migration when the block predates it.
+const nativeBullet = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- bash -o\n  pipefail -c '<cmd> 2>&1 | tee <log>'`):\n  its exit note wakes the orchestrator. Keep a child's output visible: pipe\n  it through `tee <log>` under `bash -o pipefail`, so the note keeps the\n  command's exit code and a failing command or collector fails the pipeline\n  instead of redirecting it to a file, and have polling scripts print one\n  timestamped state line per round. The\n  orchestrator's prompt never blocks: a soho worker stays alive after its\n  report and sends no note, so dispatch with `--no-wait` and end the turn.\n  On Core the dispatch arms `soho wait <agent> --wake` itself; arm it by\n  hand when `dispatch_wake=off`, for a worker you did not dispatch, or\n  after a `--queue` dispatch, which arms none. The wake checkpoints after\n  `wake_checkpoint_minutes` (default 30). When the\n  note says done, run `soho wait <agent>` once; on a checkpoint or timeout\n  (exit 9), arm `--wake` again. No\n  foreground `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n"
+
+// v7NativeBullet is the exact native Core line of hc standard v7 before the
+// SOH-920 dispatch-wake update.
+const v7NativeBullet = "- **Native Core** (`SOHO_TRANSPORT=hc`): workers and long runs are child\n  terminals of the orchestrator, never background tasks of the assistant's\n  harness. Builds, tests and scripts run as the child's own program\n  (`hc run --bg --outlive-parent --name <project>-<role> -- bash -o\n  pipefail -c '<cmd> 2>&1 | tee <log>'`):\n  its exit note wakes the orchestrator. Keep a child's output visible: pipe\n  it through `tee <log>` under `bash -o pipefail`, so the note keeps the\n  command's exit code and a failing command or collector fails the pipeline\n  instead of redirecting it to a file, and have polling scripts print one\n  timestamped state line per round. The\n  orchestrator's prompt never blocks: a soho worker stays alive after its\n  report and sends no note, so dispatch with `--no-wait`, arm `soho wait\n  <agent> --wake` and end the turn. When the note says done, run `soho wait\n  <agent>` once; on a checkpoint or timeout (exit 9), arm `--wake` again. No\n  foreground `soho wait --timeout` or `hc wait`, in blocks or in a loop.\n"
 
 // previousNativeBullets are the exact native Core lines of the recognized
-// generations before v7: the v6 wake-arming bullet (which still kept the
-// turn open) and the pre-wake one. The in-place migration replaces either
-// with nativeBullet, and an edited bullet is left as it is.
+// generations before the current SOH-920 generation: the v7 bullet first,
+// then the v6 wake-arming bullet and the pre-wake one. The in-place migration
+// replaces any of them with nativeBullet, and an edited bullet is left as it is.
 var previousNativeBullets = []string{
+	// v7NativeBullet: hc standard v7 before the SOH-920 dispatch wake.
+	v7NativeBullet,
 	// v6NativeBullet: the wake arming (`soho wait <agent> --wake`) next to
 	// the foreground wait it was meant to replace.
 	v6NativeBullet,
@@ -148,9 +155,9 @@ const setupBlockShortOpening = "Load `/soho` before planning non-trivial work in
 // re-arm, as the full block's native bullet does.
 const setupBlockShortBody = "- Delegate research spanning several files, repositories or tools, parallel or multi-file slices, UI under a design contract, auth, secrets, input handling and work requiring review. Handle questions, quick checks and small docs or config changes directly. Every code slice, including the orchestrator's, gets review before push. For UI, read root `DESIGN.md` and the affected spec under `design/` when present, then run its design validation.\n" +
 	"- Write one brief per slice with its goal, result, acceptance commands, settled decisions, owned and forbidden files, and report format. Workers report open questions for the next brief and may not invent names, flags, endpoints, credentials or requirements.\n" +
-	"- Break a large slice into chained stages, each with a few files, its own proof and its own review; the next stage starts only after the previous one is accepted. Unless brief_lint=off, dispatch refuses an edit-role brief whose Owned files exceed the slice size limits, unless the brief carries one `Slice size: large — <reason>` line with a non-empty reason outside fenced code.\n" +
+	"- Break a large slice into chained stages, each with a few files, its own proof and its own review; the next stage starts only after the previous one is accepted. Slice by domain, not by counts: one subject stays in one slice even across many directories, and a slice splits only across domains (front and back, code and docs, infra). Unless brief_lint=off, an edit-role brief over the slice size limits is never refused for its size: dispatch warns once, naming the counts, the limits and the domain rule, and still sends it — unless the brief carries one `Slice size: large — <reason>` line with a non-empty reason outside fenced code, which records the reason and turns the warning into a shorter one without the domain rule; a correction brief with a `Review:` line warns with its own line. A declared exception with no reason is a malformed line: warn warns, strict refuses before it spawns or closes.\n" +
 	"- Use the report file as completion evidence through `soho dispatch`, `wait` and `status`. Use `wait` for a busy worker before dispatching more work to it. Quota exit 11 stops that worker. Ask the owner before switching assistants, waiting, taking over the slice or pausing.\n" +
-	"- On legacy TUI, spawn workers in sibling panes. On Core, spawn them as child terminals without panels. Run builds, tests and scripts as child programs with `hc run --bg --outlive-parent --name <project>-<role> -- bash -o pipefail -c '<cmd> 2>&1 | tee <log>'` so their exit notes wake the orchestrator. Keep a child's output visible: pipe it through `tee <log>` under `bash -o pipefail`, so the note keeps the command's exit code and a failing command or collector fails the pipeline instead of redirecting it to a file, and have polling scripts print one timestamped state line per round. Workers stay alive after reporting. Use `dispatch --no-wait`, arm `soho wait <agent> --wake`, then end the turn or continue independent work. On a done note, run `soho wait <agent>` once. On checkpoint or timeout (exit 9), rearm. Keep foreground waits and polling loops out of the Core workflow.\n" +
+	"- On legacy TUI, spawn workers in sibling panes. On Core, spawn them as child terminals without panels. Run builds, tests and scripts as child programs with `hc run --bg --outlive-parent --name <project>-<role> -- bash -o pipefail -c '<cmd> 2>&1 | tee <log>'` so their exit notes wake the orchestrator. Keep a child's output visible: pipe it through `tee <log>` under `bash -o pipefail`, so the note keeps the command's exit code and a failing command or collector fails the pipeline instead of redirecting it to a file, and have polling scripts print one timestamped state line per round. Workers stay alive after reporting. Use `dispatch --no-wait`; on Core it arms `soho wait <agent> --wake` itself (arm it by hand when `dispatch_wake=off`, for a worker you did not dispatch, or after a `--queue` dispatch, which arms none), then end the turn or continue independent work. The wake checkpoints after `wake_checkpoint_minutes` (default 30). On a done note, run `soho wait <agent>` once. On checkpoint or timeout (exit 9), rearm. Keep foreground waits and polling loops out of the Core workflow.\n" +
 	"- Check effective panes, roles, assistant, model and effort with `soho explain` and `soho config get <key>`. Settings come from `.agents/soho.conf`, user config and the session layer. Project role files in `.agents/soho-roles/` override shipped roles. Ignored scratch state lives in `.soho/`. Work temporaries (gate, log, copy, script, verification worktree) live in the project's `.tmp/<task>/` and worktrees in the project's `.worktrees/`, never in the system temp directory unless the report declares a concrete reason (a short Unix socket path); a `soho mutation-copy` copy may use `TMPDIR` (it is registered and `soho gc` removes it); an integrated worktree is removed in the merge turn, and a candidate or trial is finished or discarded before moving on.\n" +
 	"- Treat `[soho:peer:<id>]` on legacy TUI and `<hc from=\"…\">` on Core as team messages within your scope. Reply without a tag or signature using `soho send <ref> …` or `hc send <terminal> …`. Owner approval still governs commits, push, merge, releases, deploys, production actions and data deletion wherever required.\n"
 
@@ -167,11 +174,12 @@ var setupBlockTextShort = SetupStart + "\n## Multi-agent workflow (soho)\n\n" + 
 // path. The runtime native hook (internal/cli hook reminder|doctor) already
 // implements the HERDR_ENV gate, SOHO_NOWRITE and the advisory
 // doctor behavior the old shell one-liners emulated. The feedback hook
-// (SOH-669) is the native 'soho hook feedback' command of the same binary,
-// registered as the Claude PostToolUse hook beside the reminder and the
-// doctor.
+// (SOH-669) is the native 'soho hook feedback' command of the same binary.
+// It is retained for user settings and for removing old project entries; setup
+// does not register it beside the reminder and the doctor.
 const setupHookReminderText = "soho hook reminder"
 const setupHookDoctorText = "soho hook doctor"
+const setupHookStopText = "soho hook stop"
 const setupHookFeedbackText = "soho hook feedback"
 
 // Inert recognized migration data: the exact pre-native herdr-soho shell
@@ -198,9 +206,11 @@ func SetupBlockFor(variant string) string {
 func SetupBlock() string        { return setupBlockText }
 func SetupHookReminder() string { return setupHookReminderText }
 func SetupHookDoctor() string   { return setupHookDoctorText }
+func SetupHookStop() string     { return setupHookStopText }
 
-// SetupHookFeedback is the exact generated PostToolUse feedback command
-// (SOH-669): the native 'soho hook feedback' PATH command.
+// SetupHookFeedback is the exact user-settings PostToolUse feedback command
+// (SOH-669): the native 'soho hook feedback' PATH command. Setup also uses it
+// to recognize and remove the old project entry.
 func SetupHookFeedback() string { return setupHookFeedbackText }
 
 func guardHook(command string) string {
@@ -208,6 +218,7 @@ func guardHook(command string) string {
 }
 func GuardedHookReminder() string { return guardHook(SetupHookReminder()) }
 func GuardedHookDoctor() string   { return guardHook(SetupHookDoctor()) }
+func GuardedHookStop() string     { return guardHook(SetupHookStop()) }
 
 // GuardedHookFeedback is the guarded form of the feedback command, built
 // by the same guardHook the other hooks use.
@@ -630,17 +641,29 @@ func installTmpWorktreeRule(content string) string {
 	return content[:start] + block + content[end:]
 }
 
-// SettingsHooksResult merges the generated hooks — the UserPromptSubmit
-// reminder, the SessionStart doctor and the PostToolUse feedback hook
-// (SOH-669) — and returns jq-compatible indented JSON, or nil on invalid
-// input. The three rows share one generation: every rule in the merge
-// applies to each of them the same way.
+// SettingsHooksResult merges the generated project hooks — the
+// UserPromptSubmit reminder, the SessionStart doctor and the Stop guard — and
+// returns jq-compatible indented JSON, or nil on invalid input. The feedback
+// hook is removed from PostToolUse instead: it belongs only in the user's
+// Claude settings, never in a project.
 func SettingsHooksResult(content *string) *string {
 	return settingsHooksResult(content, false)
 }
 
 // SettingsHooksGuardedResult merges guarded hooks.
 func SettingsHooksGuardedResult(content *string) *string { return settingsHooksResult(content, true) }
+
+// SettingsHookStopResult merges only the Stop guard into a Claude settings
+// document. It is used when a local split already owns the other events and
+// plain setup must not add those events to the local file.
+func SettingsHookStopResult(content *string) *string {
+	return settingsHookStopResult(content, false)
+}
+
+// SettingsHookStopGuardedResult merges only the guarded Stop guard.
+func SettingsHookStopGuardedResult(content *string) *string {
+	return settingsHookStopResult(content, true)
+}
 
 // CodexHooksResult merges the generated pair (UserPromptSubmit reminder,
 // SessionStart doctor) and returns jq-compatible indented JSON, or nil on
@@ -1153,17 +1176,248 @@ func settingsHooksResult(content *string, guard bool) *string {
 	if !ok {
 		return nil
 	}
-	reminder, doctor, feedback := SetupHookReminder(), SetupHookDoctor(), SetupHookFeedback()
+	reminder, doctor, stop := SetupHookReminder(), SetupHookDoctor(), SetupHookStop()
 	if guard {
-		reminder, doctor, feedback = GuardedHookReminder(), GuardedHookDoctor(), GuardedHookFeedback()
+		reminder, doctor, stop = GuardedHookReminder(), GuardedHookDoctor(), GuardedHookStop()
 	}
 	if !putHook(hooksObject, "UserPromptSubmit", reminder, []string{SetupHookReminder(), GuardedHookReminder(), PreviousHookReminder(), LegacyHookReminder()}, guard) ||
 		!putHook(hooksObject, "SessionStart", doctor, []string{SetupHookDoctor(), GuardedHookDoctor(), PreviousHookDoctor(), LegacyHookDoctor()}, guard) ||
-		!putHook(hooksObject, "PostToolUse", feedback, []string{SetupHookFeedback(), GuardedHookFeedback()}, guard) {
+		!putHook(hooksObject, "Stop", stop, []string{SetupHookStop(), GuardedHookStop()}, guard) {
+		return nil
+	}
+	if _, ok := removeFeedbackHook(hooksObject); !ok {
 		return nil
 	}
 	result := jsonjs.StringifyIndent(document, 2) + "\n"
 	return &result
+}
+
+// settingsHookStopResult merges only the Stop event, leaving every other
+// event and foreign row untouched.
+func settingsHookStopResult(content *string, guard bool) *string {
+	var document *jsonjs.Object
+	if content == nil || strings.TrimFunc(*content, isJSWhitespace) == "" {
+		document = jsonjs.O()
+	} else {
+		parsed, err := jsonjs.Parse([]byte(*content))
+		if err != nil {
+			return nil
+		}
+		var ok bool
+		document, ok = parsed.(*jsonjs.Object)
+		if !ok {
+			return nil
+		}
+	}
+	hooksValue, hooksExists := document.Get("hooks")
+	if !hooksExists || hooksValue == nil {
+		document.Set("hooks", jsonjs.O())
+		hooksValue, _ = document.Get("hooks")
+	}
+	hooksObject, ok := hooksValue.(*jsonjs.Object)
+	if !ok {
+		return nil
+	}
+	command := SetupHookStop()
+	if guard {
+		command = GuardedHookStop()
+	}
+	if !putHook(hooksObject, "Stop", command, []string{SetupHookStop(), GuardedHookStop()}, guard) {
+		return nil
+	}
+	result := jsonjs.StringifyIndent(document, 2) + "\n"
+	return &result
+}
+
+// feedbackHookCommands are the project-generated feedback forms that setup
+// removes. The command itself remains available to user settings and to the
+// native hook implementation.
+func feedbackHookCommands() []string {
+	return []string{SetupHookFeedback(), GuardedHookFeedback()}
+}
+
+// removeFeedbackHook removes only feedback entries recognized by setuptext.
+// It returns changed and ok. A changed empty PostToolUse array is removed
+// with its event; foreign rows, rows and their metadata stay in place.
+func removeFeedbackHook(hooks *jsonjs.Object) (changed bool, ok bool) {
+	value, exists := hooks.Get("PostToolUse")
+	if !exists || value == nil || isFalse(value) {
+		return false, true
+	}
+	entries, ok := value.([]any)
+	if !ok {
+		return false, false
+	}
+	known := feedbackHookCommands()
+	kept := make([]any, 0, len(entries))
+	for _, entry := range entries {
+		if entry == nil {
+			kept = append(kept, entry)
+			continue
+		}
+		row, ok := entry.(*jsonjs.Object)
+		if !ok {
+			return false, false
+		}
+		hooksValue, hasHooks := row.Get("hooks")
+		if !hasHooks || hooksValue == nil || isFalse(hooksValue) {
+			kept = append(kept, entry)
+			continue
+		}
+		list, ok := hooksValue.([]any)
+		if !ok {
+			return false, false
+		}
+		filtered := make([]any, 0, len(list))
+		rowChanged := false
+		for _, item := range list {
+			hook, ok := item.(*jsonjs.Object)
+			if !ok {
+				filtered = append(filtered, item)
+				continue
+			}
+			commandValue, _ := hook.Get("command")
+			if commandValue == nil || isFalse(commandValue) || isUndefined(commandValue) {
+				commandValue = ""
+			}
+			command, ok := commandValue.(string)
+			if !ok {
+				return false, false
+			}
+			owned := false
+			for _, knownCommand := range known {
+				if HookCommandMatches(command, knownCommand) {
+					owned = true
+					break
+				}
+			}
+			if owned {
+				rowChanged = true
+				changed = true
+				continue
+			}
+			filtered = append(filtered, item)
+		}
+		if !rowChanged {
+			kept = append(kept, entry)
+			continue
+		}
+		if len(filtered) == 0 {
+			continue
+		}
+		clone := jsonjs.O()
+		for _, key := range row.Keys() {
+			value, _ := row.Get(key)
+			if key == "hooks" {
+				value = filtered
+			}
+			clone.Set(key, value)
+		}
+		kept = append(kept, clone)
+	}
+	if !changed {
+		return false, true
+	}
+	if len(kept) == 0 {
+		hooks.Delete("PostToolUse")
+	} else {
+		hooks.Set("PostToolUse", kept)
+	}
+	return true, true
+}
+
+// RemoveFeedbackHook returns a copy with only soho's project feedback entries
+// removed. It preserves the original bytes when there is nothing to remove.
+func RemoveFeedbackHook(content *string) *string {
+	if content == nil || strings.TrimFunc(*content, isJSWhitespace) == "" {
+		return content
+	}
+	parsed, err := jsonjs.Parse([]byte(*content))
+	if err != nil {
+		return nil
+	}
+	document, ok := parsed.(*jsonjs.Object)
+	if !ok {
+		return nil
+	}
+	hooksValue, exists := document.Get("hooks")
+	if !exists || hooksValue == nil || isFalse(hooksValue) {
+		return content
+	}
+	hooks, ok := hooksValue.(*jsonjs.Object)
+	if !ok {
+		return nil
+	}
+	changed, ok := removeFeedbackHook(hooks)
+	if !ok {
+		return nil
+	}
+	if !changed {
+		return content
+	}
+	if len(hooks.Keys()) == 0 {
+		document.Delete("hooks")
+	}
+	result := jsonjs.StringifyIndent(document, 2) + "\n"
+	return &result
+}
+
+// FeedbackHookPresent reports whether a settings document contains a
+// recognized feedback hook. It is used by doctor for user and project files.
+func FeedbackHookPresent(content *string) bool {
+	if content == nil || strings.TrimFunc(*content, isJSWhitespace) == "" {
+		return false
+	}
+	parsed, err := jsonjs.Parse([]byte(*content))
+	if err != nil {
+		return false
+	}
+	document, ok := parsed.(*jsonjs.Object)
+	if !ok {
+		return false
+	}
+	hooksValue, _ := document.Get("hooks")
+	hooks, ok := hooksValue.(*jsonjs.Object)
+	if !ok {
+		return false
+	}
+	value, exists := hooks.Get("PostToolUse")
+	if !exists {
+		return false
+	}
+	rows, ok := value.([]any)
+	if !ok {
+		return false
+	}
+	known := feedbackHookCommands()
+	for _, row := range rows {
+		object, ok := row.(*jsonjs.Object)
+		if !ok {
+			continue
+		}
+		listValue, _ := object.Get("hooks")
+		list, ok := listValue.([]any)
+		if !ok {
+			continue
+		}
+		for _, item := range list {
+			hook, ok := item.(*jsonjs.Object)
+			if !ok {
+				continue
+			}
+			commandValue, _ := hook.Get("command")
+			command, ok := commandValue.(string)
+			if !ok {
+				continue
+			}
+			for _, knownCommand := range known {
+				if HookCommandMatches(command, knownCommand) {
+					return true
+				}
+			}
+		}
+	}
+	return false
 }
 
 // putHook keeps every foreign hook entry (exact-command recognition only,
@@ -1173,9 +1427,8 @@ func settingsHooksResult(content *string, guard bool) *string {
 // idempotent instead of stacking. A row leaves only when its last command
 // was soho's; the new soho entry goes to the end. Every generated event
 // goes through this one function: the placement and guarded-survival checks
-// recognize the generated commands of all events
-// (setupHookGeneratedCommands), so the feedback hook follows the same rules
-// as the reminder and the doctor.
+// recognize the generated reminder and doctor commands
+// (setupHookGeneratedCommands). Feedback is handled separately for removal.
 func putHook(hooks *jsonjs.Object, event, command string, recognized []string, guard bool) bool {
 	known := append([]string{command}, recognized...)
 	value, exists := hooks.Get(event)
@@ -1190,10 +1443,11 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 	preserve := false
 	guardedPresent := false
 	guardedCommand := GuardedHookReminder()
-	if event == "SessionStart" {
+	switch event {
+	case "SessionStart":
 		guardedCommand = GuardedHookDoctor()
-	} else if event == "PostToolUse" {
-		guardedCommand = GuardedHookFeedback()
+	case "Stop":
+		guardedCommand = GuardedHookStop()
 	}
 	generated := setupHookGeneratedCommands()
 	guardedForms := setupHookGuardedCommands()
@@ -1289,20 +1543,19 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 	return true
 }
 
-// The generated commands of every event the settings merge writes, in both
-// forms: the rows' placement, guarded-survival and preservation rules
-// recognize exactly these, so a new event's hook follows the same rules as
-// the reminder and the doctor.
+// The generated commands of the events the settings merge writes, in both
+// forms. Feedback is deliberately absent: setup removes its old project
+// entries instead of writing them.
 func setupHookGeneratedCommands() []string {
-	return []string{SetupHookReminder(), GuardedHookReminder(), SetupHookDoctor(), GuardedHookDoctor(), SetupHookFeedback(), GuardedHookFeedback()}
+	return []string{SetupHookReminder(), GuardedHookReminder(), SetupHookDoctor(), GuardedHookDoctor(), SetupHookStop(), GuardedHookStop()}
 }
 
 func setupHookGuardedCommands() []string {
-	return []string{GuardedHookReminder(), GuardedHookDoctor(), GuardedHookFeedback()}
+	return []string{GuardedHookReminder(), GuardedHookDoctor(), GuardedHookStop()}
 }
 
 func setupHookPlainCommands() []string {
-	return []string{SetupHookReminder(), SetupHookDoctor(), SetupHookFeedback()}
+	return []string{SetupHookReminder(), SetupHookDoctor(), SetupHookStop()}
 }
 
 // containsHookCommand reports whether value is one of the given commands

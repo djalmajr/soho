@@ -142,7 +142,7 @@ func TestA13DoctorProjectConfigAndStateDirLines(t *testing.T) {
 			t.Fatalf("doctor reported none although the main checkout holds the config:\n%s", got)
 		}
 	})
-	t.Run("a worktree-local file wins over the main checkout's file", func(t *testing.T) {
+	t.Run("the main checkout's file wins over a worktree-local copy (SOH-813)", func(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(wtConf), 0o700); err != nil {
 			t.Fatal(err)
 		}
@@ -150,11 +150,11 @@ func TestA13DoctorProjectConfigAndStateDirLines(t *testing.T) {
 			t.Fatal(err)
 		}
 		got := runDoctor()
-		if !strings.Contains(got, "ok     project config: "+wtConf+"\n") {
-			t.Fatalf("doctor output lacks the worktree project config line:\n%s", got)
+		if !strings.Contains(got, "ok     project config: "+mainConf+"\n") {
+			t.Fatalf("doctor output lacks the main checkout's project config line:\n%s", got)
 		}
-		if strings.Contains(got, "project config: none") {
-			t.Fatalf("doctor reported none although the worktree holds the config:\n%s", got)
+		if strings.Contains(got, "project config: "+wtConf+"\n") {
+			t.Fatalf("doctor named the worktree copy although the main checkout holds the config:\n%s", got)
 		}
 	})
 }

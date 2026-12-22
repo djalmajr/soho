@@ -1696,13 +1696,25 @@ func (b *backend) ExecWorker(ctx context.Context, req transport.WorkerExecReques
 	}
 	args = append(args, "--")
 	args = append(args, req.Argv...)
+	// SOH-860 (F5): the request's environment entries (the resolved
+	// worker.env family a pre-spawn reader carries) merge over the core
+	// environment the program runs in — the base layer the final start
+	// gives the family. Empty adds nothing and the launch env is used
+	// byte for byte; the copy never mutates the client's environment.
+	runEnv := b.client.Env
+	if len(req.Env) > 0 {
+		runEnv = b.client.Env.Clone()
+		for name, value := range req.Env {
+			runEnv[name] = value
+		}
+	}
 	runCtx := ctx
 	if timeout+hcExecCallMargin > 0 {
 		var cancel context.CancelFunc
 		runCtx, cancel = context.WithTimeout(ctx, timeout+hcExecCallMargin)
 		defer cancel()
 	}
-	res := b.client.Launch(runCtx, b.client.Env, args...)
+	res := b.client.Launch(runCtx, runEnv, args...)
 	if res.NotFound {
 		return unavailable(hc.ErrNotInstalled)
 	}
@@ -1981,13 +1993,19 @@ func (b *backend) Start(ctx context.Context, start transport.Start, call transpo
 			}}
 		}
 	}
-	if start.EnvFrom != nil {
-		// SOH-785 (F1): the --env-from snapshot rides its own Start field.
-		// The profile validation above saw EnvOverrides alone, so the
-		// profile channel's proof stays intact; the merge now carries the
-		// snapshot into the child environment, and a name both carry keeps
-		// the profile's value. The copy never mutates either input map.
-		merged := make(map[string]string, len(envOverrides)+len(start.EnvFrom))
+	if len(start.WorkerEnv) > 0 || start.EnvFrom != nil {
+		// SOH-785 (F1) + SOH-860: the --env-from snapshot and the
+		// worker.env.<NAME> family ride their own Start fields. The profile
+		// validation above saw EnvOverrides alone, so the profile channel's
+		// proof stays intact; the merge now carries the family as the base
+		// layer, the snapshot above it and the launch profile's overrides
+		// above both, so an explicit --env-from name wins over worker.env
+		// and the profile wins over both. The copy never mutates any input
+		// map.
+		merged := make(map[string]string, len(start.WorkerEnv)+len(start.EnvFrom)+len(envOverrides))
+		for name, value := range start.WorkerEnv {
+			merged[name] = value
+		}
 		for name, value := range start.EnvFrom {
 			merged[name] = value
 		}
@@ -3334,4 +3352,17 @@ func Label(env platform.Env, address, key, value string) error {
 	}
 	b := &backend{env: env, client: hc.New(env)}
 	return b.client.Label(context.Background(), address, key+"="+value)
+}
+
+// CallerContext returns the identity claimed from the inherited environment,
+// resolving the soho session within ctx. The session resolution may issue the
+// instance's one hc get on the first read (it is memoized per Services); the
+// environment fields themselves are pure.
+func (b *backend) CallerContext(ctx context.Context) transport.Caller {
+	if ctx == nil {
+		ctx = context.Background()
+	}
+	pane := b.env.Get("HC_TERMINAL_ID")
+	session, _ := b.session(ctx, transport.Call{})
+	return transport.Caller{Inside: pane != "", PaneID: pane, WorkspaceID: session, TabID: ""}
 }

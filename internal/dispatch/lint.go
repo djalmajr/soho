@@ -23,6 +23,7 @@ import (
 	"github.com/djalmajr/soho/internal/gittree"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/text"
+	"github.com/djalmajr/soho/internal/wait"
 )
 
 var briefSectionHeadings = map[string][]string{
@@ -91,6 +92,14 @@ type BriefLintOptions struct {
 	// the target's entries; the lint then measures and checks that text
 	// instead of the file, so the slice size counts the expanded entries.
 	ExpandedBody string
+	// SliceSizeSilent is set by `soho run`'s pre-spawn lint (SOH-846
+	// review F1): the slice size is still measured and the exception
+	// reason still recorded, but no slice-size diagnostic is emitted —
+	// the final dispatch lint is the sole emitter of the advisory and of
+	// the warn-mode malformed fault. A malformed exception stays visible
+	// to the caller through SliceSizeFault, so the caller can still
+	// refuse before spawning under brief_lint=strict.
+	SliceSizeSilent bool
 }
 
 // BriefLintResult is the diagnostic payload shared by lint and dispatch.
@@ -105,6 +114,13 @@ type BriefLintResult struct {
 	// MissingOwnedFiles is true when the section check itself found no
 	// Owned files section (never derived from the message text).
 	MissingOwnedFiles bool
+	// SliceSizeFault is the SOH-846 malformed-exception fault for a
+	// silent lint (SliceSizeSilent): the fault rides this field instead
+	// of MissingMessage, so the silent caller refuses before spawning
+	// under brief_lint=strict without printing anything — the final
+	// dispatch lint keeps carrying the fault on MissingMessage (warn
+	// warns, strict refuses) and is the sole emitter of it.
+	SliceSizeFault string
 }
 
 // ParseBriefLintAliases parses Section=Heading1|Heading2 values. Malformed
@@ -569,7 +585,7 @@ func LintTree(body, inheritedWorktree, workerCwd string) string {
 var sidecarVerifyCount int
 
 func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options BriefLintOptions) BriefLintResult {
-	mode := core.Cfg(ctx, "brief_lint", "warn", env)
+	mode := core.CfgDefault(ctx, "brief_lint", env)
 	result := BriefLintResult{Mode: mode, Warnings: []string{}}
 	aliases, ignored := ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
 	bodyBytes, err := os.ReadFile(brief)
@@ -693,12 +709,15 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// keeps read-only roles and amendments out. Each of the first three is
 	// silenced by its own line (Variants:, Read-only proof:, Runner proof:)
 	// with the SOH-758 grammar; the gitleaks suggestion is silenced by the
-	// brief mentioning gitleaks or by the tree carrying no gate.
+	// brief mentioning gitleaks or by the tree carrying no gate. SOH-835
+	// stage 1 adds the Test layers: suggestion of the three test-writing
+	// roles to the same block, silenced by its own line.
 	if !options.ReadOnly && !options.PathsOnly {
 		result.Warnings = append(result.Warnings, briefVariantsWarnings(brief, body, aliases)...)
 		result.Warnings = append(result.Warnings, briefReadonlyProofWarnings(brief, body, aliases)...)
 		result.Warnings = append(result.Warnings, briefRunnerProofWarnings(brief, body, aliases)...)
 		result.Warnings = append(result.Warnings, briefGitleaksWarnings(brief, body, lintTree)...)
+		result.Warnings = append(result.Warnings, briefTestLayersWarnings(brief, body, options.Role)...)
 	}
 	if !options.ReadOnly && !options.PathsOnly {
 		scopeWarnings, scopeMissing := scopeLint(brief, body, aliases, lintTree, env)
@@ -775,23 +794,46 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		result.Warnings = append(result.Warnings, message)
 		result.UnseenPaths = append(result.UnseenPaths, message)
 	}
-	// SOH-585 (decision 3): over either limit the brief is refused with exit
-	// 2 and nothing is sent, in brief_lint=warn and strict alike — unlike the
-	// SOH-415 refusal this one does not ride brief_lint=strict. The exception
-	// line (decision 4) lets the brief through with a one-line warning
-	// carrying the numbers; a declared exception without a reason is refused
-	// with the same message plus the reason mention.
+	// SOH-846: over either limit the brief is never refused — the limits are
+	// advisory in warn and strict alike. One warning names the counts, the
+	// limits and the domain guidance: slice by domain, keep one subject in one
+	// slice, split only across domains (front and back, code and docs, infra).
+	// The exception line silences it and records its reason; a declared
+	// exception without a reason is malformed — fault channel, warn warns,
+	// strict refuses — and comes before the SOH-815 correction round.
 	if sliceFacts != nil {
 		maxPaths, maxDirs := sliceSizeLimits(ctx, env)
 		if sliceFacts.Paths > maxPaths || sliceFacts.Dirs > maxDirs {
+			// SOH-846 review F1: a silent lint (the `soho run` pre-spawn
+			// half) prints no slice-size diagnostic at all — the final
+			// dispatch lint is the sole emitter — and a malformed
+			// exception stays visible to the caller through
+			// SliceSizeFault alone, so the caller's strict refusal
+			// before the spawn keeps its signal without a warn-mode
+			// line the dispatch lint would print twice.
 			switch {
 			case sliceFacts.Exception.Declared && sliceFacts.Exception.Reason != "":
 				sidecarSliceRecord.Reason = sliceFacts.Exception.Reason
-				result.Warnings = append(result.Warnings, sliceSizeExceptionWarning(brief, *sliceFacts, maxPaths, maxDirs))
+				if !options.SliceSizeSilent {
+					result.Warnings = append(result.Warnings, sliceSizeExceptionWarning(brief, *sliceFacts, maxPaths, maxDirs))
+				}
 			case sliceFacts.Exception.Declared:
-				platform.DieFriction(sliceSizeRefusal(brief, *sliceFacts, maxPaths, maxDirs)+sliceSizeReasonRequired, 2)
+				if options.SliceSizeSilent {
+					result.SliceSizeFault = sliceSizeReasonRequiredFault(brief, *sliceFacts)
+				} else {
+					if result.MissingMessage != "" {
+						result.MissingMessage += "; "
+					}
+					result.MissingMessage += sliceSizeReasonRequiredFault(brief, *sliceFacts)
+				}
+			case sliceReviewRound(body):
+				if !options.SliceSizeSilent {
+					result.Warnings = append(result.Warnings, sliceSizeReviewWarning(brief, *sliceFacts, maxPaths, maxDirs))
+				}
 			default:
-				platform.DieFriction(sliceSizeRefusal(brief, *sliceFacts, maxPaths, maxDirs), 2)
+				if !options.SliceSizeSilent {
+					result.Warnings = append(result.Warnings, sliceSizeAdvisory(brief, *sliceFacts, maxPaths, maxDirs))
+				}
 			}
 		}
 	}
@@ -1701,12 +1743,15 @@ func scopeLint(brief, body string, aliases map[string][]string, lintTree string,
 
 // scopeQueryFields builds the git argv of one Scope query line — the fields
 // after git, the way the rest of the package calls it: the command's own
-// fields with -l and -z added to a git grep, so it answers with paths only
-// and every path byte survives — a path with a control character cannot
+// fields, split by briefscope.SplitQuery so a quoted pattern stays one field
+// (SOH-821), with -l and -z added to a git grep, so it answers with paths
+// only and every path byte survives — a path with a control character cannot
 // fabricate a phantom one. A git ls-files query already answers with paths;
-// it keeps -z for the same byte-exact reading.
+// it keeps -z for the same byte-exact reading. The commands reaching here
+// come from briefscope.Parse, which refuses an unterminated quote, so the
+// splitter's reason is empty on every call.
 func scopeQueryFields(command string) []string {
-	fields := strings.Fields(command)
+	fields, _ := briefscope.SplitQuery(command)
 	if len(fields) >= 2 && fields[0] == "git" && fields[1] == "grep" {
 		return append([]string{"grep", "-l", "-z"}, fields[2:]...)
 	}
@@ -2216,4 +2261,22 @@ func maskSweepInlineCode(line string) string {
 		i = j
 	}
 	return string(out)
+}
+
+// briefTestLayersWarnings is the SOH-835 stage 1 brief-quality suggestion: a
+// warning that never refuses (not under brief_lint=strict either;
+// brief_lint=off returns before this runs), for a brief dispatched to one of
+// the three roles that write or run the slice's tests — the resolved role
+// string only, the same match the prompt's test-strength rules use, never the
+// agent name or the brief's text — and that carries no `Test layers:` line
+// outside fenced code naming at least one layer. The line is what tells the
+// worker which layers apply, what the prompt's browser rule keys on and what
+// the settled report checks its layer lines against, so a brief without it
+// leaves all three to guess. An empty list asks alike: the line has to name
+// the layers.
+func briefTestLayersWarnings(brief, body, role string) []string {
+	if !isTestStrengthRole(role) || len(wait.DeclaredTestLayers(body)) != 0 {
+		return nil
+	}
+	return []string{fmt.Sprintf("brief %s has no Test layers: line; name the layers that apply (unit, mutation, e2e, …)", brief)}
 }

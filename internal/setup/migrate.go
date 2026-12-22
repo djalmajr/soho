@@ -186,12 +186,14 @@ func migrateNameSteps(ctx *core.Config, env platform.Env, cwd string, dry bool) 
 		}
 	}
 
-	// Project config: each former .agents config moves to .agents/soho.conf;
-	// once the first one is moved (or projected in dry) the second finds
-	// the new file in place.
+	// Project config: each former .agents config moves to the one resolved
+	// project config path (ProjectConfigPath): in a linked worktree the main
+	// checkout's file, where reads look; outside one, the checkout's own.
+	// The former names are read from the checkout being migrated, and the
+	// roles move stays on that checkout: roles are checkout-local artifacts.
 	root := platform.ProjectRoot(env, cwd)
 	steps = append(steps, migrateProjectRoles(root, env, dry)...)
-	novoProject := filepath.Join(root, ".agents", "soho.conf")
+	novoProject := core.ProjectConfigPath(env, cwd)
 	for _, base := range formerProjectConfNames {
 		antigo := filepath.Join(root, ".agents", base)
 		info, err := os.Stat(antigo)
@@ -201,6 +203,14 @@ func migrateNameSteps(ctx *core.Config, env platform.Env, cwd string, dry bool) 
 		_, lerr := os.Lstat(novoProject)
 		if (lerr != nil && os.IsNotExist(lerr)) && !(dry && projected[novoProject]) {
 			if !dry {
+				// The destination can sit in another root (a linked worktree
+				// migrates into the main checkout's file), so its directory
+				// may not exist yet; the setup config writers create it the
+				// same way.
+				if err := os.MkdirAll(filepath.Dir(novoProject), 0o755); err != nil {
+					steps = append(steps, keepStep(antigo, err.Error()))
+					continue
+				}
 				if err := os.Rename(antigo, novoProject); err != nil {
 					steps = append(steps, keepStep(antigo, err.Error()))
 					continue
@@ -218,9 +228,11 @@ func migrateNameSteps(ctx *core.Config, env platform.Env, cwd string, dry bool) 
 	// Ignore rule: once the new project config is in place (or projected
 	// in dry), the rule that ignored a former config extends itself with
 	// the soho name in the same file, so the migrated file is not left
-	// untracked.
+	// untracked. The rule is checked and added at the root that holds the
+	// migrated file (ProjectConfigRoot): in a linked worktree that is the
+	// main checkout, where the config lands.
 	if lstatExists(novoProject) || projected[novoProject] {
-		for _, line := range migrateIgnoreRule(root, env, dry) {
+		for _, line := range migrateIgnoreRule(core.ProjectConfigRoot(env, cwd), env, dry) {
 			steps = append(steps, migrateStep{line: line})
 		}
 	}

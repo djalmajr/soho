@@ -361,6 +361,12 @@ func envDropCLISeparateWorker(t *testing.T, f *reopenHcFixture) {
 		t.Fatal(err)
 	}
 	f.env["SOHO_REOPEN_RPC_FRAME"] = `{"jsonrpc":"2.0","id":2,"result":{"address":"t8"}}`
+	// The no-effects check reads only the second spawn's calls: the seed
+	// spawn's own first-run gate reads the new worker's screen (SOH-811),
+	// which is not the reuse path under test.
+	if err := os.WriteFile(filepath.Join(f.bin, "hc.calls.jsonl"), nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
 }
 
 func newEnvDropCLI(t *testing.T) *reopenHcFixture {

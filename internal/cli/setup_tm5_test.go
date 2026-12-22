@@ -154,8 +154,15 @@ func TestSetupTM5LocalDoctorCases(t *testing.T) {
 			}
 			return out.String()
 		}
+		settings := filepath.Join(repo, ".claude", "settings.json")
+		if err := os.MkdirAll(filepath.Dir(settings), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(settings, []byte(`{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"SessionStart":[{"hooks":[{"type":"command","command":"soho hook doctor"}]}]}}`), 0o600); err != nil {
+			t.Fatal(err)
+		}
 		localOutput := run()
-		localWant := "warn   no soho hooks in .claude/settings.json: run '" + entry + " setup --local' (UserPromptSubmit reminder + SessionStart doctor + PostToolUse feedback)"
+		localWant := "warn   missing soho hook: Stop; run '" + entry + " setup --local' (UserPromptSubmit reminder + SessionStart doctor + Stop)"
 		if !strings.Contains(normalizeGoldenRootPathSeparators(localOutput), normalizeGoldenRootPathSeparators(localWant)) {
 			t.Fatalf("missing local hooks warning %q in %s", localWant, localOutput)
 		}
@@ -166,7 +173,7 @@ func TestSetupTM5LocalDoctorCases(t *testing.T) {
 			t.Fatal(err)
 		}
 		canonicalOutput := run()
-		canonicalWant := "warn   no soho hooks in .claude/settings.json: run '" + entry + " setup' (UserPromptSubmit reminder + SessionStart doctor + PostToolUse feedback)"
+		canonicalWant := "warn   missing soho hook: Stop; run '" + entry + " setup' (UserPromptSubmit reminder + SessionStart doctor + Stop)"
 		if !strings.Contains(normalizeGoldenRootPathSeparators(canonicalOutput), normalizeGoldenRootPathSeparators(canonicalWant)) {
 			t.Fatalf("missing canonical hooks warning %q in %s", canonicalWant, canonicalOutput)
 		}

@@ -122,7 +122,7 @@ func worktreeAddAt(dir, branch, base string, branchSeen, baseSeen bool, ctx *cor
 	if baseSeen {
 		args = append(args, base)
 	}
-	run := platform.RunCli("git", args, platform.RunOptions{Env: env, TimeoutMs: worktreeGitTimeout})
+	run := platform.RunCli("git", args, platform.RunOptions{Env: cliGitEnv(env), TimeoutMs: worktreeGitTimeout})
 	if run.NotFound || run.TimedOut || run.Status == nil || *run.Status != 0 {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree add: git worktree add failed (%s); nothing registered\n", gitFailureCause(run))
 		return 4
@@ -307,7 +307,7 @@ func worktreeRm(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 	if hidden > 0 {
 		core.Warn(fmt.Sprintf("worktree rm: %d process(es) of yours hide their working directory and were not inspected (system or login processes such as systemd or sshd-session); a program inside '%s' that hides its cwd would lose it", hidden, name), frictionLogPath, "worktree")
 	}
-	status := platform.RunCli("git", []string{"-C", dir, "status", "--porcelain"}, platform.RunOptions{Env: env, TimeoutMs: worktreeGitTimeout})
+	status := platform.RunCli("git", []string{"-C", dir, "status", "--porcelain"}, platform.RunOptions{Env: cliGitEnv(env), TimeoutMs: worktreeGitTimeout})
 	if status.NotFound || status.TimedOut || status.Status == nil || *status.Status != 0 {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: worktree rm: refusing '%s': git status failed (%s); nothing removed\n", name, gitFailureCause(status))
 		return 2
@@ -321,7 +321,7 @@ func worktreeRm(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 		removeArgs = append(removeArgs, "--force")
 	}
 	removeArgs = append(removeArgs, dir)
-	run := platform.RunCli("git", removeArgs, platform.RunOptions{Env: env, TimeoutMs: worktreeGitTimeout})
+	run := platform.RunCli("git", removeArgs, platform.RunOptions{Env: cliGitEnv(env), TimeoutMs: worktreeGitTimeout})
 	if run.NotFound || run.TimedOut || run.Status == nil || *run.Status != 0 {
 		// A git refusal, except the emptyLeftover of decision 7: git removed
 		// the work and its registration but could not delete the directory
@@ -346,13 +346,13 @@ func worktreeRm(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 // never `-D`: when git refuses (the branch is not merged into the current
 // HEAD), the branch stays and the output says so, with git's own reason.
 func worktreeRemoveBranch(root, branch string, env platform.Env) {
-	exists := platform.RunCli("git", []string{"-C", root, "show-ref", "--verify", "--quiet", "refs/heads/" + branch}, platform.RunOptions{Env: env, TimeoutMs: worktreeGitTimeout})
+	exists := platform.RunCli("git", []string{"-C", root, "show-ref", "--verify", "--quiet", "refs/heads/" + branch}, platform.RunOptions{Env: cliGitEnv(env), TimeoutMs: worktreeGitTimeout})
 	if exists.Status == nil || *exists.Status != 0 {
 		// The branch is already gone (or unreadable): nothing to delete and
 		// nothing to report as staying.
 		return
 	}
-	del := platform.RunCli("git", []string{"-C", root, "branch", "-d", branch}, platform.RunOptions{Env: env, TimeoutMs: worktreeGitTimeout})
+	del := platform.RunCli("git", []string{"-C", root, "branch", "-d", branch}, platform.RunOptions{Env: cliGitEnv(env), TimeoutMs: worktreeGitTimeout})
 	if del.Status != nil && *del.Status == 0 {
 		_, _ = fmt.Fprintf(platform.Stdout, "worktree rm: branch %s was merged and is deleted\n", branch)
 		return
@@ -371,7 +371,7 @@ func worktreeEmptyLeftover(root, dir string, env platform.Env) bool {
 	if err != nil || len(entries) != 0 {
 		return false
 	}
-	out := platform.RunCli("git", []string{"-C", root, "worktree", "list", "--porcelain"}, platform.RunOptions{Env: env, TimeoutMs: worktreeGitTimeout})
+	out := platform.RunCli("git", []string{"-C", root, "worktree", "list", "--porcelain"}, platform.RunOptions{Env: cliGitEnv(env), TimeoutMs: worktreeGitTimeout})
 	if out.NotFound || out.TimedOut || out.Status == nil || *out.Status != 0 {
 		return false
 	}

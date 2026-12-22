@@ -223,7 +223,7 @@ var dispatchCodexSupportsNoDaemon = spawn.CodexSupportsNoDaemon
 var workerLifecycleLock = core.LockWorkerLifecycle
 
 func cmdDispatch(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
-	return cmdDispatchWithOptions(argv, ctx, env, cwd, dispatchOptions{})
+	return cmdDispatchWithWake(argv, ctx, env, cwd)
 }
 
 type dispatchOptions struct{ noResend bool }
@@ -390,7 +390,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		core.DieFriction("dispatch: --when-idle cannot be combined with "+other, 2, frictionLogPath, "dispatch")
 	}
-	dispatchLiveRunPreflight(agent, brief, ctx, env, cwd)
+	// Run has already made a read-only state probe. Its friction log is set
+	// only for an existing state directory, so use that result without
+	// resolving the command's state path before the baseline position.
+	stateDirExists := frictionLogPath != ""
+	if stateDirExists {
+		dispatchLiveRunPreflight(agent, brief, ctx, env, cwd)
+	}
 	// One shared ceiling for every --no-wait wait. The deferred recovery
 	// prints the required stderr line, sets the exit code and restores an
 	// unsubmitted task so a busy worker keeps its previous brief. The defer
@@ -401,6 +407,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	var ceilingSD, ceilingLastPath string
 	var ceilingLastData []byte
 	var ceilingPrior *jsonjs.Object
+	var ceilingSnap []byte
 	var ceilingClaimed, ceilingSubmitted bool
 	if noWait {
 		ceiling = newDispatchWaitBudget(settleSecs, checkSecs, agent, env)
@@ -415,9 +422,19 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// Resolve the native command before any compact step, task state,
 	// collaboration cleanup or interaction with the worker.
 	platform.LauncherPath(env)
-	sd := core.StateDirPath(ctx, env, cwd)
+	stateEnv := env
+	if !stateDirExists {
+		stateEnv = env.Clone()
+		stateEnv["SOHO_NOWRITE"] = "1"
+	}
+	sd := core.StateDirPath(ctx, stateEnv, cwd)
 	refusedSD = sd
 	ceilingSD = sd
+	if _, err := os.Stat(sd); os.IsNotExist(err) {
+		message := fmt.Sprintf("agent '%s' is not in the roster (state dir: %s)", agent, sd)
+		message += "; " + releaseCwdRule(cwd)
+		core.DieFriction(message, 3, frictionLogPath, "dispatch")
+	}
 	unlockLifecycle := func() {}
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		unlock, err := workerLifecycleLock(sd, agent)
@@ -455,7 +472,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				return
 			}
 			if hit.code == 10 && ceilingClaimed && !ceilingSubmitted {
-				_ = restoreTaskDispatch(ceilingSD, agent, ceilingLastPath, ceilingLastData, ceilingPrior)
+				_ = restoreTaskDispatch(ceilingSD, agent, ceilingLastPath, ceilingLastData, ceilingPrior, ceilingSnap)
 			}
 			fmt.Fprintf(platform.Stderr, "soho: dispatch: --no-wait gave up after %s s waiting for %s; inspect with: %s\n", dispatchCeilingSeconds(hit.ceiling), hit.phase, dispatchInspectCommand(agent, env))
 			code = hit.code
@@ -468,6 +485,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			message += fmt.Sprintf("; renamed to '%s'; use the current name for dispatch", replacement)
 		}
 		message += waitpkg.RosterRefusalHint(agent, ctx, env, cwd)
+		message += "; " + releaseCwdRule(cwd)
 		core.DieFriction(message, 3, frictionLogPath, "dispatch")
 	}
 	rosterFields := strings.Split(line, "\t")
@@ -770,7 +788,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		aliases, _ := dispatch.ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
 		expanded, inheritWarnings, inheritFailures := dispatch.ExpandInheritOwned(brief, briefRaw, aliases)
 		briefRaw = expanded
-		if mode := core.Cfg(ctx, "brief_lint", "warn", env); mode != "off" {
+		if mode := core.CfgDefault(ctx, "brief_lint", env); mode != "off" {
 			if mode == "strict" && len(inheritFailures) > 0 {
 				core.DieFriction(strings.Join(inheritFailures, "; ")+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
 			}
@@ -859,7 +877,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 
 	// An amendment keeps the original brief's scope (PathsOnly) and is never
 	// measured for slice size, so its lint is chosen before the common one
-	// runs: the common lint would refuse an amendment whose Owned files carry
+	// runs: the common lint would warn on an amendment whose Owned files carry
 	// the original brief's paths (SOH-585 review F1).
 	var findings dispatch.BriefLintResult
 	var amendmentBody string
@@ -954,7 +972,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	reportAt := func(s string) string { return filepath.Join(reportDir, agent+"-"+stamp+s+".md") }
 	lastPath := filepath.Join(sd, "last-report-"+agent)
 	lastData, _ := os.ReadFile(lastPath)
+	// SOH-826b (F3): the previous task's escape snapshot, kept before this
+	// dispatch's WriteEscapeSnapshot replaces it, so every late refusal
+	// restores it together with the pointer and the marker.
+	priorSnap, _ := os.ReadFile(waitpkg.EscapeSnapshotPath(sd, agent))
 	ceilingLastPath, ceilingLastData = lastPath, lastData
+	ceilingSnap = priorSnap
 	oldReport := strings.TrimSpace(string(lastData))
 	suffix := dispatch.DispatchPairSuffix(composedAt, reportAt, func(p string) bool { _, e := os.Stat(p); return e == nil }, oldReport)
 	composed, report := composedAt(suffix), reportAt(suffix)
@@ -1184,6 +1207,38 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 		}
 	}
+	// SOH-847: a second --queue while the agent's earlier queued prompt is
+	// still pending would replace the pending records (the queued marker and
+	// task-<agent> are single-slot replaces) while both prompts reach the
+	// worker. Refuse before any write or send (exit 10, the D25 busy family),
+	// leaving the pending marker and task state untouched: wait for the
+	// worker (soho wait <agent>) before queueing the next brief. The guard
+	// runs before ANY send even with prompt_check_seconds=0: with the arrival
+	// check disabled it takes its own pre-send state read, and only when a
+	// queued marker exists, so the ported 0-dispatch still probes nothing
+	// when nothing is pending. The pending test is wait's own decision
+	// (waitpkg.QueuedMarkerPending) on that pre-send state read plus
+	// dispatch's busy predicate (the state read says working, or the pi
+	// screen shows its compaction border): the worker is busy and wait keeps
+	// the marker pending, so the prompt was not consumed into a new turn.
+	// Only a marker wait itself treats as not pending (its seq changed) and
+	// an unreadable one warn once and proceed; an amendment is not a queue.
+	if queue && !amend {
+		guardSeq, guardBusy := before.Seq, checkOn && (before.State == "working" || piCompacting())
+		if !checkOn {
+			if _, err := os.Stat(queuedMarkerPath(sd, agent)); err == nil {
+				probe := readState(svc, agent, transport.Call{Timeout: herdr.Timeout})
+				guardSeq, guardBusy = probe.Seq, probe.State == "working" || piCompacting()
+			}
+		}
+		if guardBusy {
+			if refusal, warning := pendingQueuedDispatch(sd, agent, guardSeq); refusal != "" {
+				core.DieFriction(refusal, 10, frictionLogPath, "dispatch")
+			} else if warning != "" {
+				core.Warn(warning, frictionLogPath, "dispatch")
+			}
+		}
+	}
 	// The managed Core OMP observer and the first admitted identity are
 	// reconfirmed before ANY task or sidecar write. A change here refuses
 	// with exit 2 and leaves the previous pointer, wait marker and sidecar
@@ -1282,6 +1337,28 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if err := writeReportPointer(lastPath, report+"\n"); err != nil {
 		panic(err)
 	}
+	// SOH-826b: the dispatch-time escape snapshot for the settle
+	// worktree-escape warning, right after the marker; it never fails the
+	// dispatch (WriteEscapeSnapshot abstains silently on any failure). An
+	// amendment's owned scope is the lineage's (F2): the composed
+	// amendment carries only its own Owned section, so the previous
+	// members' composed briefs ride in as extra bodies and the snapshot
+	// records the union.
+	var escapeBodies []string
+	if amend {
+		for _, item := range history {
+			member, _ := item.(string)
+			if member == "" {
+				continue
+			}
+			if composedMember, ok := memberComposedPath(sd, member); ok {
+				if body, err := core.ReadScratchReportLimited(composedMember, amendmentOriginalBriefLimit); err == nil {
+					escapeBodies = append(escapeBodies, string(body))
+				}
+			}
+		}
+	}
+	waitpkg.WriteEscapeSnapshot(sd, agent, role, report, env, escapeBodies...)
 	clearDispatchWait := func() {
 		for _, name := range dispatchWaitFiles {
 			_ = os.Remove(filepath.Join(sd, "wait", agent+"."+name))
@@ -1348,7 +1425,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			ceiling.abort("the review worktree recheck", 10)
 			return
 		}
-		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 		// SOH-703 (F2): the restored pointer supersedes the published one,
 		// so the exit-2 refusal below is recorded against it.
 		published = false
@@ -1609,7 +1686,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 		}
 		if !approved {
-			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 			core.Warn(codexhooks.BlockedLine("dispatch", agent, mode), frictionLogPath, "dispatch")
 			return emitDispatchResultW(agent, role, kind, composed, report, taskReport, "blocked", false, jsonjs.O("cause", "codex-hooks-review"), 0, sd, false, false, writer)
 		}
@@ -1666,7 +1743,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if !ev.Refuses() {
 			return 0, false
 		}
-		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 		state := preState.State
 		if state == "" {
 			state = agyStartupState
@@ -1725,7 +1802,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		ceiling.abort("worker identity reconfirm before the send", 10)
 
 		if !identityConfirmed {
-			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 			published = false // SOH-703 (F2): restored pointer supersedes the published one
 			core.DieFriction("dispatch: managed native OMP identity changed before the send; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
@@ -1839,13 +1916,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// DJA-604 2b-3a: a person must answer the worker's prompt. Restore
 		// the task state, like the codex-hooks-review block, and end with the
 		// blocked result.
-		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 		markSubmitFailed()
 		return emitDispatchResultW(agent, role, kind, composed, report, taskReport, "blocked", false, jsonjs.O("cause", "hc-blocked"), 0, sd, false, false, writer)
 	}
 	if promptRep.Err != nil {
 		finishAgyDelivery()
-		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+		_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 		// The failed sidecar records the pointer's task_report after the
 		// restoration — the task the pointer actually keeps; without a
 		// restored pointer the field is absent.
@@ -1946,7 +2023,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// startup observation. This branch never sends a key or resends.
 		started, sendTurn, sendTurnOK := hcSendResult(promptRep.Value)
 		if amend && !started {
-			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer)
+			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 			markSubmitFailed()
 			return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "hc did not confirm a started turn; inspect the worker before retrying", writer, before.Seq)
 		}
@@ -3168,6 +3245,40 @@ func writeReportPointer(path, value string) error { return platform.AtomicWrite(
 // mixed value.
 func writeQueuedMarker(path, value string) error { return platform.AtomicWrite(path, value) }
 
+// pendingQueuedDispatch is the SOH-847 guard of a second --queue while the
+// agent's earlier queued prompt is still pending. Its pending decision is
+// wait's own (waitpkg.QueuedMarkerPending on the busy worker state and the
+// dispatch's pre-send state seq), so no second marker grammar decides here:
+// every shape wait keeps pending refuses — an empty, blank, CRLF-only,
+// overflowing-epoch, multiline, non-numeric-epoch or lone-field record
+// included — and the only marker wait treats as not pending, a consumed one
+// whose seq changed, warns and proceeds. The refusal names the brief wait
+// resolves (waitpkg.QueuedPromptPath: the recorded path byte for byte or the
+// legacy last-report fallback) when there is one, and refuses without a path
+// otherwise. An unreadable marker warns and proceeds: a read failure never
+// refuses.
+func pendingQueuedDispatch(sd, agent, currentSeq string) (refusal, warning string) {
+	path := queuedMarkerPath(sd, agent)
+	data, err := os.ReadFile(path)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return "", ""
+		}
+		return "", fmt.Sprintf("dispatch: queued marker %s is unreadable (%s); proceeding as if no prompt were pending", path, sanitizeDispatchCause(err.Error()))
+	}
+	if !waitpkg.QueuedMarkerPending(string(data), "working", currentSeq) {
+		return "", fmt.Sprintf("dispatch: queued marker %s is no longer pending (its seq changed); proceeding as if no prompt were pending", path)
+	}
+	if markerPath := waitpkg.QueuedPromptPath(string(data), sd, agent); markerPath != "" {
+		return fmt.Sprintf("dispatch: '%s' already has a queued prompt pending (%s); nothing was sent. Wait for it to take the prompt (soho wait %s) before queueing the next brief", agent, markerPath, agent), ""
+	}
+	return fmt.Sprintf("dispatch: '%s' already has a queued prompt pending; nothing was sent. Wait for it to take the prompt (soho wait %s) before queueing the next brief", agent, agent), ""
+}
+
+// queuedMarkerPath is the single wait/<agent>.queued marker path shared by
+// the guard's pre-send probe and its reader.
+func queuedMarkerPath(sd, agent string) string { return filepath.Join(sd, "wait", agent+".queued") }
+
 // writeTaskTitleFile replaces the task title in one rename: status and the
 // pane title read it while a dispatch runs, and a plain write would show them
 // an empty or mixed value.
@@ -3177,12 +3288,24 @@ func writeTaskTitleFile(path, value string) error { return platform.AtomicWrite(
 // next wait reads it, and a plain write would show it an empty or mixed value.
 func writeNotReceivedMarker(path, value string) error { return platform.AtomicWrite(path, value) }
 
-func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *jsonjs.Object) error {
+func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *jsonjs.Object, priorSnap []byte) error {
 	if prior == nil {
 		_ = os.Remove(taskreport.TaskReportPointerPath(sd, agent))
 	} else {
 		_ = taskreport.WriteTaskReportPointer(sd, agent, prior)
 		_, _ = taskreport.SyncTaskReport(sd, agent)
+	}
+	// SOH-826b (F3): the escape snapshot goes back with them — the previous
+	// task's bytes, or removed when this dispatch found none and wrote a
+	// new one, so the previous task keeps its own escape detection. The
+	// write goes through the same no-follow writer as the dispatch (SOH-826c
+	// review F4): a symlink swapped in after the dispatch write is replaced,
+	// never written through.
+	snapshot := waitpkg.EscapeSnapshotPath(sd, agent)
+	if len(priorSnap) == 0 {
+		_ = os.Remove(snapshot)
+	} else {
+		waitpkg.WriteSnapshotFile(sd, agent, priorSnap)
 	}
 	if len(priorLast) == 0 {
 		_ = os.Remove(lastPath)
@@ -4737,6 +4860,11 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		}
 	}
 	runLintBeforeSpawn(role, brief, spawnArgs, declared, ctx, env, cwd)
+	// SOH-801: the round guard's ledger check runs before the spawn, so a
+	// brief_lint=strict refusal of a slice with open P0–P2 findings leaves no
+	// worker, no roster row and no task file; dispatch's own guard still runs
+	// after the spawn, so under warn the warning prints exactly once.
+	runRoundGuardBeforeSpawn(role, briefBody, ctx, env, cwd)
 	spawnArgs = deriveRunJailReadOnly(briefBody, runWorkerTree(spawnArgs, declared, cwd), spawnArgs)
 	oldOut := platform.Stdout
 	var spawnOut strings.Builder
@@ -4760,14 +4888,14 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		}
 	}
 	fmt.Fprintln(platform.Stdout, spawned)
-	dispatchCode := cmdDispatch(append([]string{name, brief}, dispatchArgs...), ctx, env, cwd)
+	dispatchCode, wakeOutcome := cmdDispatchWithWakeOutcome(append([]string{name, brief}, dispatchArgs...), ctx, env, cwd)
 	if !noWait {
 		_ = stats.CmdCollect([]string{name}, stats.CommandContext{Config: ctx, Env: env, Cwd: cwd, FrictionLog: frictionLogPath})
-	} else if dispatchCode == 0 && env.Get("SOHO_TRANSPORT") == "hc" {
-		// SOH-592: on native Core the submitted dispatch arms the same
-		// wake a manual `soho wait <agent> --wake --any` arms (through
-		// CmdWait into cmdWake); its arming line follows the dispatch
-		// JSON. The legacy transport arms nothing.
+	} else if dispatchCode == 0 && env.Get("SOHO_TRANSPORT") == "hc" && !wakeOutcome.attempted {
+		// SOH-592: dispatch normally arms the wake itself on native Core.
+		// Run keeps the fallback for dispatch_wake=off and for a queued
+		// dispatch, which made no dispatch arm attempt, so a successful run
+		// arms only once; the legacy transport arms nothing.
 		_ = waitpkg.CmdWait([]string{name, "--wake", "--any"}, ctx, env, cwd)
 	}
 	return 0
@@ -4778,8 +4906,12 @@ func cmdRun(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 // the tree the worker will run in -- the declared Worktree, else the
 // spawn --cwd flag, else the caller cwd (spawn's own default) -- in
 // place of the roster row dispatch reads after spawning. A strict
-// refusal dies with dispatch's exit 2 before any spawn; warnings print
-// and the run goes on. A role with no role file skips the lint so the
+// refusal dies with dispatch's exit 2 before any spawn, with the same
+// message it carries today. Under warn the pre-spawn lint prints nothing
+// (SOH-850): the final dispatch lint after the spawn is the sole emitter
+// of every warning and fault, each exactly once on `soho run` — the split
+// the round guard (SOH-801) and the slice size (SOH-846 review F1) already
+// keep. A role with no role file skips the lint so the
 // spawn keeps refusing it with its own code, as dispatch checks the
 // role before linting. A --reuse spawn may land on a worker with a
 // previous task, so its inherited-Owned warning is left to dispatch's
@@ -4809,7 +4941,7 @@ func runLintBeforeSpawn(role, brief string, spawnArgs []string, declared string,
 	if workerCwd == "" {
 		workerCwd = cwd
 	}
-	options := dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), Role: role, WorkerCwd: workerCwd, OrchestratorCwd: cwd, PreviousTask: reuse}
+	options := dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), Role: role, WorkerCwd: workerCwd, OrchestratorCwd: cwd, PreviousTask: reuse, SliceSizeSilent: true}
 	findings := dispatch.BriefLintFindings(brief, ctx, env, options)
 	if findings.Mode == "off" {
 		return
@@ -4818,13 +4950,25 @@ func runLintBeforeSpawn(role, brief string, spawnArgs []string, declared string,
 		if findings.Mode == "strict" && slices.Contains(findings.UnseenPaths, w) {
 			core.DieFriction(w, 2, frictionLogPath, "dispatch")
 		}
-		core.Warn(w, frictionLogPath, "dispatch")
-	}
-	if findings.MissingMessage != "" {
-		if findings.Mode == "strict" {
-			core.DieFriction(findings.MissingMessage+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+		if findings.Mode == "strict" { // SOH-850: warn's print belongs to the dispatch lint, the sole emitter
+			core.Warn(w, frictionLogPath, "dispatch")
 		}
-		core.Warn(findings.MissingMessage, frictionLogPath, "dispatch")
+	}
+	// SOH-846 review F1: the silent lint keeps the one pre-spawn slice-size
+	// behaviour — a malformed exception line refuses under strict before any
+	// spawn, with the message the combined MissingMessage carried before —
+	// and prints nothing in warn mode: the dispatch lint after the spawn is
+	// the sole emitter of the fault there.
+	if findings.Mode == "strict" && findings.SliceSizeFault != "" {
+		message := findings.SliceSizeFault
+		if findings.MissingMessage != "" {
+			message = findings.MissingMessage + "; " + findings.SliceSizeFault
+		}
+		core.DieFriction(message+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+	}
+	// SOH-850: warn's fault print belongs to the dispatch lint; strict refuses here.
+	if findings.Mode == "strict" && findings.MissingMessage != "" {
+		core.DieFriction(findings.MissingMessage+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
 	}
 }
 
@@ -4916,6 +5060,24 @@ func splitRunArgs(argv []string) ([]string, []string, bool) {
 			// an invalid duration must not cost a pane.
 			if _, ok := core.ParseTimeoutMS(argv[i+1]); !ok {
 				core.DieFriction(fmt.Sprintf("dispatch: --timeout expects milliseconds or a duration such as 90s, 30m or 2h, got '%s'", argv[i+1]), 2, frictionLogPath, "dispatch")
+			}
+			dispatchArgs = append(dispatchArgs, a, argv[i+1])
+			i++
+		case "--format":
+			// SOH-797: a dispatch flag — forwarded once the value passes
+			// the two refusals below; dispatch validates it again there
+			// (newDispatchWriter), once before any dispatch effect. A
+			// missing value exits 2 here, before the spawn, like the
+			// other value flags. A following token that starts with "-"
+			// (including "--") is a missing value, and the value is
+			// checked here with dispatch's own message, so a missing or
+			// invalid value dies before the spawn leaves a worker behind
+			// (correction round 1, F1).
+			if i+1 >= len(argv) || strings.HasPrefix(argv[i+1], "-") {
+				core.DieFriction("run: --format expects a value", 2, frictionLogPath, "run")
+			}
+			if argv[i+1] != "concise" && argv[i+1] != "detailed" {
+				core.DieFriction("dispatch: --format must be concise or detailed", 2, frictionLogPath, "dispatch")
 			}
 			dispatchArgs = append(dispatchArgs, a, argv[i+1])
 			i++
@@ -5335,4 +5497,110 @@ func sidecarDispatchRoundIdentity(path, briefSHA, role string) *dispatchRoundIde
 		}
 	}
 	return rec
+}
+
+// dispatchWakeOutcome records whether the dispatch itself made the wake
+// attempt. Run uses it to avoid a second arm without changing dispatch's
+// result or its output order.
+type dispatchWakeOutcome struct {
+	attempted bool
+	armed     bool
+}
+
+func cmdDispatchWithWake(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
+	code, _ := cmdDispatchWithWakeOutcome(argv, ctx, env, cwd)
+	return code
+}
+
+// cmdDispatchWithWakeOutcome is the public dispatch wrapper. It captures the
+// result just long enough to identify a queued dispatch, replays the result,
+// and then uses the manual wake path. Internal reopen/resume callers keep
+// calling cmdDispatchWithOptions directly and are unchanged.
+func cmdDispatchWithWakeOutcome(argv []string, ctx *core.Config, env platform.Env, cwd string) (int, dispatchWakeOutcome) {
+	oldOut := platform.Stdout
+	var out bytes.Buffer
+	platform.Stdout = &out
+	code := 0
+	func() {
+		defer func() {
+			platform.Stdout = oldOut
+			if value := recover(); value != nil {
+				fmt.Fprint(oldOut, out.String())
+				panic(value)
+			}
+		}()
+		code = cmdDispatchWithOptions(argv, ctx, env, cwd, dispatchOptions{})
+	}()
+	platform.Stdout = oldOut
+	fmt.Fprint(oldOut, out.String())
+	outcome := dispatchWakeOutcome{}
+	status, agent := dispatchWakeResult(out.String())
+	if code != 0 || !slices.Contains(argv, "--no-wait") || env.Get("SOHO_TRANSPORT") != "hc" || core.Cfg(ctx, "dispatch_wake", "on", env) == "off" || status == "queued" || agent == "" {
+		return code, outcome
+	}
+	outcome.attempted = true
+	outcome.armed = armDispatchWake(agent, ctx, env, cwd)
+	return code, outcome
+}
+
+func dispatchWakeResult(output string) (status, agent string) {
+	lines := strings.Split(strings.TrimSpace(output), "\n")
+	for i := len(lines) - 1; i >= 0; i-- {
+		if lines[i] == "" {
+			continue
+		}
+		value, err := jsonjs.Parse([]byte(lines[i]))
+		if err != nil {
+			continue
+		}
+		obj, ok := value.(*jsonjs.Object)
+		if !ok {
+			continue
+		}
+		statusValue, ok := obj.Get("wait_status")
+		if !ok {
+			continue
+		}
+		if text, ok := statusValue.(string); ok {
+			agentValue, _ := obj.Get("agent")
+			agentName, _ := agentValue.(string)
+			return text, agentName
+		}
+	}
+	return "", ""
+}
+
+// armDispatchWake runs the same CmdWait path as a manual wake, but keeps
+// the dispatch result intact when arming fails. The arming JSON is replayed
+// after the dispatch JSON, in the order run has always used.
+func armDispatchWake(agent string, ctx *core.Config, env platform.Env, cwd string) bool {
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	var out, errText bytes.Buffer
+	platform.Stdout, platform.Stderr = &out, &errText
+	code := -1
+	reason := ""
+	func() {
+		defer func() {
+			if value := recover(); value != nil {
+				code = -1
+				reason = fmt.Sprint(value)
+			}
+		}()
+		code = waitpkg.CmdWait([]string{agent, "--wake", "--any"}, ctx, env, cwd)
+	}()
+	platform.Stdout, platform.Stderr = oldOut, oldErr
+	if code != 0 || reason != "" {
+		reason = strings.TrimSpace(strings.Split(reason, "\n")[0])
+		if reason == "" {
+			reason = strings.TrimSpace(strings.Split(errText.String(), "\n")[0])
+		}
+		if reason == "" {
+			reason = fmt.Sprintf("wait exited %d", code)
+		}
+		fmt.Fprintf(oldErr, "soho: dispatch: the wake was not armed: %s; arm it with: soho wait %s --wake --any\n", reason, agent)
+		return false
+	}
+	fmt.Fprint(oldOut, out.String())
+	fmt.Fprint(oldErr, errText.String())
+	return true
 }

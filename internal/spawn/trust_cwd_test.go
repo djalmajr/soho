@@ -273,6 +273,14 @@ func TestSpawnTrustCwd(t *testing.T) {
 			}
 			if tc.refused {
 				exact := "spawn: trust_cwd: repository root is home or an ancestor of home; 'worker' starts without a trust override (codex may ask to trust the folder)\n"
+				if tc.kind == "claude" {
+					exact = "spawn: trust_cwd: repository root is home or an ancestor of home; 'worker' starts without a trust seed (claude may ask to trust the folder)\n"
+				}
+				if strings.Count(stderr, exact) != 1 {
+					t.Fatalf("stderr=%q want line=%q", stderr, exact)
+				}
+			} else if tc.kind == "claude" {
+				exact := "spawn: trust_cwd: configuration file is missing; 'worker' starts without a trust seed (claude may ask to trust the folder)\n"
 				if strings.Count(stderr, exact) != 1 {
 					t.Fatalf("stderr=%q want line=%q", stderr, exact)
 				}

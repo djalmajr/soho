@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -12,7 +13,7 @@ import (
 )
 
 func TestSetupCanonicalClaudeHookLocations(t *testing.T) {
-	const localNote = "hooks stay in .claude/settings.local.json; setup --local manages them"
+	const localNote = "Stop stays in .claude/settings.local.json; setup --local manages Stop and the other local hooks"
 	const duplicateWarning = "hooks run twice"
 	for _, scenario := range []string{"local only", "shared only", "both", "local with foreign shared"} {
 		t.Run(scenario, func(t *testing.T) {
@@ -71,8 +72,11 @@ func TestSetupCanonicalClaudeHookLocations(t *testing.T) {
 				} else if strings.Contains(out+msg, localNote) || strings.Contains(out+msg, duplicateWarning) {
 					t.Fatalf("unexpected note: %s %s", out, msg)
 				}
-				if isPreview && (scenario != "shared only") && strings.Contains(out, "settings.json\n--- a/") {
+				if isPreview && scenario != "shared only" && scenario != "both" && strings.Contains(out, "settings.json\n--- a/") {
 					t.Fatalf("unexpected shared diff: %s", out)
+				}
+				if isPreview && scenario == "both" && !strings.Contains(out, "settings.json\n--- a/") && !strings.Contains(out, "settings.json: UserPromptSubmit + SessionStart hooks") {
+					t.Fatalf("shared Stop cleanup was not previewed: %s", out)
 				}
 				if scenario == "shared only" && len(args) > 0 && args[0] == "--plan" && (!strings.Contains(out, "settings.json\n--- a/") || !strings.Contains(out, setuptext.SetupHookReminder()) || !strings.Contains(out, setuptext.LegacyHookReminder())) {
 					t.Fatalf("plan did not show the shared refresh: %s", out)
@@ -86,7 +90,11 @@ func TestSetupCanonicalClaudeHookLocations(t *testing.T) {
 					if err != nil || !strings.Contains(string(afterShared), setuptext.SetupHookReminder()) || strings.Contains(string(afterShared), setuptext.LegacyHookReminder()) {
 						t.Fatalf("shared not refreshed: %q %v", afterShared, err)
 					}
-				} else if sharedErr == nil && (err != nil || string(afterShared) != string(beforeShared)) {
+				} else if scenario == "both" && !isPreview {
+					if err != nil || strings.Contains(string(afterShared), "soho hook stop") {
+						t.Fatalf("shared Stop was not removed: %q %v", afterShared, err)
+					}
+				} else if (scenario != "both" || isPreview) && sharedErr == nil && (err != nil || string(afterShared) != string(beforeShared)) {
 					t.Fatalf("args=%v shared changed: %q %v", args, afterShared, err)
 				} else if os.IsNotExist(sharedErr) && !os.IsNotExist(err) {
 					t.Fatalf("args=%v unexpected shared file: %q %v", args, afterShared, err)
@@ -116,12 +124,16 @@ func TestSetupCanonicalClaudePartialAndForeignHooks(t *testing.T) {
 			writeLocalSetupFixtureFile(t, root, ".claude/settings.local.json", seed)
 			for _, args := range [][]string{{"--plan"}, nil} {
 				code, out, msg := runSetupWrite(args, ctx, env, root)
-				if code != 0 || !strings.Contains(out, "setup --local manages them") {
+				if code != 0 || !strings.Contains(out, "setup --local manages Stop") {
 					t.Fatalf("args=%v code=%d out=%s msg=%s", args, code, out, msg)
 				}
 				if len(args) != 0 {
 					if !strings.Contains(out, "+    \""+other+"\"") || strings.Contains(out, "+    \""+event+"\"") {
 						t.Fatalf("plan did not show only missing event: %s", out)
+					}
+					local, err := os.ReadFile(filepath.Join(root, ".claude/settings.local.json"))
+					if err != nil || string(local) != seed {
+						t.Fatalf("plan changed local=%s err=%v", local, err)
 					}
 				} else {
 					shared, err := os.ReadFile(filepath.Join(root, ".claude/settings.json"))
@@ -131,7 +143,7 @@ func TestSetupCanonicalClaudePartialAndForeignHooks(t *testing.T) {
 				}
 			}
 			local, err := os.ReadFile(filepath.Join(root, ".claude/settings.local.json"))
-			if err != nil || string(local) != seed {
+			if err != nil || !strings.Contains(string(local), command) || stopHookFixtureCount(local, "soho hook stop") != 1 {
 				t.Fatalf("local=%s err=%v", local, err)
 			}
 		})
@@ -159,7 +171,7 @@ func TestSetupCanonicalClaudePartialAndForeignHooks(t *testing.T) {
 		writeLocalSetupFixtureFile(t, root, ".claude/settings.json", seed)
 		for _, args := range [][]string{{"--plan", "--no-hooks"}, {"--no-hooks"}} {
 			code, out, msg := runSetupWrite(args, ctx, env, root)
-			if code != 0 || strings.Contains(out+msg, "hooks run twice") || strings.Contains(out+msg, "setup --local manages them") {
+			if code != 0 || strings.Contains(out+msg, "hooks run twice") || strings.Contains(out+msg, "setup --local manages Stop") {
 				t.Fatalf("args=%v code=%d out=%s msg=%s", args, code, out, msg)
 			}
 			for _, rel := range []string{".claude/settings.local.json", ".claude/settings.json"} {
@@ -176,7 +188,7 @@ func TestSetupCanonicalClaudePartialAndForeignHooks(t *testing.T) {
 		writeLocalSetupFixtureFile(t, root, ".claude/settings.local.json", seed)
 		for _, args := range [][]string{{"--plan"}, nil} {
 			code, out, msg := runSetupWrite(args, ctx, env, root)
-			if code != 0 || strings.Contains(out+msg, "setup --local manages them") {
+			if code != 0 || strings.Contains(out+msg, "setup --local manages Stop") {
 				t.Fatalf("args=%v code=%d out=%s msg=%s", args, code, out, msg)
 			}
 		}
@@ -351,6 +363,309 @@ func TestSetupClaudeLocalPreviewAnnouncesTheRemoval(t *testing.T) {
 			}
 			if b, err := os.ReadFile(filepath.Join(root, ".claude/settings.json")); err != nil || string(b) != seed {
 				t.Fatalf("preview changed the shared file: %s %v", b, err)
+			}
+		})
+	}
+}
+
+type stopHookFixtureDocument struct {
+	Hooks map[string][]struct {
+		Hooks []struct {
+			Command string `json:"command"`
+		} `json:"hooks"`
+	} `json:"hooks"`
+}
+
+func stopHookFixtureCommands(raw []byte) []string {
+	var document stopHookFixtureDocument
+	if json.Unmarshal(raw, &document) != nil {
+		return nil
+	}
+	var commands []string
+	for _, rows := range document.Hooks {
+		for _, row := range rows {
+			for _, hook := range row.Hooks {
+				commands = append(commands, hook.Command)
+			}
+		}
+	}
+	return commands
+}
+
+func stopHookFixtureCount(raw []byte, command string) int {
+	count := 0
+	for _, got := range stopHookFixtureCommands(raw) {
+		if got == command {
+			count++
+		}
+	}
+	return count
+}
+
+func stopHookFixtureRead(t *testing.T, root, rel string) []byte {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(root, filepath.FromSlash(rel)))
+	if os.IsNotExist(err) {
+		return nil
+	}
+	if err != nil {
+		t.Fatal(err)
+	}
+	return raw
+}
+
+func writeStopHookFixture(t *testing.T, root string, events map[string]string) {
+	t.Helper()
+	hooks := make(map[string]any, len(events))
+	for event, command := range events {
+		hooks[event] = []any{map[string]any{"hooks": []any{map[string]any{"type": "command", "command": command}}}}
+	}
+	body, err := json.Marshal(map[string]any{"hooks": hooks})
+	if err != nil {
+		t.Fatal(err)
+	}
+	writeLocalSetupFixtureFile(t, root, ".claude/settings.local.json", string(body))
+}
+
+func TestSetupStopHookPlacement(t *testing.T) {
+	const reminder = "soho hook reminder"
+	const doctor = "soho hook doctor"
+	const stop = "soho hook stop"
+	for _, tc := range []struct {
+		name             string
+		local            map[string]string
+		shared           string
+		wantSharedStop   int
+		wantLocalStop    int
+		wantSharedDoctor int
+	}{
+		{name: "no split", wantSharedStop: 1, wantSharedDoctor: 1},
+		{name: "full old split", local: map[string]string{"UserPromptSubmit": reminder, "SessionStart": doctor}, shared: `{}`, wantLocalStop: 1},
+		{name: "partial reminder", local: map[string]string{"UserPromptSubmit": reminder}, shared: `{}`, wantLocalStop: 1, wantSharedDoctor: 1},
+		{name: "local only Stop", local: map[string]string{"Stop": stop}, shared: `{}`, wantLocalStop: 1, wantSharedDoctor: 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, env, ctx := tm5LocalFixture(t)
+			if tc.local != nil {
+				writeStopHookFixture(t, root, tc.local)
+			}
+			if tc.shared != "" {
+				writeLocalSetupFixtureFile(t, root, ".claude/settings.json", tc.shared)
+			}
+			if code, out, msg := runSetupWrite(nil, ctx, env, root); code != 0 {
+				t.Fatalf("setup=%d out=%s msg=%s", code, out, msg)
+			}
+			shared := stopHookFixtureRead(t, root, ".claude/settings.json")
+			local := stopHookFixtureRead(t, root, ".claude/settings.local.json")
+			if got := stopHookFixtureCount(shared, stop); got != tc.wantSharedStop {
+				t.Fatalf("shared Stop count=%d want=%d shared=%s", got, tc.wantSharedStop, shared)
+			}
+			if got := stopHookFixtureCount(local, stop); got != tc.wantLocalStop {
+				t.Fatalf("local Stop count=%d want=%d local=%s", got, tc.wantLocalStop, local)
+			}
+			if got := stopHookFixtureCount(shared, doctor); got != tc.wantSharedDoctor {
+				t.Fatalf("shared doctor count=%d want=%d shared=%s", got, tc.wantSharedDoctor, shared)
+			}
+			firstShared, firstLocal := string(shared), string(local)
+			if code, out, msg := runSetupWrite(nil, ctx, env, root); code != 0 {
+				t.Fatalf("second setup=%d out=%s msg=%s", code, out, msg)
+			}
+			if got := stopHookFixtureRead(t, root, ".claude/settings.json"); string(got) != firstShared {
+				t.Fatalf("second setup changed shared: before=%s after=%s", firstShared, got)
+			}
+			if got := stopHookFixtureRead(t, root, ".claude/settings.local.json"); string(got) != firstLocal {
+				t.Fatalf("second setup changed local: before=%s after=%s", firstLocal, got)
+			}
+		})
+	}
+}
+
+func TestSetupStopHookFullLocalRemovesSharedStop(t *testing.T) {
+	const reminder = "soho hook reminder"
+	const stop = "soho hook stop"
+	for _, tc := range []struct {
+		name  string
+		local map[string]string
+	}{
+		{name: "full local", local: map[string]string{"UserPromptSubmit": reminder, "SessionStart": "soho hook doctor", "Stop": stop}},
+		{name: "partial local", local: map[string]string{"UserPromptSubmit": reminder}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, env, ctx := tm5LocalFixture(t)
+			writeStopHookFixture(t, root, tc.local)
+			shared := `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo user stop"},{"type":"command","command":"soho hook stop"}]}]},"custom":true}`
+			writeLocalSetupFixtureFile(t, root, ".claude/settings.json", shared)
+			if code, out, msg := runSetupWrite(nil, ctx, env, root); code != 0 {
+				t.Fatalf("setup=%d out=%s msg=%s", code, out, msg)
+			}
+			sharedRaw := stopHookFixtureRead(t, root, ".claude/settings.json")
+			localRaw := stopHookFixtureRead(t, root, ".claude/settings.local.json")
+			if got := stopHookFixtureCount(sharedRaw, stop); got != 0 {
+				t.Fatalf("shared soho Stop survived: %s", sharedRaw)
+			}
+			if got := stopHookFixtureCount(sharedRaw, "echo user stop"); got != 1 {
+				t.Fatalf("foreign Stop row was not preserved: %s", sharedRaw)
+			}
+			if got := stopHookFixtureCount(localRaw, stop); got != 1 {
+				t.Fatalf("local Stop count=%d: %s", got, localRaw)
+			}
+			if !strings.Contains(string(sharedRaw), `"custom": true`) {
+				t.Fatalf("foreign setting was lost: %s", sharedRaw)
+			}
+		})
+	}
+}
+
+func TestSetupStopHookLocalInstallsOne(t *testing.T) {
+	root, env, ctx := tm5LocalFixture(t)
+	writeStopHookFixture(t, root, map[string]string{"UserPromptSubmit": "soho hook reminder"})
+	for i := 0; i < 2; i++ {
+		if code, out, msg := runSetupWrite([]string{"--local"}, ctx, env, root); code != 0 {
+			t.Fatalf("local setup=%d out=%s msg=%s", code, out, msg)
+		}
+		local := stopHookFixtureRead(t, root, ".claude/settings.local.json")
+		if got := stopHookFixtureCount(local, "soho hook stop"); got != 1 {
+			t.Fatalf("local Stop count=%d: %s", got, local)
+		}
+		shared := stopHookFixtureRead(t, root, ".claude/settings.json")
+		if got := stopHookFixtureCount(shared, "soho hook stop"); got != 0 {
+			t.Fatalf("shared Stop count=%d: %s", got, shared)
+		}
+	}
+}
+
+func TestSetupStopHookAlternatingSequence(t *testing.T) {
+	root, env, ctx := tm5LocalFixture(t)
+	writeStopHookFixture(t, root, map[string]string{"UserPromptSubmit": "soho hook reminder"})
+	for step, args := range [][]string{nil, {"--local"}, nil, {"--local"}} {
+		if code, out, msg := runSetupWrite(args, ctx, env, root); code != 0 {
+			t.Fatalf("step=%d args=%v code=%d out=%s msg=%s", step, args, code, out, msg)
+		}
+		shared := stopHookFixtureRead(t, root, ".claude/settings.json")
+		local := stopHookFixtureRead(t, root, ".claude/settings.local.json")
+		sharedStop := stopHookFixtureCount(shared, "soho hook stop")
+		localStop := stopHookFixtureCount(local, "soho hook stop")
+		if sharedStop+localStop != 1 {
+			t.Fatalf("step=%d args=%v shared Stop=%d local Stop=%d shared=%s local=%s", step, args, sharedStop, localStop, shared, local)
+		}
+		if step > 0 && localStop != 1 {
+			t.Fatalf("step=%d args=%v lost local Stop: %s", step, args, local)
+		}
+	}
+}
+
+func TestSetupNonListStopRefusal(t *testing.T) {
+	for _, value := range []string{"false", "null", `"x"`, "{}"} {
+		for _, mode := range []string{"write", "plan", "dry-run"} {
+			t.Run(value+"/"+mode, func(t *testing.T) {
+				root, env, ctx := tm5LocalFixture(t)
+				writeStopHookFixture(t, root, map[string]string{"UserPromptSubmit": "soho hook reminder", "SessionStart": "soho hook doctor", "Stop": "soho hook stop"})
+				writeLocalSetupFixtureFile(t, root, ".claude/settings.json", `{"hooks":{"Stop":`+value+`,"custom":true}}`)
+				args := []string(nil)
+				if mode == "plan" {
+					args = []string{"--plan"}
+				} else if mode == "dry-run" {
+					args = []string{"--dry-run"}
+				}
+				code, out, msg := runSetupWrite(args, ctx, env, root)
+				if code == 0 || !strings.Contains(msg, "could not merge hooks into") {
+					t.Fatalf("mode=%s value=%s code=%d out=%s msg=%q; want a clear merge refusal", mode, value, code, out, msg)
+				}
+				if strings.Contains(msg, "panic") || strings.Contains(out, "panic") {
+					t.Fatalf("mode=%s value=%s panicked: out=%s msg=%s", mode, value, out, msg)
+				}
+			})
+		}
+	}
+}
+
+func TestSetupStopSplitWithoutSharedSohoHookSkipsEmptySharedWrite(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shared string
+	}{
+		{name: "missing shared file"},
+		{name: "permissions only", shared: `{"permissions":{"allow":["Bash(ls)"]}}`},
+	} {
+		for _, mode := range []string{"write", "dry-run"} {
+			t.Run(tc.name+"/"+mode, func(t *testing.T) {
+				root, env, ctx := tm5LocalFixture(t)
+				writeStopHookFixture(t, root, map[string]string{"UserPromptSubmit": "soho hook reminder", "SessionStart": "soho hook doctor"})
+				if tc.shared != "" {
+					writeLocalSetupFixtureFile(t, root, ".claude/settings.json", tc.shared)
+				}
+				args := []string(nil)
+				if mode == "dry-run" {
+					args = []string{"--dry-run"}
+				}
+				code, out, msg := runSetupWrite(args, ctx, env, root)
+				if code != 0 {
+					t.Fatalf("code=%d out=%s msg=%s", code, out, msg)
+				}
+				if strings.Contains(out, "removed soho hooks from") || strings.Contains(out, "# would remove soho hooks from") {
+					t.Fatalf("false removal claim: %s", out)
+				}
+				sharedFile := filepath.Join(root, ".claude", "settings.json")
+				if tc.shared == "" {
+					if _, err := os.Stat(sharedFile); !os.IsNotExist(err) {
+						t.Fatalf("empty shared file was created: %v", err)
+					}
+				} else if got := string(stopHookFixtureRead(t, root, ".claude/settings.json")); got != tc.shared {
+					t.Fatalf("shared file changed: before=%q after=%q", tc.shared, got)
+				}
+				if mode == "write" {
+					if got := stopHookFixtureCount(stopHookFixtureRead(t, root, claudeLocalHookRel), "soho hook stop"); got != 1 {
+						t.Fatalf("local Stop count=%d want=1", got)
+					}
+				} else if got := stopHookFixtureCount(stopHookFixtureRead(t, root, claudeLocalHookRel), "soho hook stop"); got != 0 {
+					t.Fatalf("dry-run wrote local Stop count=%d want=0", got)
+				}
+			})
+		}
+	}
+}
+
+func TestSetupStopDuplicateOnlyMergesOtherHooks(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		shared string
+	}{
+		{name: "stop only", shared: `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"soho hook stop"}]}]}}`},
+		{name: "foreign row", shared: `{"hooks":{"Stop":[{"hooks":[{"type":"command","command":"echo user stop"},{"type":"command","command":"soho hook stop"}]}]},"custom":true}`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			root, env, ctx := tm5LocalFixture(t)
+			writeStopHookFixture(t, root, map[string]string{"Stop": "soho hook stop"})
+			writeLocalSetupFixtureFile(t, root, ".claude/settings.json", tc.shared)
+			code, out, msg := runSetupWrite(nil, ctx, env, root)
+			if code != 0 {
+				t.Fatalf("setup=%d out=%s msg=%s", code, out, msg)
+			}
+			shared := stopHookFixtureRead(t, root, ".claude/settings.json")
+			local := stopHookFixtureRead(t, root, ".claude/settings.local.json")
+			for _, command := range []string{"soho hook reminder", "soho hook doctor", "soho hook stop"} {
+				if got := stopHookFixtureCount(shared, command) + stopHookFixtureCount(local, command); got != 1 {
+					t.Fatalf("%s count=%d want=1; shared=%s local=%s", command, got, shared, local)
+				}
+			}
+			if strings.Contains(out, "hooks run twice") {
+				t.Fatalf("Stop-only duplicate warning remains: %s", out)
+			}
+			if !strings.Contains(out, "(UserPromptSubmit reminder, SessionStart doctor)") || strings.Contains(out, "SessionStart doctor, Stop)") {
+				t.Fatalf("write message does not match shared content: %s", out)
+			}
+			if tc.name == "foreign row" && stopHookFixtureCount(shared, "echo user stop") != 1 {
+				t.Fatalf("foreign Stop row was lost: %s", shared)
+			}
+			firstShared, firstLocal := string(shared), string(local)
+			if code, out, msg := runSetupWrite(nil, ctx, env, root); code != 0 {
+				t.Fatalf("rerun=%d out=%s msg=%s", code, out, msg)
+			}
+			if got := stopHookFixtureRead(t, root, ".claude/settings.json"); string(got) != firstShared {
+				t.Fatalf("rerun changed shared: %s", got)
+			}
+			if got := stopHookFixtureRead(t, root, ".claude/settings.local.json"); string(got) != firstLocal {
+				t.Fatalf("rerun changed local: %s", got)
 			}
 		})
 	}

@@ -8,10 +8,12 @@ import (
 	"regexp"
 	"strconv"
 	"strings"
+	"sync"
 	"unicode"
 	"unicode/utf8"
 
 	"github.com/djalmajr/soho/internal/agentexec"
+	"github.com/djalmajr/soho/internal/gitenv"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/platform"
@@ -85,7 +87,7 @@ var ConfigScalarKeys = []string{
 	"multi_role", "panes", "lanes", "pane_mode", "flex_extra", "flex_roles",
 	"worker_context", "brief_lint", "brief_lint_aliases", "brief_lint_placeholders", "brief_max_owned", "brief_max_owned_dirs", "slice_max_minutes", "approvals",
 	"auto_approve", "max_auto_approvals", "max_effort",
-	"settled_grace", "report_working_max", "idle_alert_minutes", "e2e_port_base", "trust_cwd", "spawn_timeout", "dispatch_timeout", "compact_timeout", "provider_retries",
+	"settled_grace", "report_working_max", "idle_alert_minutes", "e2e_port_base", "trust_cwd", "spawn_timeout", "dispatch_timeout", "compact_timeout", "dispatch_wake", "stop_hook", "wake_checkpoint_minutes", "provider_retries",
 	"provider_retry_delay", "provider_capacity_texts", "provider_error_texts",
 	"prompt_check_seconds", "prompt_settle_seconds", "stuck_warn_minutes", "context_warn_percent", "context_fresh_percent", "state_dir",
 	"report_language", "notify", "feedback", "feedback_repo", "feedback_dir", "feedback_to", "feedback_command",
@@ -151,6 +153,23 @@ var hooksOffKeys = []string{"worker.hooks_off"}
 // accept it.
 var pathPrependKeys = []string{"worker.path_prepend"}
 
+// workerEnvKeyRE is the SOH-860 worker.env.<NAME> key family: environment
+// entries a native Core worker gets in its own environment at exec, without
+// --env-from or --fresh. Like pathPrependKeys the family stays out of
+// ConfigScalarKeys, so `soho config` keeps the frozen listing order; config
+// set and config get accept the dotted spelling. NAME is the portable
+// environment identifier grammar, case kept (NormalizeKey keeps case and
+// turns "." into "_"); WorkerEnvNameRefusal carries the reserved-name rule.
+var workerEnvKeyRE = regexp.MustCompile(`^worker\.env\.[A-Z_][A-Z0-9_]*$`)
+
+// workerEnvNameRE is the NAME grammar of worker.env.<NAME>: an uppercase
+// environment identifier. A name failing it is not a member of the family.
+var workerEnvNameRE = regexp.MustCompile(`^[A-Z_][A-Z0-9_]*$`)
+
+// workerEnvReservedSuffixes are the credential suffixes the family refuses:
+// a name ending in one of them never travels through worker.env.
+var workerEnvReservedSuffixes = []string{"_KEY", "_TOKEN", "_SECRET", "_PASSWORD"}
+
 // spawnRetryKeys is the SOH-571 spawn retry key. Like loopKeys it stays out
 // of ConfigScalarKeys, so `soho config` keeps the frozen listing order;
 // config set and config get accept it.
@@ -200,7 +219,7 @@ var testLayerNameRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
 var KnownKinds = []string{"claude", "codex", "grok", "agy", "pi", "opencode", "omp", "fx", "crush"}
 var EffortLadder = []string{"low", "medium", "high", "xhigh", "max"}
 
-var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|effort|approvals|mcp|args|config_dir|hooks_off)|lane\.[a-z][a-z0-9_-]*\.(?:roles|kind|model|models|effort|approvals|panes|args|mcp|config_dir)|model\.[a-z][a-z0-9_.-]+|effort\.[a-z][a-z0-9_-]+|context_window\.[a-z][a-z0-9_-]+|background_patterns\.[a-z][a-z0-9_-]+|args\.[a-z][a-z0-9_-]+|worker_messages\.rules\.[a-z][a-z0-9_]*\.(?:from|to|types|scope|enabled))$`)
+var dottedKeyRE = regexp.MustCompile(`^(?:role\.[a-z][a-z0-9_-]*\.(?:kind|model|effort|approvals|mcp|args|config_dir|hooks_off|wake_checkpoint_minutes)|lane\.[a-z][a-z0-9_-]*\.(?:roles|kind|model|models|effort|approvals|panes|args|mcp|config_dir)|model\.[a-z][a-z0-9_.-]+|effort\.[a-z][a-z0-9_-]+|context_window\.[a-z][a-z0-9_-]+|background_patterns\.[a-z][a-z0-9_-]+|args\.[a-z][a-z0-9_-]+|worker_messages\.rules\.[a-z][a-z0-9_]*\.(?:from|to|types|scope|enabled))$`)
 var decimalRE = regexp.MustCompile(`^[0-9]+$`)
 var positiveDecimalRE = regexp.MustCompile(`^[1-9][0-9]*$`)
 
@@ -279,31 +298,23 @@ func LoadConfigFor(env platform.Env, cwd string, sel UserSelection) Config {
 }
 
 func projectConfigProblem(env platform.Env, cwd string) *ConfigLayer {
-	roots := []string{platform.ProjectRoot(env, cwd), platform.StateProjectRoot(env, cwd)}
-	seen := map[string]bool{}
-	for _, root := range roots {
-		if seen[root] {
-			continue
-		}
-		seen[root] = true
-		for _, file := range []string{filepath.Join(root, ".agents", "soho.conf")} {
-			info, err := os.Lstat(file)
-			if os.IsNotExist(err) {
-				continue
-			}
-			if err == nil && info.Mode()&os.ModeSymlink != 0 {
-				info, err = os.Stat(file)
-			}
-			if err == nil && info.Mode().IsRegular() {
-				return nil
-			}
-			if err == nil {
-				err = fmt.Errorf("configuration path is not a regular file")
-			}
-			return &ConfigLayer{Source: "project", File: file, ReadError: err, Entries: map[string]ConfigEntry{}}
-		}
+	// The problem report names the one resolved project path
+	// (ProjectConfigPath), the same file the layer reads and writes.
+	file := ProjectConfigPath(env, cwd)
+	info, err := os.Lstat(file)
+	if os.IsNotExist(err) {
+		return nil
 	}
-	return nil
+	if err == nil && info.Mode()&os.ModeSymlink != 0 {
+		info, err = os.Stat(file)
+	}
+	if err == nil && info.Mode().IsRegular() {
+		return nil
+	}
+	if err == nil {
+		err = fmt.Errorf("configuration path is not a regular file")
+	}
+	return &ConfigLayer{Source: "project", File: file, ReadError: err, Entries: map[string]ConfigEntry{}}
 }
 
 func loadConfigFile(file, label string, ctx *Config) {
@@ -490,6 +501,101 @@ func WorkerHooksOff(ctx *Config, role string, env platform.Env) string {
 	return ""
 }
 
+// WorkerEnvNameFromKey extracts the NAME of a worker.env.<NAME> key from
+// either spelling — the dotted form config set validates and the user
+// writes, and the normalized stored form readers hold (NormalizeKey turns
+// "." into "_") — and reports whether the key is in the family. It returns
+// ("", false) for any other key.
+func WorkerEnvNameFromKey(key string) (string, bool) {
+	if name, ok := strings.CutPrefix(key, "worker.env."); ok {
+		return name, true
+	}
+	if name, ok := strings.CutPrefix(key, "worker_env_"); ok {
+		return name, true
+	}
+	return "", false
+}
+
+// WorkerEnvNameRefusal returns the fixed one-line reason NAME is not a
+// worker.env.<NAME> key — the message names the key and never a value — or
+// "" when the name is valid. The reason covers both the NAME grammar and
+// the reserved names: the identity and routing names, the soho and herdr
+// namespaces, and the credential suffixes. Credentials never travel through
+// this key, which follows the --env-from help rule. config set and the
+// spawn resolver print the same reason behind their own prefix.
+func WorkerEnvNameRefusal(name string) string {
+	if !workerEnvNameRE.MatchString(name) {
+		return "worker.env." + name + " is not a valid key: NAME must match ^[A-Z_][A-Z0-9_]*$"
+	}
+	switch name {
+	case "PATH", "HOME", "SHELL", "USER", "TMPDIR":
+		return "worker.env." + name + " is a reserved name"
+	}
+	if strings.HasPrefix(name, "SOHO_") || strings.HasPrefix(name, "HC_") || strings.HasPrefix(name, "HERDR_") {
+		return "worker.env." + name + " is a reserved name"
+	}
+	for _, suffix := range workerEnvReservedSuffixes {
+		if strings.HasSuffix(name, suffix) {
+			return "worker.env." + name + " is a reserved name"
+		}
+	}
+	return ""
+}
+
+// WorkerEnvNameOk reports whether NAME is valid as a worker.env.<NAME>
+// key: the grammar and the reserved-name rule of WorkerEnvNameRefusal.
+func WorkerEnvNameOk(name string) bool {
+	return WorkerEnvNameRefusal(name) == ""
+}
+
+// workerEnvKeyPrefix is the family's only accepted raw spelling: a config
+// file key must start with it. NormalizeKey folds "." and "-" into "_" and
+// drops whitespace, so a key written with another separator (worker-env.FOO)
+// or with the loader's own stored spelling (worker_env_FOO) still resolves
+// into the family the readers enumerate — while no reader can address it by
+// name — so the family refuses it instead of guessing (SOH-867).
+const workerEnvKeyPrefix = "worker.env."
+
+// WorkerEnvKeyRefusal returns the fixed one-line reason a raw config-file key
+// is not a member of the worker.env family — the message names the key and
+// never a value — or "" when the key carries the family's own spelling. An
+// empty raw key has no spelling to judge (the environment layer and a
+// fixture entry carry none) and passes. The spawn resolver and the doctor
+// print this same reason behind their own prefix, so the two never disagree
+// about a key's outcome.
+func WorkerEnvKeyRefusal(rawKey string) string {
+	if rawKey == "" || strings.HasPrefix(rawKey, workerEnvKeyPrefix) {
+		return ""
+	}
+	return rawKey + " is not a worker.env key; the family is spelled worker.env.<NAME>"
+}
+
+// WorkerEnvSpellingRefusal returns the fixed one-line reason a raw config key
+// belongs to the worker.env family while spelled outside the family's own
+// spelling — NormalizeKey folds it to a key starting with worker_env_ while
+// the raw key does not start with worker.env. — or "" for any other key; an
+// empty key has no spelling to judge and passes, like WorkerEnvKeyRefusal.
+// The message names the key and never a value. The spawn and the doctor
+// apply the family rule to the stored entries; the config gate (config set,
+// session set, config get, team validation, setup --plan) applies it to the
+// raw argument ahead of the key gate, so one key is refused the same way
+// everywhere and never falls through to an "unknown key" message (SOH-870).
+func WorkerEnvSpellingRefusal(rawKey string) string {
+	if rawKey == "" || strings.HasPrefix(rawKey, workerEnvKeyPrefix) {
+		return ""
+	}
+	// The stored spelling (worker_env_<NAME>) and any other separator that
+	// folds into the family (worker-env.<NAME>) resolve here: NormalizeKey
+	// is the one folding rule, the same the loader applies to file keys.
+	// Case is folded too (SOH-870 review F1): WORKER_ENV_FOO is no family
+	// member for the loader, but whoever types it means the family, and the
+	// refusal that names the spelling also keeps its value out of the JSON.
+	if !strings.HasPrefix(strings.ToLower(NormalizeKey(rawKey)), "worker_env_") {
+		return ""
+	}
+	return WorkerEnvKeyRefusal(rawKey)
+}
+
 // TransportValueOk reports whether a transport value is one of the two the
 // key accepts (herdr, hc).
 func TransportValueOk(value string) bool {
@@ -498,7 +604,7 @@ func TransportValueOk(value string) bool {
 
 // TrustCwdMode fails closed on invalid config or environment values.
 func TrustCwdMode(ctx *Config, env platform.Env) string {
-	if Cfg(ctx, "trust_cwd", "on", env) == "on" {
+	if CfgDefault(ctx, "trust_cwd", env) == "on" {
 		return "on"
 	}
 	return "off"
@@ -745,8 +851,9 @@ func CfgSource(ctx *Config, key string, env platform.Env) string {
 
 func ConfigKeyOk(key string) bool {
 	// Keep the frozen config listing order while accepting the copy policy,
-	// the passive update check and the SOH-780 quiet switch.
-	if key == "mutation_copy_exclude" || key == "opencode_tui_profile" || key == "update_check" || key == "config_override_warnings" {
+	// the passive update check, the SOH-780 quiet switch, the SOH-835
+	// test-strength switch and the SOH-837 review-reach switch.
+	if key == "mutation_copy_exclude" || key == "opencode_tui_profile" || key == "update_check" || key == "config_override_warnings" || key == "test_strength" || key == "review_reach" {
 		return true
 	}
 	// setup.block selects the instruction-block variant (G1): known to the
@@ -836,6 +943,18 @@ func ConfigKeyOk(key string) bool {
 		if scalar == key {
 			return true
 		}
+	}
+	// worker.env.<NAME> (SOH-860) joins the family the config entries
+	// accept without joining the frozen listing order: the dotted spelling
+	// config set and config get receive, NAME matching the portable
+	// environment identifier grammar. The gate itself refuses a reserved
+	// name (SOH-860 F3), so every consumer of ConfigKeyOk — config get,
+	// session set, team validation, setup plan — refuses it before any
+	// value reaches a diagnostic; config set additionally speaks with the
+	// family's own fixed message (parseConfigSet).
+	if workerEnvKeyRE.MatchString(key) {
+		name, _ := WorkerEnvNameFromKey(key)
+		return WorkerEnvNameOk(name)
 	}
 	return dottedKeyRE.MatchString(key)
 }
@@ -1003,7 +1122,7 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return ConfigDirValueOk(value)
 	case key == "max_workers" || key == "provider_retries" || key == "provider_retry_delay" || key == "prompt_check_seconds" || key == "prompt_settle_seconds" || key == "stuck_warn_minutes" || key == "pressure_disk_free_percent" || key == "pressure_swap_percent" || key == "pressure_refuse_disk_free_percent" || key == "pressure_refuse_swap_percent" || key == "footprint_warn_gb":
 		return decimalRE.MatchString(value)
-	case key == "multi_role" || key == "reuse_workers" || key == "lanes" || key == "trust_cwd" || key == "login_shell" || key == "config_override_warnings":
+	case key == "multi_role" || key == "reuse_workers" || key == "lanes" || key == "trust_cwd" || key == "login_shell" || key == "config_override_warnings" || key == "dispatch_wake" || key == "stop_hook":
 		return value == "on" || value == "off"
 	case key == "setup_target":
 		return value == "canonical" || value == "local"
@@ -1065,6 +1184,16 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// a timeout of zero or less is a refusal, not a value.
 		ms, ok := ParseTimeoutMS(value)
 		return ok && ms > 0
+	case key == "wake_checkpoint_minutes" ||
+		(strings.HasPrefix(key, "role.") && strings.HasSuffix(key, ".wake_checkpoint_minutes")) ||
+		(strings.HasPrefix(key, "role_") && strings.HasSuffix(key, "_wake_checkpoint_minutes")):
+		// A wake checkpoint is a positive integer number of minutes. Keep
+		// the value within the int64 millisecond range used by cmdWake.
+		if !positiveDecimalRE.MatchString(value) {
+			return false
+		}
+		minutes, err := strconv.ParseUint(value, 10, 64)
+		return err == nil && minutes > 0 && minutes <= uint64(^uint64(0)>>1)/60000
 	case key == "job_blocked_timeout":
 		return jobBlockedTimeoutValueOk(value)
 	case key == "job_finishing_timeout":
@@ -1098,6 +1227,12 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		n, err := strconv.ParseInt(value, 10, 64)
 		return err == nil && n >= 0 && n <= 1440
 	default:
+		// Both worker.env spellings: config set validates the dotted key
+		// the user typed, and a caller holding the loader's normalized
+		// stored key must meet the same name gate (SOH-860).
+		if name, ok := WorkerEnvNameFromKey(key); ok {
+			return WorkerEnvNameOk(name)
+		}
 		return true
 	}
 }
@@ -1326,41 +1461,155 @@ func kindEntries(ctx *Config, env platform.Env, prefix string) map[string]Config
 	return out
 }
 
-// ProjectConfigFileUsed returns the file the project layer reads for cwd:
-// the checkout's .agents/soho.conf when it exists, or, when cwd is a
-// linked worktree without one, the main checkout's (the StateProjectRoot
-// root's) file; "" when no project config exists, so the layer
-// contributes nothing.
-func ProjectConfigFileUsed(env platform.Env, cwd string) string {
+// ProjectConfigPath is the one project-config path for cwd: the file both
+// readers and writers use. Outside a linked worktree it is the checkout's own
+// .agents/soho.conf. Inside one, the main checkout's file wins whenever its
+// path is present — an entry of any kind, so an unusable entry is reported as
+// a problem (projectConfigProblem) instead of being bypassed — else the
+// worktree's own copy when it exists, else the main checkout's path, where a
+// new file is created. ProjectConfigFileUsed, localProjectConfigFile,
+// projectConfigProblem and ConfigFileFor("project") all derive from it, so a
+// write from a worktree lands where reads look.
+func ProjectConfigPath(env platform.Env, cwd string) string {
 	root := platform.ProjectRoot(env, cwd)
-	if file := filepath.Join(root, ".agents", "soho.conf"); isFile(file) {
-		return file
-	}
+	self := filepath.Join(root, ".agents", "soho.conf")
 	stateRoot := platform.StateProjectRoot(env, cwd)
 	if stateRoot == root {
-		return ""
+		return self
 	}
 	main := filepath.Join(stateRoot, ".agents", "soho.conf")
-	if isFile(main) {
+	if pathExists(main) {
 		return main
 	}
-	return ""
+	if pathExists(self) {
+		return self
+	}
+	return main
 }
 
+// pathExists reports whether p is present as an entry of any kind: a regular
+// file, a directory, a symlink (even a dangling one) or another special file.
+// A lookup that failed for another reason (EACCES, ENOTDIR) counts as present
+// too, so the caller reports the path instead of falling past it.
+func pathExists(p string) bool {
+	_, err := os.Lstat(p)
+	return err == nil || !os.IsNotExist(err)
+}
+
+// ProjectConfigRoot is the checkout root that holds the resolved project
+// config file (ProjectConfigPath): the main checkout in a linked worktree
+// when the main file is the resolved one, else the checkout's own root.
+// Consumers that decide on the project config — the implicit-local setup
+// probe and the migration's ignore rule — ask here which root to look at.
+// ProjectConfigPath is <root>/.agents/soho.conf, so the root sits two
+// directory levels above the file.
+func ProjectConfigRoot(env platform.Env, cwd string) string {
+	return filepath.Dir(filepath.Dir(ProjectConfigPath(env, cwd)))
+}
+
+// ProjectConfigSkillRefusal is the skill guard every project-config write
+// shares — config set, config unset, setup, doctor --fix: it returns the
+// installed skill directory when the project config's write destination is
+// the skill or lives inside it, and "" otherwise. The check sees the
+// destination the writer acts on, not only the lexical path: the lexical
+// directory first, then the file's symlinks followed (platform.WriteTarget,
+// the same resolution the atomic writer makes), so a config symlink into the
+// skill is refused before any write. A destination that does not exist yet
+// compares through its nearest existing ancestor, so a symlinked .agents
+// directory is caught before the file exists. The second result names the
+// path that triggered the refusal (the resolved destination when the file
+// itself is a link); on success it is the resolved destination.
+func ProjectConfigSkillRefusal(env platform.Env, cwd string) (string, string) {
+	dest := ProjectConfigPath(env, cwd)
+	dir := filepath.Dir(dest)
+	if skill := StatePathInSkill(env, dir); skill != "" {
+		// The decision is the destination directory's; the refusal names the
+		// config-holding checkout root when that root is itself inside the
+		// skill, as before SOH-813 (the project root, not its .agents).
+		if root := filepath.Dir(dir); root != dir && StatePathInSkill(env, root) != "" {
+			return skill, root
+		}
+		return skill, dir
+	}
+	if target, err := platform.WriteTarget(dest); err == nil && target != dest {
+		if skill := StatePathInSkill(env, target); skill != "" {
+			return skill, target
+		}
+	}
+	return "", dest
+}
+
+// ProjectConfigFileUsed returns the file the project layer reads for cwd.
+// Inside a linked worktree the main checkout's .agents/soho.conf is the
+// project layer — the state dir (roster, reports) lives under the main
+// checkout, so the owner's config there wins even when the worktree carries
+// its own committed copy; a worktree copy that differs from the main
+// checkout's is ignored with one warning per process on stderr (O44). The
+// worktree's own copy is only the fallback when the main checkout has no
+// file. Outside a linked worktree the checkout's own file is the layer.
+// "" means no readable project config exists, so the layer contributes
+// nothing; the resolved path itself is ProjectConfigPath.
+func ProjectConfigFileUsed(env platform.Env, cwd string) string {
+	file := ProjectConfigPath(env, cwd)
+	if !isFile(file) {
+		return ""
+	}
+	root := platform.ProjectRoot(env, cwd)
+	if self := filepath.Join(root, ".agents", "soho.conf"); file != self {
+		// A linked worktree reading the main checkout's file: the worktree's
+		// own differing copy is ignored with one warning per process (O44).
+		warnIgnoredWorktreeProjectConfig(file, self)
+	}
+	return file
+}
+
+// worktreeConfigWarned remembers the (main, worktree) pairs already warned
+// about, so one command — however many layers ask for the project file —
+// emits the O44 warning once.
+var (
+	worktreeConfigWarnMu    sync.Mutex
+	worktreeConfigWarnedMap = map[string]bool{}
+)
+
+// warnIgnoredWorktreeProjectConfig reports, once per process, that a linked
+// worktree's own project config differs from the main checkout's file the
+// project layer reads. Identical copies are silent; an unreadable copy is
+// silent too (the comparison has nothing to say about it).
+func warnIgnoredWorktreeProjectConfig(main, self string) {
+	if !isFile(self) {
+		return
+	}
+	mainData, err := os.ReadFile(main)
+	if err != nil {
+		return
+	}
+	selfData, err := os.ReadFile(self)
+	if err != nil {
+		return
+	}
+	if bytes.Equal(mainData, selfData) {
+		return
+	}
+	key := main + "\x00" + self
+	worktreeConfigWarnMu.Lock()
+	defer worktreeConfigWarnMu.Unlock()
+	if worktreeConfigWarnedMap[key] {
+		return
+	}
+	worktreeConfigWarnedMap[key] = true
+	_, _ = fmt.Fprintf(platform.Stderr, "soho: project config: using %s; this worktree's %s differs and is ignored\n", main, self)
+}
+
+// ConfigFileFor is the write target of config set and unset: the one
+// resolved project path (ProjectConfigPath) — the file the project layer
+// reads — so a write from a worktree lands where reads look: the main
+// checkout's file when its path is present, the worktree's own copy when the
+// main checkout has none, else the main checkout's path, creating it there.
 func ConfigFileFor(where string, env platform.Env, cwd string) string {
 	if where == "user" {
 		return platform.UserConfigPath(platform.Current(), env)
 	}
-	root := platform.ProjectRoot(env, cwd)
-	newProject := filepath.Join(root, ".agents", "soho.conf")
-	if isFile(newProject) {
-		return newProject
-	}
-	stateRoot := platform.StateProjectRoot(env, cwd)
-	if stateRoot == root {
-		return newProject
-	}
-	return filepath.Join(stateRoot, ".agents", "soho.conf")
+	return ProjectConfigPath(env, cwd)
 }
 
 func StateRootPath(ctx *Config, env platform.Env, cwd string) string {
@@ -1435,7 +1684,11 @@ func StateRoot(ctx *Config, env platform.Env, cwd string) string {
 	// must stay side-effect free there, so the append is skipped for a state
 	// path inside the skill; StateRoot still returns the path.
 	if rel != "" && !Nowrite(env) && StatePathInSkill(env, dir) == "" {
-		result := platform.RunCli("git", []string{"-C", root, "rev-parse", "--is-inside-work-tree"}, platform.RunOptions{Env: env, Cwd: root})
+		// SOH-879 F1: the follow-up probes run with the scrubbed environment
+		// like the root probe: an inherited GIT_WORK_TREE, GIT_DIR, config
+		// injection or trace variable must not answer for the caller's
+		// repository or write trace output to its file.
+		result := platform.RunCli("git", []string{"-C", root, "rev-parse", "--is-inside-work-tree"}, platform.RunOptions{Env: gitenv.Scrub(env), Cwd: root})
 		if result.Status != nil && *result.Status == 0 && GitignoreNeeds(root, rel, env) {
 			file := filepath.Join(root, ".gitignore")
 			text, err := platform.ReadTextFile(file)
@@ -1462,7 +1715,10 @@ func StateRoot(ctx *Config, env platform.Env, cwd string) string {
 }
 
 func GitignoreNeeds(root, rel string, env platform.Env) bool {
-	result := platform.RunCli("git", []string{"-C", root, "check-ignore", "-q", rel}, platform.RunOptions{Env: env, Cwd: root, TimeoutMs: 30_000})
+	// SOH-879 F1: scrubbed like StateRoot's gate — an inherited
+	// GIT_WORK_TREE/GIT_DIR would answer the check for the caller's other
+	// repository and skip this repository's ignore rule.
+	result := platform.RunCli("git", []string{"-C", root, "check-ignore", "-q", rel}, platform.RunOptions{Env: gitenv.Scrub(env), Cwd: root, TimeoutMs: 30_000})
 	if result.Status == nil || *result.Status != 1 {
 		return false
 	}
@@ -1719,7 +1975,10 @@ func CmdConfig(ctx *Config, env platform.Env, cwd string) {
 	lines = append(lines, "user file:    "+userFile)
 	projectFile := ProjectConfigFileUsed(env, cwd)
 	if projectFile == "" {
-		projectFile = filepath.Join(platform.ProjectRoot(env, cwd), ".agents", "soho.conf")
+		// The listing names the one resolved project path even when no
+		// readable file exists, so a broken or absent main path is named
+		// instead of the worktree's copy.
+		projectFile = ProjectConfigPath(env, cwd)
 	}
 	lines = append(lines, "project file: "+projectFile)
 	sessionFile := SessionConfPath(ctx, env, cwd)
@@ -1840,7 +2099,14 @@ func ConfigScalarValue(ctx *Config, key string, env platform.Env, cwd string) st
 	if key == "max_workers" && LanesEnabled(ctx, env) && !ConfigExplicit(ctx, key, env) {
 		return MaxWorkers(ctx, env)
 	}
-	value := Cfg(ctx, key, "", env)
+	fallback := ""
+	switch key {
+	case "dispatch_wake", "stop_hook":
+		fallback = "on"
+	case "wake_checkpoint_minutes":
+		fallback = "30"
+	}
+	value := Cfg(ctx, key, fallback, env)
 	if key == "state_dir" && CfgSource(ctx, key, env) == "defaults" {
 		value = StateDirSetting(ctx, env, cwd)
 	}
@@ -2042,6 +2308,32 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 		}
 		return fail("config set: empty value")
 	}
+	// SOH-870: a key that resolves into the worker.env family but is spelled
+	// outside the family's own spelling is refused with the spawn's fixed
+	// message, ahead of the name rule and the key gate, so it never falls
+	// through to an "unknown key" message; the refused plan drops the value,
+	// so the JSON error object stays value-free like the text form.
+	if refusal := WorkerEnvSpellingRefusal(key); refusal != "" {
+		refused, message := fail("config set: " + refusal)
+		refused.Value = ""
+		return refused, message
+	}
+	// SOH-860: the worker.env family's own rule speaks with its fixed
+	// message, ahead of the key gate, so a malformed NAME and a reserved
+	// name are told apart from an unknown key and from an invalid value;
+	// the refusal names the key, never a value.
+	if name, ok := WorkerEnvNameFromKey(key); ok {
+		if refusal := WorkerEnvNameRefusal(name); refusal != "" {
+			// SOH-860 F3: a refused worker.env key carries no value into
+			// any output form. The JSON error object (CmdConfigSet)
+			// prints plan.Value, so the refused plan drops it after the
+			// parser filled it and the text, --json and --dry-run forms
+			// all stay value-free.
+			refused, message := fail("config set: " + refusal)
+			refused.Value = ""
+			return refused, message
+		}
+	}
 	if !ConfigKeyOk(key) {
 		return fail("config set: unknown key '" + key + "'")
 	}
@@ -2052,16 +2344,26 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 		if retired := RetiredKindRefusal(key, value); retired != "" {
 			return fail("config set: " + retired)
 		}
+		// SOH-860 F3: the family's refusals carry no value in any form,
+		// so an invalid value under a worker.env key names the key only.
+		if _, family := WorkerEnvNameFromKey(key); family {
+			refused, message := fail("config set: invalid value for " + key)
+			refused.Value = ""
+			return refused, message
+		}
 		return fail("config set: invalid value '" + value + "' for " + key)
 	}
 	plan.Key, plan.Value = key, value
 	plan.Dest = ConfigFileFor(plan.Where, env, cwd)
-	// The project file lands under the project root; refuse it inside the
-	// skill before MkdirAll/rewrite. The user file stays valid from inside.
+	// The project file lands where the project layer reads it
+	// (ProjectConfigPath); refuse it inside the skill before MkdirAll/rewrite.
+	// The guard sees the destination the writer resolves to — the lexical
+	// directory plus the file's symlinks followed — so a config symlink into
+	// the skill is refused even though its lexical path is outside (the F1
+	// class). The user file stays valid from inside.
 	if plan.Where == "project" {
-		root := platform.ProjectRoot(env, cwd)
-		if skill := StatePathInSkill(env, root); skill != "" {
-			return fail(StateInSkillMessage("config set", root, skill))
+		if skill, path := ProjectConfigSkillRefusal(env, cwd); skill != "" {
+			return fail(StateInSkillMessage("config set", path, skill))
 		}
 	}
 	return plan, ""
@@ -2289,19 +2591,23 @@ func CmdConfigUnset(argv []string, env platform.Env, cwd string) {
 	if key == "" {
 		platform.Die("usage: config unset <key> [--project|--user] (default --project)", 2)
 	}
+	if refusal := WorkerEnvSpellingRefusal(key); refusal != "" {
+		platform.Die("config unset: "+refusal, 2)
+	}
 	if !ConfigKeyOk(key) {
 		platform.Die("config unset: unknown key '"+key+"'", 2)
 	}
+	file := ConfigFileFor(where, env, cwd)
 	// The project destination carries the same guard as config set, before
-	// any project file is touched (F7); the user file stays valid from inside
-	// the skill.
+	// any project file is touched (F7): the guard sees the destination the
+	// writer resolves to — the lexical directory plus the file's symlinks
+	// followed — so a config symlink into the skill is refused here too; the
+	// user file stays valid from inside the skill.
 	if where == "project" {
-		root := platform.ProjectRoot(env, cwd)
-		if skill := StatePathInSkill(env, root); skill != "" {
-			platform.Die(StateInSkillMessage("config unset", root, skill), 2)
+		if skill, path := ProjectConfigSkillRefusal(env, cwd); skill != "" {
+			platform.Die(StateInSkillMessage("config unset", path, skill), 2)
 		}
 	}
-	file := ConfigFileFor(where, env, cwd)
 	// A genuinely missing file is a no-op; any other read failure is an I/O
 	// error, never a false "not set" (F8).
 	if _, err := os.Stat(file); err != nil {
@@ -2390,24 +2696,18 @@ func LoadLocalConfigReadOnly(env platform.Env, cwd string) (Config, error) {
 	return ctx, localConfigReadError(ctx)
 }
 
-// localProjectConfigFile names the project layer: the checkout's own
-// .agents/soho.conf, else, when cwd is a linked worktree, the main
-// checkout's. Only a candidate that does not exist lets the search move on to
-// the main checkout: an entry of any kind, or a lookup that failed for
-// another reason (an unsearchable .agents, EACCES), is returned so that the
-// layer reads it or reports it as unreadable, instead of the state directory
-// being taken silently from another root's configuration.
+// localProjectConfigFile names the project layer with the preference
+// ProjectConfigPath applies: inside a linked worktree the main checkout's
+// .agents/soho.conf when its path is present, else the worktree's own copy;
+// outside a worktree the checkout's own file. An entry of any kind, or a
+// lookup that failed for another reason (an unsearchable .agents, EACCES), is
+// returned so that the layer reads it or reports it as unreadable, instead of
+// the state directory being taken silently from another root's configuration.
+// "" means no candidate exists.
 func localProjectConfigFile(env platform.Env, cwd string) string {
-	seen := map[string]bool{}
-	for _, root := range []string{platform.ProjectRoot(env, cwd), platform.StateProjectRoot(env, cwd)} {
-		if root == "" || seen[root] {
-			continue
-		}
-		seen[root] = true
-		file := filepath.Join(root, ".agents", "soho.conf")
-		if _, err := os.Lstat(file); err == nil || !os.IsNotExist(err) {
-			return file
-		}
+	file := ProjectConfigPath(env, cwd)
+	if pathExists(file) {
+		return file
 	}
 	return ""
 }

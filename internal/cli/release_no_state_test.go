@@ -56,6 +56,7 @@ func TestReleaseReopenUnknownLeavesNoState(t *testing.T) {
 				want := "soho: agent 'unknown' is not in the roster"
 				if command == "release" {
 					want += " (state dir: " + filepath.Join(stateRoot, "unrelated") + ")"
+					want += "; the session comes from the current directory (" + roots["cwd"] + "); run it from the project that spawned the worker"
 				}
 				want += "\n"
 				if code != 3 || out.String() != "" || stderr.String() != want {
