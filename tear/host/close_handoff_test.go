@@ -327,8 +327,13 @@ func TestCloseFinishedHandoffRewriteSignalsGroup(t *testing.T) {
 				case <-time.After(3 * time.Second):
 					t.Fatalf("the handoff's child (pid %d) outlived its supervisor: the group signal did not end it", member.Process.Pid)
 				}
-			} else if !foreignStillRunning(t, member, 250*time.Millisecond) {
-				t.Fatalf("the single-pid signal ended the member %d without a record rewrite", member.Process.Pid)
+			} else {
+				// memberDone already owns the only Wait of this process.
+				select {
+				case <-memberDone:
+					t.Fatalf("the single-pid signal ended the member %d without a record rewrite", member.Process.Pid)
+				case <-time.After(250 * time.Millisecond):
+				}
 			}
 		})
 	}

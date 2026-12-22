@@ -10,7 +10,6 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
-	"syscall"
 	"testing"
 	"time"
 
@@ -18,6 +17,14 @@ import (
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	skillbundle "github.com/djalmajr/soho/skills"
 )
+
+// stopTestProcess ends a leftover test process on every platform. The caller
+// checks the process identity first.
+func stopTestProcess(pid int) {
+	if process, err := os.FindProcess(pid); err == nil {
+		_ = process.Kill()
+	}
+}
 
 const stopHookInput = `{"hook_event_name":"Stop","stop_hook_active":false}`
 
@@ -597,7 +604,7 @@ exit 2
 		}
 		t.Cleanup(func() {
 			if processIdentity(pid) == identity {
-				_ = syscall.Kill(pid, syscall.SIGTERM)
+				stopTestProcess(pid)
 				time.Sleep(100 * time.Millisecond)
 			}
 		})
@@ -733,7 +740,7 @@ exit 2
 			identity = processIdentity(pid)
 			t.Cleanup(func() {
 				if identity != "" && processIdentity(pid) == identity {
-					_ = syscall.Kill(pid, syscall.SIGTERM)
+					stopTestProcess(pid)
 				}
 			})
 		}
@@ -751,7 +758,7 @@ exit 2
 		if after != identity {
 			t.Fatalf("process identity changed; not signaling pid=%d before=%q after=%q", pid, identity, after)
 		}
-		_ = syscall.Kill(pid, syscall.SIGTERM)
+		stopTestProcess(pid)
 		time.Sleep(100 * time.Millisecond)
 		t.Fatalf("delayed hc process outlived the hook; ps_after=%q", after)
 	}
@@ -802,7 +809,7 @@ exit 2
 			identity = processIdentity(pid)
 			t.Cleanup(func() {
 				if identity != "" && processIdentity(pid) == identity {
-					_ = syscall.Kill(pid, syscall.SIGTERM)
+					stopTestProcess(pid)
 				}
 			})
 		}
@@ -820,7 +827,7 @@ exit 2
 		if after != identity {
 			t.Fatalf("process identity changed; not signaling pid=%d before=%q after=%q", pid, identity, after)
 		}
-		_ = syscall.Kill(pid, syscall.SIGTERM)
+		stopTestProcess(pid)
 		time.Sleep(100 * time.Millisecond)
 		t.Fatalf("delayed hc get process outlived the hook; ps_after=%q", after)
 	}
@@ -877,7 +884,7 @@ exit 2
 		}
 		t.Cleanup(func() {
 			if processIdentity(pid) == identity {
-				_ = syscall.Kill(pid, syscall.SIGTERM)
+				stopTestProcess(pid)
 				time.Sleep(100 * time.Millisecond)
 			}
 		})

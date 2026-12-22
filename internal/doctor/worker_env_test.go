@@ -191,11 +191,11 @@ func TestDoctorWorkerEnvUserFileWarnsHomeRelative(t *testing.T) {
 // spelling of a valid NAME, a key outside the family and a {repo_root}
 // value draw no warning.
 func TestDoctorWorkerEnvValidKeysStayQuiet(t *testing.T) {
-	out, _ := workerEnvDoctor(t, "", "worker.env.TOOL_OUTPUT_DIR={repo_root}/.tmp/tool-output\nworker.env.BUILD_DIR=/x\nlane.build.kind=pi\n", "")
+	out, _ := workerEnvDoctor(t, "", "worker.env.TOOL_OUTPUT_DIR={repo_root}/.tmp/tool-output\nworker.env.BUILD_DIR=/quiet-value-1\nlane.build.kind=pi\n", "")
 	if lines := workerEnvWarnings(out); len(lines) != 0 {
 		t.Fatalf("valid configuration warned:\n%s", strings.Join(lines, "\n"))
 	}
-	if strings.Contains(out, "/x") {
+	if strings.Contains(out, "quiet-value-1") {
 		t.Fatalf("a valid key printed its value: %s", out)
 	}
 }

@@ -91,7 +91,9 @@ func TestOpenCodeVariantDatabaseFooterReads(t *testing.T) {
 				t.Fatal(err)
 			}
 			rt := &screenStubTransport{screens: tc.screens}
-			check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model#max", time.Now().Add(-time.Second), time.Now().Add(time.Second))
+			// The fake sqlite3 is this test binary: under the race detector it can
+			// need more than one second to start. The variant wait stays short.
+			check := verifyOpenCodeStartModel(rt, env, "t7", cwd, "testprovider/test-model#max", time.Now().Add(-time.Second), time.Now().Add(30*time.Second))
 			if check.state != openCodeModelVerified || check.effective != "testprovider/test-model" || check.variant != tc.wantVariant {
 				t.Fatalf("check=%+v, want database model with variant %q", check, tc.wantVariant)
 			}
