@@ -46,3 +46,25 @@ func TestSkillTextPins(t *testing.T) {
 		t.Fatalf("skills/soho/references/review-severity.md misses the test-only severity clause %q", clause)
 	}
 }
+
+// TestRolesThatRunCommandsStopOnAChangedOutsideFile pins the SOH-977 rule in
+// every role that runs commands: restoring such a file from Git destroyed
+// uncommitted work of the owner.
+func TestRolesThatRunCommandsStopOnAChangedOutsideFile(t *testing.T) {
+	const rule = "When a command changed a file outside your task, stop and report the path first. Do not restore it: `git checkout` and `git restore` on a file that was already modified destroy uncommitted work of the owner."
+	for _, role := range []string{
+		"implementer", "critical-implementer", "tasker", "designer", "tester",
+		"documenter", "reviewer", "security-reviewer", "validator",
+		"ui-reviewer", "inspector",
+	} {
+		t.Run(role, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("soho", "roles", role+".md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !strings.Contains(string(data), rule) {
+				t.Fatalf("skills/soho/roles/%s.md misses the rule %q", role, rule)
+			}
+		})
+	}
+}

@@ -18,6 +18,8 @@ import (
 	"sync/atomic"
 	"testing"
 	"time"
+
+	"github.com/djalmajr/soho/internal/testutil/testenv"
 )
 
 const configEnv = "SOHO_FAKECLI_CONFIG"
@@ -103,7 +105,8 @@ func waitForFile(path string, timeout time.Duration) error {
 	}
 }
 
-// RunTests handles fake CLI re-execution, clears inherited native caller
+// RunTests handles fake CLI re-execution, refuses a temporary folder inside a
+// repository (testenv.RefuseTempInRepository), clears inherited native caller
 // context (HC_TERMINAL_ID and SOHO_TRANSPORT) and the Git redirect and
 // config-injection environment families so legacy test fixtures do not leak
 // ambient session or repository configuration from the invoking environment,
@@ -112,6 +115,7 @@ func waitForFile(path string, timeout time.Duration) error {
 func RunTests(m *testing.M, after ...func()) {
 	Main()
 	GuardSuiteRun()
+	testenv.RefuseTempInRepository()
 	_ = os.Unsetenv("HC_TERMINAL_ID")
 	_ = os.Unsetenv("SOHO_TRANSPORT")
 	scrubGitProcessEnv()

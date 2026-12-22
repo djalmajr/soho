@@ -127,6 +127,7 @@ var testEnvExceptions = []testEnvException{
 	{"internal/release/release_test.go", "runHelper", "Getenv", "Re-executed fake release tools consume explicitly assigned log/failure/output controls and assert the GOOS/GOARCH/CGO environment passed by the release builder."},
 	{"internal/spawn/grok_worker_fixture_test.go", "init", "Getenv", "Dispatch the re-executed worker-context Grok fixture role explicitly supplied by the parent spawn fixture before TestMain."},
 	{"internal/spawn/grok_worker_fixture_test.go", "runGrokWorkerFixture", "Getenv", "Read only the kind, reply, record directory and exit code explicitly assigned by the parent spawn fixture."},
+	{"internal/testutil/testenv/tempguard.go", "RefuseTempInRepository", "Getenv", "The temporary-folder guard reads GOTMPDIR, which t.TempDir uses before os.TempDir; it only judges the path and never passes it to a test (SOH-977)."},
 	{"internal/testutil/testenv/env.go", "CleanEnv", "Environ", "The sanctioned fixture environment builder reads the host once and removes session families before assigning private temp/socket paths."},
 	{"internal/testutil/fakecli/fakecli.go", "waitFileTimeout", "Getenv", "Read the bounded wait-file timeout explicitly supplied to a re-executed fake."},
 	{"internal/testutil/fakecli/fakecli.go", "scrubGitProcessEnv", "Environ", "Enumerates the process environment only to unset the Git redirect and config-injection families before the suite runs; no other key is read (SOH-661)."},

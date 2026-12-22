@@ -580,6 +580,7 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 		// Evaluate the queued consumer only at its existing precedence point.
 		// Its error belongs to this resolution, never a shared error slot.
 		var queuedErr error
+		recent := "" // the recent screen of the non-working classification
 		queuedUnresolved := func() bool {
 			var unresolved bool
 			unresolved, queuedErr = queuedPromptIsUnresolved(req, agent, orig, field(fields, 2), ctx, env, svc)
@@ -645,6 +646,7 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 			p = stop.p
 		} else if !stale && orig != "working" && orig != "gone" && orig != "blocked" && orig != "unavailable" {
 			stop, _ := classifyTerminal(svc, agent, orig, field(fields, 2), ctx, env)
+			recent = stop.recent
 			if stop.quota {
 				quota = true
 				match, renewal = stop.quotaMatch, stop.quotaRenewal
@@ -664,6 +666,16 @@ func resolveAgentStatus(req agentStatusRequest, rc int) (agentStatusResult, int)
 				if p != nil && WaitRank(14) > WaitRank(rc) {
 					rc = 14
 				}
+			}
+		}
+		// SOH-976: a stopped worker without a report names the error its
+		// screen ends with; the state word stays.
+		if state == "no-report-yet" && !quota && p == nil && question == "" {
+			if shown := lastScreenError(recent, field(fields, 2)); shown != "" {
+				if cause != "" {
+					cause += "; "
+				}
+				cause += screenErrorLabel + shown
 			}
 		}
 		if !stale && !quota && p == nil && question == "" {
@@ -1503,6 +1515,7 @@ type terminalStop struct {
 	quotaMatch   string
 	quotaRenewal string
 	diskFull     string
+	recent       string // the recent screen read of a non-working terminal
 }
 
 // claudeStreamStatusGate is the status twin of the wait consumer's scan gate:
@@ -1553,6 +1566,7 @@ func classifyTerminal(svc transport.Services, target, orig, kind string, ctx *co
 		}
 		stop.diskFull = provider.DiskFullDetect(orig, visible)
 		recent, _ := readScreen(svc, target, "recent-unwrapped", intPtr(40))
+		stop.recent = recent
 		stop.p = provider.ProviderDetectTextsWithStreamGate(orig, recent, capacity, errorTexts, claudeStreamStatusGate(kind, orig, visible, visibleReply.Err == nil && visibleReply.Valid, env))
 	case orig == "working":
 		visible, _ := readScreen(svc, target, "visible", nil)

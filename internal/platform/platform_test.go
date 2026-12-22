@@ -47,6 +47,7 @@ func TestMain(m *testing.M) {
 		os.Exit(runRunCliFixtureRole(role))
 	}
 	fakecli.Main()
+	testutil.RefuseTempInRepository()
 	// The testutil alias of this file is the leaf testenv package: the
 	// shared internal/testutil helper imports platform, so this
 	// package's in-package tests cannot import it back. The liveness

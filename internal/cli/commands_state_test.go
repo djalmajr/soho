@@ -29,6 +29,7 @@ func TestMain(m *testing.M) {
 	managedCLIHelperMain()
 	fakecli.Main()
 	fakecli.GuardSuiteRun()
+	testutil.RefuseTempInRepository()
 	// These test helpers keep their caller's cwd and environment. Managed
 	// CLI and init-based fakes have already dispatched before this point.
 	for _, key := range []string{
