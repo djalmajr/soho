@@ -47,9 +47,9 @@ func claudeTrustWorkerEnv(o spawnOptions, env platform.Env) platform.Env {
 // claudeConfigDirEnv moves the file Claude reads its trust entries from.
 const claudeConfigDirEnv = "CLAUDE_CONFIG_DIR"
 
-// claudeTrustLoginShellNote follows the success line when the launch sends no
-// config directory and a login shell runs before the worker: soho cannot know
-// what the profile exports.
+// claudeTrustLoginShellNote follows the success line when a login shell runs
+// before the worker: the profile runs after the launch environment, and soho
+// cannot know whether it sets or replaces the variable.
 const claudeTrustLoginShellNote = "; login_shell=on: a shell profile that sets " + claudeConfigDirEnv + " makes the worker read another file"
 
 // claudeEnvDropped reports whether --env-drop removes name from the native
@@ -81,7 +81,7 @@ func claudeSentConfigDir(o spawnOptions) string {
 func claudeTrustDir(o spawnOptions, env, workerEnv platform.Env) (dir, note string) {
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		dir = claudeSentConfigDir(o)
-		if dir == "" && o.loginShell != "" && !claudeEnvDropped(o, claudeConfigDirEnv) {
+		if o.loginShell != "" && !claudeEnvDropped(o, claudeConfigDirEnv) {
 			note = claudeTrustLoginShellNote
 		}
 		if dir != "" && !filepath.IsAbs(dir) {

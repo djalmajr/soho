@@ -181,7 +181,7 @@ func TestSoh980EnvFrom(t *testing.T) {
 			envSnapshot: map[string]string{"CLAUDE_CONFIG_DIR": f.callerDir},
 		})
 		soh980AssertOnlyTarget(t, f, f.callerFile)
-		soh980AssertLine(t, stderr, f.root, f.callerFile, "")
+		soh980AssertLine(t, stderr, f.root, f.callerFile, soh980LoginShellNote)
 	})
 }
 
@@ -248,8 +248,11 @@ func TestSoh980LoginShellNote(t *testing.T) {
 	}{
 		{name: "nothing sent", login: "on", want: home, note: soh980LoginShellNote},
 		{name: "off and nothing sent", login: "off", want: home},
-		{name: "config_dir sent", login: "on", args: func(f *hcClaudeTrustFixture) []string { return []string{"--config-dir", f.flagDir} }, want: func(f *hcClaudeTrustFixture) string { return f.flagFile }},
-		{name: "worker.env sent", login: "on", setup: workerEnv, want: func(f *hcClaudeTrustFixture) string { return f.workerFile }},
+		// The profile runs after the launch environment, so it can also replace
+		// a directory soho sent.
+		{name: "config_dir sent", login: "on", args: func(f *hcClaudeTrustFixture) []string { return []string{"--config-dir", f.flagDir} }, want: func(f *hcClaudeTrustFixture) string { return f.flagFile }, note: soh980LoginShellNote},
+		{name: "worker.env sent", login: "on", setup: workerEnv, want: func(f *hcClaudeTrustFixture) string { return f.workerFile }, note: soh980LoginShellNote},
+		{name: "off and config_dir sent", login: "off", args: func(f *hcClaudeTrustFixture) []string { return []string{"--config-dir", f.flagDir} }, want: func(f *hcClaudeTrustFixture) string { return f.flagFile }},
 		// The drop runs after the profile, so a profile cannot move the file.
 		{name: "dropped after the profile", login: "on", args: func(*hcClaudeTrustFixture) []string { return []string{"--fresh", "--env-drop", "CLAUDE_CONFIG_DIR"} }, want: home},
 	} {
