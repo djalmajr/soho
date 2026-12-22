@@ -255,19 +255,22 @@ func TestSoh978ScopedJobVetsOtherPlatforms(t *testing.T) {
 	if !ok || !strings.HasPrefix(rest, "Scoped tests\n") {
 		t.Fatal("check.yml: the cross vet must run right before the scoped tests")
 	}
-	for _, want := range []string{
-		"CGO_ENABLED: 0\n",
-		"foreach ($goos in @('windows', 'darwin')) {\n",
-		"$env:GOOS = $goos\n            go vet ./...\n            if ($LASTEXITCODE -ne 0) { throw \"go vet failed for $goos\" }\n",
-	} {
-		if !strings.Contains(step, want) {
-			t.Errorf("check.yml: the cross vet step lacks %q", want)
-		}
-	}
-	for _, refuse := range []string{"if:", "continue-on-error"} {
-		if strings.Contains(step, refuse) {
-			t.Errorf("check.yml: the cross vet step must always run and block, found %q", refuse)
-		}
+	// The whole step is the contract: a changed shell, architecture, condition
+	// or a swallowed error would leave the job green without the vet.
+	const want = `        shell: pwsh
+        env:
+          CGO_ENABLED: 0
+          GOARCH: amd64
+        run: |
+          foreach ($goos in @('windows', 'darwin')) {
+            $env:GOOS = $goos
+            go vet ./...
+            if ($LASTEXITCODE -ne 0) { throw "go vet failed for $goos" }
+            Write-Host "go vet passed for $goos"
+          }
+`
+	if step != want {
+		t.Errorf("check.yml: the cross vet step changed; got:\n%s\nwant:\n%s", step, want)
 	}
 }
 
