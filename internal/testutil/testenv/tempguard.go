@@ -4,20 +4,40 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"runtime"
 )
 
 // RefuseTempInRepository ends the test binary with exit status 2, before any
-// test runs, when the temporary folder (os.TempDir, which t.TempDir uses) is
-// inside a repository. A test that needs a folder outside any repository would
-// otherwise resolve the enclosing checkout as its project root and write there
-// (SOH-977). A package TestMain calls it after its helper-process dispatch and
-// before it creates anything. It never moves the temporary folder.
+// test runs, when a temporary folder is inside a repository. A test that needs
+// a folder outside any repository would otherwise resolve the enclosing
+// checkout as its project root and write there (SOH-977). It checks
+// os.TempDir, and GOTMPDIR when it is set, because t.TempDir uses GOTMPDIR
+// first. A package TestMain calls it after its helper-process dispatch and
+// before it creates anything. It never moves a temporary folder.
 func RefuseTempInRepository() {
-	folder, root, found := enclosingRepository(os.TempDir())
+	variables, object := tempDirVariables(runtime.GOOS)
+	refuseFolderInRepository(os.TempDir(), variables, object)
+	if dir := os.Getenv("GOTMPDIR"); dir != "" {
+		refuseFolderInRepository(dir, "GOTMPDIR", "it")
+	}
+}
+
+// tempDirVariables names what decides os.TempDir on goos, with the pronoun
+// that the refusal line uses for it. Windows reads TMP, then TEMP, and never
+// TMPDIR.
+func tempDirVariables(goos string) (variables, object string) {
+	if goos == "windows" {
+		return "TMP and TEMP", "them"
+	}
+	return "TMPDIR", "it"
+}
+
+func refuseFolderInRepository(dir, variables, object string) {
+	folder, root, found := enclosingRepository(dir)
 	if !found {
 		return
 	}
-	fmt.Fprintf(os.Stderr, "refusing to run: the temporary folder %s is inside the repository %s; these tests write to the project root that they find. Unset TMPDIR or point it outside any repository\n", folder, root)
+	fmt.Fprintf(os.Stderr, "refusing to run: the temporary folder %s is inside the repository %s; these tests write to the project root that they find. Unset %s or point %s outside any repository\n", folder, root, variables, object)
 	os.Exit(2)
 }
 

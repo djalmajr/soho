@@ -55,6 +55,7 @@ func TestRolesThatRunCommandsStopOnAChangedOutsideFile(t *testing.T) {
 	for _, role := range []string{
 		"implementer", "critical-implementer", "tasker", "designer", "tester",
 		"documenter", "reviewer", "security-reviewer", "validator",
+		"ui-reviewer", "inspector",
 	} {
 		t.Run(role, func(t *testing.T) {
 			data, err := os.ReadFile(filepath.Join("soho", "roles", role+".md"))

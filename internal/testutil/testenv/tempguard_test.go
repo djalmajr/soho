@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 )
@@ -112,9 +113,9 @@ func snapshot(t *testing.T, root string) map[string]string {
 	return entries
 }
 
-// runProbe re-executes this test binary with temp as its temporary folder and
-// cwd as its working directory.
-func runProbe(t *testing.T, cwd, temp, marker string) (code int, stdout, stderr string) {
+// runProbe re-executes this test binary with temp as its temporary folder,
+// goTemp as GOTMPDIR ("" for unset) and cwd as its working directory.
+func runProbe(t *testing.T, cwd, temp, goTemp, marker string) (code int, stdout, stderr string) {
 	t.Helper()
 	binary, err := filepath.Abs(os.Args[0])
 	if err != nil {
@@ -123,7 +124,7 @@ func runProbe(t *testing.T, cwd, temp, marker string) (code int, stdout, stderr 
 	cmd := exec.Command(binary, "-test.run=^TestTempGuardProbeRuns$", "-test.v", tempGuardProbe, marker)
 	cmd.Dir = cwd
 	// Unix reads TMPDIR; Windows reads TMP, then TEMP. The last entry wins.
-	cmd.Env = append(CleanEnv(t), "TMPDIR="+temp, "TMP="+temp, "TEMP="+temp)
+	cmd.Env = append(CleanEnv(t), "TMPDIR="+temp, "TMP="+temp, "TEMP="+temp, "GOTMPDIR="+goTemp)
 	var out, errOut bytes.Buffer
 	cmd.Stdout, cmd.Stderr = &out, &errOut
 	if err := cmd.Run(); err != nil {
@@ -148,6 +149,12 @@ func TestRefuseTempInRepository(t *testing.T) {
 			return dir
 		}
 	}
+	outsideDir := func(_ *testing.T, f guardFixture) string { return f.outside }
+	// The refusal line names the variables of this platform.
+	unsetTemp := "Unset TMPDIR or point it outside any repository"
+	if runtime.GOOS == "windows" {
+		unsetTemp = "Unset TMP and TEMP or point them outside any repository"
+	}
 	cases := []struct {
 		name string
 		git  func(*testing.T, guardFixture)
@@ -155,6 +162,10 @@ func TestRefuseTempInRepository(t *testing.T) {
 		// message names, relative to the fixture base ("" means refused is false).
 		temp   func(*testing.T, guardFixture) string
 		folder []string
+		// goTemp builds GOTMPDIR; nil leaves it unset. blameGoTemp says that
+		// the message names GOTMPDIR and not the variable behind os.TempDir.
+		goTemp      func(*testing.T, guardFixture) string
+		blameGoTemp bool
 	}{
 		{name: "the root of a repository", git: gitFolder, temp: inRepo(), folder: []string{"repo"}},
 		{name: "one folder below", git: gitFolder, temp: inRepo("a"), folder: []string{"repo", "a"}},
@@ -185,6 +196,24 @@ func TestRefuseTempInRepository(t *testing.T) {
 			return "a"
 		}, folder: []string{"repo", "a"}},
 
+		{name: "GOTMPDIR inside and the temporary folder outside", git: gitFolder, temp: outsideDir,
+			goTemp: inRepo("a"), blameGoTemp: true, folder: []string{"repo", "a"}},
+		{name: "GOTMPDIR outside and the temporary folder inside", git: gitFolder, temp: inRepo("a"),
+			goTemp: outsideDir, folder: []string{"repo", "a"}},
+		{name: "both inside", git: gitFolder, temp: inRepo("a"), goTemp: inRepo("b"), folder: []string{"repo", "a"}},
+		{name: "a relative GOTMPDIR from inside a repository", git: gitFolder, temp: outsideDir,
+			goTemp: func(t *testing.T, f guardFixture) string {
+				mkdirAll(t, filepath.Join(f.repo, "a"))
+				return "a"
+			}, blameGoTemp: true, folder: []string{"repo", "a"}},
+		{name: "a missing GOTMPDIR inside a repository", git: gitFolder, temp: outsideDir,
+			goTemp: func(_ *testing.T, f guardFixture) string {
+				return filepath.Join(f.repo, "missing")
+			}, blameGoTemp: true, folder: []string{"repo", "missing"}},
+
+		{name: "GOTMPDIR outside any repository", git: gitFolder, temp: outsideDir, goTemp: outsideDir},
+		{name: "an empty GOTMPDIR from inside a repository", git: gitFolder, temp: outsideDir,
+			goTemp: func(*testing.T, guardFixture) string { return "" }},
 		{name: "outside any repository", git: gitFolder, temp: func(_ *testing.T, f guardFixture) string {
 			return f.outside
 		}},
@@ -206,9 +235,13 @@ func TestRefuseTempInRepository(t *testing.T) {
 			f := newGuardFixture(t)
 			c.git(t, f)
 			temp := c.temp(t, f)
+			goTemp := ""
+			if c.goTemp != nil {
+				goTemp = c.goTemp(t, f)
+			}
 			marker := filepath.Join(f.base, "marker")
 			before := snapshot(t, f.repo)
-			code, stdout, stderr := runProbe(t, f.repo, temp, marker)
+			code, stdout, stderr := runProbe(t, f.repo, temp, goTemp, marker)
 			after := snapshot(t, f.repo)
 			if !reflect.DeepEqual(before, after) {
 				t.Errorf("the repository changed:\nbefore %q\nafter  %q", before, after)
@@ -221,8 +254,12 @@ func TestRefuseTempInRepository(t *testing.T) {
 				return
 			}
 			folder := filepath.Join(append([]string{f.base}, c.folder...)...)
+			unset := unsetTemp
+			if c.blameGoTemp {
+				unset = "Unset GOTMPDIR or point it outside any repository"
+			}
 			want := "refusing to run: the temporary folder " + folder + " is inside the repository " + f.repo +
-				"; these tests write to the project root that they find. Unset TMPDIR or point it outside any repository\n"
+				"; these tests write to the project root that they find. " + unset + "\n"
 			if code != 2 || stderr != want {
 				t.Errorf("exit %d, stderr %q; want exit 2 and %q", code, stderr, want)
 			}
@@ -230,5 +267,19 @@ func TestRefuseTempInRepository(t *testing.T) {
 				t.Errorf("a test ran: marker error %v, stdout %q", markerErr, stdout)
 			}
 		})
+	}
+}
+
+// TestTempDirVariablesPerPlatform holds the variables that the refusal names,
+// also for the platform that this run is not on.
+func TestTempDirVariablesPerPlatform(t *testing.T) {
+	for goos, want := range map[string][2]string{
+		"windows": {"TMP and TEMP", "them"},
+		"linux":   {"TMPDIR", "it"},
+		"darwin":  {"TMPDIR", "it"},
+	} {
+		if variables, object := tempDirVariables(goos); variables != want[0] || object != want[1] {
+			t.Errorf("%s: %q %q, want %q %q", goos, variables, object, want[0], want[1])
+		}
 	}
 }
