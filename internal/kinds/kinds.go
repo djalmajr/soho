@@ -146,7 +146,7 @@ func KindEffortArgs(kind, effort, model string, env platform.Env, warn WarnFunc)
 		// has already refused every effort the pin does not carry.
 		return nil
 	case "opencode":
-		warn(fmt.Sprintf("opencode TUI takes no effort flag (--variant is only in 'opencode run'); effort '%s' ignored", effort))
+		warn(fmt.Sprintf("opencode TUI takes no effort flag; effort '%s' ignored", effort))
 	default:
 		warn(fmt.Sprintf("no effort mapping for kind '%s'; effort ignored (pass the native flag after --)", kind))
 	}

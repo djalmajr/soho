@@ -1,6 +1,8 @@
 package kinds
 
 import (
+	"strings"
+
 	"github.com/djalmajr/soho/internal/launchprofile"
 	"github.com/djalmajr/soho/internal/transport"
 )
@@ -61,6 +63,17 @@ type LaunchRequest struct {
 	Kind, Model, Effort, Transport, TUIProfile, InlineConfig, ConfigDir string
 }
 
+// OpenCodeLaunchModel returns the model reference used only for the native
+// OpenCode launch. An explicit effort becomes a variant suffix; a model that
+// already carries a variant keeps that variant instead of the effort. The
+// stored model reference is deliberately not changed by this helper.
+func OpenCodeLaunchModel(model, effort string) string {
+	if effort == "" || strings.Contains(model, "#") {
+		return model
+	}
+	return model + "#" + effort
+}
+
 // ResolveLaunch selects a pure launch profile without reading configuration,
 // process environment or runtime capabilities. Other kinds retain their
 // existing model arguments and warnings. HC OpenCode always uses its shared
@@ -70,7 +83,7 @@ type LaunchRequest struct {
 func ResolveLaunch(req LaunchRequest, warn WarnFunc) (LaunchProfile, error) {
 	if req.Kind == "opencode" {
 		if req.Transport == "hc" {
-			return launchprofile.ResolveOpenCode(req.Model, req.InlineConfig, req.ConfigDir)
+			return launchprofile.ResolveOpenCode(OpenCodeLaunchModel(req.Model, req.Effort), req.InlineConfig, req.ConfigDir)
 		}
 		selector, err := launchprofile.ResolveTUIProfile(req.TUIProfile)
 		if err != nil {
