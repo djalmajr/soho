@@ -49,10 +49,13 @@ var errorLineRE = regexp.MustCompile(`(?i)^(error:|api error($|[^a-z]))`)
 var turnLineRE = regexp.MustCompile(`(?:·|(?:^|\s)for\s)\s*(?:\d+h(?: \d+m)?(?: \d+s)?|\d+m(?: \d+s)?|\d+(?:\.\d+)?(?:ms|s))$`)
 
 // passingConditions name what passes on its own: limits, overload, network,
-// time and a full disk. They are general words, never a provider's sentence.
+// time, a full disk and a failure inside the server. They are general words,
+// never a provider's sentence.
 var passingConditions = []string{
 	`(?:^|[^a-z])rate[\s_-]*limit`,
 	`too[\s_-]*many[\s_-]*requests`,
+	`throttl`,
+	`rate[\s_-]*exceeded`,
 	`overload`,
 	`capacity`,
 	`network`,
@@ -72,13 +75,18 @@ var passingConditions = []string{
 	`name[\s_-]*resolution`,
 	`resolve[\s_-]*host`,
 	`tim(?:e|ed|es)[\s_-]*out(?:s|ed|error|exception)?(?:[^a-z]|$)`,
+	`deadline[\s_-]*exceeded`,
+	`premature[\s_-]*close`,
+	`unexpected[\s_-]*eof`,
 	`temporar`,
 	`try[\s_-]*again`,
 	`no[\s_-]*space[\s_-]*left`,
 	`enospc`,
-	`internal[\s_-]*server[\s_-]*error`,
+	`server[\s_-]*(?:had[\s_-]*an[\s_-]*)?error`,
+	`internal[\s_-]*error`,
 	`bad[\s_-]*gateway`,
-	`service[\s_-]*unavailable`,
+	`unavailable`,
+	`server[\s_-]*is[\s_-]*busy`,
 	`too[\s_-]*early`,
 }
 
