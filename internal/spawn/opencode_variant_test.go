@@ -48,6 +48,7 @@ func TestOpenCodeVariantFooterReads(t *testing.T) {
 		{name: "variant appears on a later footer", screens: []string{"Build auto · Test Model Testprovider\n", "Build auto · Test Model Testprovider · max\n"}, wantVariant: "max", wantReads: 2},
 		{name: "another variant is returned at the bound", screens: []string{"Build auto · Test Model Testprovider · xhigh\n"}, wantVariant: "xhigh"},
 		{name: "no variant is returned at the bound", screens: []string{"Build auto · Test Model Testprovider\n"}, wantVariant: ""},
+		{name: "a frame between two matches does not restart the wait", screens: []string{"Build auto · Test Model Testprovider · xhigh\n", "not a model footer\n", "Build auto · Test Model Testprovider · xhigh\n", "Build auto · Other Model OtherProvider · max\n", "Build auto · Test Model Testprovider · xhigh\n"}, wantVariant: "xhigh"},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -60,7 +61,9 @@ func TestOpenCodeVariantFooterReads(t *testing.T) {
 			if tc.wantReads > 0 && rt.reads != tc.wantReads {
 				t.Fatalf("reads=%d, want %d", rt.reads, tc.wantReads)
 			}
-			if tc.wantReads == 0 && rt.reads < 2 {
+			// 40 ms at one read each 5 ms: a wait that restarts runs to the 1 s
+			// startup deadline and reads about 200 times.
+			if tc.wantReads == 0 && (rt.reads < 2 || rt.reads > 12) {
 				t.Fatalf("reads=%d, want the bounded retry", rt.reads)
 			}
 		})
@@ -78,6 +81,7 @@ func TestOpenCodeVariantDatabaseFooterReads(t *testing.T) {
 		{name: "database path reads once when variant is immediate", screens: []string{"Build auto · Test Model Testprovider · max\n"}, wantVariant: "max", wantReads: 1},
 		{name: "database path waits for a later variant", screens: []string{"Build auto · Test Model Testprovider\n", "Build auto · Test Model Testprovider · max\n"}, wantVariant: "max", wantReads: 2},
 		{name: "another model never supplies the variant", screens: []string{"Build auto · Other Model OtherProvider · max\n"}, wantVariant: ""},
+		{name: "another model drops an earlier variant", screens: []string{"Build auto · Test Model Testprovider · xhigh\n", "Build auto · Other Model OtherProvider · max\n"}, wantVariant: ""},
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
@@ -126,6 +130,7 @@ func TestOpenCodeVariantSpawnContract(t *testing.T) {
 		{name: "different variant warns", model: "testprovider/test-model", effort: "max", footers: []string{"Build auto · Test Model Testprovider · xhigh\n"}, wantLaunch: "testprovider/test-model#max", wantModel: "testprovider/test-model", wantVariant: "xhigh", wantEffortEffective: "xhigh", wantWarning: "/variants"},
 		{name: "missing variant warns", model: "testprovider/test-model", effort: "max", footers: []string{"Build auto · Test Model Testprovider\n"}, wantLaunch: "testprovider/test-model#max", wantModel: "testprovider/test-model", wantWarning: "may not offer variant"},
 		{name: "unreadable footer has no effort warning", model: "testprovider/test-model", effort: "max", footers: []string{"not a model footer\n"}, wantLaunch: "testprovider/test-model#max", wantModel: "testprovider/test-model", wantUnverified: true, noEffortWarning: true},
+		{name: "a variant off the ladder is shown short and not stored as an effort", model: "testprovider/test-model", effort: "max", footers: []string{"Build auto · Test Model Testprovider · turbo" + strings.Repeat("x", 45) + "\n"}, wantLaunch: "testprovider/test-model#max", wantModel: "testprovider/test-model", wantVariant: "turbo" + strings.Repeat("x", 45), wantWarning: "opened variant 'turbo" + strings.Repeat("x", 35) + "'"},
 		{name: "configured low wins", model: "testprovider/test-model#low", effort: "max", footers: []string{"Build auto · Test Model Testprovider · low\n"}, wantLaunch: "testprovider/test-model#low", wantModel: "testprovider/test-model#low", wantVariant: "low", wantEffortEffective: "low"},
 		{name: "no effort keeps reference", model: "testprovider/test-model", footers: []string{"Build auto · Test Model Testprovider · high\n"}, wantLaunch: "testprovider/test-model", wantModel: "testprovider/test-model", wantVariant: "high", wantEffortEffective: "high"},
 	}
@@ -223,6 +228,34 @@ func TestOpenCodeVariantSpawnContract(t *testing.T) {
 	}
 }
 
+// TestOpenCodeWarningVariantIsOneShortPrintableLine covers footer text that a
+// worker controls: it reaches the warning as one short printable line.
+func TestOpenCodeWarningVariantIsOneShortPrintableLine(t *testing.T) {
+	got := openCodeWarningVariant("\x1b[31mhigh\nsoho: warning: fake\t" + strings.Repeat("x", 80))
+	if len([]rune(got)) > 40 || !strings.Contains(got, "high") {
+		t.Fatalf("variant=%q, want at most 40 characters with the name", got)
+	}
+	for _, r := range got {
+		if r < 0x20 || r == 0x7f {
+			t.Fatalf("variant=%q keeps the control character %q", got, r)
+		}
+	}
+}
+
+// TestOpenCodeLegacyVariantReadsTheFooterOnce keeps the legacy transport on
+// its single read, with a variant in the configured model or without one.
+func TestOpenCodeLegacyVariantReadsTheFooterOnce(t *testing.T) {
+	openCodeVariantTestBounds(t, 40*time.Millisecond, 5*time.Millisecond, 200*time.Millisecond)
+	for _, model := range []string{"testprovider/test-model", "testprovider/test-model#max"} {
+		cwd, env := openCodeVariantTestCWD(t)
+		rt := &screenStubTransport{screens: []string{"Build auto · Test Model Testprovider · xhigh\n"}}
+		check := verifyOpenCodeStartModelLegacy(rt, env, "t7", cwd, model, time.Now().Add(-time.Second), time.Now().Add(time.Second))
+		if check.state != openCodeModelVerified || check.variant != "xhigh" || rt.reads != 1 {
+			t.Fatalf("%s: check=%+v reads=%d, want one read of a verified model", model, check, rt.reads)
+		}
+	}
+}
+
 func TestOpenCodeVariantStaleAndUnreadableFramesStayBounded(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
@@ -230,6 +263,7 @@ func TestOpenCodeVariantStaleAndUnreadableFramesStayBounded(t *testing.T) {
 	}{
 		{name: "another model cannot supply an earlier variant", second: "Build auto · Other Model OtherProvider · max\n"},
 		{name: "unreadable frame cannot extend the variant wait", second: "not a model footer\n"},
+		{name: "an unknown model text drops the match", second: "Build auto · Test Model Preview\n"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			openCodeVariantTestBounds(t, 40*time.Millisecond, 5*time.Millisecond, 500*time.Millisecond)

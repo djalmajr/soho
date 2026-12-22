@@ -171,55 +171,50 @@ func verifyOpenCodeStartModelInternal(rt transport.Transport, env platform.Env, 
 	candidate := ""
 	var candidateSince time.Time
 	unknownFooter := ""
-	var matchSince, matchDeadline time.Time
-	matchVariant, matchFooter := "", ""
+	// The first matching footer without the requested variant opens one last
+	// wait of openCodeVariantWait, inside the startup deadline. It replaces the
+	// window above and no later frame restarts it. The answer is the last frame
+	// read: a frame of another model, or an unreadable one, drops the match, so
+	// its variant never leaks and the model ends as unreadable, not as verified.
+	variantWait := false
+	matchFooter, matchVariant := "", ""
 	for {
-		readUntil := retryUntil
-		if !matchSince.IsZero() {
-			readUntil = matchDeadline
-		}
-		footer, variant := openCodeFooterRead(rt, target, readUntil, 0)
-		if footer != "" {
+		footer, variant := openCodeFooterRead(rt, target, retryUntil, 0)
+		if footer == "" {
+			// A read cut by the bound says nothing about the last match.
+			if matchFooter == "" || time.Now().Before(retryUntil) {
+				matchFooter, matchVariant = "", ""
+			}
+			candidate = ""
+			candidateSince = time.Time{}
+		} else {
 			switch classifyOpenCodeFooterModel(providerWanted, idWanted, footer) {
 			case openCodeFooterVerified:
-				candidate = ""
-				candidateSince = time.Time{}
 				if requestedVariant == "" || variant == requestedVariant {
 					return openCodeModelCheck{state: openCodeModelVerified, effective: footer, variant: variant}
 				}
-				now := time.Now()
-				if matchSince.IsZero() {
-					matchSince = now
-					matchDeadline = now.Add(openCodeVariantWait)
-					if deadline.Before(matchDeadline) {
-						matchDeadline = deadline
+				if !variantWait {
+					variantWait = true
+					retryUntil = time.Now().Add(openCodeVariantWait)
+					if deadline.Before(retryUntil) {
+						retryUntil = deadline
 					}
 				}
-				matchVariant = variant
-				matchFooter = footer
-				if !now.Before(matchDeadline) {
-					return openCodeModelCheck{state: openCodeModelVerified, effective: matchFooter, variant: matchVariant}
-				}
-			case openCodeFooterUnknown:
-				// Unknown display text is unreadable, never a mismatch candidate.
-				if !matchSince.IsZero() && matchDeadline.Before(retryUntil) {
-					retryUntil = matchDeadline
-				}
-				unknownFooter = footer
+				matchFooter, matchVariant = footer, variant
 				candidate = ""
 				candidateSince = time.Time{}
-				matchSince = time.Time{}
-				matchVariant = ""
+			case openCodeFooterUnknown:
+				// Unknown display text is unreadable, never a mismatch candidate.
+				unknownFooter = footer
+				matchFooter, matchVariant = "", ""
+				candidate = ""
+				candidateSince = time.Time{}
 			case openCodeFooterOther:
-				if !matchSince.IsZero() && matchDeadline.Before(retryUntil) {
-					retryUntil = matchDeadline
-				}
-				matchSince = time.Time{}
-				matchVariant = ""
+				matchFooter, matchVariant = "", ""
 				readAt := time.Now()
 				if footer != candidate {
 					// A new other model (candidate is empty here when the
-					// empty footer took the else branch below): its
+					// empty footer took the branch above): its
 					// stability clock starts at this read.
 					candidate = footer
 					candidateSince = readAt
@@ -227,42 +222,14 @@ func verifyOpenCodeStartModelInternal(rt transport.Transport, env platform.Env, 
 					return openCodeModelCheck{state: openCodeModelMismatch, effective: footer}
 				}
 			}
-		} else {
-			if !matchSince.IsZero() && matchDeadline.Before(retryUntil) {
-				retryUntil = matchDeadline
-			}
-			if !matchSince.IsZero() && !time.Now().Before(matchDeadline) {
-				return openCodeModelCheck{state: openCodeModelVerified, effective: matchFooter, variant: matchVariant}
-			}
-			candidate = ""
-			candidateSince = time.Time{}
-			matchSince = time.Time{}
-			matchVariant = ""
-			matchFooter = ""
-		}
-		if !matchSince.IsZero() {
-			// A matching footer with the wrong or missing variant owns the
-			// bounded variant wait. Other-model and unreadable frames above
-			// clear it, so an earlier variant can never leak into this result.
-			now := time.Now()
-			if !now.Before(matchDeadline) {
-				return openCodeModelCheck{state: openCodeModelVerified, effective: matchFooter, variant: matchVariant}
-			}
-			pause := matchDeadline.Sub(now)
-			if pause > openCodeModelRetryInterval {
-				pause = openCodeModelRetryInterval
-			}
-			time.Sleep(pause)
-			continue
-		}
-		now := time.Now()
-		if !now.Before(retryUntil) {
-			return openCodeModelCheck{state: openCodeModelUnreadable, footer: unknownFooter}
 		}
 		// Keep the cadence only while the next sample can start before the
 		// window ends: a pause truncated to the boundary would start no
 		// valid observation, so returning now avoids the redundant sleep.
-		if retryUntil.Sub(now) <= openCodeModelRetryInterval {
+		if time.Until(retryUntil) <= openCodeModelRetryInterval {
+			if matchFooter != "" {
+				return openCodeModelCheck{state: openCodeModelVerified, effective: matchFooter, variant: matchVariant}
+			}
 			return openCodeModelCheck{state: openCodeModelUnreadable, footer: unknownFooter}
 		}
 		time.Sleep(openCodeModelRetryInterval)
