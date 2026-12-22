@@ -234,17 +234,21 @@ func TestSoh781RefusesColonEntry(t *testing.T) {
 	if got, refusal := pathPrependEntry("/abs:with:colon", dir); got != "" || refusal != "'/abs:with:colon' must not contain ':'" {
 		t.Fatalf("pathPrependEntry=%q, %q; want the empty result and the fixed colon refusal", got, refusal)
 	}
+	if runtime.GOOS == "windows" {
+		// Every absolute Windows path carries a colon after its drive; the
+		// spawn never reads the value there (TestSoh979PathPrependOnWindows).
+		return
+	}
 	if got, refusal := pathPrependEntry(dir, dir); got != dir || refusal != "" {
 		t.Fatalf("control pathPrependEntry=%q, %q; want the directory and no refusal", got, refusal)
 	}
 }
 
-// TestSoh781WarnsOnLegacyTransport: the legacy transport cannot apply the
-// key — the agent start argv stays plain and the spawn warns once that the
-// key is not applied.
-func TestSoh781WarnsOnLegacyTransport(t *testing.T) {
-	// Mutation: dropping the transport condition silences the warning or
-	// changes the legacy start argv.
+// soh781LegacyRunner builds the legacy fixture and returns one spawn over it:
+// the agent start argv and the stderr of a spawn with the given
+// worker.path_prepend value ("" leaves the key unset).
+func soh781LegacyRunner(t *testing.T) func(pathPrepend string) ([]string, string) {
+	t.Helper()
 	root := t.TempDir()
 	cwd := filepath.Join(root, "repo")
 	state := filepath.Join(root, "state")
@@ -273,11 +277,7 @@ func TestSoh781WarnsOnLegacyTransport(t *testing.T) {
 	if _, err := fakecli.Install(t, bin, "grok", nil); err != nil {
 		t.Fatal(err)
 	}
-	dir := filepath.Join(root, "prepend")
-	if err := os.MkdirAll(dir, 0o700); err != nil {
-		t.Fatal(err)
-	}
-	run := func(pathPrepend string) ([]string, string) {
+	return func(pathPrepend string) ([]string, string) {
 		env := platform.Env{
 			"PATH": bin, "HOME": root, "TMPDIR": root, "SOHO_FAKECLI_CONFIG": bin,
 			"SOHO_SKILL_DIR": filepath.Join(root, "skill"), "SOHO_ROLES": roles,
@@ -308,6 +308,16 @@ func TestSoh781WarnsOnLegacyTransport(t *testing.T) {
 		t.Fatalf("no agent start call (path_prepend=%q); stderr %q", pathPrepend, stderr.String())
 		return nil, stderr.String()
 	}
+}
+
+// TestSoh781WarnsOnLegacyTransport: the legacy transport cannot apply the
+// key — the agent start argv stays plain and the spawn warns once that the
+// key is not applied.
+func TestSoh781WarnsOnLegacyTransport(t *testing.T) {
+	// Mutation: dropping the transport condition silences the warning or
+	// changes the legacy start argv.
+	run := soh781LegacyRunner(t)
+	dir := t.TempDir()
 	plain, plainErr := run("")
 	if len(plain) == 0 || plain[len(plain)-1] != "two words" {
 		t.Fatalf("plain agent start argv=%q", plain)
@@ -322,6 +332,15 @@ func TestSoh781WarnsOnLegacyTransport(t *testing.T) {
 	if !strings.Contains(gotErr, "worker.path_prepend is not applied on the legacy transport") {
 		t.Fatalf("the legacy transport did not warn: %q", gotErr)
 	}
+}
+
+// soh781Program is the fixture's pi as spawn resolves it: a Windows host adds
+// the extension that PATHEXT names.
+func soh781Program(bin string) string {
+	if runtime.GOOS == "windows" {
+		return filepath.Join(bin, "pi.EXE")
+	}
+	return filepath.Join(bin, "pi")
 }
 
 // TestSoh781WarnsOnWindows: on Windows the key cannot be applied — the
@@ -349,8 +368,60 @@ func TestSoh781WarnsOnWindows(t *testing.T) {
 	agent := hcAgentArgs(t, "implementer", res, ctx, env, cwd)
 	_, params := parseTerminalRunReq(t, conn.getWritten())
 	got := runArgv(t, params)
-	want := append([]string{filepath.Join(bin, "pi")}, agent...)
+	want := append([]string{soh781Program(bin)}, agent...)
 	if strings.Join(got, "\x00") != strings.Join(want, "\x00") {
 		t.Fatalf("argv=%q, want the unwrapped %q on Windows", got, want)
+	}
+}
+
+// TestSoh979PathPrependOnWindows is class F2.1: on Windows the key is not
+// applied on either transport, and no value of it can end the spawn, because
+// the value is never parsed there: a drive's colon is not a list separator.
+// The spawn warns exactly once and launches the plain argv; an empty value is
+// an absent key and stays silent.
+func TestSoh979PathPrependOnWindows(t *testing.T) {
+	for _, tc := range []struct {
+		name, value string
+		warnings    int
+	}{
+		{"one path", `D:\tools\bin`, 1},
+		{"two paths", `D:\tools\bin;E:\more\bin`, 1},
+		{"two paths joined by a colon", `D:\tools\bin:E:\more\bin`, 1},
+		{"invalid value", "relative/bin::~", 1},
+		{"empty value", "", 0},
+	} {
+		t.Run("hc/"+tc.name, func(t *testing.T) {
+			setStartupPlatform(t, "win32")
+			cwd, bin, _, env, ctx := soh781Fixture(t)
+			env["SOHO_WORKER_PATH_PREPEND"] = tc.value
+			res := core.ResolveRoleSettings("implementer", ctx, env, cwd, core.RoleFlags{})
+			agent := hcAgentArgs(t, "implementer", res, ctx, env, cwd)
+			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+			exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
+			if exit != nil {
+				t.Fatalf("path_prepend=%q ended the spawn: %+v", tc.value, exit)
+			}
+			if got := strings.Count(stderr.String(), "worker.path_prepend is not applied on Windows"); got != tc.warnings {
+				t.Fatalf("path_prepend=%q warned %d time(s), want %d: %q", tc.value, got, tc.warnings, stderr.String())
+			}
+			_, params := parseTerminalRunReq(t, conn.getWritten())
+			want := append([]string{soh781Program(bin)}, agent...)
+			if got := runArgv(t, params); strings.Join(got, "\x00") != strings.Join(want, "\x00") {
+				t.Fatalf("argv=%q, want the unwrapped %q", got, want)
+			}
+		})
+		t.Run("legacy/"+tc.name, func(t *testing.T) {
+			setStartupPlatform(t, "win32")
+			argv, stderr := soh781LegacyRunner(t)(tc.value)
+			if len(argv) == 0 || argv[len(argv)-1] != "two words" {
+				t.Fatalf("agent start argv=%q", argv)
+			}
+			if got := strings.Count(stderr, "worker.path_prepend is not applied on the legacy transport"); got != tc.warnings {
+				t.Fatalf("path_prepend=%q warned %d time(s), want %d: %q", tc.value, got, tc.warnings, stderr)
+			}
+			if got := strings.Count(stderr, "worker.path_prepend"); got != tc.warnings {
+				t.Fatalf("path_prepend=%q named the key %d time(s), want %d: %q", tc.value, got, tc.warnings, stderr)
+			}
+		})
 	}
 }

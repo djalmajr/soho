@@ -25,7 +25,9 @@ func soh562LedgerSidecar(t *testing.T, state, sliceKey, agent, stamp string, rou
 	fields := `"slice": {"key": "` + sliceKey + `", "declared": true}, "round": ` + strconv.Itoa(round) +
 		",\n\t\t\"role_kind\": \"" + roleKind + "\""
 	if report != "" {
-		fields += ",\n\t\t\"report\": \"" + filepath.ToSlash(report) + "\""
+		// Quoted, not rewritten: a dispatch records the native path, and the
+		// ledger must return it as recorded.
+		fields += ",\n\t\t\"report\": " + strconv.Quote(report)
 	}
 	soh562WriteSidecar(t, state, "briefs", agent+"-"+stamp+".dispatch.json",
 		`{

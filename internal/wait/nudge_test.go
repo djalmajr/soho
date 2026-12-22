@@ -824,6 +824,11 @@ type blockingNudgeRuntime struct {
 	targets []string
 }
 
+// Read answers the settlement's recent-screen read with an empty screen.
+func (r *blockingNudgeRuntime) Read(context.Context, transport.Target, transport.Read, transport.Call) transport.Reply[string] {
+	return transport.Reply[string]{Valid: true}
+}
+
 func (r *blockingNudgeRuntime) Send(_ context.Context, target transport.Target, _ transport.Send, _ transport.Call) transport.Reply[string] {
 	r.arrived <- struct{}{}
 	<-r.proceed
@@ -878,13 +883,13 @@ func TestNudgeConcurrentWaitsSendExactlyOne(t *testing.T) {
 	// The first wait reads the counter, decides the push and enters Send —
 	// holding the lock across the whole sequence.
 	go func() {
-		p, s, h := nudgeAtSettlement(sd, "worker", report, "task", ctx, env, svc, time.Now().Add(time.Minute))
+		p, s, h, _ := nudgeAtSettlement(sd, "worker", report, "task", ctx, env, svc, time.Now().Add(time.Minute))
 		doneA <- nudgeResult{p, s, h}
 	}()
 	<-r.arrived
 	// The second wait evaluates while the first is mid-push.
 	go func() {
-		p, s, h := nudgeAtSettlement(sd, "worker", report, "task", ctx, env, svc, time.Now().Add(time.Minute))
+		p, s, h, _ := nudgeAtSettlement(sd, "worker", report, "task", ctx, env, svc, time.Now().Add(time.Minute))
 		doneB <- nudgeResult{p, s, h}
 	}()
 	// Its result is collected here: the lock turns it away at once, so
@@ -1116,6 +1121,11 @@ type slowNudgeRuntime struct {
 	sawDeadline bool
 }
 
+// Read answers the settlement's recent-screen read with an empty screen.
+func (r *slowNudgeRuntime) Read(context.Context, transport.Target, transport.Read, transport.Call) transport.Reply[string] {
+	return transport.Reply[string]{Valid: true}
+}
+
 func (r *slowNudgeRuntime) Send(ctx context.Context, _ transport.Target, _ transport.Send, _ transport.Call) transport.Reply[string] {
 	_, r.sawDeadline = ctx.Deadline()
 	select {
@@ -1161,7 +1171,7 @@ func TestNudgeSendBoundedByTheWaitDeadline(t *testing.T) {
 	svc := transport.Services{Runtime: r}
 	report := filepath.Join(sd, "report.md")
 	started := time.Now()
-	push, stalled, hold := nudgeAtSettlement(sd, "worker", report, "task", ctx, env, svc, time.Now().Add(250*time.Millisecond))
+	push, stalled, hold, _ := nudgeAtSettlement(sd, "worker", report, "task", ctx, env, svc, time.Now().Add(250*time.Millisecond))
 	elapsed := time.Since(started)
 	if elapsed > 3*time.Second {
 		t.Fatalf("the settlement evaluation took %v with 250ms of wait budget left, want it bounded by the wait deadline (timeout plus a small margin)", elapsed)

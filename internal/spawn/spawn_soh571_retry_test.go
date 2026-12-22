@@ -333,14 +333,14 @@ func TestSoh571ControlFirstSuccessSilent(t *testing.T) {
 // and pins the retry count, not only the key count.
 func TestSoh571StartupTimeoutAttemptedOnce(t *testing.T) {
 	if raceDetector {
-		t.Skip("needs a screen read inside a 200ms deadline")
+		t.Skip("needs a screen read inside stalledRedrawTimeoutMS")
 	}
 	soh571ShrinkRetryDelays(t)
 	menu := "Hooks need review\n3 hooks are new or changed.\n\u203a 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting\nenter confirm \u00b7 esc skip\n"
 	cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", "codex")
 	cfg.Entries["hooks_review"] = core.ConfigEntry{Value: "trust"}
 	cfg.Entries["spawn_retries"] = core.ConfigEntry{Value: "2", Source: "user"}
-	env["SOHO_WAIT_POLL_MS"] = "500"
+	env["SOHO_WAIT_POLL_MS"] = stalledRedrawPollMS
 	body, _ := json.Marshal(map[string]string{"text": menu})
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"working"}}`},
@@ -353,7 +353,7 @@ func TestSoh571StartupTimeoutAttemptedOnce(t *testing.T) {
 		t.Fatal(err)
 	}
 	conn := newFakeSpawnRPCConn()
-	exit, _, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", "200"}, cfg, env, cwd, conn, nil)
+	exit, _, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", stalledRedrawTimeoutMS}, cfg, env, cwd, conn, nil)
 	if exit == nil || exit.Code != 4 {
 		t.Fatalf("exit=%v calls=%v stderr=%s", exit, calls, stderr)
 	}

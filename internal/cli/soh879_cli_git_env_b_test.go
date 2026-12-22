@@ -119,7 +119,7 @@ func TestSoh879GcIgnoresHostileGitEnv(t *testing.T) {
 	if code != 0 || !strings.Contains(out, want) {
 		t.Fatalf("preview code=%d out=%q err=%q; want %q", code, out, errOut, want)
 	}
-	if strings.Contains(out, otherWt) {
+	if strings.Contains(filepath.ToSlash(out), gitWorktreePath(otherWt)) {
 		t.Fatalf("the preview lists the other repository's worktree: out=%q", out)
 	}
 
@@ -150,10 +150,10 @@ func TestSoh879ReleaseWorktreeListIgnoresHostileGitEnv(t *testing.T) {
 	env := soh879HostileGitEnv(releaseLeftoverEnv(t), other)
 
 	got := releaseLeftoverRun(t, repo, env)
-	if !strings.Contains(got, clean) {
+	if !strings.Contains(got, gitWorktreePath(clean)) {
 		t.Fatalf("the project's worktree is not listed:\n%s", got)
 	}
-	if strings.Contains(got, otherWt) {
+	if strings.Contains(filepath.ToSlash(got), gitWorktreePath(otherWt)) {
 		t.Fatalf("the listing answered from the other repository:\n%s", got)
 	}
 	if _, err := os.Stat(clean); err != nil {
@@ -192,7 +192,7 @@ func TestSoh879ProcsWorktreeListingIgnoresHostileGitEnv(t *testing.T) {
 	if !strings.Contains(line, wt) || !strings.Contains(line, "(worktree)") {
 		t.Fatalf("the orphan is not scoped as the project's worktree: line=%q out=%q", line, out)
 	}
-	if strings.Contains(out, otherWt) {
+	if strings.Contains(filepath.ToSlash(out), gitWorktreePath(otherWt)) {
 		t.Fatalf("the listing leaked the other repository's worktree: out=%q", out)
 	}
 }
@@ -241,7 +241,7 @@ func TestSoh879ReleaseIntegratedListingScrubbed(t *testing.T) {
 
 	got := releaseLeftoverRun(t, repo, env)
 	plain, integrated := releaseLeftoverBlock(got)
-	if len(integrated) != 1 || !strings.Contains(integrated[0], clean) {
+	if len(integrated) != 1 || !strings.Contains(integrated[0], gitWorktreePath(clean)) {
 		t.Fatalf("the project's integrated worktree was not classified correctly: plain=%q integrated=%q out=%q", plain, integrated, got)
 	}
 }

@@ -73,7 +73,11 @@ func runMissingRosterWait(t *testing.T, f *queuedProbeFixture) (int, string, str
 func TestWaitMissingRosterSettlesCompleteTaskPointerReport(t *testing.T) {
 	f, report := missingRosterWaitFixture(t, completeImplementerReport)
 	code, out, errOut := runMissingRosterWait(t, f)
-	if code != 0 || !strings.Contains(out, `"status":"done"`) || !strings.Contains(out, report) {
+	quoted, err := json.Marshal(report)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if code != 0 || !strings.Contains(out, `"status":"done"`) || !strings.Contains(out, `"report":`+string(quoted)) {
 		t.Fatalf("wait exit=%d stdout=%q stderr=%q; want the complete task report settled without a roster row", code, out, errOut)
 	}
 }

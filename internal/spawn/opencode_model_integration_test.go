@@ -792,14 +792,16 @@ func TestOpenCodeListedModelPreSpawn(t *testing.T) {
 		wantState  openCodeListedState
 		wantModels string
 		wantReason string
+		// reads is the number of catalog reads; zero means one.
+		reads int
 		// A deadline can interrupt the fake before it writes its call log.
 		// The successful private case independently proves argv and cwd.
 		skipCallLog bool
 	}{
 		{name: "listed", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "opencode-go/glm-5.3\ntestprovider/test-model\n"}, requested: "testprovider/test-model", wantState: openCodeModelListed},
 		{name: "absent lists the provider models in order", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "opencode-go/deepseek-v4.1-flash\ntestprovider/one\nopencode-go/glm-5.3\ntestprovider/two\n"}, requested: "opencode-go/hy4-flash-free", wantState: openCodeModelNotListed, wantModels: "opencode-go/deepseek-v4.1-flash|opencode-go/glm-5.3"},
-		{name: "same id under another provider is absent", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "otherprovider/test-model\n"}, requested: "testprovider/test-model", wantState: openCodeModelNotListed, wantModels: ""},
-		{name: "provider with no listed models", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "otherprovider/x\n"}, requested: "testprovider/m", wantState: openCodeModelNotListed, wantModels: ""},
+		{name: "same id under another provider is absent", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "otherprovider/test-model\n"}, requested: "testprovider/test-model", wantState: openCodeModelListUnknown, wantReason: "none of provider 'testprovider', twice", reads: 2},
+		{name: "provider with no listed models", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "otherprovider/x\n"}, requested: "testprovider/m", wantState: openCodeModelListUnknown, wantReason: "none of provider 'testprovider', twice", reads: 2},
 		{name: "provider-less request matches any provider", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "prov/x\n"}, requested: "x", wantState: openCodeModelListed},
 		{name: "provider-less absence lists every model", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Stdout: "a/b\nc/d\n"}, requested: "z", wantState: openCodeModelNotListed, wantModels: "a/b|c/d"},
 		{name: "failing list is unknown", install: true, rule: fakecli.Rule{Argv: []string{"models"}, Code: 3, Stderr: "boom"}, requested: "p/m", wantState: openCodeModelListUnknown},
@@ -846,8 +848,8 @@ func TestOpenCodeListedModelPreSpawn(t *testing.T) {
 			if tc.standalone {
 				wantArgv = "models --standalone"
 			}
-			if len(calls) != 1 || strings.Join(calls[0].Argv, " ") != wantArgv {
-				t.Fatalf("opencode calls=%v, want one argv-only %q call", calls, wantArgv)
+			if len(calls) != max(tc.reads, 1) || strings.Join(calls[0].Argv, " ") != wantArgv {
+				t.Fatalf("opencode calls=%v, want %d argv-only %q calls", calls, max(tc.reads, 1), wantArgv)
 			}
 			if realPath(t, calls[0].Cwd) != realPath(t, cwd) {
 				t.Fatalf("models ran in %q, want the worker cwd %q", calls[0].Cwd, cwd)
@@ -885,12 +887,12 @@ func TestHcOpencodeListedModelPreSpawn(t *testing.T) {
 		wantWarn    string
 		gateControl bool
 	}{
-		{name: "absent model refused before the start", standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: "testprovider/one\ntestprovider/two\nopencode-go/deepseek-v4.1-flash\n"}, wantFail: true, wantErr: "spawn: opencode does not list the model 'testprovider/test-model' asked for worker 'writer'; models listed for provider 'testprovider': testprovider/one, testprovider/two; opencode opens another model silently for a name it does not know, so nothing was opened"},
+		{name: "absent model refused before the start", standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: "testprovider/one\ntestprovider/two\nopencode-go/deepseek-v4.1-flash\n"}, wantFail: true, wantErr: "spawn: opencode does not list the model 'testprovider/test-model' asked for worker 'writer'; models listed for provider 'testprovider': testprovider/one, testprovider/two; opencode opens another model silently for a name it does not know, so nothing was opened ('opencode models' exit code 0)"},
 		{name: "listed model continues to the effective-model check", standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: "opencode-go/deepseek-v4.1-flash\n" + model + "\n"}},
 		{name: "standalone-only model passes", shared: &fakecli.Rule{Argv: []string{"models"}, Stdout: "opencode-go/deepseek-v4.1-flash\n"}, standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: "opencode-go/deepseek-v4.1-flash\n" + model + "\n"}},
 		{name: "shared-only model still refuses", shared: &fakecli.Rule{Argv: []string{"models"}, Stdout: "testprovider/one\n" + model + "\n"}, standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: "testprovider/one\n"}, wantFail: true, wantErr: "spawn: opencode does not list the model 'testprovider/test-model' asked for worker 'writer'; models listed for provider 'testprovider': testprovider/one; opencode opens another model silently for a name it does not know, so nothing was opened"},
-		{name: "failing list warns once and continues", wantWarn: warnPrefix + " ('opencode models' exited with status 127)"},
-		{name: "empty list warns once and continues", standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: ""}, wantWarn: warnPrefix + " ('opencode models' printed no models)"},
+		{name: "failing list warns once and continues", wantWarn: warnPrefix + " ('opencode models' exited with status 127; stderr: fakecli: no rule for "},
+		{name: "empty list warns once and continues", standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Stdout: ""}, wantWarn: warnPrefix + " ('opencode models' printed no models; exit code 0)"},
 		{name: "slow standalone list past five seconds still passes", standalone: &fakecli.Rule{Argv: []string{"models", "--standalone"}, Delay: 5200, Stdout: "opencode-go/x\n" + model + "\n"}},
 		{name: "no requested model runs nothing", noModelFlag: true},
 		{name: "other kinds run nothing", kind: "pi", gateControl: true},

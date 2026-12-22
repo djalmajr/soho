@@ -517,6 +517,47 @@ func TestIndexMissingIsLegacy(t *testing.T) {
 	}
 }
 
+// TestIndexThatCannotBeProvedAbsentIsUnreadable (SOH-979): only an entry that
+// does not exist is "not managed", which lets release end the terminal. A
+// dangling link and a directory that cannot be searched keep the refusal.
+func TestIndexThatCannotBeProvedAbsentIsUnreadable(t *testing.T) {
+	skipUnlessNoFollowOpenSupported(t)
+	lookup := func(t *testing.T, prepare func(t *testing.T, path string)) {
+		t.Helper()
+		sd := t.TempDir()
+		path, err := indexPath(sd, testTerminal)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		prepare(t, path)
+		if got, err := LookupLaunch(sd, testTerminal); got != nil || !errors.Is(err, ErrUnreadable) {
+			t.Fatalf("got=%v err=%v, want ErrUnreadable", got, err)
+		}
+	}
+	t.Run("dangling link", func(t *testing.T) {
+		lookup(t, func(t *testing.T, path string) {
+			if err := os.Symlink(filepath.Join(filepath.Dir(path), "nowhere"), path); err != nil {
+				t.Fatal(err)
+			}
+		})
+	})
+	t.Run("unsearchable directory", func(t *testing.T) {
+		if os.Geteuid() == 0 {
+			t.Skip("root searches a directory of any mode")
+		}
+		lookup(t, func(t *testing.T, path string) {
+			dir := filepath.Dir(path)
+			if err := os.Chmod(dir, 0); err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = os.Chmod(dir, 0o700) })
+		})
+	})
+}
+
 func TestIndexRejectsMalformedAndMismatched(t *testing.T) {
 	skipUnlessNoFollowOpenSupported(t)
 	sd := t.TempDir()

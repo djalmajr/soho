@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/testutil"
 )
 
 func TestSetupPlanJavaScriptCases(t *testing.T) {
@@ -316,10 +317,7 @@ func TestPreviewHooksUnreadableLocalStopRefusal(t *testing.T) {
 	writeLocalSetupFixtureFile(t, root, claudeLocalHookRel, `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}]}}`)
 	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", `{}`)
 	localFile := filepath.Join(root, ".claude", "settings.local.json")
-	if err := os.Chmod(localFile, 0o000); err != nil {
-		t.Fatal(err)
-	}
-	t.Cleanup(func() { _ = os.Chmod(localFile, 0o600) })
+	testutil.DenyFileReads(t, localFile)
 	decisions := PreviewHooks(env, root, false, &SetupTracking{})
 	for _, decision := range decisions {
 		if decision.Rel == claudeLocalHookRel {

@@ -893,7 +893,7 @@ func TestReferenceDecoderFieldSweep(t *testing.T) {
 
 func buildFakehc(t *testing.T) string {
 	t.Helper()
-	bin := filepath.Join(t.TempDir(), "fakehc")
+	bin := filepath.Join(t.TempDir(), programName("fakehc", runtime.GOOS))
 	cmd := exec.Command("go", "build", "-o", bin, "./fakehc")
 	cmd.Dir = "."
 	if out, err := cmd.CombinedOutput(); err != nil {
@@ -1326,7 +1326,7 @@ func TestReferenceDecoderInterop(t *testing.T) {
 		t.Skip("node is not on PATH: the reference-decoder check cannot run")
 	}
 	tmp := t.TempDir()
-	bin := filepath.Join(tmp, "tear-host")
+	bin := filepath.Join(tmp, programName("tear-host", runtime.GOOS))
 	build := exec.Command("go", "build", "-o", bin, ".")
 	build.Dir = "."
 	if out, err := build.CombinedOutput(); err != nil {

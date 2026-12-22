@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -345,10 +346,21 @@ func TestCleanRetirementFailureKeepsRowAndRemovesMarker(t *testing.T) {
 	if err := os.Symlink(target, path); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.Chmod(realDir, 0o500); err != nil {
-		t.Fatal(err)
+	// The pointer can be read and not replaced: its directory takes no new
+	// file, or on Windows, where a directory mode denies nothing, a reader
+	// holds the file open without delete sharing.
+	if runtime.GOOS == "windows" {
+		reader, err := os.Open(target)
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = reader.Close() })
+	} else {
+		if err := os.Chmod(realDir, 0o500); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = os.Chmod(realDir, 0o700) })
 	}
-	t.Cleanup(func() { _ = os.Chmod(realDir, 0o700) })
 	other := releaseRow("other", "p-other", "1", "implementer", false, "/tmp/work")
 	rosterPath := filepath.Join(state, "agents.tsv")
 	roster, err := os.ReadFile(rosterPath)

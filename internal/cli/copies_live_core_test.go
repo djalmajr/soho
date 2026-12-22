@@ -1244,8 +1244,8 @@ func TestCopiesLiveCoreGcIdleSecondPhaseKeepsCopy(t *testing.T) {
 // TestCopiesLiveCoreStopCommandQuotesHome is F6: the printed stop command
 // keeps the fake home one POSIX shell word.
 func TestCopiesLiveCoreStopCommandQuotesHome(t *testing.T) {
-	base := newLiveCoreRoot(t)
-	copyRoot := filepath.Join(base, "with space")
+	// No socket is opened here, so the root needs no short /tmp path.
+	copyRoot := filepath.Join(t.TempDir(), "with space")
 	if err := os.MkdirAll(copyRoot, 0o700); err != nil {
 		t.Fatal(err)
 	}

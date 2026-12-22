@@ -336,7 +336,7 @@ func writeSupervisorIdentity(dir, name string) error {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return err
 	}
-	if err := os.Rename(tmp, supervisorIdentityPath(dir, name)); err != nil {
+	if err := platform.RenameReplacing(tmp, supervisorIdentityPath(dir, name)); err != nil {
 		_ = os.Remove(tmp)
 		return err
 	}
@@ -496,7 +496,7 @@ func writeRecord(dir string, rec record) {
 	if err := os.WriteFile(tmp, data, 0o600); err != nil {
 		return
 	}
-	if err := os.Rename(tmp, recordPath(dir, rec.Name)); err != nil {
+	if err := platform.RenameReplacing(tmp, recordPath(dir, rec.Name)); err != nil {
 		_ = os.Remove(tmp)
 	}
 }

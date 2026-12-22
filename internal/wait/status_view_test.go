@@ -1354,7 +1354,13 @@ func TestStatusViewStreamStopProvenance(t *testing.T) {
 			if tc.want == "provider-error" && (!stop || !strings.Contains(out, statusStreamCause)) {
 				t.Fatalf("signed Claude stop missing from %q", out)
 			}
-			if tc.want != "provider-error" && (stop || strings.Contains(out, "The response stopped arriving")) {
+			// SOH-976: a log that ends in an error line is named in the cause
+			// column; the state stays and nothing is classified.
+			if tc.name == "pi raw log" {
+				if want := "worker\tno-report-yet\t\tlast error on screen: Error: The response stopped arriving.\t-\t-\n"; out != want {
+					t.Fatalf("out=%q, want %q", out, want)
+				}
+			} else if tc.want != "provider-error" && (stop || strings.Contains(out, "The response stopped arriving")) {
 				t.Fatalf("generic stream log classified: %q", out)
 			}
 		})

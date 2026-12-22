@@ -17,6 +17,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -40,12 +41,17 @@ func workerEnvFixture(t *testing.T, fakeGitRoot string) (cwd, bin string, env pl
 		t.Fatal(err)
 	}
 	if _, err := fakecli.Install(t, bin, "git", []fakecli.Rule{
-		{Argv: []string{"-C", cwd, "rev-parse", "--show-toplevel"}, Stdout: fakeGitRoot + "\n"},
+		{Argv: []string{"-C", cwd, "rev-parse", "--show-toplevel"}, Stdout: gitTopLevel(fakeGitRoot) + "\n"},
 	}); err != nil {
 		t.Fatal(err)
 	}
 	return cwd, bin, env, ctx
 }
+
+// gitTopLevel spells a repository root the way `git rev-parse
+// --show-toplevel` prints it: with forward slashes on every system, Windows
+// included. It is the identity on macOS and Linux.
+func gitTopLevel(root string) string { return filepath.ToSlash(root) }
 
 // workerEnvGitCalls reads the fake git call log; a missing log means the
 // resolver never ran git for this spawn. The platform's own root lookups
@@ -87,7 +93,7 @@ func TestWorkerEnvSpawnCarriesTheKeyIntoStart(t *testing.T) {
 	cwd, bin, env, ctx := workerEnvFixture(t, root)
 	ctx.Entries["worker_env_OPPI_OUTPUT_DIR"] = core.ConfigEntry{Value: "{repo_root}/.tmp/oppi-output", Source: "project"}
 	start, _ := captureSpawn(t, bin, env, ctx, cwd, []string{"implementer"})
-	want := filepath.Join(root, ".tmp", "oppi-output")
+	want := gitTopLevel(root) + "/.tmp/oppi-output"
 	if got := start.WorkerEnv["OPPI_OUTPUT_DIR"]; got != want {
 		t.Fatalf("Start.WorkerEnv[OPPI_OUTPUT_DIR]=%q, want %q (map %v)", got, want, start.WorkerEnv)
 	}
@@ -121,7 +127,7 @@ func TestWorkerEnvSpawnReachesTheTerminalRunEnv(t *testing.T) {
 	if envMap["SOHO_TRANSPORT"] != "hc" {
 		t.Fatalf("terminal.run env lost the transport marker: %v", envMap)
 	}
-	want := filepath.Join(root, ".tmp", "oppi-output")
+	want := gitTopLevel(root) + "/.tmp/oppi-output"
 	if envMap["OPPI_OUTPUT_DIR"] != want {
 		t.Fatalf("terminal.run env[OPPI_OUTPUT_DIR]=%v, want %q", envMap["OPPI_OUTPUT_DIR"], want)
 	}
@@ -136,7 +142,7 @@ func TestWorkerEnvPlaceholderGrammar(t *testing.T) {
 	value := "{repo_root}/a/{repo_root} {notaroot} {"
 	ctx.Entries["worker_env_MIXED"] = core.ConfigEntry{Value: value, Source: "project"}
 	start, _ := captureSpawn(t, bin, env, ctx, cwd, []string{"implementer"})
-	want := root + "/a/" + root + " {notaroot} {"
+	want := gitTopLevel(root) + "/a/" + gitTopLevel(root) + " {notaroot} {"
 	if got := start.WorkerEnv["MIXED"]; got != want {
 		t.Fatalf("MIXED=%q, want %q", got, want)
 	}
@@ -488,7 +494,9 @@ func workerEnvProbeSamePath(a, b string) bool {
 	if err != nil {
 		bb = b
 	}
-	return aa == bb
+	// Git prints a root with "/" on Windows, where the letter case and the
+	// separator do not tell two paths apart.
+	return platform.CanonPath(aa, platform.Current()) == platform.CanonPath(bb, platform.Current())
 }
 
 // TestWorkerEnvRepoRootIgnoresRedirectedGitEnv is E4 (F4): the {repo_root}
@@ -940,6 +948,9 @@ func TestWorkerEnvPreSpawnMcpAndPiProbesSeeTheFamily(t *testing.T) {
 		}
 	})
 	t.Run("pi extension capability probe", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("spawn runs the pi --help probe on macOS and Linux only: the pi shutdown extension it admits does not exist on Windows")
+		}
 		cwd, bin, env, ctx := workerEnvToolFixture(t, "implementer", "pi", []fakecli.Rule{
 			{Argv: []string{"--help"}, Stdout: "Usage: pi [options]\n  -e, --extensions <path>\n"},
 		})
@@ -1068,7 +1079,7 @@ func TestWorkerEnvAppliesTheDottedSpellingIsUnchanged(t *testing.T) {
 	spawnHcExitWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
 	_, params := parseTerminalRunReq(t, conn.getWritten())
 	envMap, _ := params["env"].(map[string]any)
-	if envMap["TOOL_OUTPUT_DIR"] != root+"/.tmp/tool-output" {
+	if envMap["TOOL_OUTPUT_DIR"] != gitTopLevel(root)+"/.tmp/tool-output" {
 		t.Fatalf("dotted-spelling entry lost or unexpanded: %v", envMap)
 	}
 }

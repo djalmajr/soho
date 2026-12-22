@@ -47,9 +47,19 @@ func soh769RunWait(t *testing.T, cwd string, ctx *core.Config, env platform.Env,
 }
 
 // soh769Normalize replaces a fixture's state directory in captured output so
-// two runs on two fixtures can be compared byte for byte.
+// two runs on two fixtures can be compared byte for byte. The output is JSON,
+// so on Windows the directory appears with its separators escaped; there the
+// rest of a path under it is spelled with "/" too, as the wanted lines are.
 func soh769Normalize(out, sd string) string {
-	return strings.ReplaceAll(out, sd, "<sd>")
+	if runtime.GOOS != "windows" {
+		return strings.ReplaceAll(out, sd, "<sd>")
+	}
+	parts := strings.Split(out, strings.ReplaceAll(sd, `\`, `\\`))
+	for i := 1; i < len(parts); i++ {
+		tail, rest, _ := strings.Cut(parts[i], `"`)
+		parts[i] = strings.ReplaceAll(tail, `\\`, "/") + `"` + rest
+	}
+	return strings.Join(parts, "<sd>")
 }
 
 // soh769Exit2 runs fn and requires the usage refusal: a *platform.ExitError

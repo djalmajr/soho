@@ -1,6 +1,7 @@
 package setup
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"strings"
@@ -296,13 +297,27 @@ func removeSohoHookText(content *string, event string, known []string) *string {
 	if !rowsContainSoho(rows, known) {
 		return content
 	}
-	kept := rowsWithoutSoho(rows, known)
-	if len(kept) == 0 {
-		hooks.Delete(event)
-	} else {
-		hooks.Set(event, kept)
+	// The checks above read the values; the edit keeps the text of the rest.
+	rawDocument, rawHooks, ok := rawSettingsHooks(*content)
+	if !ok {
+		return nil
 	}
-	text := jsonjs.StringifyIndent(document, 2) + "\n"
+	rawRows, _ := rawHooks.Get(event)
+	eventRows, ok := setuptext.ParseRawArray(rawRows)
+	if !ok {
+		return nil
+	}
+	kept := rawRowsWithoutSoho(eventRows, known)
+	if len(kept) == 0 {
+		rawHooks.Delete(event)
+	} else {
+		rawHooks.Set(event, setuptext.EncodeRawArray(kept))
+	}
+	rawDocument.Set("hooks", rawHooks.Encode())
+	text, ok := setuptext.RenderRawDocument(rawDocument)
+	if !ok {
+		return nil
+	}
 	return &text
 }
 
@@ -345,87 +360,61 @@ func rowsContainSoho(rows []any, known []string) bool {
 	return false
 }
 
-// rowsWithoutSoho returns the event's rows with the soho-recognized entries
+// rawRowsWithoutSoho returns the event's rows with the soho-recognized entries
 // removed from each row: a row that had soho commands among others keeps its
 // foreign entries, its other members and its place; a row that only had soho
-// commands leaves. The original rows are not mutated.
-func rowsWithoutSoho(rows []any, known []string) []any {
-	if rows == nil {
-		return nil
-	}
-	kept := make([]any, 0, len(rows))
+// commands leaves. What stays keeps its text; the given rows are not mutated.
+func rawRowsWithoutSoho(rows []json.RawMessage, known []string) []json.RawMessage {
+	kept := make([]json.RawMessage, 0, len(rows))
 	for _, row := range rows {
-		if row == nil {
-			kept = append(kept, row)
-			continue
-		}
-		object, ok := row.(*jsonjs.Object)
+		object, ok := setuptext.ParseRawObject(row)
 		if !ok {
 			kept = append(kept, row)
 			continue
 		}
-		hooksValue, hasHooks := object.Get("hooks")
-		if !hasHooks || hooksValue == nil || isFalseValue(hooksValue) {
-			kept = append(kept, row)
-			continue
-		}
-		list, ok := hooksValue.([]any)
+		hooksValue, _ := object.Get("hooks")
+		list, ok := setuptext.ParseRawArray(hooksValue)
 		if !ok {
 			kept = append(kept, row)
 			continue
 		}
-		filtered := make([]any, 0, len(list))
-		changed := false
+		filtered := make([]json.RawMessage, 0, len(list))
 		for _, hook := range list {
-			hookObject, ok := hook.(*jsonjs.Object)
-			if !ok {
+			if !isSohoHookEntry(hook, known) {
 				filtered = append(filtered, hook)
-				continue
 			}
-			commandValue, _ := hookObject.Get("command")
-			if commandValue == nil || isFalseValue(commandValue) || jsonjs.IsUndefined(commandValue) {
-				filtered = append(filtered, hook)
-				continue
-			}
-			commandText, ok := commandValue.(string)
-			if !ok {
-				// A non-text command: the merge already refused the file,
-				// so this row is kept unstrippable.
-				filtered = append(filtered, hook)
-				continue
-			}
-			matched := false
-			for _, k := range known {
-				if setuptext.HookCommandMatches(commandText, k) {
-					matched = true
-					break
-				}
-			}
-			if matched {
-				changed = true
-				continue
-			}
-			filtered = append(filtered, hook)
 		}
-		if !changed {
+		if len(filtered) == len(list) {
 			kept = append(kept, row)
 			continue
 		}
 		if len(filtered) == 0 {
 			continue
 		}
-		// Rebuild the row with its key order; the original stays as it was.
-		clone := jsonjs.O()
-		for _, key := range object.Keys() {
-			v, _ := object.Get(key)
-			if key == "hooks" {
-				v = filtered
-			}
-			clone.Set(key, v)
-		}
-		kept = append(kept, clone)
+		object.Set("hooks", setuptext.EncodeRawArray(filtered))
+		kept = append(kept, object.Encode())
 	}
 	return kept
+}
+
+// isSohoHookEntry reports whether the entry's command is a soho-recognized
+// one. An entry with no command text is never soho's.
+func isSohoHookEntry(entry json.RawMessage, known []string) bool {
+	object, ok := setuptext.ParseRawObject(entry)
+	if !ok {
+		return false
+	}
+	raw, _ := object.Get("command")
+	command, ok := setuptext.RawValue(raw).(string)
+	if !ok {
+		return false
+	}
+	for _, k := range known {
+		if setuptext.HookCommandMatches(command, k) {
+			return true
+		}
+	}
+	return false
 }
 
 func isFalseValue(value any) bool {

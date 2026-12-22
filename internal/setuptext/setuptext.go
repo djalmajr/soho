@@ -1,7 +1,6 @@
 package setuptext
 
 import (
-	"bytes"
 	"encoding/json"
 	"regexp"
 	"strings"
@@ -675,19 +674,19 @@ func SettingsHookStopGuardedResult(content *string) *string {
 func CodexHooksResult(content *string) *string        { return codexHooksResult(content, false) }
 func CodexHooksGuardedResult(content *string) *string { return codexHooksResult(content, true) }
 func codexHooksResult(content *string, guard bool) *string {
-	document := codexObject{}
+	document := RawObject{}
 	if content != nil {
 		var ok bool
-		document, ok = codexObjectParse([]byte(*content))
+		document, ok = ParseRawObject([]byte(*content))
 		if !ok {
 			return nil
 		}
 	}
-	hooksRaw, hooksExists := document.get("hooks")
-	hooks := codexObject{}
+	hooksRaw, hooksExists := document.Get("hooks")
+	hooks := RawObject{}
 	if hooksExists && string(hooksRaw) != "null" {
 		var ok bool
-		hooks, ok = codexObjectParse(hooksRaw)
+		hooks, ok = ParseRawObject(hooksRaw)
 		if !ok {
 			return nil
 		}
@@ -712,22 +711,20 @@ func codexHooksResult(content *string, guard bool) *string {
 	if err != nil {
 		return nil
 	}
-	hooks.set("UserPromptSubmit", mustMarshal(mergedUp))
-	hooks.set("SessionStart", mustMarshal(mergedSs))
-	document.set("hooks", hooks.encode())
-	var result bytes.Buffer
-	if json.Indent(&result, document.encode(), "", "  ") != nil {
+	hooks.Set("UserPromptSubmit", mustMarshal(mergedUp))
+	hooks.Set("SessionStart", mustMarshal(mergedSs))
+	document.Set("hooks", hooks.Encode())
+	text, ok := RenderRawDocument(document)
+	if !ok {
 		return nil
 	}
-	result.WriteByte('\n')
-	text := result.String()
 	return &text
 }
 
 // codexEventRows is the rows of one hook event: empty when the event is
 // absent or its value is null or false, or not an array (ok false).
-func codexEventRows(hooks codexObject, event string) ([]json.RawMessage, bool) {
-	rowsRaw, exists := hooks.get(event)
+func codexEventRows(hooks RawObject, event string) ([]json.RawMessage, bool) {
+	rowsRaw, exists := hooks.Get(event)
 	if !exists || string(rowsRaw) == "null" || string(rowsRaw) == "false" {
 		return nil, true
 	}
@@ -747,22 +744,22 @@ func codexRowsValid(rows []json.RawMessage) bool {
 		if string(row) == "null" {
 			continue
 		}
-		object, ok := codexObjectParse(row)
+		object, ok := ParseRawObject(row)
 		if !ok {
 			return false
 		}
-		list, exists := object.get("hooks")
+		list, exists := object.Get("hooks")
 		if exists && string(list) != "null" && string(list) != "false" {
 			var entries []json.RawMessage
 			if json.Unmarshal(list, &entries) != nil {
 				return false
 			}
 			for _, entry := range entries {
-				hook, ok := codexObjectParse(entry)
+				hook, ok := ParseRawObject(entry)
 				if !ok {
 					continue
 				}
-				commandRaw, exists := hook.get("command")
+				commandRaw, exists := hook.Get("command")
 				if !exists || string(commandRaw) == "null" || string(commandRaw) == "false" {
 					continue
 				}
@@ -804,12 +801,12 @@ func codexMergeRows(rows []json.RawMessage, newCommand string, recognizedOld []s
 			kept = append(kept, row)
 			continue
 		}
-		object, ok := codexObjectParse(row)
+		object, ok := ParseRawObject(row)
 		if !ok {
 			kept = append(kept, row)
 			continue
 		}
-		listRaw, hasList := object.get("hooks")
+		listRaw, hasList := object.Get("hooks")
 		if !hasList || string(listRaw) == "null" || string(listRaw) == "false" {
 			kept = append(kept, row)
 			continue
@@ -851,8 +848,8 @@ func codexMergeRows(rows []json.RawMessage, newCommand string, recognizedOld []s
 		if err != nil {
 			return nil, err
 		}
-		object.set("hooks", newList)
-		kept = append(kept, object.encode())
+		object.Set("hooks", newList)
+		kept = append(kept, object.Encode())
 	}
 	if !placed {
 		entry := json.RawMessage(`{"type":"command","command":` + string(mustMarshal(newCommand)) + `}`)
@@ -866,11 +863,11 @@ func codexMergeRows(rows []json.RawMessage, newCommand string, recognizedOld []s
 // exactly command.
 func codexRowsHold(rows []json.RawMessage, command string) bool {
 	for _, row := range rows {
-		object, ok := codexObjectParse(row)
+		object, ok := ParseRawObject(row)
 		if !ok {
 			continue
 		}
-		listRaw, hasList := object.get("hooks")
+		listRaw, hasList := object.Get("hooks")
 		if !hasList {
 			continue
 		}
@@ -879,9 +876,9 @@ func codexRowsHold(rows []json.RawMessage, command string) bool {
 			continue
 		}
 		for _, entry := range entries {
-			object, ok := codexObjectParse(entry)
+			object, ok := ParseRawObject(entry)
 			var actual string
-			raw, _ := object.get("command")
+			raw, _ := object.Get("command")
 			if ok && json.Unmarshal(raw, &actual) == nil && actual == command && codexSohoEntry(entry, []string{command}) {
 				return true
 			}
@@ -894,14 +891,14 @@ func codexRowsHold(rows []json.RawMessage, command string) bool {
 // every other member, and reports whether the entry changed. An entry already
 // on the command comes back as the same bytes.
 func codexEntryWithCommand(raw json.RawMessage, command string, guard bool) (json.RawMessage, bool) {
-	object, ok := codexObjectParse(raw)
+	object, ok := ParseRawObject(raw)
 	if !ok {
 		return raw, false
 	}
 	changed := false
 	var current string
-	if value, has := object.get("command"); !has || json.Unmarshal(value, &current) != nil || current != command {
-		object.set("command", mustMarshal(command))
+	if value, has := object.Get("command"); !has || json.Unmarshal(value, &current) != nil || current != command {
+		object.Set("command", mustMarshal(command))
 		changed = true
 	}
 	if guard {
@@ -910,16 +907,16 @@ func codexEntryWithCommand(raw json.RawMessage, command string, guard bool) (jso
 			plain = SetupHookCodexDoctor()
 		}
 		var windows string
-		value, has := object.get("commandWindows")
+		value, has := object.Get("commandWindows")
 		if !has || json.Unmarshal(value, &windows) != nil || windows != plain {
-			object.set("commandWindows", mustMarshal(plain))
+			object.Set("commandWindows", mustMarshal(plain))
 			changed = true
 		}
 	}
 	if !changed {
 		return raw, false
 	}
-	return object.encode(), true
+	return object.Encode(), true
 }
 
 // codexSohoEntry is the exact synchronous command recognition shared by the
@@ -927,17 +924,17 @@ func codexEntryWithCommand(raw json.RawMessage, command string, guard bool) (jso
 // commands, and no async member that is not false. An async line never
 // counts as the soho line.
 func codexSohoEntry(raw json.RawMessage, recognized []string) bool {
-	object, ok := codexObjectParse(raw)
+	object, ok := ParseRawObject(raw)
 	if !ok {
 		return false
 	}
-	typeRaw, _ := object.get("type")
-	commandRaw, _ := object.get("command")
+	typeRaw, _ := object.Get("type")
+	commandRaw, _ := object.Get("command")
 	var kind, command string
 	if json.Unmarshal(typeRaw, &kind) != nil || json.Unmarshal(commandRaw, &command) != nil {
 		return false
 	}
-	asyncRaw, hasAsync := object.get("async")
+	asyncRaw, hasAsync := object.Get("async")
 	var async any
 	if hasAsync && json.Unmarshal(asyncRaw, &async) != nil {
 		return false
@@ -973,7 +970,7 @@ func CodexHooksProtected(content string) bool {
 // reminder in UserPromptSubmit and the exact synchronous doctor in
 // SessionStart. An invalid or absent file is not current.
 func CodexHooksCurrent(content string) bool {
-	document, ok := codexObjectParse([]byte(content))
+	document, ok := ParseRawObject([]byte(content))
 	if !ok {
 		return false
 	}
@@ -1007,12 +1004,12 @@ func CodexHooksGap(content string) []string {
 	return missing
 }
 
-func codexHooksObject(document codexObject) *codexObject {
-	hooksRaw, exists := document.get("hooks")
+func codexHooksObject(document RawObject) *RawObject {
+	hooksRaw, exists := document.Get("hooks")
 	if !exists || string(hooksRaw) == "null" {
 		return nil
 	}
-	hooks, ok := codexObjectParse(hooksRaw)
+	hooks, ok := ParseRawObject(hooksRaw)
 	if !ok {
 		return nil
 	}
@@ -1023,7 +1020,7 @@ func codexHooksObject(document codexObject) *codexObject {
 // or not ok when the content is not a readable document with a readable
 // hooks object.
 func codexProtectedRows(content string) ([]json.RawMessage, bool) {
-	document, ok := codexObjectParse([]byte(content))
+	document, ok := ParseRawObject([]byte(content))
 	if !ok {
 		return nil, false
 	}
@@ -1039,7 +1036,7 @@ func codexProtectedRows(content string) ([]json.RawMessage, bool) {
 }
 
 func codexSessionStartRows(content string) ([]json.RawMessage, bool) {
-	document, ok := codexObjectParse([]byte(content))
+	document, ok := ParseRawObject([]byte(content))
 	if !ok {
 		return nil, false
 	}
@@ -1056,11 +1053,11 @@ func codexSessionStartRows(content string) ([]json.RawMessage, bool) {
 
 func codexRowsHave(rows []json.RawMessage, recognized []string) bool {
 	for _, row := range rows {
-		object, ok := codexObjectParse(row)
+		object, ok := ParseRawObject(row)
 		if !ok {
 			continue
 		}
-		list, _ := object.get("hooks")
+		list, _ := object.Get("hooks")
 		var entries []json.RawMessage
 		if json.Unmarshal(list, &entries) != nil {
 			continue
@@ -1074,105 +1071,8 @@ func codexRowsHave(rows []json.RawMessage, recognized []string) bool {
 	return false
 }
 
-// Raw member values keep nested objects and number literals out of float64/maps.
-type codexMember struct {
-	key    string
-	rawKey json.RawMessage
-	value  json.RawMessage
-}
-
-type codexObject []codexMember
-
-func codexObjectParse(raw []byte) (codexObject, bool) {
-	if !json.Valid(raw) {
-		return nil, false
-	}
-	decoder := json.NewDecoder(bytes.NewReader(raw))
-	token, err := decoder.Token()
-	if err != nil || token != json.Delim('{') {
-		return nil, false
-	}
-	var object codexObject
-	for decoder.More() {
-		keyStart := decoder.InputOffset()
-		token, err := decoder.Token()
-		if err != nil {
-			return nil, false
-		}
-		key, ok := token.(string)
-		if !ok {
-			return nil, false
-		}
-		rawKey := bytes.TrimLeft(raw[keyStart:decoder.InputOffset()], ", \t\r\n")
-		var value json.RawMessage
-		if decoder.Decode(&value) != nil {
-			return nil, false
-		}
-		object = append(object, codexMember{key: key, rawKey: rawKey, value: value})
-	}
-	return object, true
-}
-
-func (object codexObject) get(key string) (json.RawMessage, bool) {
-	// Match JSON's existing last-member-wins interpretation, preserving all members on write.
-	for i := len(object) - 1; i >= 0; i-- {
-		if object[i].key == key {
-			return object[i].value, true
-		}
-	}
-	return nil, false
-}
-
-func (object *codexObject) set(key string, value json.RawMessage) {
-	for i := len(*object) - 1; i >= 0; i-- {
-		if (*object)[i].key == key {
-			(*object)[i].value = value
-			return
-		}
-	}
-	*object = append(*object, codexMember{key: key, value: value})
-}
-
-func (object codexObject) encode() []byte {
-	var out bytes.Buffer
-	out.WriteByte('{')
-	for i, member := range object {
-		if i > 0 {
-			out.WriteByte(',')
-		}
-		key := member.rawKey
-		if key == nil {
-			key, _ = json.Marshal(member.key)
-		}
-		out.Write(key)
-		out.WriteByte(':')
-		out.Write(member.value)
-	}
-	out.WriteByte('}')
-	return out.Bytes()
-}
-
 func settingsHooksResult(content *string, guard bool) *string {
-	var document *jsonjs.Object
-	if content == nil || strings.TrimFunc(*content, isJSWhitespace) == "" {
-		document = jsonjs.O()
-	} else {
-		parsed, err := jsonjs.Parse([]byte(*content))
-		if err != nil {
-			return nil
-		}
-		var ok bool
-		document, ok = parsed.(*jsonjs.Object)
-		if !ok {
-			return nil
-		}
-	}
-	hooksValue, hooksExists := document.Get("hooks")
-	if !hooksExists || hooksValue == nil {
-		document.Set("hooks", jsonjs.O())
-		hooksValue, _ = document.Get("hooks")
-	}
-	hooksObject, ok := hooksValue.(*jsonjs.Object)
+	document, hooks, ok := claudeSettingsForMerge(content)
 	if !ok {
 		return nil
 	}
@@ -1180,41 +1080,52 @@ func settingsHooksResult(content *string, guard bool) *string {
 	if guard {
 		reminder, doctor, stop = GuardedHookReminder(), GuardedHookDoctor(), GuardedHookStop()
 	}
-	if !putHook(hooksObject, "UserPromptSubmit", reminder, []string{SetupHookReminder(), GuardedHookReminder(), PreviousHookReminder(), LegacyHookReminder()}, guard) ||
-		!putHook(hooksObject, "SessionStart", doctor, []string{SetupHookDoctor(), GuardedHookDoctor(), PreviousHookDoctor(), LegacyHookDoctor()}, guard) ||
-		!putHook(hooksObject, "Stop", stop, []string{SetupHookStop(), GuardedHookStop()}, guard) {
+	if !putHook(&hooks, "UserPromptSubmit", reminder, []string{SetupHookReminder(), GuardedHookReminder(), PreviousHookReminder(), LegacyHookReminder()}, guard) ||
+		!putHook(&hooks, "SessionStart", doctor, []string{SetupHookDoctor(), GuardedHookDoctor(), PreviousHookDoctor(), LegacyHookDoctor()}, guard) ||
+		!putHook(&hooks, "Stop", stop, []string{SetupHookStop(), GuardedHookStop()}, guard) {
 		return nil
 	}
-	if _, ok := removeFeedbackHook(hooksObject); !ok {
+	if _, ok := removeFeedbackHook(&hooks); !ok {
 		return nil
 	}
-	result := jsonjs.StringifyIndent(document, 2) + "\n"
+	document.Set("hooks", hooks.Encode())
+	result, ok := RenderRawDocument(document)
+	if !ok {
+		return nil
+	}
 	return &result
+}
+
+// claudeSettings parses a Claude settings text into raw members. jsonjs stays
+// the judge of what is readable, so a file it refuses is still refused.
+func claudeSettings(content string) (RawObject, bool) {
+	if _, err := jsonjs.Parse([]byte(content)); err != nil {
+		return nil, false
+	}
+	return ParseRawObject([]byte(content))
+}
+
+// claudeSettingsForMerge is the document and the hooks object a merge writes
+// into: an absent or blank file is an empty document, and absent or null
+// hooks are an empty object.
+func claudeSettingsForMerge(content *string) (document, hooks RawObject, ok bool) {
+	if content != nil && strings.TrimFunc(*content, isJSWhitespace) != "" {
+		if document, ok = claudeSettings(*content); !ok {
+			return nil, nil, false
+		}
+	}
+	if raw, exists := document.Get("hooks"); exists && string(raw) != "null" {
+		if hooks, ok = ParseRawObject(raw); !ok {
+			return nil, nil, false
+		}
+	}
+	return document, hooks, true
 }
 
 // settingsHookStopResult merges only the Stop event, leaving every other
 // event and foreign row untouched.
 func settingsHookStopResult(content *string, guard bool) *string {
-	var document *jsonjs.Object
-	if content == nil || strings.TrimFunc(*content, isJSWhitespace) == "" {
-		document = jsonjs.O()
-	} else {
-		parsed, err := jsonjs.Parse([]byte(*content))
-		if err != nil {
-			return nil
-		}
-		var ok bool
-		document, ok = parsed.(*jsonjs.Object)
-		if !ok {
-			return nil
-		}
-	}
-	hooksValue, hooksExists := document.Get("hooks")
-	if !hooksExists || hooksValue == nil {
-		document.Set("hooks", jsonjs.O())
-		hooksValue, _ = document.Get("hooks")
-	}
-	hooksObject, ok := hooksValue.(*jsonjs.Object)
+	document, hooks, ok := claudeSettingsForMerge(content)
 	if !ok {
 		return nil
 	}
@@ -1222,10 +1133,14 @@ func settingsHookStopResult(content *string, guard bool) *string {
 	if guard {
 		command = GuardedHookStop()
 	}
-	if !putHook(hooksObject, "Stop", command, []string{SetupHookStop(), GuardedHookStop()}, guard) {
+	if !putHook(&hooks, "Stop", command, []string{SetupHookStop(), GuardedHookStop()}, guard) {
 		return nil
 	}
-	result := jsonjs.StringifyIndent(document, 2) + "\n"
+	document.Set("hooks", hooks.Encode())
+	result, ok := RenderRawDocument(document)
+	if !ok {
+		return nil
+	}
 	return &result
 }
 
@@ -1239,45 +1154,46 @@ func feedbackHookCommands() []string {
 // removeFeedbackHook removes only feedback entries recognized by setuptext.
 // It returns changed and ok. A changed empty PostToolUse array is removed
 // with its event; foreign rows, rows and their metadata stay in place.
-func removeFeedbackHook(hooks *jsonjs.Object) (changed bool, ok bool) {
+func removeFeedbackHook(hooks *RawObject) (changed bool, ok bool) {
 	value, exists := hooks.Get("PostToolUse")
-	if !exists || value == nil || isFalse(value) {
+	if !exists || string(value) == "null" || string(value) == "false" {
 		return false, true
 	}
-	entries, ok := value.([]any)
+	entries, ok := ParseRawArray(value)
 	if !ok {
 		return false, false
 	}
 	known := feedbackHookCommands()
-	kept := make([]any, 0, len(entries))
+	kept := make([]json.RawMessage, 0, len(entries))
 	for _, entry := range entries {
-		if entry == nil {
+		if string(entry) == "null" {
 			kept = append(kept, entry)
 			continue
 		}
-		row, ok := entry.(*jsonjs.Object)
+		row, ok := ParseRawObject(entry)
 		if !ok {
 			return false, false
 		}
 		hooksValue, hasHooks := row.Get("hooks")
-		if !hasHooks || hooksValue == nil || isFalse(hooksValue) {
+		if !hasHooks || string(hooksValue) == "null" || string(hooksValue) == "false" {
 			kept = append(kept, entry)
 			continue
 		}
-		list, ok := hooksValue.([]any)
+		list, ok := ParseRawArray(hooksValue)
 		if !ok {
 			return false, false
 		}
-		filtered := make([]any, 0, len(list))
+		filtered := make([]json.RawMessage, 0, len(list))
 		rowChanged := false
 		for _, item := range list {
-			hook, ok := item.(*jsonjs.Object)
+			hook, ok := ParseRawObject(item)
 			if !ok {
 				filtered = append(filtered, item)
 				continue
 			}
-			commandValue, _ := hook.Get("command")
-			if commandValue == nil || isFalse(commandValue) || isUndefined(commandValue) {
+			commandRaw, _ := hook.Get("command")
+			commandValue := RawValue(commandRaw)
+			if commandValue == nil || isFalse(commandValue) {
 				commandValue = ""
 			}
 			command, ok := commandValue.(string)
@@ -1305,15 +1221,8 @@ func removeFeedbackHook(hooks *jsonjs.Object) (changed bool, ok bool) {
 		if len(filtered) == 0 {
 			continue
 		}
-		clone := jsonjs.O()
-		for _, key := range row.Keys() {
-			value, _ := row.Get(key)
-			if key == "hooks" {
-				value = filtered
-			}
-			clone.Set(key, value)
-		}
-		kept = append(kept, clone)
+		row.Set("hooks", EncodeRawArray(filtered))
+		kept = append(kept, row.Encode())
 	}
 	if !changed {
 		return false, true
@@ -1321,7 +1230,7 @@ func removeFeedbackHook(hooks *jsonjs.Object) (changed bool, ok bool) {
 	if len(kept) == 0 {
 		hooks.Delete("PostToolUse")
 	} else {
-		hooks.Set("PostToolUse", kept)
+		hooks.Set("PostToolUse", EncodeRawArray(kept))
 	}
 	return true, true
 }
@@ -1332,33 +1241,34 @@ func RemoveFeedbackHook(content *string) *string {
 	if content == nil || strings.TrimFunc(*content, isJSWhitespace) == "" {
 		return content
 	}
-	parsed, err := jsonjs.Parse([]byte(*content))
-	if err != nil {
-		return nil
-	}
-	document, ok := parsed.(*jsonjs.Object)
+	document, ok := claudeSettings(*content)
 	if !ok {
 		return nil
 	}
 	hooksValue, exists := document.Get("hooks")
-	if !exists || hooksValue == nil || isFalse(hooksValue) {
+	if !exists || string(hooksValue) == "null" || string(hooksValue) == "false" {
 		return content
 	}
-	hooks, ok := hooksValue.(*jsonjs.Object)
+	hooks, ok := ParseRawObject(hooksValue)
 	if !ok {
 		return nil
 	}
-	changed, ok := removeFeedbackHook(hooks)
+	changed, ok := removeFeedbackHook(&hooks)
 	if !ok {
 		return nil
 	}
 	if !changed {
 		return content
 	}
-	if len(hooks.Keys()) == 0 {
+	if len(hooks) == 0 {
 		document.Delete("hooks")
+	} else {
+		document.Set("hooks", hooks.Encode())
 	}
-	result := jsonjs.StringifyIndent(document, 2) + "\n"
+	result, ok := RenderRawDocument(document)
+	if !ok {
+		return nil
+	}
 	return &result
 }
 
@@ -1429,15 +1339,14 @@ func FeedbackHookPresent(content *string) bool {
 // goes through this one function: the placement and guarded-survival checks
 // recognize the generated reminder and doctor commands
 // (setupHookGeneratedCommands). Feedback is handled separately for removal.
-func putHook(hooks *jsonjs.Object, event, command string, recognized []string, guard bool) bool {
+func putHook(hooks *RawObject, event, command string, recognized []string, guard bool) bool {
 	known := append([]string{command}, recognized...)
-	value, exists := hooks.Get(event)
-	if !exists || value == nil || isFalse(value) {
-		value = []any{}
-	}
-	entries, ok := value.([]any)
-	if !ok {
-		return false
+	var entries []json.RawMessage
+	if value, exists := hooks.Get(event); exists && string(value) != "null" && string(value) != "false" {
+		var ok bool
+		if entries, ok = ParseRawArray(value); !ok {
+			return false
+		}
 	}
 	// Keep the existing placement and metadata of a native or guarded hook.
 	preserve := false
@@ -1453,18 +1362,19 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 	guardedForms := setupHookGuardedCommands()
 	plainForms := setupHookPlainCommands()
 	for _, entry := range entries {
-		row, ok := entry.(*jsonjs.Object)
+		row, ok := ParseRawObject(entry)
 		if !ok {
 			continue
 		}
 		v, _ := row.Get("hooks")
-		list, _ := v.([]any)
+		list, _ := ParseRawArray(v)
 		for _, item := range list {
-			h, ok := item.(*jsonjs.Object)
+			h, ok := ParseRawObject(item)
 			if !ok {
 				continue
 			}
-			c, _ := h.Get("command")
+			raw, _ := h.Get("command")
+			c := RawValue(raw)
 			if c == guardedCommand {
 				guardedPresent = true
 			}
@@ -1473,36 +1383,37 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 			}
 		}
 	}
-	kept := make([]any, 0, len(entries)+1)
+	kept := make([]json.RawMessage, 0, len(entries)+1)
 	placed := false
 	for _, entry := range entries {
-		if entry == nil {
+		if string(entry) == "null" {
 			kept = append(kept, entry)
 			continue
 		}
-		object, ok := entry.(*jsonjs.Object)
+		object, ok := ParseRawObject(entry)
 		if !ok {
 			return false
 		}
 		hooksValue, hasHooks := object.Get("hooks")
-		if !hasHooks || hooksValue == nil || isFalse(hooksValue) {
+		if !hasHooks || string(hooksValue) == "null" || string(hooksValue) == "false" {
 			kept = append(kept, entry)
 			continue
 		}
-		list, ok := hooksValue.([]any)
+		list, ok := ParseRawArray(hooksValue)
 		if !ok {
 			return false
 		}
-		filtered := make([]any, 0, len(list))
+		filtered := make([]json.RawMessage, 0, len(list))
 		changed := false
 		for _, item := range list {
-			h, ok := item.(*jsonjs.Object)
+			h, ok := ParseRawObject(item)
 			if !ok {
 				filtered = append(filtered, item)
 				continue
 			}
-			c, _ := h.Get("command")
-			if c == nil || isFalse(c) || isUndefined(c) {
+			raw, _ := h.Get("command")
+			c := RawValue(raw)
+			if c == nil || isFalse(c) {
 				c = ""
 			}
 			text, ok := c.(string)
@@ -1522,8 +1433,9 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 			}
 			changed = true
 			if !placed && (!guardedPresent || containsHookCommand(guardedForms, text)) && ((preserve && containsHookCommand(generated, text)) || (!containsHookCommand(plainForms, text) && matchesAnyHookCommand(text, plainForms))) {
-				if guard || !containsHookCommand(guardedForms, text) {
-					h.Set("command", command)
+				if (guard || !containsHookCommand(guardedForms, text)) && text != command {
+					h.Set("command", rawString(command))
+					item = h.Encode()
 				}
 				filtered = append(filtered, item)
 				placed = true
@@ -1532,14 +1444,15 @@ func putHook(hooks *jsonjs.Object, event, command string, recognized []string, g
 		if !changed {
 			kept = append(kept, entry)
 		} else if len(filtered) > 0 {
-			object.Set("hooks", filtered)
-			kept = append(kept, entry)
+			object.Set("hooks", EncodeRawArray(filtered))
+			kept = append(kept, object.Encode())
 		}
 	}
 	if !placed {
-		kept = append(kept, jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", command)}))
+		row := jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", command)})
+		kept = append(kept, json.RawMessage(jsonjs.Stringify(row)))
 	}
-	hooks.Set(event, kept)
+	hooks.Set(event, EncodeRawArray(kept))
 	return true
 }
 

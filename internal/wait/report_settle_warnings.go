@@ -790,7 +790,7 @@ func CopyEvidenceWarnings(agent, text string, rows []core.CopyRow) []ReportWarni
 	own := []string{}
 	seen := map[string]bool{}
 	for _, row := range rows {
-		if row.Owner != agent || !filepath.IsAbs(row.Path) {
+		if row.Owner != agent || !DeclaredPathAbs(row.Path) {
 			continue
 		}
 		clean := filepath.Clean(row.Path)
@@ -804,7 +804,7 @@ func CopyEvidenceWarnings(agent, text string, rows []core.CopyRow) []ReportWarni
 	}
 	for _, cited := range citedAbsolutePaths(text) {
 		for _, cp := range own {
-			if cited == cp || strings.HasPrefix(cited, cp+string(filepath.Separator)) {
+			if citedPathInside(cited, cp) {
 				return []ReportWarning{{WarningCopyEvidence, fmt.Sprintf("report of '%s' cites '%s', inside a mutation copy registered to '%s' that is removed at release: keep the cited evidence beside the report, never only inside the copy", agent, cited, agent)}}
 			}
 		}
@@ -846,7 +846,7 @@ func citedAbsolutePaths(text string) []string {
 			return false
 		}) {
 			token = stripCitedLineTail(token)
-			if !filepath.IsAbs(token) {
+			if !DeclaredPathAbs(token) {
 				continue
 			}
 			clean := filepath.Clean(token)

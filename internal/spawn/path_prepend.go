@@ -32,12 +32,24 @@ const (
 // the directories the backend must prepend, or nil when the key is absent or
 // not applied. An invalid entry ends the spawn with exit 2 and a fixed
 // message naming the entry, before any terminal exists. On the legacy
-// transport and on Windows the key cannot be applied: the spawn warns once
-// that it is not applied and starts normally. warn is the spawn's warning
-// closure (silent on admission-only runs).
+// transport the key cannot be applied: the spawn warns once that it is not
+// applied and starts normally. On Windows it is not applied on either
+// transport and the value is not parsed, so no value can end the spawn
+// there (SOH-979). warn is the spawn's warning closure (silent on
+// admission-only runs).
 func resolvePathPrepend(ctx *core.Config, env platform.Env, warn func(string, *core.Config, platform.Env, string)) []string {
 	raw := core.Cfg(ctx, pathPrependKey, "", env)
 	if raw == "" {
+		return nil
+	}
+	if startup.CurrentPlatform() == "win32" {
+		// The list grammar splits on ":", which every Windows path carries
+		// after its drive, so the value is never parsed here.
+		if env.Get("SOHO_TRANSPORT") != "hc" {
+			warn(pathPrependLegacyWarn, ctx, env, "spawn")
+		} else {
+			warn(pathPrependWindowsWarn, ctx, env, "spawn")
+		}
 		return nil
 	}
 	dirs, refusal := parsePathPrepend(raw, env.Get("HOME"))
@@ -46,10 +58,6 @@ func resolvePathPrepend(ctx *core.Config, env platform.Env, warn func(string, *c
 	}
 	if env.Get("SOHO_TRANSPORT") != "hc" {
 		warn(pathPrependLegacyWarn, ctx, env, "spawn")
-		return nil
-	}
-	if startup.CurrentPlatform() == "win32" {
-		warn(pathPrependWindowsWarn, ctx, env, "spawn")
 		return nil
 	}
 	return dirs

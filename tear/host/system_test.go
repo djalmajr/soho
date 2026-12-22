@@ -511,6 +511,9 @@ func TestSystemReArmNotRetiredByOldCloseE2E(t *testing.T) {
 		t.Fatalf("build: %v", err)
 	}
 	theHost = h
+	// Ends what the trial still runs before its directory is removed:
+	// Windows does not remove the file of a running program.
+	t.Cleanup(func() { h.closeTrial() })
 	if reply, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{"test": json.RawMessage(`"system"`)}}); err != nil || !reply.OK {
 		t.Fatalf("open: %v %+v", err, reply)
 	}

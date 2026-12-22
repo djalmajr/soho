@@ -271,7 +271,12 @@ func hcSpawnFixture(t *testing.T, role, kind string) (cwd, bin, state string, en
 		t.Fatal(err)
 	}
 	if kind != "" {
-		if _, err := fakecli.Install(t, bin, kind, nil); err != nil {
+		var kindRules []fakecli.Rule
+		if kind == "opencode" {
+			// The pre-spawn catalog read fails and prints nothing.
+			kindRules = []fakecli.Rule{{Argv: []string{"models"}, ArgvPrefix: true, Code: 127}}
+		}
+		if _, err := fakecli.Install(t, bin, kind, kindRules); err != nil {
 			t.Fatal(err)
 		}
 	}
@@ -301,6 +306,9 @@ func hcAgentArgs(t *testing.T, role string, res core.RoleSettings, ctx *core.Con
 	args := buildArgs(res.Kind, res.Approvals, res.ModelSpec, res.Effort, ctx, env)
 	if mcpArgs, ok := kinds.KindMcpArgs(res.Kind, ""); ok {
 		args = append(args, mcpArgs...)
+	}
+	if res.Kind == "claude" {
+		args = append(args, "--disallowedTools=AskUserQuestion,EnterPlanMode")
 	}
 	if native != "" {
 		args = append(args, strings.Fields(native)...)
@@ -2446,17 +2454,27 @@ func TestSpawnHcCodexHooksReview(t *testing.T) {
 	}
 }
 
+// stalledRedrawTimeoutMS is the spawn deadline of the stalled redraw cases,
+// and stalledRedrawPollMS their pause between two redraw reads (3000 is the
+// longest pause spawn accepts). The deadline leaves room for the first screen
+// read and its "down" on a loaded Windows host (200 ms did not). A second
+// "down" needs three pauses, 9 s, so the deadline always comes first.
+const (
+	stalledRedrawTimeoutMS = "6000"
+	stalledRedrawPollMS    = "3000"
+)
+
 func TestSpawnHcCodexHooksStalledRedrawDeadline(t *testing.T) {
 	if raceDetector {
-		// Under the race detector one fake hc call can outlast the 200ms
+		// Under the race detector the fake hc calls can outlast the
 		// deadline, so the dialog is never read and the case proves
 		// nothing; the native jobs run it.
-		t.Skip("needs a screen read inside a 200ms deadline")
+		t.Skip("needs a screen read inside stalledRedrawTimeoutMS")
 	}
 	menu := "Hooks need review\n3 hooks are new or changed.\n› 1. Review hooks\n  2. Trust all and continue\n  3. Continue without trusting\nenter confirm · esc skip\n"
 	cwd, bin, _, env, cfg := hcSpawnFixture(t, "reviewer", "codex")
 	cfg.Entries["hooks_review"] = core.ConfigEntry{Value: "trust"}
-	env["SOHO_WAIT_POLL_MS"] = "500"
+	env["SOHO_WAIT_POLL_MS"] = stalledRedrawPollMS
 	body, _ := json.Marshal(map[string]string{"text": menu})
 	rules := append(hcFixtureRules(),
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: `{"address":"t7","state":"live","reported":true,"status":{"state":"working"}}`},
@@ -2472,7 +2490,7 @@ func TestSpawnHcCodexHooksStalledRedrawDeadline(t *testing.T) {
 	// approval whose redraw pauses ran past the deadline used to report
 	// blocked (R439). No wall-clock bound (fake-call overhead varies by
 	// host), and exactly one "down": the approval path must run.
-	exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", "200"}, cfg, env, cwd, newFakeSpawnRPCConn(), nil)
+	exit, out, stderr, calls := spawnHcExitWithLaunch(t, bin, []string{"reviewer", "--timeout", stalledRedrawTimeoutMS}, cfg, env, cwd, newFakeSpawnRPCConn(), nil)
 	if exit == nil || exit.Code != 4 {
 		t.Fatalf("exit=%v calls=%v out=%s stderr=%s", exit, calls, out, stderr)
 	}

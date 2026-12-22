@@ -683,7 +683,7 @@ func TestSliceSizeLoneProseTokenCountsNoPath(t *testing.T) {
 // the reopen preflight (SliceSizeAdvisory) says nothing. It is the
 // discriminating case for the mutant that ignores the Review: line.
 func TestSliceSizeReviewRoundIsNotRefused(t *testing.T) {
-	review := "Review: " + filepath.Join(string(filepath.Separator), "reports", "round-1.md") + "\n"
+	review := "Review: " + soh979AbsolutePath(t, "reports", "round-1.md") + "\n"
 	for _, mode := range []string{"warn", "strict", "off"} {
 		t.Run("mode "+mode, func(t *testing.T) {
 			root := t.TempDir()
@@ -742,9 +742,12 @@ func TestSliceSizeReviewRoundIsNotRefused(t *testing.T) {
 // no Review: line is the control. It is the discriminating case for the mutant
 // that accepts a fenced Review: line.
 func TestSliceSizeReviewLineMustStandOutsideFencedCode(t *testing.T) {
+	// An absolute path of the host: with any other spelling the line would be
+	// refused for its path, and the fence would prove nothing.
+	review := soh979AbsolutePath(t, "reports", "round-1.md")
 	cases := []struct{ name, lines string }{
-		{"fenced", "\n```text\nReview: /reports/round-1.md\n```\n"},
-		{"indented", "\n  Review: /reports/round-1.md\n"},
+		{"fenced", "\n```text\nReview: " + review + "\n```\n"},
+		{"indented", "\n  Review: " + review + "\n"},
 		{"none", ""},
 		// SOH-815 review F1: only an absolute review path is a correction
 		// round, as DeclaredReview reads it.
@@ -791,7 +794,7 @@ func TestSliceSizeReviewLineMustStandOutsideFencedCode(t *testing.T) {
 // Review: line adds no second warning.
 func TestSliceSizeReviewRoundKeepsTheDeclaredException(t *testing.T) {
 	root := t.TempDir()
-	review := "Review: /reports/round-1.md\n"
+	review := "Review: " + soh979AbsolutePath(t, "reports", "round-1.md") + "\n"
 	brief := writeSliceSizeReviewBrief(t, root, sliceSizePaths(12), review+"Slice size: large — merge da linha revisada\n")
 	code, msg, result := runSliceSizeLint(brief, &core.Config{Entries: map[string]core.ConfigEntry{}}, sliceSizeTestEnv(root, "warn"), BriefLintOptions{})
 	if code != 0 {
@@ -810,7 +813,7 @@ func TestSliceSizeReviewRoundKeepsTheDeclaredException(t *testing.T) {
 // 'Slice size: large' line without a reason; the empty-reason malformed fault
 // comes first in both paths.
 func TestSliceSizeReviewRoundKeepsAMalformedExceptionFault(t *testing.T) {
-	review := "Review: " + filepath.Join(string(filepath.Separator), "reports", "round-1.md") + "\n"
+	review := "Review: " + soh979AbsolutePath(t, "reports", "round-1.md") + "\n"
 	for _, exception := range []string{"Slice size: large —\n", "Slice size: large —   \n", "Slice size: large\n"} {
 		t.Run(strings.TrimSpace(exception), func(t *testing.T) {
 			root := t.TempDir()
@@ -841,7 +844,7 @@ func TestSliceSizeReviewRoundKeepsAMalformedExceptionFault(t *testing.T) {
 // record, and the silent lint never refuses on the size — the caller owns the
 // strict malformed refusal.
 func TestSliceSizeSilentEmitsNothing(t *testing.T) {
-	review := "Review: " + filepath.Join(string(filepath.Separator), "reports", "round-1.md") + "\n"
+	review := "Review: " + soh979AbsolutePath(t, "reports", "round-1.md") + "\n"
 	for _, row := range []struct {
 		name  string
 		extra string

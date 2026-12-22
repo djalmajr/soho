@@ -1,0 +1,119 @@
+ • New session                   +
+
+  ┃                                                                                                                                                             New session - 2026-12-22T14:44:18.
+  ┃  <hc from="t1abc">Write the report.</hc>                                                                                                                    645Z
+  ┃
+
+     Error: Function name must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of 64.
+
+     Build · M · 154ms
+
+  ┃
+  ┃  <hc from="t1abc">Your brief is not finished: no report at /repo/.soho/reports/x-20261222T000000.md.
+  ┃  Continue from your checklist; when everything is done, write the report and reply with its path.</hc>
+  ┃
+
+     Error: Function name must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of 64.
+
+     Build · M · 190ms
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+
+  ┃
+  ┃
+  ┃
+  ┃  Build auto · M fake
+  ╹▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀▀
+  /repo:main                                                shift+tab agents  ctrl+p commands    /repo:main
