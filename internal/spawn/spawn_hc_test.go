@@ -307,6 +307,9 @@ func hcAgentArgs(t *testing.T, role string, res core.RoleSettings, ctx *core.Con
 	if mcpArgs, ok := kinds.KindMcpArgs(res.Kind, ""); ok {
 		args = append(args, mcpArgs...)
 	}
+	if res.Kind == "claude" {
+		args = append(args, "--disallowedTools=AskUserQuestion,EnterPlanMode")
+	}
 	if native != "" {
 		args = append(args, strings.Fields(native)...)
 	}

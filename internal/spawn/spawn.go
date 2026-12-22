@@ -61,17 +61,6 @@ const (
 	piExtensionProbeTimeout = 2 * time.Second
 )
 
-// piHelpHeading recognizes Pi's own invocation line, not an arbitrary Usage
-// banner from a wrapper. The option block alone is only a structure marker.
-func piHelpHeading(line string) bool {
-	lower := strings.ToLower(strings.TrimSpace(line))
-	if strings.HasPrefix(lower, "usage:") {
-		rest := strings.TrimSpace(strings.TrimPrefix(lower, "usage:"))
-		return rest == "pi" || strings.HasPrefix(rest, "pi ") || strings.HasPrefix(rest, "pi\t") || strings.HasPrefix(rest, "pi[")
-	}
-	return lower == "pi" || strings.HasPrefix(lower, "pi ") || strings.HasPrefix(lower, "pi\t")
-}
-
 // piOptionTokens reads indented option declarations, never prose or an
 // indented diagnostic. The grammar mirrors the kinds Pi capability parser
 // that cannot be edited from this slice.
@@ -102,20 +91,21 @@ func piOptionTokens(line string) []string {
 	return []string{first, second}
 }
 
-// piSupportsExplicitExtension observes the exact effective Pi executable
-// resolved from the supplied environment, with the supplied environment and
-// one bounded --help run. A real option declaration is required: prose,
+// piLaunchCapabilities observes the exact effective Pi executable resolved
+// from the supplied environment, with the supplied environment and one
+// bounded --help run: whether it loads an explicit extension and whether it
+// takes a tool deny list. A real option declaration is required: prose,
 // diagnostics, generic banners and inconclusive help keep the legacy launch.
-func piSupportsExplicitExtension(env platform.Env, cwd string) bool {
+func piLaunchCapabilities(env platform.Env, cwd string) (extension, excludeTools bool) {
 	program, ok := platform.FindExecutable(agentexec.Executable("pi"), env, platform.Current())
 	if !ok {
-		return false
+		return false, false
 	}
 	res := platform.RunExecutable(program, []string{"--help"}, platform.RunOptions{
 		Env: env, TimeoutMs: int(piExtensionProbeTimeout.Milliseconds()), Cwd: cwd,
 	})
 	if res.NotFound || res.TimedOut || res.Status == nil || *res.Status != 0 {
-		return false
+		return false, false
 	}
 	output := res.Stdout
 	if res.Stderr != "" {
@@ -124,22 +114,18 @@ func piSupportsExplicitExtension(env platform.Env, cwd string) bool {
 		}
 		output += res.Stderr
 	}
-	if strings.TrimSpace(output) == "" {
-		return false
-	}
-	piHelp := false
+	// A real declaration is decisive; no declaration is inconclusive.
 	for _, line := range strings.Split(output, "\n") {
-		if piHelpHeading(line) {
-			piHelp = true
-		}
 		for _, token := range piOptionTokens(line) {
-			if token == "-e" || token == "--extension" {
-				return true
+			switch token {
+			case "-e", "--extension":
+				extension = true
+			case "--exclude-tools":
+				excludeTools = true
 			}
 		}
 	}
-	_ = piHelp // a real declaration is decisive; no declaration is inconclusive
-	return false
+	return extension, excludeTools
 }
 
 // recoverUnconfirmedLaunch makes a live launch whose cleanup Close could not
@@ -171,28 +157,30 @@ func recoverUnconfirmedLaunch(ctx *core.Config, env platform.Env, cwd, stateDir,
 }
 
 // piManagedLaunch returns the prepared channel when this is a fresh local
-// Core Pi launch with a proven extension flag. Preparation happens before
+// Core Pi launch with a proven extension flag, and whether the same help
+// answer declares the tool deny list. Preparation happens before
 // terminal.run and never touches the user's argv or settings.
-func piManagedLaunch(ctx *core.Config, env platform.Env, kind, stateDir, cwd string) *pishutdown.Launch {
+func piManagedLaunch(ctx *core.Config, env platform.Env, kind, stateDir, cwd string) (*pishutdown.Launch, bool) {
 	if env.Get("SOHO_TRANSPORT") != "hc" || kind != "pi" || stateDir == "" {
-		return nil
+		return nil, false
 	}
 	if runtime.GOOS != "darwin" && runtime.GOOS != "linux" {
-		return nil
+		return nil, false
 	}
 	// SOH-860 round 2 (F1): the capability probe observes the exact pi the
 	// worker runs with the worker's effective environment — the caller's,
 	// then the family, the snapshot and the profile, the final start's
 	// order — which the caller hands over already built.
-	if !piSupportsExplicitExtension(env, cwd) {
-		return nil
+	extension, excludeTools := piLaunchCapabilities(env, cwd)
+	if !extension {
+		return nil, excludeTools
 	}
 	launch, err := pishutdown.Prepare(stateDir)
 	if err != nil {
 		Warn(fmt.Sprintf("spawn: managed Pi shutdown channel was not prepared (%v); the launch continues without it", err), ctx, env, "spawn")
-		return nil
+		return nil, excludeTools
 	}
-	return launch
+	return launch, excludeTools
 }
 
 // AgentNameRE is the agent-name rule spawn enforces. The single regexp
@@ -3093,7 +3081,17 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	// private state dir, and is attached only to this launch's actual argv.
 	// The persisted roster native args and the user's saved argv never see
 	// the generated -e path.
-	managed := piManagedLaunch(ctx, effectivePreSpawnEnv(env, o), kind, o.registryDir, o.cwd)
+	managed, piExcludeTools := piManagedLaunch(ctx, effectivePreSpawnEnv(env, o), kind, o.registryDir, o.cwd)
+	if piExcludeTools {
+		// Like the managed asset, the deny rides only this launch's argv,
+		// never the persisted native args.
+		switch found, denied := piExcludes(args, "ask_question"); {
+		case !found:
+			args = slices.Insert(slices.Clone(args), optionsEnd(args), "--exclude-tools", "ask_question")
+		case !denied:
+			warnOnce("pi-question-tool", fmt.Sprintf("spawn: the pi args already pass --exclude-tools, which soho keeps as it is; the question tool may not be denied for '%s' (add ask_question to the last --exclude-tools list to deny it)", o.name), ctx, env, mustGetwd(), false, func(message string, _ *core.Config, env platform.Env, _ string) { warnHcStartup(o, env, message) })
+		}
+	}
 	caller := svc.Runtime.Caller()
 	// The jailed opt-in stages only the worker's own report directory here,
 	// after every gate has refused what cannot launch and before the
@@ -4308,6 +4306,9 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 	}
 	if kind == "codex" && !hasCodexUpdateConfig(append(strings.Fields(native), o.native...)) {
 		args = append(args, "-c", "check_for_update_on_startup=false")
+	}
+	if kind == "claude" {
+		args = append(args, claudeQuestionDeny(append(strings.Fields(native), o.native...))...)
 	}
 	if native != "" {
 		tokens := strings.Fields(native)
