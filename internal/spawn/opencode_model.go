@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"regexp"
 	"strconv"
 	"strings"
 	"time"
@@ -83,7 +84,43 @@ var (
 	// openCodeVariantWait bounds the wait for a requested variant after a
 	// matching model footer. It is a variable so tests can shorten the bound.
 	openCodeVariantWait = 3 * time.Second
+	// openCodeCatalogRetryPause is the pause before the one retry of a
+	// listing that lacks the requested provider (SOH-965). It is a variable so
+	// tests can change it.
+	openCodeCatalogRetryPause = time.Second
 )
+
+// openCodeCatalogRetryMinRead is the least listing time worth a second read:
+// with less than the pause plus this left in the budget, no retry starts.
+const openCodeCatalogRetryMinRead = time.Second
+
+// openCodeStderrSummaryCap bounds the probe stderr a message quotes, in
+// characters.
+const openCodeStderrSummaryCap = 200
+
+// openCodeStderrSummaryWindow bounds, in bytes, the part of one stderr line
+// the secret patterns read, so a huge line cannot make the spawn slow.
+const openCodeStderrSummaryWindow = 64 * 1024
+
+// openCodeSummarySecretREs are the secret forms hidden in a quoted stderr line
+// on top of text.RedactSecrets, whose own patterns stay as the JS version has
+// them. The first group is kept, then "[redacted]", then the second group.
+var openCodeSummarySecretREs = []*regexp.Regexp{
+	// The user info of a URL.
+	regexp.MustCompile(`(?i)([a-z][a-z0-9+.-]*://)[^/\s?#"']+(@)`),
+	// An authorization header with its scheme.
+	regexp.MustCompile(`(?i)(authorization(?:\\?["'])?[ \t]*[:=][ \t]*(?:\\?["'])?(?:basic|digest|token|apikey)[ \t]+)[^\s"']+`),
+	regexp.MustCompile(`(?i)(bearer[ \t]+)[a-z0-9._~+/=-]+`),
+	// The key parameter of a URL; the other names are in the next pattern.
+	regexp.MustCompile(`(?i)([?&]key=)[^&\s#"']+`),
+	// name=value, name: value and the JSON form, with any prefix on the name.
+	// _KEY alone counts only in upper case, as environment names are written.
+	regexp.MustCompile(`(?i)((?:api[_-]?key|(?:access|secret|private)[_-]?key|(?-i:_KEY)|token|secret|password|passwd)(?:\\?["'])?[ \t]*[:=][ \t]*)(?:"(?:[^"\\]|\\.)*"?|'[^']*'?|[^\s"']\S*)`),
+}
+
+// openCodeTerminalEscapeRE matches the terminal escape sequences (CSI, OSC and
+// two-byte forms) a probe can print to its stderr.
+var openCodeTerminalEscapeRE = regexp.MustCompile(`\x1b(?:\[[0-?]*[ -/]*[@-~]|\][^\x07\x1b]*(?:\x07|\x1b\\)?|.)`)
 
 type openCodeModelState int
 
@@ -699,6 +736,12 @@ func openCodeModelUnreadableMessage(name string, env platform.Env, footer ...str
 // nonzero exit, empty output) only warns: the spawn continues and the
 // post-spawn effective-model check still runs.
 //
+// SOH-965: an obtained list can lack the whole requested provider for a
+// moment. That case alone is read once more after a short pause, both reads
+// and the pause inside the budget of one read. A provider still absent, or a
+// second read that fails, only warns; the refusal needs a list that has the
+// provider and not the model.
+//
 // SOH-649: the catalog read is the worker's own, not the shared background
 // service's. It carries the server mode and the OpenCode configuration of the
 // resolved launch: native Core's opencode-primary-v2 launches a private
@@ -718,19 +761,28 @@ const (
 // openCodeListedCheck is the verdict of the pre-spawn `opencode models`
 // read. listedModels are the listed models of the requested provider (every
 // listed model when the request named none), filled only on a refusal.
-// reason names why the list could not be read, filled only when unknown.
+// reason names why the list could not be read or could not decide, filled only
+// when unknown. exitCode and stderr are the diagnostics of the last read:
+// exitCode is nil when the read had none or the reason already names it;
+// stderr is the raw, untrusted text and reaches a message only through
+// openCodeProbeDiagnostics. listRead marks an unknown verdict reached after a
+// listing was read: it could not confirm the model (SOH-965).
 type openCodeListedCheck struct {
 	state        openCodeListedState
 	listedModels []string
 	reason       string
+	listRead     bool
+	exitCode     *int
+	stderr       string
 }
 
 // guardOpenCodeListedModel runs the pre-spawn listing check for a fresh
 // opencode worker that asked for a model, before any pane or terminal is
-// opened: a model the worker's own opencode catalog does not list refuses
-// with exit 7 (the same family as the post-spawn mismatch); an unobtainable
-// list warns once and the spawn continues. Another kind or an unrequested
-// model runs nothing.
+// opened: a model the worker's own opencode catalog does not list, under a
+// provider it does list, refuses with exit 7 (the same family as the
+// post-spawn mismatch); an unobtainable list, or one without the provider
+// after the retry, warns once and the spawn continues. Another kind or an
+// unrequested model runs nothing.
 func guardOpenCodeListedModel(o *spawnOptions, ctx *core.Config, env platform.Env, kind string) {
 	if kind != "opencode" || o.model == "" {
 		return
@@ -738,22 +790,99 @@ func guardOpenCodeListedModel(o *spawnOptions, ctx *core.Config, env platform.En
 	base, _ := splitOpenCodeModelRef(o.model)
 	listed := checkOpenCodeListedModel(o.cwd, base, openCodeCatalogFor(effectivePreSpawnEnv(env, o), o.launchProfile))
 	hc := env.Get("SOHO_TRANSPORT") == "hc"
+	diagnostics := openCodeProbeDiagnostics(listed, o.outputText)
 	switch listed.state {
 	case openCodeModelNotListed:
 		message := openCodeModelNotListedMessage(o.name, base, listed.listedModels)
+		if diagnostics != "" {
+			message += " ('opencode models' " + diagnostics + ")"
+		}
 		if hc {
 			warnHcStartup(o, env, message)
 			platform.Die("", 7)
 		}
 		core.DieFriction(o.outputText(message), 7, "", "spawn")
 	case openCodeModelListUnknown:
-		message := openCodeModelListUnknownMessage(o.name, base, listed.reason)
+		reason := listed.reason
+		if diagnostics != "" {
+			reason += "; " + diagnostics
+		}
+		message := openCodeModelListUnknownMessage(o.name, base, reason)
+		if listed.listRead {
+			message = openCodeModelUnconfirmedMessage(o.name, base, reason)
+		}
 		if hc {
 			warnHcStartup(o, env, message)
 		} else {
 			Warn(message, ctx, env, "spawn")
 		}
 	}
+}
+
+// openCodeProbeDiagnostics is the evidence of the last catalog read a message
+// quotes: its exit code and a summary of its stderr, each only when there is
+// one, so the text never has an empty part. redact replaces the values the
+// spawn itself holds and runs before the summary is cut.
+func openCodeProbeDiagnostics(check openCodeListedCheck, redact func(string) string) string {
+	var parts []string
+	if check.exitCode != nil {
+		parts = append(parts, fmt.Sprintf("exit code %d", *check.exitCode))
+	}
+	if summary := openCodeStderrSummary(check.stderr, redact); summary != "" {
+		parts = append(parts, "stderr: "+summary)
+	}
+	return strings.Join(parts, "; ")
+}
+
+// openCodeStderrSummary reduces the untrusted stderr of a probe to its last
+// non-empty line: no escape sequences or control characters, secrets redacted,
+// at most openCodeStderrSummaryCap characters. The line is cleaned and redact
+// runs on all of it before anything is cut, so neither a control character
+// inside a secret nor the cut can keep a part of it.
+func openCodeStderrSummary(stderr string, redact func(string) string) string {
+	lines := strings.FieldsFunc(stderr, func(r rune) bool { return r == '\n' || r == '\r' })
+	for i := len(lines) - 1; i >= 0; i-- {
+		line := strings.Map(func(r rune) rune {
+			switch {
+			case r == '\t':
+				return ' '
+			case unicode.In(r, unicode.Cc, unicode.Cf, unicode.Zl, unicode.Zp):
+				return -1
+			default:
+				return r
+			}
+		}, openCodeTerminalEscapeRE.ReplaceAllString(lines[i], ""))
+		line = strings.TrimSpace(line)
+		if line == "" {
+			continue
+		}
+		if redact != nil {
+			line = redact(line)
+		}
+		runes := []rune(redactOpenCodeSummary(line))
+		if len(runes) > openCodeStderrSummaryCap {
+			runes = runes[:openCodeStderrSummaryCap]
+		}
+		return string(runes)
+	}
+	return ""
+}
+
+// redactOpenCodeSummary hides the secrets of one cleaned stderr line. A line
+// longer than openCodeStderrSummaryWindow is cut first, back to its last
+// space: a secret split by the cut would no longer match its pattern.
+func redactOpenCodeSummary(line string) string {
+	if len(line) > openCodeStderrSummaryWindow {
+		// The byte cut can split a rune: drop what is left of it.
+		line = strings.ToValidUTF8(line[:openCodeStderrSummaryWindow], "")
+		if space := strings.LastIndexByte(line, ' '); space > 0 {
+			line = line[:space]
+		}
+	}
+	for _, re := range openCodeSummarySecretREs {
+		line = re.ReplaceAllString(line, "${1}[redacted]${2}")
+	}
+	return text.RedactSecrets(line)
 }
 
 // openCodeCatalog is the launch-derived half of the pre-spawn listing read:
@@ -829,49 +958,126 @@ func openCodeCatalogBudget(catalog openCodeCatalog) int {
 	return openCodeModelQueryTimeoutMS
 }
 
-// checkOpenCodeListedModel runs the worker's `opencode models` catalog in cwd
-// and looks for the requested provider/model among the printed lines. The run
-// is argv-only (no shell), uses the catalog's environment and the worker cwd,
-// and is bounded by the catalog's budget.
+// checkOpenCodeListedModel looks for the requested provider/model among the
+// lines of the worker's `opencode models` catalog. A listing that has models
+// but none of the requested provider is read once more after
+// openCodeCatalogRetryPause (SOH-965); both reads and the pause share the
+// catalog's one budget.
 func checkOpenCodeListedModel(cwd, requested string, catalog openCodeCatalog) openCodeListedCheck {
+	budgetMS := openCodeCatalogBudget(catalog)
+	deadline := time.Now().Add(time.Duration(budgetMS) * time.Millisecond)
+	provider, id := splitOpenCodeModelIDRaw(requested)
+	first := readOpenCodeModels(cwd, catalog, budgetMS)
+	if first.reason != "" || !openCodeProviderAbsent(first.models, provider) {
+		return judgeOpenCodeModels(first, provider, id)
+	}
+	absent := fmt.Sprintf("'opencode models' listed %s and none of provider '%s'", openCodeModelCount(len(first.models)), provider)
+	unconfirmed := func(reason string, last openCodeModelsRead) openCodeListedCheck {
+		return openCodeListedCheck{state: openCodeModelListUnknown, reason: reason, listRead: true, exitCode: last.exitCode, stderr: last.stderr}
+	}
+	if time.Until(deadline) < openCodeCatalogRetryPause+openCodeCatalogRetryMinRead {
+		return unconfirmed(absent+", with no time left to try again", first)
+	}
+	time.Sleep(openCodeCatalogRetryPause)
+	// A zero timeout would leave the read unbounded: a budget the pause spent
+	// still gets one millisecond.
+	second := readOpenCodeModels(cwd, catalog, max(openCodeObservationTimeoutMS(budgetMS, time.Until(deadline)), 1))
+	switch {
+	case second.reason != "":
+		return unconfirmed(absent+", and the second try failed: "+second.reason, second)
+	case openCodeProviderAbsent(second.models, provider):
+		if len(second.models) != len(first.models) {
+			return unconfirmed(fmt.Sprintf("'opencode models' listed no model of provider '%s' in two reads (%s, then %d)", provider, openCodeModelCount(len(first.models)), len(second.models)), second)
+		}
+		return unconfirmed(absent+", twice", second)
+	default:
+		return judgeOpenCodeModels(second, provider, id)
+	}
+}
+
+func openCodeModelCount(n int) string {
+	if n == 1 {
+		return "1 model"
+	}
+	return fmt.Sprintf("%d models", n)
+}
+
+// openCodeModelsRead is one `opencode models` run. reason names why it gave no
+// models and is empty when it gave at least one. exitCode and stderr follow
+// openCodeListedCheck.
+type openCodeModelsRead struct {
+	models   []string
+	reason   string
+	exitCode *int
+	stderr   string
+}
+
+// readOpenCodeModels runs the worker's `opencode models` catalog once in cwd.
+// The run is argv-only (no shell), uses the catalog's environment and the
+// worker cwd, and is bounded by timeoutMS.
+func readOpenCodeModels(cwd string, catalog openCodeCatalog, timeoutMS int) openCodeModelsRead {
 	args := append([]string{"models"}, catalog.args...)
-	timeoutMS := openCodeCatalogBudget(catalog)
 	result := platform.RunCli("opencode", args, platform.RunOptions{Env: catalog.env, Cwd: cwd, TimeoutMs: timeoutMS})
+	read := openCodeModelsRead{stderr: result.Stderr}
 	switch {
 	case result.NotFound:
-		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode' is not on the PATH"}
+		read.reason = "'opencode' is not on the PATH"
 	case result.TimedOut:
-		return openCodeListedCheck{state: openCodeModelListUnknown, reason: fmt.Sprintf("'opencode models' did not answer within %dms", timeoutMS)}
+		read.reason = fmt.Sprintf("'opencode models' did not answer within %dms", timeoutMS)
 	case result.Error != "":
-		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode models' failed to start: " + result.Error}
+		read.reason = "'opencode models' failed to start: " + result.Error
 	case result.Signal != "":
-		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode models' was killed by signal " + result.Signal}
+		read.reason = "'opencode models' was killed by signal " + result.Signal
 	case result.Status == nil || *result.Status != 0:
 		status := -1
 		if result.Status != nil {
 			status = *result.Status
 		}
-		return openCodeListedCheck{state: openCodeModelListUnknown, reason: fmt.Sprintf("'opencode models' exited with status %d", status)}
+		read.reason = fmt.Sprintf("'opencode models' exited with status %d", status)
+	default:
+		read.exitCode = result.Status
+		read.models = parseOpenCodeModelsList(result.Stdout)
+		if len(read.models) == 0 {
+			read.reason = "'opencode models' printed no models"
+		}
 	}
-	models := parseOpenCodeModelsList(result.Stdout)
-	if len(models) == 0 {
-		return openCodeListedCheck{state: openCodeModelListUnknown, reason: "'opencode models' printed no models"}
+	return read
+}
+
+// openCodeProviderAbsent reports that the request names a provider and no
+// listed model is of it.
+func openCodeProviderAbsent(models []string, provider string) bool {
+	if provider == "" {
+		return false
 	}
-	provider, id := splitOpenCodeModelIDRaw(requested)
 	for _, model := range models {
+		if lineProvider, _, _ := strings.Cut(model, "/"); lineProvider == provider {
+			return false
+		}
+	}
+	return true
+}
+
+// judgeOpenCodeModels decides one read: unknown when it gave no models, else
+// listed or not listed.
+func judgeOpenCodeModels(read openCodeModelsRead, provider, id string) openCodeListedCheck {
+	if read.reason != "" {
+		return openCodeListedCheck{state: openCodeModelListUnknown, reason: read.reason, exitCode: read.exitCode, stderr: read.stderr}
+	}
+	for _, model := range read.models {
 		lineProvider, lineID, _ := strings.Cut(model, "/")
 		if lineID == id && (provider == "" || lineProvider == provider) {
 			return openCodeListedCheck{state: openCodeModelListed}
 		}
 	}
 	var listedModels []string
-	for _, model := range models {
+	for _, model := range read.models {
 		lineProvider, _, _ := strings.Cut(model, "/")
 		if provider == "" || lineProvider == provider {
 			listedModels = append(listedModels, model)
 		}
 	}
-	return openCodeListedCheck{state: openCodeModelNotListed, listedModels: listedModels}
+	return openCodeListedCheck{state: openCodeModelNotListed, listedModels: listedModels, exitCode: read.exitCode, stderr: read.stderr}
 }
 
 // parseOpenCodeModelsList reads the `opencode models` output: one
@@ -911,4 +1117,10 @@ func openCodeModelNotListedMessage(name, requested string, listedModels []string
 // still verified after the start.
 func openCodeModelListUnknownMessage(name, requested, reason string) string {
 	return fmt.Sprintf("spawn: could not list the models opencode accepts to check the model '%s' asked for worker '%s' (%s); the spawn continues and the effective model is still verified after the start", requested, name, reason)
+}
+
+// openCodeModelUnconfirmedMessage is the one warning of a list that was read
+// and could not confirm the model (SOH-965).
+func openCodeModelUnconfirmedMessage(name, requested, reason string) string {
+	return fmt.Sprintf("spawn: could not confirm the model '%s' asked for worker '%s' in opencode's list (%s); the spawn continues and the effective model is still verified after the start", requested, name, reason)
 }
