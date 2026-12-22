@@ -6,7 +6,6 @@ import (
 	"os"
 	"strings"
 
-	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setuptext"
 )
@@ -195,31 +194,29 @@ func claudeCanonicalMerge(before, local *string, guard bool) (after *string, not
 		}
 		return cleaned, claudeLocalHooksNote
 	}
-	parsed, _ := jsonjs.Parse([]byte(*merged))
-	doc := parsed.(*jsonjs.Object)
-	hooksValue, _ := doc.Get("hooks")
-	hooks := hooksValue.(*jsonjs.Object)
-	var oldHooks *jsonjs.Object
+	document, hooks, ok := rawSettingsHooks(*merged)
+	if !ok {
+		return nil, ""
+	}
+	var oldHooks setuptext.RawObject
 	if before != nil {
-		original, _ := jsonjs.Parse([]byte(*before))
-		if oldDoc, ok := original.(*jsonjs.Object); ok {
-			value, _ := oldDoc.Get("hooks")
-			oldHooks, _ = value.(*jsonjs.Object)
-		}
+		_, oldHooks, _ = rawSettingsHooks(*before)
 	}
 	for i, event := range claudeHookEvents {
 		if localMask&(1<<i) == 0 {
 			continue
 		}
-		if oldHooks != nil {
-			if value, exists := oldHooks.Get(event); exists {
-				hooks.Set(event, value)
-				continue
-			}
+		if value, exists := oldHooks.Get(event); exists {
+			hooks.Set(event, value)
+			continue
 		}
 		hooks.Delete(event)
 	}
-	text := jsonjs.StringifyIndent(doc, 2) + "\n"
+	document.Set("hooks", hooks.Encode())
+	text, ok := setuptext.RenderRawDocument(document)
+	if !ok {
+		return nil, ""
+	}
 	if localMask != 0 {
 		updated := removeSohoHookText(&text, "Stop", recognizedSohoCommands("Stop"))
 		if updated == nil {
@@ -366,26 +363,20 @@ func sharedClaudeHooksMigrationResult(before *string) *string {
 	if merged == nil {
 		return nil
 	}
-	original, _ := jsonjs.Parse([]byte(*before))
-	parsed, _ := jsonjs.Parse([]byte(*merged))
-	document := parsed.(*jsonjs.Object)
-	originalDoc, ok := original.(*jsonjs.Object)
+	document, hooks, ok := rawSettingsHooks(*merged)
 	if !ok {
 		return nil
 	}
-	originalHooks, _ := originalDoc.Get("hooks")
-	oldHooks, ok := originalHooks.(*jsonjs.Object)
+	_, oldHooks, ok := rawSettingsHooks(*before)
 	if !ok {
 		return nil
 	}
-	value, _ := document.Get("hooks")
-	hooks := value.(*jsonjs.Object)
 	changed := false
 	for _, event := range claudeMigrationHookEvents {
 		old, exists := oldHooks.Get(event)
-		oldRows, _ := old.([]any)
+		oldValue, _ := setuptext.RawValue(old).([]any)
 		known := recognizedSohoCommands(event)
-		if !exists || !rowsContainSoho(oldRows, known) {
+		if !exists || !rowsContainSoho(oldValue, known) {
 			if exists {
 				hooks.Set(event, old)
 			} else {
@@ -394,9 +385,10 @@ func sharedClaudeHooksMigrationResult(before *string) *string {
 			continue
 		}
 		changed = true
-		target := rowsWithoutSoho(oldRows, known)
+		oldRows, _ := setuptext.ParseRawArray(old)
+		target := rawRowsWithoutSoho(oldRows, known)
 		if len(target) > 0 {
-			hooks.Set(event, target)
+			hooks.Set(event, setuptext.EncodeRawArray(target))
 		} else {
 			hooks.Delete(event)
 		}
@@ -404,9 +396,25 @@ func sharedClaudeHooksMigrationResult(before *string) *string {
 	if !changed {
 		return nil
 	}
-	if len(hooks.Keys()) == 0 {
+	if len(hooks) == 0 {
 		document.Delete("hooks")
+	} else {
+		document.Set("hooks", hooks.Encode())
 	}
-	after := jsonjs.StringifyIndent(document, 2) + "\n"
+	after, ok := setuptext.RenderRawDocument(document)
+	if !ok {
+		return nil
+	}
 	return &after
+}
+
+// rawSettingsHooks splits an already readable settings text into its raw
+// members and those of its hooks object; it is not ok without that object.
+func rawSettingsHooks(content string) (document, hooks setuptext.RawObject, ok bool) {
+	if document, ok = setuptext.ParseRawObject([]byte(content)); !ok {
+		return nil, nil, false
+	}
+	value, _ := document.Get("hooks")
+	hooks, ok = setuptext.ParseRawObject(value)
+	return document, hooks, ok
 }
