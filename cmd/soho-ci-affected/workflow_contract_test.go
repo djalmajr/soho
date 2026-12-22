@@ -238,6 +238,39 @@ func TestSoh282WorkflowShardContract(t *testing.T) {
 	}
 }
 
+// TestSoh978ScopedJobVetsOtherPlatforms pins the cross vet of the scoped job:
+// a card PR runs on Linux only, so without this step a test file that does not
+// build on Windows or macOS is found by the release matrix, after the merge.
+func TestSoh978ScopedJobVetsOtherPlatforms(t *testing.T) {
+	check := readWorkflow(t, filepath.Join("..", ".."), "check.yml")
+	_, scoped, ok := strings.Cut(check, "name: Go (scoped)")
+	if !ok {
+		t.Fatal("check.yml: no scoped job")
+	}
+	_, step, ok := strings.Cut(scoped, "- name: Vet for Windows and macOS\n")
+	if !ok {
+		t.Fatal("check.yml: the scoped job has no step that vets for Windows and macOS")
+	}
+	step, rest, ok := strings.Cut(step, "      - name: ")
+	if !ok || !strings.HasPrefix(rest, "Scoped tests\n") {
+		t.Fatal("check.yml: the cross vet must run right before the scoped tests")
+	}
+	for _, want := range []string{
+		"CGO_ENABLED: 0\n",
+		"foreach ($goos in @('windows', 'darwin')) {\n",
+		"$env:GOOS = $goos\n            go vet ./...\n            if ($LASTEXITCODE -ne 0) { throw \"go vet failed for $goos\" }\n",
+	} {
+		if !strings.Contains(step, want) {
+			t.Errorf("check.yml: the cross vet step lacks %q", want)
+		}
+	}
+	for _, refuse := range []string{"if:", "continue-on-error"} {
+		if strings.Contains(step, refuse) {
+			t.Errorf("check.yml: the cross vet step must always run and block, found %q", refuse)
+		}
+	}
+}
+
 func readWorkflow(t *testing.T, root, name string) string {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(root, ".github", "workflows", name))
