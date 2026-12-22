@@ -404,7 +404,7 @@ A worker reporting `done` has delivered its report. Use the report and the advis
 
 - In the brief, name affected consumers and how to check them. Link promised results to mutations where applicable, and name the class variants a full correction must cover. See [Briefs are contracts](../skills/soho/SKILL.md#briefs-are-contracts).
 - In the report, cite tests and changed files that the orchestrator can check against the accepted dispatch worktree. Disclose removed behavior guards under `## Behavior changes` with the original path and old line. The advisories preserve the report's status, verdict and exit code. When the original worktree or complete evidence cannot be verified, an absent advisory does not prove there was no omission. See [Detecting completion](../skills/soho/SKILL.md#detecting-completion-report-contract-and-active-assignments).
-- For a fresh OpenCode worker, distinguish the requested `model` and `effort` from the observed `effective_model` and `effective_variant`. A verified model can still have no observed variant. See [OpenCode startup observation](../skills/soho/references/kinds.md).
+- For a fresh OpenCode worker, distinguish the requested `model` and `effort` from the observed `effective_model` and `effective_variant`. Native Core requests the effort as a launch-only `#variant`; a verified model can still have no observed variant, and a ladder observation is also recorded as `effort_effective`. See [OpenCode startup observation](../skills/soho/references/kinds.md).
 
 ## Long unattended runs
 

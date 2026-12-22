@@ -2336,7 +2336,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// unverified.
 	if !blocked && env.Get("SOHO_TRANSPORT") != "hc" && kind == "opencode" && o.model != "" {
 		o.modelCheckRan = true
-		check := verifyOpenCodeStartModel(svc.Runtime, env, o.name, o.cwd, o.model, launchAt, openCodeStartDeadline(launchAt, o.timeout))
+		check := verifyOpenCodeStartModelLegacy(svc.Runtime, env, o.name, o.cwd, o.model, launchAt, openCodeStartDeadline(launchAt, o.timeout))
 		switch check.state {
 		case openCodeModelMismatch:
 			closed := svc.Runtime.Close(context.Background(), transport.Target{ID: o.name}, transport.Call{})
@@ -2659,6 +2659,26 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			warnOnce("pi-thinking:"+o.model+":"+o.effort, fmt.Sprintf("spawn: pi shows thinking '%s' for '%s' where '%s' was asked; this model may not offer '%s'", effortEffective, o.name, o.effort, o.effort), ctx, env, cwd, admissionOnly, warn)
 		}
 	}
+	if kind == "opencode" && env.Get("SOHO_TRANSPORT") == "hc" && o.modelCheckRan && o.modelVerified {
+		base, configuredVariant := splitOpenCodeModelRef(o.model)
+		requestedVariant := configuredVariant
+		if requestedVariant == "" {
+			requestedVariant = o.effort
+		}
+		if kinds.EffortRank(o.effectiveVariant) > 0 {
+			effortEffective = o.effectiveVariant
+		}
+		if requestedVariant != "" && o.effectiveVariant != requestedVariant {
+			shown := openCodeWarningVariant(o.effectiveVariant)
+			message := ""
+			if shown == "" {
+				message = fmt.Sprintf("spawn: opencode model '%s' may not offer variant '%s'; it runs at its default", base, requestedVariant)
+			} else {
+				message = fmt.Sprintf("spawn: opencode model '%s' opened variant '%s' where '%s' was asked; a choice stored in opencode for this model can win; use /variants in the worker to change it", base, shown, requestedVariant)
+			}
+			warnOnce("opencode-variant:"+base+":"+requestedVariant, message, ctx, env, cwd, admissionOnly, warn)
+		}
+	}
 	out := jsonjs.O("name", o.name, "pane_id", o.pane, "kind", kind, "role", o.role, "family", family, "created_pane", created, "layout", layoutMode, "placement", placement, "effort", defaultValue(o.effort, "default"), "model", defaultValue(o.model, "default"), "model_spec", modelSpec, "model_choice", modelChoice, "approvals", defaultValue(o.approvals, "auto"), "agent_args", strings.Join(agentArgs, " "), "status", func() string {
 		if blocked {
 			return "blocked_at_startup"
@@ -2903,7 +2923,12 @@ func launchArgs(kind, approvals, model, effort string, ctx *core.Config, env pla
 	} else {
 		out = append(out, profile.ModelArgs...)
 	}
-	out = append(out, kinds.KindEffortArgs(kind, effort, model, env, warn)...)
+	if kind == "opencode" && env.Get("SOHO_TRANSPORT") == "hc" && profile.Name == kinds.OpenCodePrimaryProfile {
+		// The native profile carries the effort as a model variant; there is
+		// no TUI effort flag to warn about on this path.
+	} else {
+		out = append(out, kinds.KindEffortArgs(kind, effort, model, env, warn)...)
+	}
 	out = append(out, profile.ExtraArgs...)
 	return out
 }
@@ -3322,7 +3347,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				// unverified. The refusal runs before the worker-exit join
 				// so it leaves no live registration behind.
 				o.modelCheckRan = true
-				check := verifyOpenCodeStartModel(svc.Runtime, env, rep.Value, o.cwd, o.model, startAt, openCodeStartDeadline(startAt, o.timeout))
+				check := verifyOpenCodeStartModel(svc.Runtime, env, rep.Value, o.cwd, kinds.OpenCodeLaunchModel(o.model, o.effort), startAt, openCodeStartDeadline(startAt, o.timeout))
 				switch check.state {
 				case openCodeModelMismatch:
 					closed := svc.Runtime.Close(context.Background(), transport.Target{ID: rep.Value}, transport.Call{})
