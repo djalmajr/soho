@@ -142,7 +142,12 @@ func nudgeMessage(report string) string {
 //     go out in consecutive rounds;
 //   - stalled: the worker stopped again with the push budget spent: the
 //     count of accepted pushes the line names in its stalled-after cause.
-//     0 otherwise.
+//     0 otherwise;
+//   - dead: after at least one accepted push the recent screen shows the same
+//     error before and after it (SOH-976): nothing more is sent. It does not
+//     wait for the stillness window. A screen that holds a provider refusal
+//     marker keeps the path above, so the refusal result stands. nil
+//     otherwise.
 //
 // An agent outside the session roster — or with a roster row that records no
 // terminal address (the fix brief's F1) — is never pushed (decision 8); a
@@ -151,42 +156,58 @@ func nudgeMessage(report string) string {
 // settlement), and an agent with an active collaboration is diverted before
 // the probe, so neither can be pushed from here.
 //
-// The counter read, the stop decision, the send and the counter write run
-// under the per-agent exclusive lock <state>/wait/<agent>.nudges.lock (the
-// fix brief's F2): two waits sharing the budget cannot both read the same
-// count and push. A held lock (or a lock that cannot be taken) skips the
-// round — the agent keeps being watched and the next round re-reads the
-// counter the holder persisted.
-func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env platform.Env, svc transport.Services, deadline time.Time) (push bool, stalled int, hold bool) {
+// The counter read, the session and stop decisions, the send and the counter
+// write run under the per-agent exclusive lock
+// <state>/wait/<agent>.nudges.lock (the fix brief's F2): two waits sharing
+// the budget cannot both read the same count and push. A held lock (or a
+// lock that cannot be taken) skips the round — the agent keeps being watched
+// and the next round re-reads the counter the holder
+// persisted.
+func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env platform.Env, svc transport.Services, deadline time.Time) (push bool, stalled int, hold bool, dead *sessionUnusable) {
 	// Both keys are resolved before any early return, so an invalid
 	// nudge_idle_seconds warns even when nudge_max=0 turns the push off
 	// (2nd review, F1).
 	max := nudgeMax(ctx, env)
 	idle := nudgeIdleSeconds(ctx, env)
 	if max <= 0 {
-		return false, 0, false
+		return false, 0, false, nil
 	}
 	address := rosterAddress(sd, agent)
 	if address == "" {
-		return false, 0, false
+		return false, 0, false, nil
 	}
 	if !nudgeTaskActive(sd, agent) {
-		return false, 0, false
+		return false, 0, false, nil
 	}
 	if report == "" || reportNonEmpty(sd, agent, report) {
-		return false, 0, false
+		return false, 0, false, nil
 	}
 	unlock, err := core.TryLockPath(filepath.Join(sd, "wait", agent+".nudges.lock"))
 	if err != nil {
 		// The lock is held by another wait mid-push, or cannot be taken:
 		// no push this round, the agent keeps being watched.
-		return false, 0, true
+		return false, 0, true, nil
 	}
 	defer unlock()
 	count, refused, lastSend := nudgeState(sd, agent, task)
-	if nudgeStalled(sd, agent, report, idle, lastSend) {
+	due := nudgeStalled(sd, agent, report, idle, lastSend)
+	screen := ""
+	if count > 0 || (due && int64(count) < max) {
+		screen, _ = readScreen(svc, agent, "recent-unwrapped", intPtr(sessionScreenLines))
+	}
+	if count > 0 && ProviderRefusalMarker(screen) == "" {
+		if shown, ok := repeatedSessionError(composerless(screen, rosterKind(sd, agent)), nudgeMessage(report)); ok {
+			// A report published while the screen was read wins: the next
+			// poll settles it.
+			if reportNonEmpty(sd, agent, report) {
+				return false, 0, true, nil
+			}
+			return false, 0, false, &sessionUnusable{cause: sessionUnusableCause + shown, nudges: count, next: "soho reopen " + agent + " --redispatch"}
+		}
+	}
+	if due {
 		if int64(count) >= max {
-			return false, count, false
+			return false, count, false, nil
 		}
 		// SOH-616: the send is bounded by the wait's remaining time: when
 		// the deadline passes during a slow send, the context expires, the
@@ -198,8 +219,12 @@ func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env pla
 		if sent {
 			count++
 			nudgeWrite(sd, agent, task, count, refused, platform.Now().Unix())
-			sendWarning(fmt.Sprintf("nudged %s (%d/%d): no report at %s", agent, count, max, report))
-			return true, 0, false
+			warning := fmt.Sprintf("nudged %s (%d/%d): no report at %s", agent, count, max, report)
+			if shown := lastScreenError(screen, rosterKind(sd, agent)); shown != "" {
+				warning += "; " + screenErrorLabel + shown
+			}
+			sendWarning(warning)
+			return true, 0, false, nil
 		}
 		// Decision 4: a refusal (the hc idle guard found the worker working,
 		// a person's prompt, or any other failure) consumes no budget — the
@@ -210,7 +235,7 @@ func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env pla
 			sendWarning(fmt.Sprintf("nudge of '%s' was refused; the push will be retried on the next round", agent))
 			nudgeWrite(sd, agent, task, count, true, lastSend)
 		}
-		return true, 0, false
+		return true, 0, false, nil
 	}
 	// Not stalled yet. While the budget lasts and the idle clock is known,
 	// the agent keeps being watched until the push is due: settled_grace
@@ -220,7 +245,16 @@ func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env pla
 	// slice, F1). With an accepted send on record the same holds through the
 	// amendment's spacing. With an unknown clock (no readable `since` marker
 	// and no send) today's path stands, so a wait never holds forever.
-	return false, 0, lastSend > 0 || (int64(count) < max && nudgeClockKnown(sd, agent))
+	return false, 0, lastSend > 0 || (int64(count) < max && nudgeClockKnown(sd, agent)), nil
+}
+
+// sessionUnusable is the outcome of a session that answers every message with
+// the same error: the cause the wait reports, the accepted push count and the
+// command that opens a fresh worker.
+type sessionUnusable struct {
+	cause  string
+	nudges int
+	next   string
 }
 
 // nudgeClockKnown reports whether the probe's `since` marker is readable, so

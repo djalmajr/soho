@@ -287,6 +287,12 @@ Only `Files changed` sections make claims: naming a file in another section neve
 - **Lost codex server connection:** a pane shows `Server connection could not be restored` or `Automatic reconnect could not restore this session`, possibly with a ticking `Reconnect failed` timer that keeps Herdr's state `working`. A line starting with either terminal message in the bottom ten non-empty lines makes `wait`, `status`, or a waiting `dispatch` return `provider-error` (exit 14) on the first observation, including while working. Run `soho reopen <agent> --force`, then dispatch the task again with a resume note; the worktree keeps its diff. An ordinary `Reconnecting… 2/5` retry is not a terminal stop. No automatic retry is sent.
 - A `Model unavailable on <plan>` refusal in the provider detector's last ten non-empty lines ends `wait` or a waiting `dispatch` with `provider-error` (exit 14), preserving the sanitized line as `cause` without retrying; the detector is kind-agnostic (the shape was first recorded on Cursor plans, a kind retired in 0.5.0), and on a plan that rejects fixed-setting variants the fix is the model without an effort suffix.
 
+## Every message gets the same error (exit 14, `session_unusable`)
+
+- **Symptom:** `wait` returns `provider-error` with `session_unusable: true`, the number of `nudges` and `next`; its `cause` starts with `the session answers every message with the same error:`.
+- **Cause:** the provider refuses the history of the session, so every new message gets the same error. soho reads it from the screen: the error line, its own nudge (bare, or in one `<hc from="…">` wrapper), and the same error as the first content after it, with nothing else after it. One line that ends in a duration after `·` or `for` may close each turn. It reads no provider text and changes no model or assistant; any other screen keeps the nudge budget.
+- **Do:** run the command in `next` (`soho reopen <agent> --redispatch`); `wait` never runs it. Before that, the `nudged …` warning and `status` already name an error the screen ends with (`last error on screen:`); soho skips the composer of claude, codex, pi and opencode; text it does not recognize below the error hides it.
+
 ## `doctor --fix` will not pick 3 or 4
 
 - **Symptom:** `doctor --fix` exits 2 and the config file is unchanged.

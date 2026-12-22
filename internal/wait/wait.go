@@ -1949,7 +1949,24 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				// again and nothing is emitted this round, like the
 				// capacity retry. The counter is the persisted wait-file,
 				// so the --wake observer shares the budget.
-				push, stalled, hold := nudgeAtSettlement(sd, agent, report, task, ctx, env, svc, deadline)
+				push, stalled, hold, dead := nudgeAtSettlement(sd, agent, report, task, ctx, env, svc, deadline)
+				if dead != nil {
+					// SOH-976: the session answers every message with the same
+					// error. Nothing more is sent; reopen is the operator's
+					// command and wait never runs it.
+					fields := strings.Split(core.RosterLine(sd, agent), "\t")
+					kind, model, lane, role := field(fields, 2), field(fields, 8), field(fields, 11), TaskRole(sd, agent)
+					if lane == "" {
+						lane = core.LaneOfRole(ctx, role, env)
+					}
+					jsonLine(jsonjs.O("agent", agent, "status", "provider-error", "report", report, "lane", lane, "kind", kind, "model", model, "cause", dead.cause, "session_unusable", true, "nudges", dead.nudges, "next", dead.next))
+					sendWarning(fmt.Sprintf("provider error: agent '%s' lane=%s kind=%s model=%s : %s; run: %s", agent, showOr(lane, "?"), kind, showOr(model, "?"), dead.cause, dead.next))
+					settle(agent)
+					if WaitRank(14) > WaitRank(rc) {
+						rc = 14
+					}
+					break
+				}
 				if push || hold {
 					last[agent] = "working"
 					pending = append(pending, agent)
