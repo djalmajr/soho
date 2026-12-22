@@ -16,6 +16,7 @@ import (
 	"errors"
 	"io"
 	"path/filepath"
+	"reflect"
 	"regexp"
 	"strings"
 	"unicode"
@@ -85,6 +86,7 @@ var (
 	ErrInvalidInlineCfg     = errors.New("launch profile: inline configuration is not a single non-null JSON object")
 	ErrInvalidAgentsBuild   = errors.New("launch profile: agents or agents.build is not a JSON object")
 	ErrInvalidConfigDir     = errors.New("launch profile: configuration directory is malformed")
+	ErrInvalidBuildRules    = errors.New("launch profile: agents.build.permissions is not a JSON array")
 	ErrInvalidNativeProfile = errors.New("native launch profile is invalid")
 )
 
@@ -94,7 +96,8 @@ var (
 // generated model CLI arg, and exactly two per-child environment overrides
 // (OPENCODE_DISABLE_AUTOUPDATE=1 and OPENCODE_CONFIG_CONTENT carrying the
 // merged configuration that pins the exact requested provider/model at
-// root model, default_agent and agents.build.model), plus
+// root model, default_agent and agents.build.model and denies the question
+// tool at the end of agents.build.permissions), plus
 // OPENCODE_CONFIG_DIR set to the caller's explicit configuration directory
 // when it is nonempty. Malformed UTF-8 in the model or the inline
 // configuration is refused with the fixed value-free errors before any
@@ -172,12 +175,14 @@ func validateModelRef(model string) error {
 // buildOpencodeConfig renders the OPENCODE_CONFIG_CONTENT value: the caller's
 // inline configuration (an empty string is the empty object) merged with the
 // exact requested model at root model, default_agent and
-// agents.build.model. Every unrelated root, agents and build field — including
-// compaction, plugins, other agents and existing build settings — survives in
-// value; numbers stay json.Number literals so unknown data is never collapsed
+// agents.build.model, with the question tool denied by the last rule of
+// agents.build.permissions. Every unrelated root, agents and build field —
+// including compaction, plugins, other agents and existing build settings —
+// survives in value; numbers stay json.Number literals so unknown data is never collapsed
 // through a float round-trip. A non-object or trailing inline value, or a
-// non-object agents or agents.build, is refused with a value-free error
-// rather than erased.
+// non-object agents or agents.build, or a non-array
+// agents.build.permissions, is refused with a value-free error rather than
+// erased.
 func buildOpencodeConfig(model, inlineConfig string) ([]byte, error) {
 	root, err := decodeInlineConfig(inlineConfig)
 	if err != nil {
@@ -190,6 +195,9 @@ func buildOpencodeConfig(model, inlineConfig string) ([]byte, error) {
 		return nil, err
 	}
 	build["model"] = model
+	if err := denyQuestionTool(build); err != nil {
+		return nil, err
+	}
 
 	var buf bytes.Buffer
 	enc := json.NewEncoder(&buf)
@@ -254,6 +262,31 @@ func agentsBuildObject(root map[string]any) (map[string]any, error) {
 	}
 	agents["build"] = build
 	return build, nil
+}
+
+// denyQuestionTool makes the deny of opencode's question tool the last rule
+// of the build agent: nobody watches a worker's terminal, so a question would
+// wait until a person looks. opencode applies the last matching rule, so the
+// rule stands after every rule of the caller, one that allows the tool
+// included, and each of those stays in order. A list that already ends in
+// exactly this rule is left alone, so a second resolution of the rendered
+// document renders the same bytes. A value that is not an array, null
+// included, is refused rather than replaced.
+func denyQuestionTool(build map[string]any) error {
+	rules := []any{}
+	if value, present := build["permissions"]; present {
+		list, ok := value.([]any)
+		if !ok {
+			return ErrInvalidBuildRules
+		}
+		rules = list
+	}
+	deny := map[string]any{"action": "question", "resource": "*", "effect": "deny"}
+	if len(rules) > 0 && reflect.DeepEqual(rules[len(rules)-1], any(deny)) {
+		return nil
+	}
+	build["permissions"] = append(rules, deny)
+	return nil
 }
 
 // NativeStatusSupported reports whether a launch profile is supported for

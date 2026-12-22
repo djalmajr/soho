@@ -205,8 +205,8 @@ func TestCmdSpawnMcpArgvPosition(t *testing.T) {
 			t.Fatalf("exit=%d", code)
 		}
 		tail := startTail(t, f)
-		if got := strings.Join(tail, " "); got != "--effort high --strict-mcp-config" {
-			t.Fatalf("argv=%q, want --effort high --strict-mcp-config", got)
+		if got := strings.Join(tail, " "); got != "--effort high --strict-mcp-config --disallowedTools=AskUserQuestion" {
+			t.Fatalf("argv=%q, want --effort high --strict-mcp-config --disallowedTools=AskUserQuestion", got)
 		}
 	})
 

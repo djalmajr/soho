@@ -4,6 +4,7 @@ import (
 	"context"
 	"strings"
 	"time"
+	"unicode"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/kinds"
@@ -47,6 +48,63 @@ func resolveSpawnLaunchProfile(o spawnOptions, cwd, kind, model, effort string, 
 		}
 	}
 	return kinds.ResolveLaunch(kinds.LaunchRequest{Kind: kind, Model: model, Effort: effort, Transport: env.Get("SOHO_TRANSPORT"), TUIProfile: selector, InlineConfig: env.Get("OPENCODE_CONFIG_CONTENT"), ConfigDir: env.Get("OPENCODE_CONFIG_DIR")}, func(string) {})
+}
+
+// questionToolDeny is how one assistant denies, at launch, the tool that asks
+// the person an interactive question: nobody watches a worker's terminal, so
+// a worker at a question waits until somebody looks. args is what soho adds,
+// options are the spellings of the same option and tool is the denied name.
+type questionToolDeny struct {
+	args    []string
+	options []string
+	tool    string
+}
+
+var (
+	// claude's option takes a list, so the value rides in the same argument:
+	// a separate value would let the option swallow the argument after it.
+	claudeQuestionDeny = questionToolDeny{args: []string{"--disallowedTools=AskUserQuestion"}, options: []string{"--disallowedTools", "--disallowed-tools"}, tool: "AskUserQuestion"}
+	piQuestionDeny     = questionToolDeny{args: []string{"--exclude-tools", "ask_question"}, options: []string{"--exclude-tools", "-xt"}, tool: "ask_question"}
+)
+
+// carried reports whether args, up to any "--", already pass the option, and
+// whether its last occurrence names the tool. Neither assistant's help proves
+// that a repeated option joins the lists, so soho adds nothing to a launch
+// that passes one; the last occurrence denies the tool either way.
+func (d questionToolDeny) carried(args []string) (found, denied bool) {
+	end := optionsEnd(args)
+	for i := 0; i < end; i++ {
+		name, value, joined := strings.Cut(args[i], "=")
+		if !has(d.options, name) {
+			continue
+		}
+		found, denied = true, joined && listsTool(value, d.tool)
+		for !joined && i+1 < end && !strings.HasPrefix(args[i+1], "-") {
+			i++
+			denied = denied || listsTool(args[i], d.tool)
+		}
+	}
+	return found, denied
+}
+
+// listsTool reports tool as one whole item of a comma or space separated
+// list. A separator inside the parentheses of a rule does not split it.
+func listsTool(list, tool string) bool {
+	depth, start := 0, 0
+	for i, r := range list {
+		switch {
+		case r == '(':
+			depth++
+		case r == ')':
+			depth--
+		case depth == 0 && (r == ',' || unicode.IsSpace(r)):
+			if list[start:i] == tool {
+				return true
+			}
+			start = i + 1
+		}
+	}
+	return list[start:] == tool
 }
 
 func configuredSpawnRequest(o spawnOptions, kind string, args []string) transport.Start {

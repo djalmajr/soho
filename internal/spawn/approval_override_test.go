@@ -24,7 +24,7 @@ func TestSpawnCodexArgsOverrideApprovals(t *testing.T) {
 		{"combined", "codex", "auto", "--verbose", "--approve-for-me", []string{"--approve-for-me"}, []string{"--verbose", "--approve-for-me"}},
 		{"no-override", "codex", "auto", "", "", nil, []string{"--approve-for-me"}},
 		{"ordinary-args", "codex", "auto", "--verbose", "", nil, []string{"--approve-for-me", "--verbose"}},
-		{"claude", "claude", "auto", "-s danger-full-access", "", nil, []string{"--permission-mode", "auto", "-s", "danger-full-access"}},
+		{"claude", "claude", "auto", "-s danger-full-access", "", nil, []string{"--permission-mode", "auto", "--disallowedTools=AskUserQuestion", "-s", "danger-full-access"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newSpawnFixture(t, freshSpawnRules())
