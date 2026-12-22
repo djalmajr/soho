@@ -647,6 +647,12 @@ func LookupLaunch(stateDir, address string) (*Launch, error) {
 	if err != nil {
 		return nil, err
 	}
+	// Windows has no atomic no-follow open, so the read below refuses there
+	// before it looks at the path. Soho never records a managed launch on
+	// Windows: without this check, no pi worker could be closed.
+	if _, err := os.Lstat(path); os.IsNotExist(err) {
+		return nil, ErrNotManaged
+	}
 	var rec indexRecord
 	if err := readBoundedJSON(path, &rec); err != nil {
 		if os.IsNotExist(err) {

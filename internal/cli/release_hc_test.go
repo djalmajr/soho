@@ -1077,8 +1077,9 @@ func TestReleaseHcManagedPiMalformedIndexRefuses(t *testing.T) {
 	}
 }
 
+// It runs on Windows too: every pi worker that soho opens there has no index
+// entry (SOH-979).
 func TestReleaseHcGenuineUnindexedLegacyPiUsesHardClose(t *testing.T) {
-	skipUnlessManagedPiIndexReadable(t)
 	f := newReleaseHcFixture(t, []fakecli.Rule{
 		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
 		{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: releaseRecordWithArgv("t7", []string{"/bin/pi", "--model", "old"})},
