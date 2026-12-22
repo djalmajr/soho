@@ -1,12 +1,10 @@
 package setup
 
 import (
-	"fmt"
 	"os"
 	"path/filepath"
 	"strings"
 
-	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setuptext"
@@ -70,120 +68,6 @@ func claudeHookMask(content *string) uint8 {
 	return mask
 }
 
-// canonicalClaudeHooks computes the same merge for plan, preflight and write.
-// A duplicate Stop is stripped from the shared file; other duplicate events
-// require manual repair.
-func canonicalClaudeHooks(root string, before *string, plan bool, guards ...bool) (after *string, note string) {
-	merged := setuptext.SettingsHooksResult(before)
-	if len(guards) > 0 && guards[0] {
-		merged = setuptext.SettingsHooksGuardedResult(before)
-	}
-	if merged == nil {
-		return nil, ""
-	}
-	local := readOrRefuse(claudeSettingsPath(root, true), plan)
-	localMask := claudeHookMask(local)
-	if localMask == 0 {
-		return merged, ""
-	}
-	overlap := localMask & claudeHookMask(before)
-	if overlap != 0 {
-		// A duplicate Stop is stripped from the shared file and the normal
-		// merge continues. Other duplicate events keep the manual-repair
-		// warning instead of being silently rewritten.
-		cleaned := removeSohoHookText(before, "Stop", recognizedSohoCommands("Stop"))
-		if cleaned == nil && before != nil {
-			return nil, ""
-		}
-		var stopBit uint8
-		for i, event := range claudeHookEvents {
-			if event == "Stop" {
-				stopBit = 1 << i
-				break
-			}
-		}
-		if overlap&^stopBit != 0 {
-			return cleaned, claudeDuplicateHooksWarning
-		}
-		before = cleaned
-	}
-	// If every managed event is local, the shared file keeps only unrelated
-	// settings; any shared soho Stop is removed.
-	if localMask == claudeHookMaskFull() {
-		// The split stays local, but a shared file from the old three-hook
-		// generation must still lose its feedback entry.
-		cleaned := setuptext.RemoveFeedbackHook(before)
-		if cleaned == nil && before != nil {
-			return nil, ""
-		}
-		cleaned = removeSohoHookText(cleaned, "Stop", recognizedSohoCommands("Stop"))
-		if cleaned == nil && before != nil {
-			return nil, ""
-		}
-		return cleaned, claudeLocalHooksNote
-	}
-	// Preserve the shared value of each locally managed event; merge the
-	// missing events as usual so a partial local installation remains useful.
-	parsed, _ := jsonjs.Parse([]byte(*merged))
-	doc := parsed.(*jsonjs.Object)
-	hooksValue, _ := doc.Get("hooks")
-	hooks := hooksValue.(*jsonjs.Object)
-	var oldHooks *jsonjs.Object
-	if before != nil {
-		original, _ := jsonjs.Parse([]byte(*before))
-		if oldDoc, ok := original.(*jsonjs.Object); ok {
-			value, _ := oldDoc.Get("hooks")
-			oldHooks, _ = value.(*jsonjs.Object)
-		}
-	}
-	for i, event := range claudeHookEvents {
-		if localMask&(1<<i) == 0 {
-			continue
-		}
-		if oldHooks != nil {
-			if value, exists := oldHooks.Get(event); exists {
-				hooks.Set(event, value)
-				continue
-			}
-		}
-		hooks.Delete(event)
-	}
-	text := jsonjs.StringifyIndent(doc, 2) + "\n"
-	if localMask != 0 {
-		updated := removeSohoHookText(&text, "Stop", recognizedSohoCommands("Stop"))
-		if updated == nil {
-			return nil, ""
-		}
-		text = *updated
-	}
-	return &text, claudeLocalHooksNote
-}
-
-// localStopHookResult computes the Stop-only merge for an existing local
-// split. A local file with no recognized soho event is not a split and is
-// left alone; plain setup then writes the normal shared hooks instead.
-func localStopHookResult(root string, plan, guard bool) (before, after *string, split bool) {
-	file := claudeSettingsPath(root, true)
-	before = readOrRefuse(file, plan)
-	if before == nil || claudeHookMask(before) == 0 {
-		return nil, nil, false
-	}
-	if guard {
-		after = setuptext.SettingsHookStopGuardedResult(before)
-	} else {
-		after = setuptext.SettingsHookStopResult(before)
-	}
-	if after == nil {
-		if plan {
-			platform.DieFriction("setup --plan: could not merge hooks into "+file+" (setup would refuse it and leave the file untouched)", 4)
-		} else {
-			platform.DieFriction("could not merge Stop hook into "+file, 4)
-		}
-		return nil, nil, false
-	}
-	return before, after, true
-}
-
 // HookFileAction is what a hooks refresh does to one managed file, per the
 // hooks writer's own decision.
 type HookFileAction uint8
@@ -215,6 +99,28 @@ type HookFileDecision struct {
 	// the skip note without its trailing newline for a Skipped decision;
 	// empty for the other actions.
 	Reason string
+	// Before and After are the texts used by the pure hooks decision. After
+	// is nil for a missing file or a file removed by a local migration.
+	Before *string
+	After  *string
+	// Note is a warning or split note the writer prints for this decision.
+	Note string
+	// EventNames is the generated event inventory after the merge. EventsAdded
+	// and EventsRemoved describe the recognized soho events that change.
+	EventNames       []string
+	EventKeys        []string
+	EventsAdded      []string
+	EventsRemoved    []string
+	ReadFailure      bool
+	ParseFailure     bool
+	FeedbackRemoved  bool
+	FeedbackOnly     bool
+	SohoHooksRemoved bool
+	// Remove is set when a local migration removes an otherwise empty file.
+	Remove bool
+	// DestinationSkipNote is the shared-file preservation note used when a
+	// local destination is skipped but its shared migration would have run.
+	DestinationSkipNote string
 }
 
 // PreviewHooks answers, with no write, no refusal and no printed line, the
@@ -226,107 +132,30 @@ type HookFileDecision struct {
 // the same merges a no-migration refresh performs (never guarded), the same
 // tracking skip --local performs (wouldSkipLocalChange, over the same cache
 // the invocation carries), the same unmarked-pi leave-alone, and the same
-// unreadable/unpaired refusals the row has always named. A merge-unreadable
-// file keeps the row's refusal even where a tracked local file would first
-// hit the writer's skip note: the refusal claims no write, exactly as the
-// rows did before this function existed.
+// unreadable/unpaired refusals the row has always named. A tracked local
+// file follows the writer's skip note, including when its merge is malformed.
 func PreviewHooks(env platform.Env, root string, local bool, cache *SetupTracking) []HookFileDecision {
+	decision := DecideClaudeHooks(root, local, false, env, cache, false)
+	if !local && decision.Local.Action == HookFileRefused && decision.Shared.Action != HookFileRefused {
+		decision.Shared.Action = HookFileUnchanged
+		decision.Shared.After = decision.Shared.Before
+		decision.Shared.EventNames = nil
+		decision.Shared.EventKeys = nil
+		decision.Shared.EventsAdded = nil
+		decision.Shared.EventsRemoved = nil
+		decision.Shared.FeedbackRemoved = false
+		decision.Shared.FeedbackOnly = false
+		decision.Shared.SohoHooksRemoved = false
+		decision.Shared.Remove = false
+	}
 	decisions := []HookFileDecision{
-		previewHooksSettings(root, local, env, cache),
 		previewHooksCodex(root, local, env, cache),
 		previewHooksPi(root, local, env, cache),
 	}
-	if !local {
-		decisions = append(decisions, previewLocalStopHookDecision(root))
-	}
-	return decisions
-}
-
-// previewLocalStopHookDecision reports the canonical local Stop-only write
-// separately from the selected shared settings file.
-func previewLocalStopHookDecision(root string) HookFileDecision {
-	file := claudeSettingsPath(root, true)
-	refused := func(reason string) HookFileDecision {
-		return HookFileDecision{Rel: claudeLocalHookRel, File: file, Action: HookFileRefused, Reason: reason}
-	}
-	raw, err := platform.ReadTextFile(file)
-	if err != nil {
-		if os.IsNotExist(err) {
-			return HookFileDecision{Rel: claudeLocalHookRel, File: file, Action: HookFileUnchanged}
-		}
-		return refused("could not read " + file + ": " + err.Error())
-	}
-	before := &raw
-	if claudeHookMask(before) == 0 {
-		return HookFileDecision{Rel: claudeLocalHookRel, File: file, Action: HookFileUnchanged}
-	}
-	after := setuptext.SettingsHookStopResult(before)
-	if after == nil {
-		return refused("the hooks file is unreadable or unpaired: " + file)
-	}
-	if *before != *after {
-		return HookFileDecision{Rel: claudeLocalHookRel, File: file, Action: HookFileWrites}
-	}
-	return HookFileDecision{Rel: claudeLocalHookRel, File: file, Action: HookFileUnchanged}
-}
-
-// previewHooksSettings is the writer's decision for the selected Claude
-// settings file. Local mode uses the same setuptext merge the local writer
-// performs; canonical mode uses canonicalClaudeHooks, including the split
-// that keeps locally managed events out of the shared file. A missing file
-// is one the refresh creates, so it counts as a write. A file that cannot
-// be read or merged is refused with the writer's own reason.
-func previewHooksSettings(root string, local bool, env platform.Env, cache *SetupTracking) HookFileDecision {
-	rel := ".claude/settings.json"
 	if local {
-		rel = claudeLocalHookRel
+		return append([]HookFileDecision{decision.Local}, decisions...)
 	}
-	file := filepath.Join(root, filepath.FromSlash(rel))
-	refused := func(reason string) HookFileDecision {
-		return HookFileDecision{Rel: rel, File: file, Action: HookFileRefused, Reason: reason}
-	}
-	var before *string
-	raw, err := platform.ReadTextFile(file)
-	if err == nil {
-		before = &raw
-	} else if !os.IsNotExist(err) {
-		return refused("could not read " + file + ": " + err.Error())
-	}
-	if local {
-		merged := setuptext.SettingsHooksResult(before)
-		if merged == nil {
-			return refused("the hooks file is unreadable or unpaired: " + file)
-		}
-		if skip, note := wouldSkipLocalChange(root, rel, env, before, merged, cache); skip {
-			return HookFileDecision{Rel: rel, File: file, Action: HookFileSkipped, Reason: strings.TrimSuffix(note, "\n")}
-		}
-		if before == nil || *merged != *before {
-			return HookFileDecision{Rel: rel, File: file, Action: HookFileWrites}
-		}
-		return HookFileDecision{Rel: rel, File: file, Action: HookFileUnchanged}
-	}
-	// Canonical mode reads the local settings file too; a file that cannot
-	// be read is one the writer's readOrRefuse refuses, so the preview
-	// refuses it without running canonicalClaudeHooks into that refusal.
-	localFile := claudeSettingsPath(root, true)
-	if _, err := platform.ReadTextFile(localFile); err != nil && !os.IsNotExist(err) {
-		return refused("could not read " + localFile + ": " + err.Error())
-	}
-	after, note := canonicalClaudeHooks(root, before, true)
-	if after == nil {
-		if before == nil && note != "" {
-			return HookFileDecision{Rel: rel, File: file, Action: HookFileUnchanged}
-		}
-		return refused("the hooks file is unreadable or unpaired: " + file)
-	}
-	// The writer writes exactly when the canonical result is text that
-	// differs from the file as it stands; a note with no change (the local
-	// hooks stay where they are, or a duplicate needs manual repair) is a
-	// refresh that changes nothing.
-	if before == nil || *after != *before {
-		return HookFileDecision{Rel: rel, File: file, Action: HookFileWrites}
-	}
-	return HookFileDecision{Rel: rel, File: file, Action: HookFileUnchanged}
+	return []HookFileDecision{decision.Shared, decisions[0], decisions[1], decision.Local}
 }
 
 // previewHooksCodex is the writer's decision for .codex/hooks.json: the
@@ -411,97 +240,7 @@ func sharedHooksMigration(root string) (string, *string) {
 	if err != nil {
 		return file, nil
 	}
-	merged := setuptext.SettingsHooksResult(&before)
-	if merged == nil {
-		return file, nil
-	}
-	original, _ := jsonjs.Parse([]byte(before))
-	parsed, _ := jsonjs.Parse([]byte(*merged))
-	document := parsed.(*jsonjs.Object)
-	originalDoc, ok := original.(*jsonjs.Object)
-	if !ok {
-		return file, nil
-	}
-	originalHooks, _ := originalDoc.Get("hooks")
-	oldHooks, ok := originalHooks.(*jsonjs.Object)
-	if !ok {
-		return file, nil
-	}
-	value, _ := document.Get("hooks")
-	hooks := value.(*jsonjs.Object)
-	changed := false
-	for _, event := range claudeMigrationHookEvents {
-		old, exists := oldHooks.Get(event)
-		oldRows, _ := old.([]any)
-		known := recognizedSohoCommands(event)
-		if !exists || !rowsContainSoho(oldRows, known) {
-			// The shared file carries no soho command for this event: the
-			// merge's appended row must not land in it; keep the file's own
-			// value (or the absence of it).
-			if exists {
-				hooks.Set(event, old)
-			} else {
-				hooks.Delete(event)
-			}
-			continue
-		}
-		// Compare by content, not by row count: a mixed row survives the
-		// merge with only its foreign entries, so the count no longer tells
-		// whether the shared file still carries soho commands.
-		changed = true
-		target := rowsWithoutSoho(oldRows, known)
-		if len(target) > 0 {
-			hooks.Set(event, target)
-		} else {
-			hooks.Delete(event)
-		}
-	}
-	if !changed {
-		return file, nil
-	}
-	if len(hooks.Keys()) == 0 {
-		document.Delete("hooks")
-	}
-	after := jsonjs.StringifyIndent(document, 2) + "\n"
-	return file, &after
-}
-
-func printSharedHooksDestinationSkipped(root string, env platform.Env, cache *setupTracking) {
-	if _, after := sharedHooksMigration(root); after != nil {
-		reason := "its tracking status could not be determined"
-		if cache.status(root, claudeLocalHookRel, env) == trackingTracked {
-			reason = "it is tracked"
-		}
-		fmt.Fprintf(platform.Stdout, "shared .claude/settings.json keeps its soho hooks because the local destination was left untouched: %s\n", reason)
-	}
-}
-
-func migrateSharedHooks(root string, env platform.Env, cache *setupTracking) {
-	file, after := sharedHooksMigration(root)
-	if after == nil {
-		return
-	}
-	if warning := sharedHooksTrackingWarning(cache.status(root, ".claude/settings.json", env)); warning != "" {
-		core.Warn(warning, "", "setup")
-		return
-	}
-	if sharedHooksMigrationEmpties(after) {
-		// Only soho hooks were in the untracked shared file: remove it rather
-		// than leave an empty {} behind (SOH-290).
-		if err := os.Remove(file); err != nil && !os.IsNotExist(err) {
-			platform.DieFriction("could not remove "+file, 4)
-		}
-		return
-	}
-	if err := platform.AtomicWrite(file, *after); err != nil {
-		platform.DieFriction("could not migrate hooks from "+file, 4)
-	}
-}
-
-// sharedHooksMigrationEmpties reports whether the migrated shared settings
-// hold nothing at all once the soho hooks are gone.
-func sharedHooksMigrationEmpties(after *string) bool {
-	return after != nil && strings.TrimSpace(*after) == "{}"
+	return file, sharedClaudeHooksMigrationResult(&before)
 }
 
 func sharedHooksTrackingWarning(status fileTracking) string {
@@ -537,6 +276,9 @@ func recognizedSohoCommands(event string) []string {
 func removeSohoHookText(content *string, event string, known []string) *string {
 	if content == nil {
 		return nil
+	}
+	if strings.TrimSpace(*content) == "" {
+		return content
 	}
 	parsed, err := jsonjs.Parse([]byte(*content))
 	if err != nil {

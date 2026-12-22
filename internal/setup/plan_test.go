@@ -332,13 +332,13 @@ func TestPreviewHooksUnreadableLocalStopRefusal(t *testing.T) {
 	t.Fatalf("no local Stop decision in %+v", decisions)
 }
 
-func TestSetupPlanLocalStopRefusalMatchesShared(t *testing.T) {
+func TestSetupPlanLocalStopRefusalIsReported(t *testing.T) {
 	root, env, ctx := tm5LocalFixture(t)
 	writeLocalSetupFixtureFile(t, root, claudeLocalHookRel, `{"hooks":{"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"Stop":{}}}`)
 	writeLocalSetupFixtureFile(t, root, ".claude/settings.json", `{}`)
 	code, out, msg := runSetupWrite([]string{"--plan"}, ctx, env, root)
-	if code != 4 || !strings.Contains(msg, "setup --plan: could not merge hooks into") || !strings.Contains(msg, "settings.local.json") {
-		t.Fatalf("code=%d out=%s msg=%q; want the shared-file plan refusal", code, out, msg)
+	if code != 0 || !strings.Contains(out, "# would refuse ") || !strings.Contains(out, "settings.local.json") || !strings.Contains(out, "(setup would leave it untouched)") {
+		t.Fatalf("code=%d out=%s msg=%q; want the local refusal row and a continuing plan", code, out, msg)
 	}
 }
 

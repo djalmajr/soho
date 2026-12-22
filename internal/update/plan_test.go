@@ -373,26 +373,30 @@ func TestHooksPartForStates(t *testing.T) {
 			t.Fatalf("part.Detail = %q, want both missing files named", part.Detail)
 		}
 	})
-	t.Run("canonical split hooks are unchanged (local reminder, shared doctor)", func(t *testing.T) {
+	t.Run("canonical split hooks get only the local Stop hook (local reminder, shared doctor)", func(t *testing.T) {
 		root := t.TempDir()
 		writeFile(t, root, ".claude/settings.json", settingsWithEvent("SessionStart", setuptext.SetupHookDoctor()))
 		writeFile(t, root, ".claude/settings.local.json", settingsWithEvent("UserPromptSubmit", setuptext.SetupHookReminder()))
 		currentCodex(t, root)
 		currentPi(t, root)
 		part := hooksRow(t, "", root, false)
-		if part.State != StateUnchanged {
-			t.Fatalf("part = %+v, want unchanged: the canonical writer leaves the split hooks alone", part)
+		// The refresh leaves the split events alone and adds Stop to the local
+		// file, so the row names that file and not the shared one.
+		if part.State != StateDiffers || part.Detail != filepath.Join(root, ".claude", "settings.local.json") {
+			t.Fatalf("part = %+v, want differs on the local file only", part)
 		}
 	})
-	t.Run("canonical split hooks are unchanged (local doctor, shared reminder)", func(t *testing.T) {
+	t.Run("canonical split hooks get only the local Stop hook (local doctor, shared reminder)", func(t *testing.T) {
 		root := t.TempDir()
 		writeFile(t, root, ".claude/settings.json", settingsWithEvent("UserPromptSubmit", setuptext.SetupHookReminder()))
 		writeFile(t, root, ".claude/settings.local.json", settingsWithEvent("SessionStart", setuptext.SetupHookDoctor()))
 		currentCodex(t, root)
 		currentPi(t, root)
 		part := hooksRow(t, "", root, false)
-		if part.State != StateUnchanged {
-			t.Fatalf("part = %+v, want unchanged: the canonical writer leaves the split hooks alone", part)
+		// The refresh leaves the split events alone and adds Stop to the local
+		// file, so the row names that file and not the shared one.
+		if part.State != StateDiffers || part.Detail != filepath.Join(root, ".claude", "settings.local.json") {
+			t.Fatalf("part = %+v, want differs on the local file only", part)
 		}
 	})
 	t.Run("both events local: shared file untouched", func(t *testing.T) {
@@ -833,6 +837,8 @@ func TestHooksRowEqualsRefreshChanges(t *testing.T) {
 			rels := []string{".claude/settings.json", ".codex/hooks.json", ".pi/extensions/soho-inbound.ts"}
 			if tc.local {
 				rels[0] = ".claude/settings.local.json"
+			} else {
+				rels = append(rels, ".claude/settings.local.json")
 			}
 			before := map[string]string{}
 			for _, r := range rels {
