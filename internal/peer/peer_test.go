@@ -33,6 +33,7 @@ func TestMain(m *testing.M) {
 	// emitted ones byte for byte.
 	peerNow = func() time.Time { return peerTestNow }
 	fakecli.Main()
+	testutil.RefuseTempInRepository()
 	home, homeCleanup, err := testutil.NewTestHome()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

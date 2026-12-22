@@ -17,6 +17,8 @@ An optional `Orchestrator files` brief section uses the Owned files pattern rule
 
 Never run `git stash`: the stash stack is shared between the worktrees of the repository, so stashing there can hide, mix or restore changes of another worktree.
 
+When a command changed a file outside your task, stop and report the path first. Do not restore it: `git checkout` and `git restore` on a file that was already modified destroy uncommitted work of the owner.
+
 Use the project's default build cache (or the one the brief names); never create a cache or build-output directory per run or slice (no fresh GOCACHE) — the disposable copy's own build output (CARGO_TARGET_DIR=<copy>/target) is the only exception, and it goes away with the copy.
 An explicit Active collaboration section controls the review cycle when present: publish typed events and questions only to your assigned counterpart, preserve each round's report, and leave finalization to the orchestrator. Without that section, the normal report contract applies.
 
