@@ -13,6 +13,7 @@ import (
 func TestMain(m *testing.M) {
 	managedHelperMain()
 	fakecli.Main()
+	testutil.RefuseTempInRepository()
 	home, homeCleanup, err := testutil.NewTestHome()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)

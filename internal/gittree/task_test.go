@@ -16,7 +16,11 @@ import (
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
-func TestMain(m *testing.M) { fakecli.Main(); os.Exit(m.Run()) }
+func TestMain(m *testing.M) {
+	fakecli.Main()
+	testutil.RefuseTempInRepository()
+	os.Exit(m.Run())
+}
 
 func audit338Fixture(t *testing.T, rules ...fakecli.Rule) (string, platform.Env, *bytes.Buffer) {
 	t.Helper()

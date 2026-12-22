@@ -43,6 +43,7 @@ func TestMain(m *testing.M) {
 	SetCodexNoDaemonForTest(false)
 	testutil.CalmPressure()
 	fakecli.Main()
+	testutil.RefuseTempInRepository()
 	home, homeCleanup, err := testutil.NewTestHome()
 	if err != nil {
 		fmt.Fprintln(os.Stderr, err)
