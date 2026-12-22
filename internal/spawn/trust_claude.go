@@ -25,10 +25,11 @@ func claudeTrustArgs(o spawnOptions, kind string, ctx *core.Config, env platform
 	return args
 }
 
-// claudeTrustWorkerEnv is the environment the fresh Claude launch really
-// starts with: the caller, then the explicit worker channels, the config-dir
-// override and finally the env-drop filter. Keep a private copy so resolving
-// the trust file never changes the caller's environment.
+// claudeTrustWorkerEnv is the environment the trust root probe runs with, and
+// on the legacy transport the one the trust file is resolved from: the caller,
+// then the explicit worker channels, the config-dir override and finally the
+// env-drop filter. Keep a private copy so resolving the trust file never
+// changes the caller's environment.
 func claudeTrustWorkerEnv(o spawnOptions, env platform.Env) platform.Env {
 	effective := effectivePreSpawnEnv(env, &o)
 	withConfigDir := platform.Env(configDirOverrides(o, "claude", effective))
@@ -41,6 +42,61 @@ func claudeTrustWorkerEnv(o spawnOptions, env platform.Env) platform.Env {
 		}
 	}
 	return out
+}
+
+// claudeConfigDirEnv moves the file Claude reads its trust entries from.
+const claudeConfigDirEnv = "CLAUDE_CONFIG_DIR"
+
+// claudeTrustLoginShellNote follows the success line when a login shell runs
+// before the worker: the profile runs after the launch environment, and soho
+// cannot know whether it sets or replaces the variable.
+const claudeTrustLoginShellNote = "; login_shell=on: a shell profile that sets " + claudeConfigDirEnv + " makes the worker read another file"
+
+// claudeEnvDropped reports whether --env-drop removes name from the native
+// worker. The match is exact, like the filter at the worker's final exec.
+func claudeEnvDropped(o spawnOptions, name string) bool {
+	for _, dropped := range o.envDrop {
+		if dropped == name {
+			return true
+		}
+	}
+	return false
+}
+
+// claudeSentConfigDir is the config directory the native Core launch itself
+// sends to the worker: worker.env, then --env-from, then the launch profile,
+// then config_dir, unless --env-drop removes it. The caller's own variable is
+// not sent, so it does not count.
+func claudeSentConfigDir(o spawnOptions) string {
+	if claudeEnvDropped(o, claudeConfigDirEnv) {
+		return ""
+	}
+	return configDirOverrides(o, "claude", preSpawnEnvOverrides(&o))[claudeConfigDirEnv]
+}
+
+// claudeTrustDir is the directory of the .claude.json the worker reads, and
+// the note the success line carries when soho cannot be sure of it. The legacy
+// transport reads the variable from workerEnv; native Core reads only what the
+// launch sends and resolves a relative value from the worker's cwd.
+func claudeTrustDir(o spawnOptions, env, workerEnv platform.Env) (dir, note string) {
+	if env.Get("SOHO_TRANSPORT") == "hc" {
+		dir = claudeSentConfigDir(o)
+		if o.loginShell != "" && !claudeEnvDropped(o, claudeConfigDirEnv) {
+			note = claudeTrustLoginShellNote
+		}
+		if dir != "" && !filepath.IsAbs(dir) {
+			dir = filepath.Join(o.cwd, dir)
+		}
+	} else {
+		dir = workerEnv.Get(claudeConfigDirEnv)
+	}
+	if dir == "" {
+		dir = workerEnv.Get("HOME")
+	}
+	if dir == "" {
+		dir = workerEnv.Get("USERPROFILE")
+	}
+	return dir, note
 }
 
 // seedClaudeTrustCwd applies the persistent Claude workspace-trust entry for
@@ -58,13 +114,7 @@ func seedClaudeTrustCwd(o spawnOptions, env platform.Env) {
 		claudeTrustWarning(o.name, reason)
 		return
 	}
-	configDir := workerEnv.Get("CLAUDE_CONFIG_DIR")
-	if configDir == "" {
-		configDir = workerEnv.Get("HOME")
-		if configDir == "" {
-			configDir = workerEnv.Get("USERPROFILE")
-		}
-	}
+	configDir, note := claudeTrustDir(o, env, workerEnv)
 	if configDir == "" {
 		claudeTrustWarning(o.name, "cannot resolve configuration directory")
 		return
@@ -74,7 +124,7 @@ func seedClaudeTrustCwd(o spawnOptions, env platform.Env) {
 		claudeTrustWarning(o.name, reason)
 		return
 	}
-	_, _ = fmt.Fprintf(platform.Stderr, "spawn: trust_cwd: trusted %s in %s for '%s'\n", text.QuoteControls(root), text.QuoteControls(file), text.QuoteControls(o.name))
+	_, _ = fmt.Fprintf(platform.Stderr, "spawn: trust_cwd: trusted %s in %s for '%s'%s\n", text.QuoteControls(root), text.QuoteControls(file), text.QuoteControls(o.name), note)
 }
 
 func claudeTrustWarning(name, reason string) {
