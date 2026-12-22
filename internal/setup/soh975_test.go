@@ -526,3 +526,29 @@ func TestSoh975PreviewsReportNoWriteForACurrentFile(t *testing.T) {
 		})
 	}
 }
+
+// A managed event that holds only another tool's rows in the shared file stays
+// as written, and gains no soho row, when the local file owns that event.
+func TestSoh975ForeignOnlyManagedEventStays(t *testing.T) {
+	foreign := soh975Event("UserPromptSubmit",
+		"      null", soh975Row("*", soh975Entry(`other-tool \u0061`, `"n": 9007199254740993`)))
+	t.Run("local migration", func(t *testing.T) {
+		root, env, ctx := setupWriteFixture(t)
+		writeLocalSetupFixtureFile(t, root, soh975Shared, soh975Doc(soh975Events(foreign, soh975Stop)))
+		soh975Setup(t, ctx, env, root, "--local")
+		soh975Want(t, root, soh975Shared, soh975Doc(foreign))
+	})
+	t.Run("canonical partial split", func(t *testing.T) {
+		root, env, ctx := setupWriteFixture(t)
+		writeLocalSetupFixtureFile(t, root, soh975Shared, soh975Doc(foreign))
+		writeLocalSetupFixtureFile(t, root, soh975Local, soh975Doc(soh975Reminder))
+		soh975Setup(t, ctx, env, root)
+		soh975Want(t, root, soh975Shared, soh975Doc(soh975Events(foreign, soh975Doctor)))
+	})
+	t.Run("null row beside a removed soho row", func(t *testing.T) {
+		root, env, ctx := setupWriteFixture(t)
+		writeLocalSetupFixtureFile(t, root, soh975Shared, soh975Doc(soh975Event("Stop", "      null", soh975Row("", soh975Entry("soho hook stop")))))
+		soh975Setup(t, ctx, env, root, "--local")
+		soh975Want(t, root, soh975Shared, soh975Doc(soh975Event("Stop", "      null")))
+	})
+}
