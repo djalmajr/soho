@@ -109,7 +109,7 @@ func TestResolveLaunchProfile_NativeOpencodeExact(t *testing.T) {
 	// exactly the three pinned entries. The effort is launch-only and is
 	// appended to both model references; the stored model remains separate.
 	launchModel := model + "#high"
-	want := `{"agents":{"build":{"model":"` + launchModel + `"}},"default_agent":"build","model":"` + launchModel + `"}`
+	want := `{"agents":{"build":{"model":"` + launchModel + `","permissions":[{"action":"question","effect":"deny","resource":"*"}]}},"default_agent":"build","model":"` + launchModel + `"}`
 	if cfg != want {
 		t.Fatalf("empty-inline config bytes:\n got %s\nwant %s", cfg, want)
 	}

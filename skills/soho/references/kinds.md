@@ -77,6 +77,17 @@ For `pi`, `full` and `unsandboxed` pass `--approve`, which trusts the project-lo
 
 Not bypassed by the skill (pass after `--` if you accept it): Codex `--dangerously-bypass-hook-trust`; first-visit workspace-trust dialogs of the other kinds.
 
+## Interactive questions
+
+Nobody watches a worker's terminal, so the launch denies the assistant's tools that wait for a person where there is a verified way to do it:
+
+- `opencode` with the native profile (`transport=hc`, or legacy with `opencode_tui_profile=v2`): the last rule of `agents.build.permissions` in `OPENCODE_CONFIG_CONTENT` denies `question`. It applies after the global, project and agent-file rules; opencode's managed settings load later, and other agents keep their own rules.
+- `claude`: `--disallowedTools=AskUserQuestion,EnterPlanMode`. A question waits for an answer, and a worker that enters the plan mode stops at the "Exit plan mode?" dialog. Your own `--disallowedTools` and `--disallowed-tools` stay: claude joins repeated options, so soho adds only the names your args do not deny yet. `ExitPlanMode` stays, for a claude you start in the plan mode.
+- `pi` on native Core (macOS, Linux): `--exclude-tools ask_question` when `pi --help` declares that option. Your own `--exclude-tools` or `-xt` stays, and spawn warns that the tool may not be denied unless the last one covers `ask_question`, by name or by a `*` pattern.
+- Every other launch (`codex`, `grok`, `agy`, `fx`, `omp`, `crush`, `pi` or `opencode` elsewhere): only the prompt forbids questions.
+
+A reused idle worker keeps the arguments it started with. A `claude`, `codex` or `opencode` worker that stops at a question screen anyway ends `soho wait`, `--wake` included, with `question` and exit 7.
+
 ## Codex sandbox limits (`-s workspace-write`)
 
 `approvals: auto` selects automatic approval review below `full` in the order `ask < edits < auto < full < unsandboxed`: Claude and Grok `--permission-mode auto`, Codex `--approve-for-me`, agy `--mode auto`, OpenCode `--auto`, and no flag for pi. Codex's flag already selects the `workspace-write` sandbox, so Git, network and Windows runtime sandbox notes still apply. `doctor` warns only about `unsandboxed`, not `auto`. The shipped default is `auto`; choose `approvals=ask` explicitly to use the CLI's normal prompts.

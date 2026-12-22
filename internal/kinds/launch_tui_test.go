@@ -18,7 +18,7 @@ func TestResolveLaunchTUIV2Exact(t *testing.T) {
 			}
 			want := LaunchProfile{Name: "opencode-primary-v2", ExtraArgs: []string{"--standalone"}, EnvOverrides: map[string]string{
 				"OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_CONFIG_DIR": "/explicit/config space",
-				"OPENCODE_CONFIG_CONTENT": `{"agents":{"build":{"model":"供应商/模型/nested#变体","temperature":0.25},"other":{"model":"keep/other"}},"default_agent":"build","model":"供应商/模型/nested#变体","number":900719925474099312345,"plugins":["keep"]}`,
+				"OPENCODE_CONFIG_CONTENT": `{"agents":{"build":{"model":"供应商/模型/nested#变体","permissions":[{"action":"question","effect":"deny","resource":"*"}],"temperature":0.25},"other":{"model":"keep/other"}},"default_agent":"build","model":"供应商/模型/nested#变体","number":900719925474099312345,"plugins":["keep"]}`,
 			}}
 			if !reflect.DeepEqual(got, want) {
 				t.Fatalf("profile = %#v; want %#v", got, want)
@@ -118,7 +118,7 @@ func TestResolveLaunchTUICompatibility(t *testing.T) {
 	// HC ignores even hostile selectors, including on valid input.
 	for _, selector := range []string{"", "legacy", "v2", invalid} {
 		got, err := ResolveLaunch(LaunchRequest{Kind: "opencode", Model: "p/m", Transport: "hc", TUIProfile: selector}, nil)
-		want := LaunchProfile{Name: "opencode-primary-v2", ExtraArgs: []string{"--standalone"}, EnvOverrides: map[string]string{"OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_CONFIG_CONTENT": `{"agents":{"build":{"model":"p/m"}},"default_agent":"build","model":"p/m"}`}}
+		want := LaunchProfile{Name: "opencode-primary-v2", ExtraArgs: []string{"--standalone"}, EnvOverrides: map[string]string{"OPENCODE_DISABLE_AUTOUPDATE": "1", "OPENCODE_CONFIG_CONTENT": `{"agents":{"build":{"model":"p/m","permissions":[{"action":"question","effect":"deny","resource":"*"}]}},"default_agent":"build","model":"p/m"}`}}
 		if err != nil || !reflect.DeepEqual(got, want) {
 			t.Fatalf("HC selector isolation: %#v %v", got, err)
 		}
