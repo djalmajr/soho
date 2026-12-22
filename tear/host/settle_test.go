@@ -457,7 +457,11 @@ func TestNoStaleSettlementMarkerFacts(t *testing.T) {
 	if err := os.WriteFile(report, []byte("# r\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(sess, "task-report-"+agent+".json"), []byte(`{"version":1,"current":"`+report+`","task_report":"`+report+`","role":"implementer"}`), 0o600); err != nil {
+	pointer, err := json.Marshal(map[string]any{"version": 1, "current": report, "task_report": report, "role": "implementer"})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(sess, "task-report-"+agent+".json"), pointer, 0o600); err != nil {
 		t.Fatal(err)
 	}
 	if err := os.WriteFile(filepath.Join(sess, "wait", agent+".report-settled"), []byte("4\t123\t"+strconv.Quote(report)+"\n"), 0o600); err != nil {

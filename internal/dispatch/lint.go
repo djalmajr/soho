@@ -897,7 +897,7 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// path (absent to the wait) or a file that does not exist. It is a
 	// warning, never a refusal — the wait simply skips the check.
 	if value, found := declaredReviewValue(body); found {
-		if !filepath.IsAbs(value) {
+		if !wait.DeclaredPathAbs(value) {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Review: line that is not an absolute path: %s", brief, text.SanitizeCause(value)))
 		} else if _, statErr := os.Stat(value); statErr != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Review: line that names a file that does not exist: %s", brief, text.SanitizeCause(value)))
@@ -909,7 +909,7 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// not exist, warns and never refuses — but settle never treats it as a
 	// review, so no Review responses are counted from it.
 	if value, found := declaredPreviousValue(body); found {
-		if !filepath.IsAbs(value) {
+		if !wait.DeclaredPathAbs(value) {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Previous: line that is not an absolute path: %s", brief, text.SanitizeCause(value)))
 		} else if _, statErr := os.Stat(value); statErr != nil {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Previous: line that names a file that does not exist: %s", brief, text.SanitizeCause(value)))
@@ -1073,7 +1073,7 @@ func declaredPreviousValue(body string) (value string, found bool) {
 // a retry, never a review to answer.
 func DeclaredPrevious(body string) string {
 	value, _ := declaredPreviousValue(body)
-	if filepath.IsAbs(value) {
+	if wait.DeclaredPathAbs(value) {
 		return value
 	}
 	return ""
@@ -1120,7 +1120,7 @@ func spacedPathHints(brief, body string) []string {
 			// Only an absolute spelling that can be checked as written gets a
 			// hint. A relative value can resolve to a different object when
 			// the path is cleaned, so it stays silent rather than naming one.
-			if !filepath.IsAbs(full) {
+			if !wait.DeclaredPathAbs(full) {
 				break
 			}
 			if _, err := os.Stat(full); err != nil {

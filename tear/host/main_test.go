@@ -318,7 +318,7 @@ func TestTrialEnvScrubsWindowsHomeAndCacheRoots(t *testing.T) {
 }
 
 // fakeSohoHostSpawnFirst is fakeSohoHost for the spawn-then-release shape:
-// the script admits the spawn (exit 0) and writes the two side effects the
+// the stand-in admits the spawn (exit 0) and writes the two side effects the
 // product's spawn leaves and the trial's check reads — the session state
 // directory under SOHO_STATE_DIR and the name's roster row — then answers a
 // successful release (exit 0) by dropping the name's row, as the product
@@ -327,27 +327,19 @@ func TestTrialEnvScrubsWindowsHomeAndCacheRoots(t *testing.T) {
 func fakeSohoHostSpawnFirst(t *testing.T, code int) *host {
 	t.Helper()
 	h := &host{tmp: t.TempDir()}
-	script := filepath.Join(h.tmp, "spawn-then-soho")
-	body := "#!/bin/sh\n" +
-		"if [ \"$1\" = \"spawn\" ]; then\n" +
-		"  mkdir -p \"$SOHO_STATE_DIR/fake-session\"\n" +
-		"  printf '%s\\n' \"$6\" >> \"$SOHO_STATE_DIR/fake-session/agents.tsv\"\n" +
-		"  exit 0\n" +
-		"fi\n" +
-		"if [ \"$1\" = \"release\" ] && [ \"" + itoa(code) + "\" = \"0\" ]; then\n" +
-		"  f=\"$SOHO_STATE_DIR/fake-session/agents.tsv\"\n" +
-		"  if [ -f \"$f\" ]; then\n" +
-		"    grep -vx \"$2\" \"$f\" > \"$f.tmp\" || true\n" +
-		"    mv \"$f.tmp\" \"$f\"\n" +
-		"  fi\n" +
-		"fi\n" +
-		"exit " + itoa(code) + "\n"
-	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	h.sohoBin = script
+	h.sohoBin = writeFakeSoho(t, h.tmp, fakeSohoSpec{Code: code, SpawnFirst: true})
 	previous := theHost
 	theHost = h
 	t.Cleanup(func() { theHost = previous })
 	return h
+}
+
+// TestProgramNameBySystem holds the name every built program gets: Windows
+// starts only a file with an executable extension.
+func TestProgramNameBySystem(t *testing.T) {
+	for goos, want := range map[string]string{"windows": "hc.exe", "darwin": "hc", "linux": "hc"} {
+		if got := programName("hc", goos); got != want {
+			t.Errorf("programName on %s = %q, want %q", goos, got, want)
+		}
+	}
 }

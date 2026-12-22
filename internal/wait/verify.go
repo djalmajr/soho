@@ -343,7 +343,7 @@ func verifyDeclaredWorktree(body string) (string, verifyWorktreeState) {
 		} else if fields := strings.Fields(value); len(fields) > 0 {
 			tree = fields[0]
 		}
-		if filepath.IsAbs(tree) {
+		if DeclaredPathAbs(tree) {
 			return tree, verifyWorktreePath
 		}
 		return "", verifyWorktreeInvalid

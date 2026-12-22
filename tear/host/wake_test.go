@@ -1469,7 +1469,110 @@ func TestCloseWaitsForWakeSupervisors(t *testing.T) {
 	})
 }
 
-// fakeSohoHost is a host whose soho binary is a script exiting code: the
+// fakeSohoSpec is what the stand-in for the soho binary does: it prints Out
+// and exits Code. With SpawnFirst a spawn succeeds instead and writes the
+// session's roster row, and a release that exits 0 drops the row.
+type fakeSohoSpec struct {
+	Code       int
+	Out        string
+	SpawnFirst bool
+}
+
+// fakeSohoSource is the stand-in's program. A built program runs on every
+// system the host runs on; a shell script does not run on Windows. It reads
+// its spec from the file beside it, because the trial's environment carries
+// no variable of the test.
+const fakeSohoSource = `package main
+
+import (
+	"encoding/json"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+)
+
+func check(err error) {
+	if err != nil {
+		fmt.Fprintln(os.Stderr, "fake soho:", err)
+		os.Exit(99)
+	}
+}
+
+func main() {
+	self, err := os.Executable()
+	check(err)
+	data, err := os.ReadFile(self + ".json")
+	check(err)
+	var spec struct {
+		Code       int
+		Out        string
+		SpawnFirst bool
+	}
+	check(json.Unmarshal(data, &spec))
+	args := os.Args[1:]
+	if spec.SpawnFirst {
+		dir := filepath.Join(os.Getenv("SOHO_STATE_DIR"), "fake-session")
+		roster := filepath.Join(dir, "agents.tsv")
+		rows, _ := os.ReadFile(roster)
+		switch {
+		case args[0] == "spawn":
+			check(os.MkdirAll(dir, 0o755))
+			check(os.WriteFile(roster, append(rows, args[5]+"\n"...), 0o600))
+			return
+		case args[0] == "release" && spec.Code == 0 && len(rows) > 0:
+			kept := ""
+			for _, row := range strings.SplitAfter(string(rows), "\n") {
+				if strings.TrimSuffix(row, "\n") != args[1] {
+					kept += row
+				}
+			}
+			check(os.WriteFile(roster, []byte(kept), 0o600))
+		}
+	}
+	fmt.Print(spec.Out)
+	os.Exit(spec.Code)
+}
+`
+
+// fakeSohoProgram keeps the built stand-in for the whole test process.
+var fakeSohoProgram []byte
+
+// writeFakeSoho puts the stand-in with its spec into dir and returns its path.
+func writeFakeSoho(t *testing.T, dir string, spec fakeSohoSpec) string {
+	t.Helper()
+	if fakeSohoProgram == nil {
+		src := t.TempDir()
+		if err := os.WriteFile(filepath.Join(src, "main.go"), []byte(fakeSohoSource), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		built := filepath.Join(src, programName("fake-soho", runtime.GOOS))
+		cmd := exec.Command("go", "build", "-o", built, "main.go")
+		cmd.Dir = src
+		if out, err := cmd.CombinedOutput(); err != nil {
+			t.Fatalf("go build the soho stand-in: %v\n%s", err, out)
+		}
+		data, err := os.ReadFile(built)
+		if err != nil {
+			t.Fatal(err)
+		}
+		fakeSohoProgram = data
+	}
+	bin := filepath.Join(dir, programName("fake-soho", runtime.GOOS))
+	if err := os.WriteFile(bin, fakeSohoProgram, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	data, err := json.Marshal(spec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(bin+".json", data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return bin
+}
+
+// fakeSohoHost is a host whose soho binary is a stand-in exiting code: the
 // acts run through the real handler path (open → act → sohoStreams) with a
 // failing dependency, so a test proves the site's wiring, never a copied
 // decision.
@@ -1478,17 +1581,13 @@ func fakeSohoHost(t *testing.T, code int) *host {
 	return fakeSohoHostOut(t, code, "fake-soho-refusing\n")
 }
 
-// fakeSohoHostOut is fakeSohoHost with the script's stdout: the lane-full
+// fakeSohoHostOut is fakeSohoHost with the stand-in's stdout: the lane-full
 // refusal's {"status":"busy",…} line is the product's expected spawn answer
 // (internal/spawn/spawn.go busyLane), so a test can feed it.
 func fakeSohoHostOut(t *testing.T, code int, out string) *host {
 	t.Helper()
 	h := &host{tmp: t.TempDir()}
-	script := filepath.Join(h.tmp, "failing-soho")
-	if err := os.WriteFile(script, []byte("#!/bin/sh\necho "+strconv.Quote(out)+"\nexit "+itoa(code)+"\n"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	h.sohoBin = script
+	h.sohoBin = writeFakeSoho(t, h.tmp, fakeSohoSpec{Code: code, Out: out})
 	previous := theHost
 	theHost = h
 	t.Cleanup(func() { theHost = previous })

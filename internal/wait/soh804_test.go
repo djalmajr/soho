@@ -13,6 +13,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -340,6 +341,9 @@ func TestSoh804SkippedShapesCheckRealRootFiles(t *testing.T) {
 		}
 	})
 	t.Run("three_dots", func(t *testing.T) {
+		if runtime.GOOS == "windows" {
+			t.Skip("Windows drops trailing dots, so a directory named ... cannot exist there")
+		}
 		root := soh804Repo(t, map[string]string{".../owned.go": "one\ntwo\n"})
 		got := CitationWarnings("worker", "# Report\n\n- real `.../owned.go:3`.\n", root)
 		if len(got) != 1 || !strings.Contains(got[0].Message, "past the end of '.../owned.go' (2 lines)") {

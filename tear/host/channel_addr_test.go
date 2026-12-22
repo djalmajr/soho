@@ -361,8 +361,10 @@ func TestChannelFdsRules(t *testing.T) {
 			t.Fatalf("padded FDS descriptors = %d,%d; want %d,%d", inFile.Fd(), outFile.Fd(), requestR.Fd(), replyW.Fd())
 		}
 		closeChannel(in)
-		if _, err := inFile.Stat(); !errors.Is(err, os.ErrClosed) {
-			t.Fatalf("closeChannel left the FDS input open: stat error = %v, want os.ErrClosed", err)
+		// A second Close tells a closed file on every system; Stat on Windows
+		// reports the invalid handle instead of os.ErrClosed.
+		if err := inFile.Close(); !errors.Is(err, os.ErrClosed) {
+			t.Fatalf("closeChannel left the FDS input open: close error = %v, want os.ErrClosed", err)
 		}
 	})
 
@@ -561,7 +563,9 @@ func TestChannelAddrBracketStrip(t *testing.T) {
 
 func TestChannelSocketRejectsInvalidName(t *testing.T) {
 	soh848ClearChannelEnv(t)
-	t.Setenv("TEAR_HOST", string([]byte{0xff}))
+	// Half a surrogate pair: not UTF-8 on any system, and the one invalid
+	// name that a Windows environment, which holds UTF-16, keeps as set.
+	t.Setenv("TEAR_HOST", "\xed\xa0\x80")
 	t.Setenv("TEAR_SOCKET", "tcp://bad")
 	_, _, err := openChannel()
 	if err == nil || !strings.Contains(err.Error(), "host's name") {

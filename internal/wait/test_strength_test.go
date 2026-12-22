@@ -16,6 +16,7 @@ package wait
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 
@@ -107,7 +108,7 @@ func TestStrengthObligationMutantsMissing(t *testing.T) {
 		}
 		marker := filepath.Join(f.sd, "wait", "worker.test-strength-warned")
 		data, err := os.ReadFile(marker)
-		if err != nil || strings.Fields(string(data))[0] != `"`+f.report+`"` {
+		if err != nil || strings.Fields(string(data))[0] != strconv.Quote(f.report) {
 			t.Fatalf("the once-per-report marker is missing or wrong: %q %v", data, err)
 		}
 		if !strings.Contains(string(data), WarningTestStrengthMutants) {

@@ -43,6 +43,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"sort"
 	"strconv"
@@ -237,6 +238,15 @@ func repoRoot() (string, error) {
 	}
 }
 
+// programName is the file name a program needs to run on goos: Windows starts
+// only a file with an executable extension.
+func programName(name, goos string) string {
+	if goos == "windows" {
+		return name + ".exe"
+	}
+	return name
+}
+
 // build prepares the binaries every soho invocation runs: the real soho from
 // this worktree, the fake hc, and the fake pi assistant. The builds use the
 // project's default Go build cache; the outputs live under .tmp/soh823/.
@@ -245,9 +255,14 @@ func (h *host) build() error {
 	if err := os.MkdirAll(bin, 0o755); err != nil {
 		return err
 	}
-	h.sohoBin = filepath.Join(bin, "soho")
-	h.hcBin = filepath.Join(bin, "hc")
+	h.sohoBin = filepath.Join(bin, programName("soho", runtime.GOOS))
+	h.hcBin = filepath.Join(bin, programName("hc", runtime.GOOS))
 	h.piBin = filepath.Join(bin, "pi")
+	script := []byte("#!/bin/sh\nexit 0\n")
+	if runtime.GOOS == "windows" {
+		h.piBin += ".cmd"
+		script = []byte("@exit /b 0\r\n")
+	}
 	build := func(out, pkg string) error {
 		cmd := exec.Command("go", "build", "-o", out, pkg)
 		cmd.Dir = h.root
@@ -263,10 +278,9 @@ func (h *host) build() error {
 		return err
 	}
 	// The fake pi assistant: spawn looks the kind's executable up on PATH and
-	// the fake core never runs it, so an exit-0 shell script is the minimum
-	// that admits a worker.
+	// the fake core never runs it, so an exit-0 script is the minimum that
+	// admits a worker (a .cmd on Windows, the form npm installs there).
 	if _, err := os.Stat(h.piBin); err != nil {
-		script := []byte("#!/bin/sh\nexit 0\n")
 		if err := os.WriteFile(h.piBin, script, 0o755); err != nil {
 			return err
 		}
