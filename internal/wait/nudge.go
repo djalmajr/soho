@@ -130,6 +130,13 @@ func nudgeMessage(report string) string {
 	return "Your brief is not finished: no report at " + report + ". Continue from your checklist; when everything is done, write the report and reply with its path."
 }
 
+// stalledErrorNote reads the screen for the warning of a spent budget, so the
+// operator sees why the pushes did not move the worker.
+func stalledErrorNote(sd, agent string, svc transport.Services) string {
+	screen, _ := readScreen(svc, agent, "recent-unwrapped", intPtr(sessionScreenLines))
+	return lastErrorNote(screen, rosterKind(sd, agent))
+}
+
 // nudgeAtSettlement evaluates the push in the settled case, before the
 // settled-no-report line goes out (decision 1). It returns:
 //   - push: the worker stopped by the decision-2 criterion and the push
@@ -144,7 +151,8 @@ func nudgeMessage(report string) string {
 //     count of accepted pushes the line names in its stalled-after cause.
 //     0 otherwise;
 //   - dead: after at least one accepted push the recent screen shows the same
-//     error before and after it (SOH-976): nothing more is sent. It does not
+//     error before and after it, and the error is not a passing one
+//     (SOH-976): nothing more is sent. It does not
 //     wait for the stillness window. A screen that holds a provider refusal
 //     marker keeps the path above, so the refusal result stands. nil
 //     otherwise.
@@ -195,8 +203,11 @@ func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env pla
 	if count > 0 || (due && int64(count) < max) {
 		screen, _ = readScreen(svc, agent, "recent-unwrapped", intPtr(sessionScreenLines))
 	}
-	if count > 0 && ProviderRefusalMarker(screen) == "" {
-		if shown, ok := repeatedSessionError(composerless(screen, rosterKind(sd, agent)), nudgeMessage(report)); ok {
+	// The composer and the blank rows above it are no content: without them a
+	// refusal on a tall screen stays inside the lines the marker is read from.
+	content := strings.TrimRight(composerless(screen, rosterKind(sd, agent)), " \t\r\n")
+	if count > 0 && ProviderRefusalMarker(content) == "" {
+		if shown, ok := repeatedSessionError(content, nudgeMessage(report)); ok {
 			// A report published while the screen was read wins: the next
 			// poll settles it.
 			if reportNonEmpty(sd, agent, report) {
@@ -220,10 +231,7 @@ func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env pla
 			count++
 			nudgeWrite(sd, agent, task, count, refused, platform.Now().Unix())
 			warning := fmt.Sprintf("nudged %s (%d/%d): no report at %s", agent, count, max, report)
-			if shown := lastScreenError(screen, rosterKind(sd, agent)); shown != "" {
-				warning += "; " + screenErrorLabel + shown
-			}
-			sendWarning(warning)
+			sendWarning(warning + lastErrorNote(screen, rosterKind(sd, agent)))
 			return true, 0, false, nil
 		}
 		// Decision 4: a refusal (the hc idle guard found the worker working,
@@ -248,7 +256,7 @@ func nudgeAtSettlement(sd, agent, report, task string, ctx *core.Config, env pla
 	return false, 0, lastSend > 0 || (int64(count) < max && nudgeClockKnown(sd, agent)), nil
 }
 
-// sessionUnusable is the outcome of a session that answers every message with
+// sessionUnusable is the outcome of a session that answered the nudge with
 // the same error: the cause the wait reports, the accepted push count and the
 // command that opens a fresh worker.
 type sessionUnusable struct {

@@ -1951,7 +1951,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				// so the --wake observer shares the budget.
 				push, stalled, hold, dead := nudgeAtSettlement(sd, agent, report, task, ctx, env, svc, deadline)
 				if dead != nil {
-					// SOH-976: the session answers every message with the same
+					// SOH-976: the session answered the nudge with the same
 					// error. Nothing more is sent; reopen is the operator's
 					// command and wait never runs it.
 					fields := strings.Split(core.RosterLine(sd, agent), "\t")
@@ -2014,7 +2014,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 					// settlement and exit, named by the cause and the count.
 					line.Set("cause", fmt.Sprintf("stalled after %d nudges", stalled))
 					line.Set("nudges", stalled)
-					sendWarning(fmt.Sprintf("'%s' stalled after %d nudges: no report at %s", agent, stalled, report))
+					sendWarning(fmt.Sprintf("'%s' stalled after %d nudges: no report at %s", agent, stalled, report) + stalledErrorNote(sd, agent, svc))
 				}
 				jsonLine(line)
 				settle(agent)

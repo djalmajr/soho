@@ -1,6 +1,6 @@
 package wait
 
-// SOH-976: a session that answers every message with the same error. The wait
+// SOH-976: a session that answers the nudge with the same error. The wait
 // and status tests run the production commands over the fake hc and herdr; the
 // class variants run repeatedSessionError and lastScreenError on screens
 // written out by hand.
@@ -22,7 +22,7 @@ import (
 
 const (
 	soh976Error = "Error: Function name must be a-z, A-Z, 0-9, or contain underscores and dashes, with a maximum length of 64."
-	soh976Cause = "the session answers every message with the same error: " + soh976Error
+	soh976Cause = "the session answered the nudge with the same error: " + soh976Error
 )
 
 func soh976ReadRule(t *testing.T, call int, screen string) fakecli.Rule {
@@ -308,7 +308,7 @@ func TestSoh976SecretsAreRedacted(t *testing.T) {
 			friction := nudgeFriction(t, f)
 			// The cause makes one space of a run of spaces.
 			shown := strings.Join(strings.Fields(tc.shown), " ")
-			if got := soh976Line(t, out, "provider-error")["cause"]; got != "the session answers every message with the same error: "+shown {
+			if got := soh976Line(t, out, "provider-error")["cause"]; got != "the session answered the nudge with the same error: "+shown {
 				t.Fatalf("cause=%q, want the redacted %q", got, shown)
 			}
 			nudged := soh976FrictionLine(t, friction, "nudged worker (1/2)")
@@ -726,5 +726,283 @@ func TestSoh976ComposerVariants(t *testing.T) {
 		if got := lastScreenError(tc.screen, tc.kind); got != "" {
 			t.Errorf("%s: got %q, want no error", name, got)
 		}
+	}
+}
+
+// soh976Recovery runs a wait where the push gets the error back and the second
+// push is followed by the report: the condition passed.
+func soh976Recovery(t *testing.T, reply string) (*hcWakeFixture, int, string, string) {
+	t.Helper()
+	f := newNudgeFixture(t)
+	second := nudgeSendRule()
+	second.Call, second.WaitFile = 2, f.report
+	first := nudgeSendRule()
+	first.Call = 1
+	f.installNudgeHc(t,
+		fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: hcWakeIdle7},
+		soh976ReadRule(t, 1, reply),
+		soh976ReadRule(t, 2, reply),
+		soh976ReadRule(t, 0, soh976Screen(reply, reply)(f.report)),
+		first,
+		second,
+	)
+	done := make(chan struct{})
+	finished := make(chan struct{})
+	go func() {
+		defer close(finished)
+		for {
+			calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "hc.calls.jsonl"))
+			sends := 0
+			for _, c := range calls {
+				if err == nil && len(c.Argv) > 1 && c.Argv[0] == "send" && c.Argv[1] != "--help" {
+					sends++
+				}
+			}
+			if sends >= 2 {
+				if err := os.MkdirAll(filepath.Dir(f.report), 0o700); err != nil {
+					t.Error(err)
+				}
+				if err := os.WriteFile(f.report, []byte("Done: the work is done.\n"), 0o600); err != nil {
+					t.Error(err)
+				}
+				return
+			}
+			select {
+			case <-done:
+				return
+			case <-time.After(5 * time.Millisecond):
+			}
+		}
+	}()
+	code, out, stderr := f.runWait(t, true, 0)
+	close(done)
+	<-finished
+	return f, code, out, stderr
+}
+
+// The errors the review found: each one passes, so the second push still goes
+// out and the worker delivers. "Overloaded" is the capacity retry's, which
+// sends its own continue.
+func TestSoh976PassingErrorsRecoverOnTheSecondNudge(t *testing.T) {
+	const nudge, capacity = "Your brief is not finished", "The model provider was at capacity"
+	for name, tc := range map[string]struct{ reply, sent string }{
+		"too many requests": {"Error: Too Many Requests", nudge},
+		"rate limit":        {"Error: Rate limit reached for requests", nudge},
+		"status in parens":  {"API Error: Request rejected (429) · slow down", nudge},
+		"cannot connect":    {"API Error: Unable to connect to API (ENOTFOUND)", nudge},
+		"name resolution":   {"Error: getaddrinfo ENOTFOUND api.example.com", nudge},
+		"timed out":         {"Error: The operation timed out.", nudge},
+		"overloaded lower":  {"error: overloaded", nudge},
+		"disk full":         {"Error: ENOSPC: no space left on device, write", nudge},
+		"overloaded":        {"Error: Overloaded", capacity},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f, code, out, stderr := soh976Recovery(t, tc.reply)
+			if code != 0 || strings.Contains(out, "session_unusable") {
+				t.Fatalf("code=%d out=%q stderr=%q, want the report", code, out, stderr)
+			}
+			soh976Line(t, out, "done")
+			sends := nudgeSends(t, f)
+			if len(sends) != 2 {
+				t.Fatalf("sends=%d, want two", len(sends))
+			}
+			for _, c := range sends {
+				if message := c.Argv[len(c.Argv)-1]; !strings.HasPrefix(message, tc.sent) {
+					t.Fatalf("sent %q, want %q", message, tc.sent)
+				}
+			}
+		})
+	}
+}
+
+// The provider detector takes this one before any push, as it did.
+func TestSoh976FetchFailedStaysWithTheProviderDetector(t *testing.T) {
+	const reply = "Error: fetch failed"
+	f := soh976Fixture(t, reply, soh976Screen(reply, reply))
+	code, out, stderr := f.runWait(t, true, 0)
+	if code != 14 || strings.Contains(out, "session_unusable") {
+		t.Fatalf("code=%d out=%q stderr=%q, want today's provider error", code, out, stderr)
+	}
+	soh976Line(t, out, "provider-error")
+	if sends := nudgeSends(t, f); len(sends) != 0 {
+		t.Fatalf("sends=%d, want no push", len(sends))
+	}
+}
+
+func TestSoh976PassingErrorIsNamedWhenTheBudgetEnds(t *testing.T) {
+	const reply = "Error: Rate limit reached for requests"
+	f := soh976Fixture(t, reply, soh976Screen(reply, reply))
+	code, out, stderr := f.runWait(t, true, 0)
+	if code != 6 {
+		t.Fatalf("code=%d out=%q stderr=%q, want today's exit 6", code, out, stderr)
+	}
+	line := soh976Line(t, out, "settled-no-report")
+	if line["cause"] != "stalled after 2 nudges" || line["session_unusable"] != nil {
+		t.Fatalf("out=%q, want today's stalled line", out)
+	}
+	if sends := nudgeSends(t, f); len(sends) != 2 {
+		t.Fatalf("sends=%d, want the whole budget", len(sends))
+	}
+	warned := soh976FrictionLine(t, nudgeFriction(t, f), "stalled after 2 nudges")
+	if !strings.HasSuffix(warned, "no report at "+f.report+"; last error on screen: "+reply) {
+		t.Fatalf("final warning %q does not name the last error", warned)
+	}
+}
+
+// One case for each condition and each place a status stands, in both cases
+// and inside a longer line.
+func TestSoh976EveryPassingConditionKeepsTheBudget(t *testing.T) {
+	message := nudgeMessage("/var/r.md")
+	screen := func(reply string) string { return reply + "\n\n┃  " + message + "\n\n" + reply + "\n" }
+	for _, reply := range []string{
+		"Error: the Rate Limit of this plan is used up",
+		"Error: got Too Many Requests from upstream",
+		"Error: the server is Overloaded right now",
+		"Error: no Capacity for this model",
+		"Error: a Network problem happened",
+		"Error: the Connection was lost",
+		"Error: read ECONNREFUSED on the port",
+		"Error: read ECONNRESET on the port",
+		"Error: write ECONNABORTED on the port",
+		"Error: the Socket hang up happened",
+		"Error: the host is Unreachable now",
+		"Error: write EPIPE on the stream",
+		"Error: got a Broken Pipe on the stream",
+		"Error: the Fetch Failed for this call",
+		"Error: GETADDRINFO returned nothing",
+		"Error: lookup ENOTFOUND api.example.com",
+		"Error: lookup EAI_AGAIN api.example.com",
+		"Error: the DNS answer was empty",
+		"Error: Name Resolution did not work",
+		"Error: could not Resolve Host api",
+		"Error: the operation Timed Out after a while",
+		"Error: a Temporary problem, sorry",
+		"Error: please Try Again later",
+		"Error: there is No Space Left on the device",
+		"Error: write ENOSPC on the file",
+		"Error: got Internal Server Error there",
+		"Error: got Bad Gateway there",
+		"Error: got Service Unavailable there",
+		"Error: got Too Early there",
+		"Error: request failed with HTTP 503 there",
+		"Error: request failed with Status 503 there",
+		`Error: request failed, "status_code": 503, there`,
+		"Error: request failed with Response Code 503",
+		"Error: request failed with Error Code: 503",
+		`Error: request failed {"code":503}`,
+		"Error: the request was rejected (429) by the server",
+		"Error: 503 from the server",
+		"⎿  Error: 503 behind a glyph",
+		"API Error: 500 from the server",
+		"Error: the gateway sent HTTP 408.",
+		"Error: the gateway sent HTTP 425.",
+		"Error: the gateway sent HTTP 429.",
+		"Error: the gateway sent HTTP 599.",
+	} {
+		for _, form := range []string{strings.ToUpper(reply), strings.ToLower(reply)} {
+			if got, ok := repeatedSessionError(screen(form), message); ok {
+				t.Errorf("%q: got the repeated error %q, want the budget kept", form, got)
+			}
+		}
+	}
+	// A wrap cuts a word, a number or the space between two words.
+	for _, reply := range []string{
+		"Error: the operation tim\ned out",
+		"Error: request failed with status 5\n03",
+		"Error: the rate\nlimit is used up",
+		// Only the reading with a space finds this one.
+		"Error: the request timed out\nafter a while",
+	} {
+		if got, ok := repeatedSessionError(screen(reply), message); ok {
+			t.Errorf("%q: got the repeated error %q, want the budget kept", reply, got)
+		}
+	}
+}
+
+// A number that only looks like a status leaves the error permanent: one push.
+func TestSoh976PermanentErrorsWithNumbersStillEnd(t *testing.T) {
+	for name, reply := range map[string]string{
+		"status 400":            "Error: 400 bad request",
+		"labelled 400":          "Error: request failed with status 400",
+		"request id":            "Error: invalid tool name, request id req_429abc503",
+		"token count":           "Error: the request has 429503 tokens",
+		"token count first":     "Error: 429 tokens over the limit",
+		"longer number":         "Error: the maximum is 5030 tokens",
+		"thousands":             "Error: 500,000 tokens are too many",
+		"line number":           "Error: syntax error at line 503",
+		"file position":         "Error: bad schema in tool.ts:429:12",
+		"duration":              "Error: the call failed after 429 ms",
+		"glued duration":        "API Error: 400 the call took 503ms",
+		"a port":                "Error: bad reply from http://localhost:5030/v1",
+		"runtime output":        "Error: the runtime output is not valid JSON",
+		"generate limit":        "Error: cannot generate limit for this schema",
+		"label and long number": "Error: HTTP 5031 is not a status",
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := soh976Fixture(t, reply, soh976Screen(reply, reply))
+			code, out, stderr := f.runWait(t, true, 0)
+			if code != 14 {
+				t.Fatalf("code=%d out=%q stderr=%q, want exit 14", code, out, stderr)
+			}
+			if line := soh976Line(t, out, "provider-error"); line["session_unusable"] != true {
+				t.Fatalf("out=%q, want the unusable session", out)
+			}
+			if sends := nudgeSends(t, f); len(sends) != 1 {
+				t.Fatalf("sends=%d, want one push", len(sends))
+			}
+		})
+	}
+}
+
+// The refusal marker stands far above the composer on a tall screen: the push
+// budget and the result stay those of a session soho does not judge.
+func TestSoh976RefusalOnEveryScreenKeepsTodaysResult(t *testing.T) {
+	const refusal = "Error: This content can't be shown"
+	blank := strings.Repeat("\n", 90)
+	composer := "  ┃\n  ┃  Build auto · M fake\n  ┃\n  ╹▀▀▀▀▀▀▀▀\n  status\n"
+	for name, tc := range map[string]struct {
+		below   string
+		refused bool
+	}{
+		// The baseline's own refusal read takes the last 40 rows, so on a
+		// tall screen it names the fallback without the refused mark.
+		"tall with a composer":    {blank + composer, false},
+		"tall without a composer": {blank, false},
+		"short":                   {"", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			after := func(report string) string { return soh976Screen(refusal, refusal)(report) + tc.below }
+			f := soh976Fixture(t, refusal+"\n"+tc.below, after)
+			if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte("worker\tp0a\topencode\timplementer\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			code, out, stderr := f.runWait(t, true, 0)
+			if code != 6 {
+				t.Fatalf("code=%d out=%q stderr=%q, want exit 6", code, out, stderr)
+			}
+			line := soh976Line(t, out, "settled-no-report")
+			if line["session_unusable"] != nil || line["next"] != "soho reopen worker --kind claude --redispatch" || (line["refused"] == true) != tc.refused {
+				t.Fatalf("out=%q, want another assistant and refused=%v", out, tc.refused)
+			}
+			if sends := nudgeSends(t, f); len(sends) != 2 {
+				t.Fatalf("sends=%d, want the whole budget", len(sends))
+			}
+		})
+	}
+}
+
+func TestSoh976SecretsCutTwiceAreHidden(t *testing.T) {
+	for name, screen := range map[string]string{
+		"two cuts inside the word":          "Error: auth Be\nare\nr abcdefghijkl\n",
+		"one in the word, one at the space": "Error: Bear\ner\nabcdefghijkl\n",
+		"three cuts in a key":               "Error: key sk-ab\ncdef\nghij\nklmn\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			code, out, stderr := soh976Status(t, "opencode", screen)
+			want := "worker\tno-report-yet\t\tlast error on screen: Error: [redacted]\t-\t-\n"
+			if code != 0 || out != want {
+				t.Fatalf("code=%d out=%q stderr=%q, want %q", code, out, stderr, want)
+			}
+		})
 	}
 }

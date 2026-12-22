@@ -4,10 +4,11 @@ package wait
 // message with the same error, so a push cannot move that worker. The signal
 // is general and reads no provider text: the nudge soho itself typed is on the
 // recent screen, the same error stands before and after it, and nothing the
-// assistant wrote follows the second one. A TUI may close a turn with one line
-// that ends in its duration, and Core wraps what another terminal types in
-// `<hc from="…">`. The same reading names the last error of a stopped worker
-// in the nudge warning and in `soho status`.
+// assistant wrote follows the second one. An error that speaks of a passing
+// condition is no such signal: the push may work a little later. A TUI may
+// close a turn with one line that ends in its duration, and Core wraps what
+// another terminal types in `<hc from="…">`. The same reading names the last
+// error of a stopped worker in the nudge warning and in `soho status`.
 //
 // The screen is untrusted text: the reads are bounded, control characters are
 // dropped, and what leaves here is redacted and shortened like every other
@@ -37,7 +38,7 @@ const (
 	// provider scan accepts before an Error prefix.
 	errorGlyphs = "■✗✘×⚠●•⎿"
 
-	sessionUnusableCause = "the session answers every message with the same error: "
+	sessionUnusableCause = "the session answered the nudge with the same error: "
 	screenErrorLabel     = "last error on screen: "
 )
 
@@ -46,6 +47,66 @@ var errorLineRE = regexp.MustCompile(`(?i)^(error:|api error($|[^a-z]))`)
 // turnLineRE is the end of the line a TUI closes a turn with: a duration after
 // a "·" separator or after the word "for". It only runs on one screen line.
 var turnLineRE = regexp.MustCompile(`(?:·|(?:^|\s)for\s)\s*(?:\d+h(?: \d+m)?(?: \d+s)?|\d+m(?: \d+s)?|\d+(?:\.\d+)?(?:ms|s))$`)
+
+// passingConditions name what passes on its own: limits, overload, network,
+// time and a full disk. They are general words, never a provider's sentence.
+var passingConditions = []string{
+	`(?:^|[^a-z])rate[\s_-]*limit`,
+	`too[\s_-]*many[\s_-]*requests`,
+	`overload`,
+	`capacity`,
+	`network`,
+	`connect`,
+	`econnrefused`,
+	`econnreset`,
+	`econnaborted`,
+	`socket`,
+	`unreach`,
+	`epipe`,
+	`broken[\s_-]*pipe`,
+	`fetch[\s_-]*failed`,
+	`getaddrinfo`,
+	`enotfound`,
+	`eai_again`,
+	`(?:^|[^a-z])dns(?:[^a-z]|$)`,
+	`name[\s_-]*resolution`,
+	`resolve[\s_-]*host`,
+	`tim(?:e|ed|es)[\s_-]*out(?:s|ed|error|exception)?(?:[^a-z]|$)`,
+	`temporar`,
+	`try[\s_-]*again`,
+	`no[\s_-]*space[\s_-]*left`,
+	`enospc`,
+	`internal[\s_-]*server[\s_-]*error`,
+	`bad[\s_-]*gateway`,
+	`service[\s_-]*unavailable`,
+	`too[\s_-]*early`,
+}
+
+var passingConditionRE = regexp.MustCompile(`(?i)` + strings.Join(passingConditions, "|"))
+
+// A number counts as an HTTP status only where a status stands: after a label,
+// alone in parentheses, or right after the error prefix. statusEnd keeps out
+// a longer number, a decimal and a number glued to a unit.
+const (
+	passingStatus = `(?:408|425|429|5\d\d)`
+	statusEnd     = `(?:$|[^a-z0-9.,]|[.,](?:$|[^0-9]))`
+)
+
+var statusLabels = []string{
+	`http(?:/\d(?:\.\d)?)?`,
+	`status(?:[\s_-]*code)?`,
+	`response[\s_-]*code`,
+	`error[\s_-]*code`,
+	`"code"`,
+}
+
+var (
+	labeledStatusRE = regexp.MustCompile(`(?i)(?:` + strings.Join(statusLabels, "|") + `)["']?\s*[:=]?\s*` + passingStatus + statusEnd)
+	bracketStatusRE = regexp.MustCompile(`\(\s*` + passingStatus + `\s*\)`)
+	leadingStatusRE = regexp.MustCompile(`(?i)^(?:error|api error)\s*:?\s*` + passingStatus + statusEnd)
+	// leadingCountRE is a number after the prefix that counts something.
+	leadingCountRE = regexp.MustCompile(`(?i)^(?:error|api error)\s*:?\s*` + passingStatus + `\s+(?:tokens?|bytes?|chars?|characters|lines?|files?|items?|messages?|ms|s|seconds?)(?:$|[^a-z])`)
+)
 
 // The wrapper Core puts around a message of another terminal, as squash reads
 // it.
@@ -259,16 +320,34 @@ func lastNudge(rows []string, message string) (start, end int, ok bool) {
 	return 0, 0, false
 }
 
-// shownError is the error block as soho prints it. A wrap can cut a secret in
-// two, so a block of several lines where either reading of the wraps holds a
-// secret prints none of its text.
+// passingError reports an error block that speaks of a passing condition. A
+// wrap can cut a word, so the block is read both with a space and with nothing
+// at each wrap.
+func passingError(block []string) bool {
+	for _, reading := range []string{strings.Join(block, " "), strings.Join(block, "")} {
+		if passingConditionRE.MatchString(reading) || labeledStatusRE.MatchString(reading) || bracketStatusRE.MatchString(reading) {
+			return true
+		}
+		if leadingStatusRE.MatchString(reading) && !leadingCountRE.MatchString(reading) {
+			return true
+		}
+	}
+	return false
+}
+
+// shownError is the error block as soho prints it. A wrap can cut a secret, so
+// a block of several lines where either reading of the wraps holds a secret
+// prints none of its text. A bearer token needs its space to be recognized,
+// and two cuts can leave neither reading with both: the word alone, read
+// without any space, hides the block.
 func shownError(block []string) string {
 	if len(block) == 0 {
 		return ""
 	}
 	spaced := strings.Join(block, " ")
 	seamless := strings.Join(block, "")
-	if len(block) > 1 && (text.RedactSecrets(spaced) != spaced || text.RedactSecrets(seamless) != seamless) {
+	bearer := strings.Contains(strings.ToLower(squash(block...)), "bearer")
+	if len(block) > 1 && (bearer || text.RedactSecrets(spaced) != spaced || text.RedactSecrets(seamless) != seamless) {
 		return text.SanitizeCause(errorLineRE.FindString(block[0]) + " [redacted]")
 	}
 	return text.SanitizeCause(text.RedactSecrets(spaced))
@@ -276,7 +355,9 @@ func shownError(block []string) string {
 
 // repeatedSessionError returns the error when the screen shows it before the
 // last nudge and again as the first content after it, with at most one turn
-// line after each.
+// line after each, and the error does not speak of a passing condition. The
+// screen does not tell the assistant's words from the CLI's error, so an
+// answer that has this same shape reads as the error: an accepted limit.
 func repeatedSessionError(screen, message string) (string, bool) {
 	start, end, ok := lastNudge(screenRows(screen), message)
 	if !ok {
@@ -285,7 +366,7 @@ func repeatedSessionError(screen, message string) (string, bool) {
 	lines := screenContents(screen)
 	before := tailErrorBlock(lines[:start])
 	after, rest := headErrorBlock(lines[end+1:])
-	if before == nil || after == nil || !onlyTurnLine(rest) || squash(before...) != squash(after...) {
+	if before == nil || after == nil || !onlyTurnLine(rest) || squash(before...) != squash(after...) || passingError(after) {
 		return "", false
 	}
 	return shownError(after), true
@@ -333,4 +414,13 @@ func composerless(screen, kind string) string {
 // with at most one turn line after it, or "".
 func lastScreenError(screen, kind string) string {
 	return shownError(tailErrorBlock(screenContents(composerless(screen, kind))))
+}
+
+// lastErrorNote is what a warning about a stopped worker adds to name the
+// error its screen ends with, or "".
+func lastErrorNote(screen, kind string) string {
+	if shown := lastScreenError(screen, kind); shown != "" {
+		return "; " + screenErrorLabel + shown
+	}
+	return ""
 }
