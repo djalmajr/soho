@@ -250,21 +250,21 @@ func SharedHooksTrackingWarning(root string, env platform.Env) string {
 }
 
 func refuseLocalClaudeHookWrite(decision HookFileDecision) {
-	if strings.HasPrefix(decision.Reason, "could not read ") {
+	if decision.ReadFailure {
 		platform.DieFriction("setup: "+decision.Reason+" (file left untouched)", 4)
 	}
 	platform.DieFriction("could not merge hooks into "+decision.File, 4)
 }
 
 func refuseLocalStopClaudeHookWrite(decision HookFileDecision) {
-	if strings.HasPrefix(decision.Reason, "could not read ") {
+	if decision.ReadFailure {
 		platform.DieFriction("setup: "+decision.Reason+" (file left untouched)", 4)
 	}
 	platform.DieFriction("could not merge Stop hook into "+decision.File, 4)
 }
 
 func refuseSharedClaudeHookWrite(decision HookFileDecision) {
-	if strings.HasPrefix(decision.Reason, "could not read ") {
+	if decision.ReadFailure {
 		platform.DieFriction("setup: "+decision.Reason+" (file left untouched)", 4)
 	}
 	platform.DieFriction("could not merge hooks into "+decision.File, 4)
@@ -291,9 +291,6 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 	settings := claudeSettingsPath(root, local)
 	decision := DecideClaudeHooks(root, local, guard, env, cache, migrate)
 	if local {
-		if decision.Shared.Action == HookFileRefused {
-			refuseSharedClaudeHookWrite(decision.Shared)
-		}
 		old := decision.Local
 		skipped := old.Action == HookFileSkipped
 		changed := old.Action == HookFileWrites
@@ -938,12 +935,9 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: Stop hook\n", decision.Local.File)
 				}
 			} else {
-				if decision.Shared.Action == HookFileRefused {
-					refuseSharedClaudeHookWrite(decision.Shared)
-				}
 				local := decision.Local
 				skippedLocalHooks := local.Action == HookFileSkipped
-				if local.Action == HookFileRefused && strings.HasPrefix(local.Reason, "could not read ") {
+				if local.Action == HookFileRefused && local.ReadFailure {
 					refuseLocalClaudeHookWrite(local)
 				}
 				if skippedLocalHooks {

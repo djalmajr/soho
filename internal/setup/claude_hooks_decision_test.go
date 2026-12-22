@@ -107,15 +107,22 @@ func TestClaudeHooksDecisionTable(t *testing.T) {
 					if strings.HasPrefix(variant, "V9") && !localMode && decision.Shared.Action != HookFileRefused {
 						t.Fatalf("shared refusal missing: %+v", decision.Shared)
 					}
+					// --local never refuses because of the shared file: it leaves that
+					// file alone and goes on, so the write below must exit 0.
+					if variant == "V9" && localMode && (decision.Shared.Action != HookFileUnchanged || decision.Shared.Reason != "" || decision.Shared.ReadFailure) {
+						t.Fatalf("--local did not ignore the unreadable shared file: %+v", decision.Shared)
+					}
+					if !localMode && decision.Local.Action == HookFileRefused && decision.Shared.Action != HookFileRefused {
+						kept := HookFileDecision{Rel: decision.Shared.Rel, File: decision.Shared.File, Before: decision.Shared.Before, After: decision.Shared.Before, Action: HookFileUnchanged, Note: decision.Shared.Note}
+						if !reflect.DeepEqual(decision.Shared, kept) {
+							t.Fatalf("a local refusal did not keep the shared file: %+v", decision.Shared)
+						}
+					}
 					if localMode && strings.HasPrefix(variant, "V11") && decision.Local.Action != HookFileSkipped {
 						t.Fatalf("tracked local skip missing: %+v", decision.Local)
 					}
 					previews := PreviewHooks(env, root, localMode, &SetupTracking{})
 					previewBase := DecideClaudeHooks(root, localMode, false, env, &SetupTracking{})
-					if !localMode && previewBase.Local.Action == HookFileRefused {
-						previewBase.Shared.Action = HookFileUnchanged
-						previewBase.Shared.After = previewBase.Shared.Before
-					}
 					if localMode {
 						if got := previewDecision(t, previews, claudeLocalHookRel); got.Action != previewBase.Local.Action {
 							t.Fatalf("preview/write decision mismatch: preview=%+v decision=%+v", got, decision.Local)
@@ -127,10 +134,6 @@ func TestClaudeHooksDecisionTable(t *testing.T) {
 						if got := previewDecision(t, previews, claudeLocalHookRel); got.Action != previewBase.Local.Action {
 							t.Fatalf("local preview mismatch: preview=%+v decision=%+v", got, decision.Local)
 						}
-					}
-					if !localMode && decision.Local.Action == HookFileRefused {
-						decision.Shared.Action = HookFileUnchanged
-						decision.Shared.After = decision.Shared.Before
 					}
 					args := []string{}
 					if localMode {
@@ -175,6 +178,11 @@ func TestClaudeHooksPlanRefusalAndDryRunGuard(t *testing.T) {
 			code, out, msg := runSetupWrite([]string{"--plan"}, ctx, env, root)
 			if code != 0 || !strings.Contains(out, "# would refuse ") || !strings.Contains(out, "(setup would leave it untouched)") {
 				t.Fatalf("plan refusal: code=%d out=%q msg=%q", code, out, msg)
+			}
+			for _, line := range strings.Split(out, "\n") {
+				if strings.HasPrefix(line, "# would refuse ") && strings.Count(line, "settings.local.json") != 1 {
+					t.Fatalf("the refusal line repeats the path: %q", line)
+				}
 			}
 			if after := claudeDecisionHookSnapshot(t, root); !reflect.DeepEqual(before, after) {
 				t.Fatalf("plan changed hooks: before=%v after=%v", before, after)

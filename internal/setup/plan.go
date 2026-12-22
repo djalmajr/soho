@@ -495,7 +495,7 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 			warnTrackedCanonical(root, shared.File, env, shared.Before, shared.After, cache)
 		}
 		if shared.Action == HookFileRefused {
-			if strings.HasPrefix(shared.Reason, "could not read ") {
+			if shared.ReadFailure {
 				platform.DieFriction("setup --plan: "+shared.Reason+" (setup would refuse it and leave the file untouched)", 4)
 			} else {
 				platform.DieFriction("setup --plan: could not merge hooks into "+shared.File+" (setup would refuse it and leave the file untouched)", 4)
@@ -503,7 +503,9 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 		}
 		if hookDecision.Local.Action == HookFileRefused {
 			local := hookDecision.Local
+			// The line already starts with the path, so the reason does not repeat it.
 			reason := strings.TrimSuffix(local.Reason, ": "+local.File)
+			reason = strings.Replace(reason, "could not read "+local.File+": ", "could not read it: ", 1)
 			_, _ = fmt.Fprintf(platform.Stdout, "# would refuse %s: %s (setup would leave it untouched)\n", local.File, reason)
 		} else {
 			if shared.Note != "" {
@@ -520,17 +522,9 @@ func cmdPlan(args []string, ctx *core.Config, env platform.Env, cwd string, cach
 			}
 		}
 	} else if hooks {
-		if hookDecision.Shared.Action == HookFileRefused {
-			shared := hookDecision.Shared
-			if strings.HasPrefix(shared.Reason, "could not read ") {
-				platform.DieFriction("setup --plan: "+shared.Reason+" (setup would refuse it and leave the file untouched)", 4)
-			} else {
-				platform.DieFriction("setup --plan: could not merge hooks into "+shared.File+" (setup would refuse it and leave the file untouched)", 4)
-			}
-		}
 		local := hookDecision.Local
 		if local.Action == HookFileRefused {
-			if strings.HasPrefix(local.Reason, "could not read ") {
+			if local.ReadFailure {
 				platform.DieFriction("setup --plan: "+local.Reason+" (setup would refuse it and leave the file untouched)", 4)
 			} else {
 				platform.DieFriction("setup --plan: could not merge hooks into "+local.File+" (setup would refuse it and leave the file untouched)", 4)

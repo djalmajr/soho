@@ -136,18 +136,6 @@ type HookFileDecision struct {
 // file follows the writer's skip note, including when its merge is malformed.
 func PreviewHooks(env platform.Env, root string, local bool, cache *SetupTracking) []HookFileDecision {
 	decision := DecideClaudeHooks(root, local, false, env, cache, false)
-	if !local && decision.Local.Action == HookFileRefused && decision.Shared.Action != HookFileRefused {
-		decision.Shared.Action = HookFileUnchanged
-		decision.Shared.After = decision.Shared.Before
-		decision.Shared.EventNames = nil
-		decision.Shared.EventKeys = nil
-		decision.Shared.EventsAdded = nil
-		decision.Shared.EventsRemoved = nil
-		decision.Shared.FeedbackRemoved = false
-		decision.Shared.FeedbackOnly = false
-		decision.Shared.SohoHooksRemoved = false
-		decision.Shared.Remove = false
-	}
 	decisions := []HookFileDecision{
 		previewHooksCodex(root, local, env, cache),
 		previewHooksPi(root, local, env, cache),

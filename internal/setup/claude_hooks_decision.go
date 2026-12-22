@@ -77,10 +77,8 @@ func decideCanonicalClaudeHooks(decision ClaudeHooksDecision, sharedBefore, loca
 		return decision
 	}
 	if local.Action == HookFileRefused {
-		// The writer refuses before writing either file. Keep the shared row
-		// unchanged so a preview cannot claim a write the writer will not do.
-		shared.Action = HookFileUnchanged
-		shared.After = shared.Before
+		// The writer refuses before writing either file. The shared decision
+		// still says "unchanged" here, so no preview claims a write.
 		return decision
 	}
 	after, note := claudeCanonicalMerge(sharedBefore, localBefore, guard)
@@ -100,24 +98,17 @@ func decideCanonicalClaudeHooks(decision ClaudeHooksDecision, sharedBefore, loca
 	// A split can leave no soho event in the shared file. If neither side has
 	// one, there is no removal to perform and no file to create or rewrite.
 	if !decision.Shared.FeedbackRemoved && claudeHookMask(sharedBefore) == 0 && len(hookEventKeys(after)) == 0 {
-		decision.Shared.Action = HookFileUnchanged
-		decision.Shared.After = sharedBefore
-		decision.Shared.EventNames = nil
-		decision.Shared.EventKeys = nil
-		decision.Shared.EventsAdded = nil
-		decision.Shared.EventsRemoved = nil
-		decision.Shared.FeedbackRemoved = false
-		decision.Shared.FeedbackOnly = false
-		decision.Shared.SohoHooksRemoved = false
-		decision.Shared.Remove = false
+		keepClaudeHookFile(shared)
 	}
 	// The local Stop merge is independent of the shared merge. The writer
-	// checks its refusal before performing either write.
+	// checks its refusal before performing either write, so a refusal here
+	// also keeps the shared file, as a local read refusal does above.
 	stopAfter, split := claudeLocalStopMerge(localBefore, guard)
 	if split && stopAfter == nil {
 		local.Action = HookFileRefused
 		local.Reason = "the hooks file is unreadable or unpaired: " + local.File
 		local.After = local.Before
+		keepClaudeHookFile(shared)
 		return decision
 	}
 	if split {
@@ -127,6 +118,21 @@ func decideCanonicalClaudeHooks(decision ClaudeHooksDecision, sharedBefore, loca
 		local.After = local.Before
 	}
 	return decision
+}
+
+// keepClaudeHookFile turns a decision into "the file stays as it is": no write,
+// no event inventory and no removal. Any note stays with the decision.
+func keepClaudeHookFile(decision *HookFileDecision) {
+	decision.Action = HookFileUnchanged
+	decision.After = decision.Before
+	decision.EventNames = nil
+	decision.EventKeys = nil
+	decision.EventsAdded = nil
+	decision.EventsRemoved = nil
+	decision.FeedbackRemoved = false
+	decision.FeedbackOnly = false
+	decision.SohoHooksRemoved = false
+	decision.Remove = false
 }
 
 // claudeCanonicalMerge computes the canonical shared merge without reading a
