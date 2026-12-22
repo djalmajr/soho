@@ -12,6 +12,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/dispatch"
 	"github.com/djalmajr/soho/internal/gitenv"
+	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/setuptext"
@@ -204,15 +205,39 @@ func markedLines(text string) string {
 	return strings.Join(out, "\n") + "\n"
 }
 
-// feedbackRemovalOnly reports whether after is exactly the result of removing
-// feedback from before. The comparison keeps a partial local split, which also
-// writes managed hooks, on the normal hooks-written path.
+// feedbackRemovalOnly reports whether after is the result of removing feedback
+// from before. An empty hooks object and an absent hooks object are equivalent
+// for this comparison, which covers a partial split that leaves an empty
+// object without hiding a guarded or other managed-hook rewrite.
 func feedbackRemovalOnly(before, after *string) bool {
-	if before == nil || after == nil || *before == *after {
+	if before == nil || after == nil || *before == *after || !setuptext.FeedbackHookPresent(before) || setuptext.FeedbackHookPresent(after) {
 		return false
 	}
 	cleaned := setuptext.RemoveFeedbackHook(before)
-	return cleaned != nil && *cleaned == *after
+	if cleaned == nil {
+		return false
+	}
+	if *cleaned == *after {
+		return true
+	}
+	left, leftErr := jsonjs.Parse([]byte(*cleaned))
+	right, rightErr := jsonjs.Parse([]byte(*after))
+	if leftErr != nil || rightErr != nil {
+		return false
+	}
+	leftDoc, leftOK := left.(*jsonjs.Object)
+	rightDoc, rightOK := right.(*jsonjs.Object)
+	if !leftOK || !rightOK {
+		return false
+	}
+	for _, document := range []*jsonjs.Object{leftDoc, rightDoc} {
+		value, _ := document.Get("hooks")
+		hooks, ok := value.(*jsonjs.Object)
+		if ok && len(hooks.Keys()) == 0 {
+			document.Delete("hooks")
+		}
+	}
+	return jsonjs.StringifyIndent(leftDoc, 2) == jsonjs.StringifyIndent(rightDoc, 2)
 }
 
 // SharedHooksTrackingWarning returns the warning setup uses when local mode
@@ -224,6 +249,39 @@ func SharedHooksTrackingWarning(root string, env platform.Env) string {
 	return sharedHooksTrackingWarning(cache.status(root, ".claude/settings.json", env))
 }
 
+func refuseLocalClaudeHookWrite(decision HookFileDecision) {
+	if decision.ReadFailure {
+		platform.DieFriction("setup: "+decision.Reason+" (file left untouched)", 4)
+	}
+	platform.DieFriction("could not merge hooks into "+decision.File, 4)
+}
+
+func refuseLocalStopClaudeHookWrite(decision HookFileDecision) {
+	if decision.ReadFailure {
+		platform.DieFriction("setup: "+decision.Reason+" (file left untouched)", 4)
+	}
+	platform.DieFriction("could not merge Stop hook into "+decision.File, 4)
+}
+
+func refuseSharedClaudeHookWrite(decision HookFileDecision) {
+	if decision.ReadFailure {
+		platform.DieFriction("setup: "+decision.Reason+" (file left untouched)", 4)
+	}
+	platform.DieFriction("could not merge hooks into "+decision.File, 4)
+}
+
+func writeSharedClaudeMigration(decision HookFileDecision) {
+	if decision.Remove {
+		if err := os.Remove(decision.File); err != nil && !os.IsNotExist(err) {
+			platform.DieFriction("could not remove "+decision.File, 4)
+		}
+		return
+	}
+	if err := platform.AtomicWrite(decision.File, *decision.After); err != nil {
+		platform.DieFriction("could not migrate hooks from "+decision.File, 4)
+	}
+}
+
 // Managed hook comparisons use ReadTextFile: CRLF-only differences are unchanged by design.
 // The migrate flag gates the shared .claude/settings.json migration: `soho
 // setup --local` migrates the shared file's soho hooks into the local one; a
@@ -231,59 +289,83 @@ func SharedHooksTrackingWarning(root string, env platform.Env) string {
 func writeHooksSection(root string, env platform.Env, local, guard, migrate bool, cache *setupTracking) []string {
 	var ready []string
 	settings := claudeSettingsPath(root, local)
+	decision := DecideClaudeHooks(root, local, guard, env, cache, migrate)
 	if local {
-		old := readOrRefuse(settings, false)
-		next := setuptext.SettingsHooksResult(old)
-		if guard {
-			next = setuptext.SettingsHooksGuardedResult(old)
+		old := decision.Local
+		skipped := old.Action == HookFileSkipped
+		changed := old.Action == HookFileWrites
+		if old.Action == HookFileRefused {
+			refuseLocalClaudeHookWrite(old)
 		}
-		skipped := trackedLocalChange(root, claudeLocalHookRel, env, old, next, cache)
-		changed := false
-		if !skipped {
-			changed = setupWriteHooks(settings, guard)
-		}
-		ready = append(ready, claudeLocalHookRel)
-		if skipped {
-			printSharedHooksDestinationSkipped(root, env, cache)
-		} else if migrate {
-			migrateSharedHooks(root, env, cache)
-		}
-		removalOnly := feedbackRemovalOnly(old, next)
 		if changed {
-			if removalOnly {
-				_, _ = fmt.Fprintf(platform.Stdout, "removed soho feedback hook from %s\n", settings)
-			} else {
-				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
-			}
-		} else if !skipped {
-			_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s\n", settings)
-		}
-	} else {
-		before := readOrRefuse(settings, false)
-		if setuptext.SettingsHooksResult(before) == nil {
-			platform.DieFriction("could not merge hooks into "+settings, 4)
-		}
-		after, note := canonicalClaudeHooks(root, before, false, guard)
-		warnTrackedCanonical(root, settings, env, before, after, cache)
-		if note != "" {
-			_, _ = fmt.Fprintln(platform.Stdout, note)
-		}
-		if after != nil && before != nil && *after == *before && note == "" {
-			_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s\n", settings)
-		} else if note == "" || (after != nil && (before == nil || *after != *before)) {
-			removalOnly := feedbackRemovalOnly(before, after)
 			if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
 				platform.DieFriction("could not merge hooks into "+settings, 4)
 			}
-			if err := platform.AtomicWrite(settings, *after); err != nil {
+			if err := platform.AtomicWrite(settings, *old.After); err != nil {
 				platform.DieFriction("could not merge hooks into "+settings, 4)
 			}
-			if removalOnly {
-				_, _ = fmt.Fprintf(platform.Stdout, "removed soho feedback hook from %s\n", settings)
+		}
+		ready = append(ready, claudeLocalHookRel)
+		if skipped {
+			_, _ = fmt.Fprintln(platform.Stdout, old.Reason)
+			if decision.Shared.DestinationSkipNote != "" {
+				_, _ = fmt.Fprint(platform.Stdout, decision.Shared.DestinationSkipNote)
+			}
+		} else {
+			if migrate && decision.Shared.Action == HookFileWrites {
+				writeSharedClaudeMigration(decision.Shared)
+			} else if migrate && decision.Shared.Note != "" {
+				core.Warn(decision.Shared.Note, "", "setup")
+			}
+			if changed {
+				if old.FeedbackRemoved && old.FeedbackOnly {
+					_, _ = fmt.Fprintf(platform.Stdout, "removed soho feedback hook from %s\n", settings)
+				} else {
+					_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (%s)\n", settings, strings.Join(old.EventNames, ", "))
+				}
 			} else {
-				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (UserPromptSubmit reminder, SessionStart doctor)\n", settings)
+				_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s\n", settings)
+			}
+		}
+	} else {
+		shared := decision.Shared
+		if shared.Action == HookFileRefused {
+			refuseSharedClaudeHookWrite(shared)
+		}
+		if decision.Local.Action == HookFileRefused {
+			refuseLocalStopClaudeHookWrite(decision.Local)
+		}
+		warnTrackedCanonical(root, settings, env, shared.Before, shared.After, cache)
+		if shared.Note != "" {
+			_, _ = fmt.Fprintln(platform.Stdout, shared.Note)
+		}
+		if shared.Action == HookFileWrites {
+			if err := os.MkdirAll(filepath.Dir(settings), 0o755); err != nil {
+				platform.DieFriction("could not merge hooks into "+settings, 4)
+			}
+			if err := platform.AtomicWrite(settings, *shared.After); err != nil {
+				platform.DieFriction("could not merge hooks into "+settings, 4)
+			}
+			if shared.FeedbackRemoved && shared.FeedbackOnly {
+				_, _ = fmt.Fprintf(platform.Stdout, "removed soho feedback hook from %s\n", settings)
+			} else if len(shared.EventNames) == 0 {
+				_, _ = fmt.Fprintf(platform.Stdout, "removed soho hooks from %s\n", settings)
+			} else {
+				_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (%s)\n", settings, strings.Join(shared.EventNames, ", "))
 			}
 			noteUntrackedHookFile(settings, env, false)
+		} else if shared.Action == HookFileUnchanged && shared.Before != nil && shared.After != nil && *shared.Before == *shared.After && shared.Note == "" {
+			_, _ = fmt.Fprintf(platform.Stdout, "unchanged: %s\n", settings)
+		}
+		if decision.Local.Action == HookFileWrites {
+			file := claudeSettingsPath(root, true)
+			if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+				platform.DieFriction("could not merge Stop hook into "+file, 4)
+			}
+			if err := platform.AtomicWrite(file, *decision.Local.After); err != nil {
+				platform.DieFriction("could not merge Stop hook into "+file, 4)
+			}
+			_, _ = fmt.Fprintf(platform.Stdout, "hooks written: %s (Stop)\n", file)
 		}
 	}
 	if !local {
@@ -342,9 +424,43 @@ func writeHooksSection(root string, env platform.Env, local, guard, migrate bool
 	// paths, never the process-global HOME). Resolution only: the binary
 	// is not executed here and PATH is not modified.
 	if _, found := platform.FindExecutable("soho", env, platform.Current()); !found {
-		core.Warn("SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor') can run", "", "setup")
+		core.Warn("SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor' and 'soho hook stop') can run", "", "setup")
 	}
 	return ready
+}
+
+// hookEventKeys lists the generated event keys present in a settings document.
+func hookEventKeys(content *string) []string {
+	mask := claudeHookMask(content)
+	var keys []string
+	for i, event := range claudeHookEvents {
+		if mask&(1<<i) != 0 {
+			keys = append(keys, event)
+		}
+	}
+	return keys
+}
+
+// hookEventNames lists the generated events present in a settings document,
+// in canonical event order. It keeps output truthful when a split leaves only
+// a subset of the managed hooks in the shared file.
+func hookEventNames(content *string) []string {
+	mask := claudeHookMask(content)
+	var names []string
+	for i, event := range claudeHookEvents {
+		if mask&(1<<i) == 0 {
+			continue
+		}
+		switch event {
+		case "UserPromptSubmit":
+			names = append(names, "UserPromptSubmit reminder")
+		case "SessionStart":
+			names = append(names, "SessionStart doctor")
+		case "Stop":
+			names = append(names, "Stop")
+		}
+	}
+	return names
 }
 
 // noteUntrackedHookFile tells a shared (non --local) setup that a hook file it
@@ -543,7 +659,7 @@ func CmdSetupNoMigration(env platform.Env, cwd string) {
 	// runs the local one): an unreadable destination or settings file, or an
 	// unpaired marker, refuses before anything is written. With no migrations
 	// it can never be preceded by a change.
-	before, preview := setupPreflight(target.Root, target.Ctx, env, cwd, modeLocal, dest, true, false, false, target.Cache)
+	before, preview := setupPreflight(target.Root, target.Ctx, env, cwd, modeLocal, dest, true, false, false, target.Cache, false, false)
 	if modeLocal {
 		if _, note := trackedClaudeBlock(target.Root, target.Ctx, env, target.Cache); note != "" {
 			_, _ = fmt.Fprintln(platform.Stdout, note)
@@ -741,7 +857,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	// the git exclude directory, so a refusal there precedes no write at
 	// all. The second pass may probe (active=!dry), and only as the last
 	// preflight step, after the destination and settings are validated.
-	before, preview := setupPreflight(root, ctx, env, cwd, modeLocal, dest, hooks, false, false, cache)
+	before, preview := setupPreflight(root, ctx, env, cwd, modeLocal, dest, hooks, false, false, cache, guard, true)
 	// The former-name migration may bring a new setup.block value from a
 	// legacy config (review F2): refuse an unsupported one before the
 	// migration renames anything, so this refusal keeps promising that no
@@ -770,7 +886,7 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 	if modeLocal {
 		dest = localTarget(root)
 	}
-	before, preview = setupPreflight(root, ctx, env, cwd, modeLocal, dest, hooks, !dry, true, cache)
+	before, preview = setupPreflight(root, ctx, env, cwd, modeLocal, dest, hooks, !dry, true, cache, guard, true)
 	if dry {
 		if panes != "" {
 			_, _ = fmt.Fprintf(platform.Stdout, "# would set panes=%s and the preset lanes in %s\n", panes, conf)
@@ -792,55 +908,61 @@ func CmdSetup(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		}
 		if hooks {
 			if guard {
-				_, _ = fmt.Fprintln(platform.Stdout, "# guarded hooks: "+setuptext.GuardedHookReminder()+"; "+setuptext.GuardedHookDoctor()+"; "+setuptext.GuardedHookCodexReminder()+"; "+setuptext.GuardedHookCodexDoctor())
+				_, _ = fmt.Fprintln(platform.Stdout, "# guarded hooks: "+setuptext.GuardedHookReminder()+"; "+setuptext.GuardedHookDoctor()+"; "+setuptext.GuardedHookStop()+"; "+setuptext.GuardedHookCodexReminder()+"; "+setuptext.GuardedHookCodexDoctor())
 			}
-			settings := claudeSettingsPath(root, modeLocal)
-			var after *string
-			var note string
-			skippedLocalHooks := false
+			decision := DecideClaudeHooks(root, modeLocal, guard, env, cache, true)
 			if !modeLocal {
-				before := readOrRefuse(settings, false)
-				after, note = canonicalClaudeHooks(root, before, false, guard)
-				if note != "" {
-					_, _ = fmt.Fprintln(platform.Stdout, note)
+				shared := decision.Shared
+				if shared.Action == HookFileRefused {
+					refuseSharedClaudeHookWrite(shared)
 				}
-				unchanged := after != nil && before != nil && *after == *before && note == ""
-				removalOnly := feedbackRemovalOnly(before, after)
-				if !unchanged {
-					if removalOnly {
-						if note == "" || (after != nil && (before == nil || *after != *before)) {
-							_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", settings)
-						}
-					} else if note == "" || (after != nil && (before == nil || *after != *before)) {
-						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+				if decision.Local.Action == HookFileRefused {
+					refuseLocalStopClaudeHookWrite(decision.Local)
+				}
+				if shared.Note != "" {
+					_, _ = fmt.Fprintln(platform.Stdout, shared.Note)
+				}
+				if shared.Action == HookFileWrites {
+					if shared.FeedbackOnly {
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", shared.File)
+					} else if len(shared.EventNames) == 0 {
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho hooks from %s\n", shared.File)
+					} else {
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: %s hooks\n", shared.File, strings.Join(shared.EventKeys, " + "))
 					}
+				}
+				if decision.Local.Action == HookFileWrites {
+					_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: Stop hook\n", decision.Local.File)
 				}
 			} else {
-				before := readOrRefuse(settings, false)
-				after = setuptext.SettingsHooksResult(before)
-				if guard {
-					after = setuptext.SettingsHooksGuardedResult(before)
+				local := decision.Local
+				skippedLocalHooks := local.Action == HookFileSkipped
+				if local.Action == HookFileRefused {
+					refuseLocalClaudeHookWrite(local)
 				}
-				skippedLocalHooks = trackedLocalChange(root, claudeLocalHookRel, env, before, after, cache)
 				if skippedLocalHooks {
-					printSharedHooksDestinationSkipped(root, env, cache)
-				} else if before == nil || after == nil || *before != *after {
-					if feedbackRemovalOnly(before, after) {
-						_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", settings)
+					_, _ = fmt.Fprintln(platform.Stdout, local.Reason)
+					if decision.Shared.DestinationSkipNote != "" {
+						_, _ = fmt.Fprint(platform.Stdout, decision.Shared.DestinationSkipNote)
+					}
+				} else if local.Action == HookFileWrites {
+					if local.FeedbackOnly {
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho feedback hook from %s\n", local.File)
+					} else if len(local.EventNames) == 0 {
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would remove soho hooks from %s\n", local.File)
 					} else {
-						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: UserPromptSubmit + SessionStart hooks\n", settings)
+						_, _ = fmt.Fprintf(platform.Stdout, "\n# would merge into %s: %s hooks\n", local.File, strings.Join(local.EventKeys, " + "))
 					}
 				}
-			}
-			if modeLocal && !skippedLocalHooks {
-				if shared, after := sharedHooksMigration(root); after != nil {
-					if warning := sharedHooksTrackingWarning(cache.status(root, ".claude/settings.json", env)); warning != "" {
-						_, _ = fmt.Fprintln(platform.Stdout, "# "+warning)
-					} else {
-						if sharedHooksMigrationEmpties(after) {
-							_, _ = fmt.Fprintf(platform.Stdout, "# would remove %s (it holds only soho-managed hooks)\n", shared)
+				if !skippedLocalHooks {
+					shared := decision.Shared
+					if shared.Note != "" {
+						_, _ = fmt.Fprintln(platform.Stdout, "# "+shared.Note)
+					} else if shared.Action == HookFileWrites {
+						if shared.Remove {
+							_, _ = fmt.Fprintf(platform.Stdout, "# would remove %s (it holds only soho-managed hooks)\n", shared.File)
 						} else {
-							_, _ = fmt.Fprintf(platform.Stdout, "# would remove soho-managed hooks from %s\n", shared)
+							_, _ = fmt.Fprintf(platform.Stdout, "# would remove soho-managed hooks from %s\n", shared.File)
 						}
 					}
 				}
@@ -971,7 +1093,7 @@ func withoutSetupArg(args []string, remove string) []string {
 // twice around the name migrations without duplicating output.
 // postMigration marks the pass that runs after the migrations: its
 // refusals may not promise that nothing changed.
-func setupPreflight(root string, ctx *core.Config, env platform.Env, cwd string, modeLocal bool, dest string, hooks, active, postMigration bool, cache *setupTracking) (before, preview *string) {
+func setupPreflight(root string, ctx *core.Config, env platform.Env, cwd string, modeLocal bool, dest string, hooks, active, postMigration bool, cache *setupTracking, guards ...bool) (before, preview *string) {
 	// The variant refusal is the first preflight step: it reads only the
 	// configuration and precedes every disk write of the run.
 	variant := setupBlockVariant(ctx, env)
@@ -989,13 +1111,24 @@ func setupPreflight(root string, ctx *core.Config, env platform.Env, cwd string,
 		platform.DieFriction(fmt.Sprintf("setup: %s has an unpaired soho marker; fix it by hand and run setup again (%s)", dest, markerNote), 4)
 	}
 	if hooks {
-		settings := claudeSettingsPath(root, modeLocal)
-		old := readOrRefuse(settings, false)
-		if setuptext.SettingsHooksResult(old) == nil && !(modeLocal && protectedLocalFile(root, claudeLocalHookRel, env, cache)) {
-			platform.DieFriction("could not merge hooks into "+settings, 4)
+		guard := false
+		if len(guards) > 0 {
+			guard = guards[0]
 		}
-		if !modeLocal {
-			canonicalClaudeHooks(root, old, false)
+		migrate := true
+		if len(guards) > 1 {
+			migrate = guards[1]
+		}
+		decision := DecideClaudeHooks(root, modeLocal, guard, env, cache, migrate)
+		if decision.Shared.Action == HookFileRefused {
+			refuseSharedClaudeHookWrite(decision.Shared)
+		}
+		if decision.Local.Action == HookFileRefused {
+			if modeLocal {
+				refuseLocalClaudeHookWrite(decision.Local)
+			} else {
+				refuseLocalStopClaudeHookWrite(decision.Local)
+			}
 		}
 	}
 	// The exclude check is the final preflight step: its write probe

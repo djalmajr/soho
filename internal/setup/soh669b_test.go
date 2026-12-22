@@ -35,7 +35,7 @@ func TestSoh669SetupWritesOnlyReminderAndDoctorOnce(t *testing.T) {
 				t.Fatalf("setup: %d %s %s", code, out, msg)
 			}
 			file := filepath.Join(root, filepath.FromSlash(mode.rel))
-			hooksWant := "hooks written: " + file + " (UserPromptSubmit reminder, SessionStart doctor)\n"
+			hooksWant := "hooks written: " + file + " (UserPromptSubmit reminder, SessionStart doctor, Stop)\n"
 			if !strings.Contains(out, hooksWant) {
 				t.Fatalf("fresh setup lost the pinned hooks-written line %q:\n%s", hooksWant, out)
 			}
@@ -380,7 +380,7 @@ func TestSoh669DryRunWouldMergeOnlyProjectHooks(t *testing.T) {
 		t.Fatalf("dry-run: %d %s %s", code, out, msg)
 	}
 	settings := filepath.Join(root, ".claude", "settings.json")
-	want := "\n# would merge into " + settings + ": UserPromptSubmit + SessionStart hooks\n"
+	want := "\n# would merge into " + settings + ": UserPromptSubmit + SessionStart + Stop hooks\n"
 	if !strings.Contains(out, want) {
 		t.Fatalf("dry-run lost the pinned would-merge line %q:\n%s", want, out)
 	}
@@ -444,7 +444,7 @@ func TestSoh669PathWarningNamesOnlyProjectHooks(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("setup: %d %s %s", code, out, stderr)
 	}
-	const want = "SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor') can run"
+	const want = "SessionStart hook cannot resolve soho in PATH; add the native soho binary to PATH so the generated hooks ('soho hook reminder', 'soho hook doctor' and 'soho hook stop') can run"
 	if !strings.Contains(stderr, want) {
 		t.Fatalf("setup without soho on PATH lost the warning %q:\n%s", want, stderr)
 	}

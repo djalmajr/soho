@@ -251,12 +251,12 @@ func Run(args []string, env platform.Env) (code int) {
 		}
 		code = exitErr.Code
 	}()
+	if len(args) == 2 && args[0] == "hook" && args[1] == "stop" { // The hook derives its transport and caller under checkCtx.
+		return cmdHookStop(job.WithoutLaunchLocators(env), hookStopCwd())
+	}
 	env = enforceBackgroundJobIdentity(args, env)
 	refuseOrchestratorChild(args, env)
-	// A dispatch from a roster-less Core child adopts its registered
-	// orchestrator parent's session (SOH-545); every other command and
-	// every terminal with a roster of its own is untouched.
-	env = adoptDispatchParentSession(args, env)
+	env = adoptDispatchParentSession(args, env) // A dispatch from a roster-less Core child adopts its registered orchestrator parent's session (SOH-545); every other command and every terminal with a roster of its own is untouched.
 	// Exact command help does not load configuration, state, or transport.
 	// Keep the existing NOWRITE policy for every invocation.
 	if len(args) == 2 && knownCommands[args[0]] && (args[1] == "--help" || args[1] == "-h") && env.Get("SOHO_NOWRITE") != "1" {
@@ -950,7 +950,7 @@ var nowriteReadShapes = []nowriteReadShape{
 	{label: "'pressure --json'", command: "pressure", match: func(args []string) bool {
 		return len(args) == 2 && args[1] == "--json"
 	}},
-	{label: "'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback'", command: "hook", match: func(args []string) bool {
+	{label: "'hook reminder|doctor|inbound [--codex|--pi]', 'hook feedback', 'hook stop'", command: "hook", match: func(args []string) bool {
 		// Advisory and never blocking: an exit 2 from a UserPromptSubmit
 		// hook would block the host assistant's prompt. The --codex/--pi
 		// forms run the same check and reminder or doctor, so they pass the
@@ -958,7 +958,7 @@ var nowriteReadShapes = []nowriteReadShape{
 		// read-only refusal. The feedback nudge (SOH-669) passes in its
 		// one-argument form only; under this gate it writes nothing and
 		// stays silent (cmdHookFeedback).
-		if len(args) == 2 && args[1] == "feedback" {
+		if len(args) == 2 && (args[1] == "feedback" || args[1] == "stop") {
 			return true
 		}
 		sub := len(args) >= 2 && (args[1] == "reminder" || args[1] == "doctor" || args[1] == "inbound")

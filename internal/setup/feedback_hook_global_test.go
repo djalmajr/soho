@@ -48,7 +48,7 @@ func TestFeedbackHookGlobalSetupWritesOnlyProjectReminderAndDoctor(t *testing.T)
 			t.Fatalf("fresh setup lost %s:\n%s", command, raw)
 		}
 	}
-	want := "hooks written: " + projectFile + " (UserPromptSubmit reminder, SessionStart doctor)\n"
+	want := "hooks written: " + projectFile + " (UserPromptSubmit reminder, SessionStart doctor, Stop)\n"
 	if !strings.Contains(out, want) {
 		t.Fatalf("setup output lost %q:\n%s", want, out)
 	}
@@ -151,7 +151,7 @@ func TestFeedbackHookGlobalCanonicalSplitWritesMissingSharedHook(t *testing.T) {
 	if globalFeedbackCount(t, []byte(raw)) != 0 || !strings.Contains(raw, setuptext.SetupHookDoctor()) || strings.Contains(raw, setuptext.SetupHookReminder()) {
 		t.Fatalf("partial local split did not write only the missing shared hook:\n%s", raw)
 	}
-	want := "hooks written: " + sharedFile + " (UserPromptSubmit reminder, SessionStart doctor)\n"
+	want := "hooks written: " + sharedFile + " (SessionStart doctor)\n"
 	if !strings.Contains(out, want) || strings.Contains(out, "removed soho feedback hook from "+sharedFile) {
 		t.Fatalf("partial local split reported the wrong write:\n%s", out)
 	}
@@ -221,7 +221,7 @@ func TestFeedbackHookGlobalLocalRemovalOnlyMessage(t *testing.T) {
 		t.Fatal(err)
 	}
 	root = resolvedRoot
-	localBody := "{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"" + setuptext.SetupHookReminder() + "\"}]}],\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"" + setuptext.SetupHookDoctor() + "\"}]}],\"PostToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook feedback\"}]}]}}\n"
+	localBody := "{\"hooks\":{\"UserPromptSubmit\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"" + setuptext.SetupHookReminder() + "\"}]}],\"SessionStart\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"" + setuptext.SetupHookDoctor() + "\"}]}],\"Stop\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook stop\"}]}],\"PostToolUse\":[{\"hooks\":[{\"type\":\"command\",\"command\":\"soho hook feedback\"}]}]}}\n"
 	writeLocalSetupFixtureFile(t, root, ".claude/settings.local.json", localBody)
 	localFile := filepath.Join(root, ".claude", "settings.local.json")
 

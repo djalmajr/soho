@@ -24,7 +24,7 @@ func TestDoctorLocalAndSharedHooks(t *testing.T) {
 			d.env["TMPDIR"] = t.TempDir()
 			for file, command := range map[string]string{"settings.json": tc.shared, "settings.local.json": tc.local} {
 				if command != "" {
-					d.write(filepath.Join(d.cwd, ".claude", file), `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":`+quoteCommand(command)+`}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}]}}`, 0600)
+					d.write(filepath.Join(d.cwd, ".claude", file), `{"hooks":{"SessionStart":[{"hooks":[{"type":"command","command":`+quoteCommand(command)+`}]}],"UserPromptSubmit":[{"hooks":[{"type":"command","command":"soho hook reminder"}]}],"Stop":[{"hooks":[{"type":"command","command":"soho hook stop"}]}]}}`, 0600)
 				}
 			}
 			out := d.out()
