@@ -380,6 +380,11 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 
+	// Verify the row in a short lock before any destructive work.
+	if err := core.RosterCheckIf(sd, pane, line); err != nil {
+		releaseCheckError(err, agent, closes)
+	}
+
 	// A registry held by another soho never fails the release (as on main):
 	// the worker is released and its copies stay, with a warning, for gc.
 	// An unreadable queue or registry still refuses before any side effect.
@@ -518,7 +523,19 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		_, _ = fmt.Fprintln(platform.Stderr, err)
 		return 4
 	}
-	core.RosterRemove(sd, agent)
+	if !closes && pane != "" && created == "1" {
+		if err := core.ReleasedPanesRecordErr(ctx, env, cwd, agent, pane, field(2), line); err != nil {
+			core.DieFriction(fmt.Sprintf("release: could not record the released pane of '%s': %s", agent, text.SanitizeCause(err.Error())), 4, frictionLogPath, "release")
+		}
+	}
+	removed, removeErr := core.RosterRemoveIf(sd, pane, line)
+	releaseRemoveError(removeErr, agent, closes)
+	if !removed && core.RosterLine(sd, agent) != "" {
+		if closes {
+			releaseClosedRowKept(agent)
+		}
+		core.DieFriction(fmt.Sprintf("release: roster row for '%s' changed before removal; retry", agent), 4, frictionLogPath, "release")
+	}
 	// Every release drops the recorded opencode session id: without --close
 	// nothing else consumes it, and a record left behind could only be read
 	// as a later worker's session (SOH-619). The closed opencode path below
@@ -563,11 +580,6 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 	if !closes && pane != "" && created == "1" {
-		// The pane stays alive outside the roster: register it, like the
-		// other state files, so the orphan commands know this project
-		// released it. A pane the skill did not create (spawn --pane) is
-		// never registered: release --close must never close it later.
-		core.ReleasedPanesRecord(ctx, env, cwd, agent, pane, field(2), line)
 		if hcMode {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho: release: terminal %s stays open outside the roster; close it later with: soho release %s --close\n", pane, agent)
 		} else {
@@ -1391,4 +1403,29 @@ func releaseCanonicalDir(p string) string {
 		resolved = eval
 	}
 	return platform.CanonPath(resolved, platform.Current())
+}
+
+func releaseCheckError(err error, agent string, closes bool) {
+	var conflict *core.RosterConflictError
+	if errors.As(err, &conflict) && closes {
+		core.DieFriction(fmt.Sprintf("release: roster row for '%s' changed before removal; retry", agent), 4, frictionLogPath, "release")
+	}
+	core.DieFriction(fmt.Sprintf("release: could not remove the verified roster row of '%s': %s", agent, text.SanitizeCause(err.Error())), 4, frictionLogPath, "release")
+}
+
+func releaseRemoveError(removeErr error, agent string, closes bool) {
+	if removeErr == nil {
+		return
+	}
+	var conflict *core.RosterConflictError
+	if errors.As(removeErr, &conflict) && closes {
+		releaseClosedRowKept(agent)
+	}
+	core.DieFriction(fmt.Sprintf("release: could not remove the verified roster row of '%s': %s", agent, text.SanitizeCause(removeErr.Error())), 4, frictionLogPath, "release")
+}
+
+// releaseClosedRowKept refuses a release whose roster row changed while the
+// terminal was closing: the close cannot be undone, so the message says so.
+func releaseClosedRowKept(agent string) {
+	core.DieFriction(fmt.Sprintf("release: the terminal was closed and the row was kept: the roster row for '%s' changed while it closed; retry", agent), 4, frictionLogPath, "release")
 }

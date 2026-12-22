@@ -2,6 +2,8 @@ package core
 
 import (
 	"encoding/base64"
+	"fmt"
+	"os"
 	"path/filepath"
 	"sort"
 	"strings"
@@ -79,6 +81,10 @@ func readReleasedPanes(dir string) []ReleasedPane {
 	if err != nil {
 		return []ReleasedPane{}
 	}
+	return parseReleasedPanes(raw)
+}
+
+func parseReleasedPanes(raw string) []ReleasedPane {
 	rows := []ReleasedPane{}
 	for _, line := range strings.Split(raw, "\n") {
 		if line == "" || strings.HasPrefix(line, "#") {
@@ -99,6 +105,20 @@ func readReleasedPanes(dir string) []ReleasedPane {
 	return rows
 }
 
+// readReleasedPanesForWrite is the fail-closed counterpart for a registry
+// rewrite. An unreadable existing registry must not be mistaken for an empty
+// one and replaced with only the mutation's rows.
+func readReleasedPanesForWrite(dir string) ([]ReleasedPane, error) {
+	raw, err := platform.ReadTextFile(filepath.Join(dir, releasedPanesFile))
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []ReleasedPane{}, nil
+		}
+		return nil, fmt.Errorf("the released-panes registry is unreadable: %w", err)
+	}
+	return parseReleasedPanes(raw), nil
+}
+
 // releasedPanesWrite applies one registry change the way the other state
 // files are written: StateDir refuses a state dir inside the skill before any
 // write, the roster lock serializes the read/rewrite, rows whose pane is
@@ -107,7 +127,7 @@ func readReleasedPanes(dir string) []ReleasedPane {
 // cause is kept, so a herdr outage never wipes the registry.
 func releasedPanesWrite(ctx *Config, env platform.Env, cwd string, mutate func(rows []ReleasedPane) []ReleasedPane) {
 	if err := releasedPanesWriteErr(ctx, env, cwd, mutate); err != nil {
-		panic(err)
+		platform.DieFriction(err.Error(), 4)
 	}
 }
 
@@ -120,7 +140,11 @@ func releasedPanesWriteErr(ctx *Config, env platform.Env, cwd string, mutate fun
 	svc := backend.New(env)
 	var writeErr error
 	WithRosterLock(sd, func() {
-		current := readReleasedPanes(sd)
+		current, readErr := readReleasedPanesForWrite(sd)
+		if readErr != nil {
+			writeErr = readErr
+			return
+		}
 		pruned := make([]ReleasedPane, 0, len(current))
 		for _, row := range current {
 			if !svc.Terminal.GetGone(nil, transport.Target{ID: row.Pane}, transport.Call{}).Value {
@@ -184,8 +208,8 @@ func writeReleasedPanesErr(dir string, rows []ReleasedPane) error {
 }
 
 // ReleasedPanesRecordErr registers a release without --close and reports a
-// bounded registry write failure. It is the Pi failed-start variant of
-// ReleasedPanesRecord; the existing callers keep their panic-on-write behavior.
+// bounded registry read or write failure. ReleasedPanesRecord turns the same
+// failure into the standard friction refusal instead of a plain panic.
 func ReleasedPanesRecordErr(ctx *Config, env platform.Env, cwd string, name, pane, kind string, row ...string) error {
 	return releasedPanesWriteErr(ctx, env, cwd, func(rows []ReleasedPane) []ReleasedPane {
 		for i, existing := range rows {

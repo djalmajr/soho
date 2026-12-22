@@ -82,6 +82,13 @@ func proofPiReadyStartup(svc transport.Services, o *spawnOptions, sd string, ctx
 	read := func() string {
 		return svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible"}, transport.Call{}).Value
 	}
+	row := ""
+	for _, candidate := range core.RosterRows(sd) {
+		fields := strings.Split(candidate, "\t")
+		if fieldAt(fields, 0) == o.name && fieldAt(fields, 1) == o.pane {
+			row = candidate
+		}
+	}
 	if waitPiReadyFooter(read, timeoutMS, time.Now, time.Sleep) != "" {
 		return
 	}
@@ -97,7 +104,7 @@ func proofPiReadyStartup(svc transport.Services, o *spawnOptions, sd string, ctx
 	} else {
 		_ = pishutdown.DiscardLaunch(o.registryDir, o.pane)
 	}
-	core.RosterRemove(sd, o.name)
+	removePiReadyRosterRow(sd, *o, strings.Split(row, "\t"), ctx, env)
 	RemoveJailReadOnlySidecar(sd, o.name)
 	core.DieFriction(fmt.Sprintf("spawn: pi worker '%s' showed no ready footer within %d ms; the model or provider may not be answering; check models.json and the provider", o.name, timeoutMS), 7, "", "")
 }
