@@ -107,9 +107,13 @@ const releasedPanesFile = "released-panes.tsv"
 const releasedPanesHeader = "# name\tpane\tkind\treleased\n"
 
 // ReleasedPanes reads the registry; a missing or unreadable file reads as no
-// released panes. Rows keep file order.
+// released panes. Rows keep file order. It never writes: read-only commands
+// (collect, wait --observe) ask it for a hint, and resolving the state folder
+// without SOHO_NOWRITE would add it to the project's .gitignore.
 func ReleasedPanes(ctx *Config, env platform.Env, cwd string) []ReleasedPane {
-	return readReleasedPanes(StateDirPath(ctx, env, cwd))
+	readEnv := env.Clone()
+	readEnv["SOHO_NOWRITE"] = "1"
+	return readReleasedPanes(StateDirPath(ctx, readEnv, cwd))
 }
 
 func readReleasedPanes(dir string) []ReleasedPane {
