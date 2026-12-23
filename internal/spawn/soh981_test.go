@@ -1,6 +1,7 @@
 package spawn
 
 import (
+	"bytes"
 	"context"
 	"os"
 	"path/filepath"
@@ -630,5 +631,38 @@ func TestConfigDirLiveWorkerEnv(t *testing.T) {
 	}
 	if env["CODEX_HOME"] != "/caller" {
 		t.Fatal("the caller's environment changed")
+	}
+}
+
+// TestCodexLoginShellNoteGuards: the admission check of a reopen prints no
+// line, because the launch after it does; another kind has none; and the folder
+// reaches the terminal escaped.
+func TestCodexLoginShellNoteGuards(t *testing.T) {
+	root := t.TempDir()
+	stubCodexHelp(t, false)
+	env := platform.Env{"PATH": root, "HOME": root, "USERPROFILE": root, "SOHO_TRANSPORT": "hc", "SOHO_TRUST_CWD": "off", "SOHO_NOWRITE": "1", "CODEX_HOME": "/caller\x1b[31m", "CLAUDE_CONFIG_DIR": "/caller-claude"}
+	stderrOf := func(run func(o spawnOptions)) string {
+		var stderr bytes.Buffer
+		old := platform.Stderr
+		platform.Stderr = &stderr
+		defer func() { platform.Stderr = old }()
+		run(spawnOptions{name: "w", role: "worker", cwd: root, approvals: "auto", loginShell: "/bin/sh"})
+		return stderr.String()
+	}
+	launch := func(admissionOnly bool) string {
+		return stderrOf(func(o spawnOptions) {
+			o.kind = "codex"
+			freshSpawnArgs(o, "", "codex", &core.Config{Entries: map[string]core.ConfigEntry{}}, env, root, core.RoleSettings{Kind: "codex"}, admissionOnly)
+		})
+	}
+	const head = "spawn: codex account: soho reads "
+	if got := launch(false); strings.Count(got, head) != 1 || strings.Contains(got, "\x1b") {
+		t.Errorf("launch stderr=%q, want one line without a raw control character", got)
+	}
+	if got := launch(true); strings.Contains(got, head) {
+		t.Errorf("admission stderr=%q, want no line", got)
+	}
+	if got := stderrOf(func(o spawnOptions) { noteCodexLoginShellAccount(&o, "claude", env) }); got != "" {
+		t.Errorf("claude stderr=%q, want no line", got)
 	}
 }
