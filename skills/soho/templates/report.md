@@ -21,6 +21,13 @@ Omit this section when the task removed no condition, behavior guard or assertio
 
 - `path/to/file.go:42`: the retry path no longer repeats a write after a timeout
 
+## Changed values
+
+Omit this section when the task changed no value that other files can repeat. Otherwise, one bullet per old value, numbers included. After the old value, or on a line of `## Sweep`, name each use that stays with its reason:
+
+- `116` → `117`
+- removed `old-id`: `docs/history.md:12` describes the old release
+
 ## Tests and checks
 
 - `<command>` → pass/fail (paste the relevant tail)

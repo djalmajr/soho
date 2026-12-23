@@ -1,0 +1,82 @@
+package wait
+
+import (
+	"bytes"
+	"context"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+	"time"
+
+	"github.com/djalmajr/soho/internal/gittree"
+	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/platform"
+)
+
+// The values and paths of a warning are repository data: bounded, on one line
+// and without a live control character.
+func TestStaleWarningEscapesAndBounds(t *testing.T) {
+	sd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sd, "wait"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var stderr bytes.Buffer
+	old := platform.Stderr
+	platform.Stderr = &stderr
+	defer func() { platform.Stderr = old }()
+	warnStaleValues(sd, "worker", "r.md", gittree.StaleValues{Total: 2, Hits: []gittree.StaleValue{
+		{Value: "red \x1b[31m \u202e text", Path: "a\nb.md", Line: 3},
+		{Value: strings.Repeat("é", 300), Path: "c.md", Line: 4},
+	}})
+	out := stderr.String()
+	if strings.Count(out, "\n") != 1 || strings.ContainsAny(out, "\x1b\u202e") {
+		t.Fatalf("warning is not one clean line: %q", out)
+	}
+	if !strings.Contains(out, `"a\nb.md":3 "red \x1b[31m \u202e text"`) || strings.Count(out, "é") != 80 {
+		t.Fatalf("warning = %q", out)
+	}
+	stderr.Reset()
+	warnStaleValues(sd, "worker", "next.md", gittree.StaleValues{})
+	if stderr.Len() != 0 {
+		t.Fatalf("no hits warned: %q", stderr.String())
+	}
+}
+
+// Without a report, a matcher or time, the settle starts no audit.
+func TestStaleSettleWithoutEvidence(t *testing.T) {
+	later := platform.Now().Add(time.Minute)
+	for name, run := range map[string]func(line *jsonjs.Object) gittree.StaleValues{
+		"no matcher": func(line *jsonjs.Object) gittree.StaleValues {
+			return settledStaleValues(t.TempDir(), "r.md", "", true, later, platform.Env{}, "", nil, line)
+		},
+		"no sidecar": func(line *jsonjs.Object) gittree.StaleValues {
+			return settledStaleValues(t.TempDir(), "r.md", "", true, later, platform.Env{}, "", snapshotNeverMatches, line)
+		},
+		"deadline ended": func(line *jsonjs.Object) gittree.StaleValues {
+			return settledStaleValues(t.TempDir(), "r.md", "", true, platform.Now().Add(-time.Second), platform.Env{}, "", snapshotNeverMatches, line)
+		},
+	} {
+		line := jsonjs.O("agent", "worker")
+		if got := run(line); got.Total != 0 || len(line.Keys()) != 1 {
+			t.Fatalf("%s: %+v, keys %v", name, got, line.Keys())
+		}
+	}
+}
+
+func snapshotNeverMatches(context.Context, platform.Env, string, string, string) bool { return false }
+
+// The wait's own emitter adds idle_alerts and serves the blocking dispatch, so
+// the line goes only through it, once, before the warning.
+func TestStaleEmitUsesTheGivenEmitter(t *testing.T) {
+	var stdout bytes.Buffer
+	old := platform.Stdout
+	platform.Stdout = &stdout
+	defer func() { platform.Stdout = old }()
+	line := jsonjs.O("agent", "worker")
+	var got []*jsonjs.Object
+	emitWithStaleValues(func(value *jsonjs.Object) { got = append(got, value) }, t.TempDir(), "worker", "r.md", "", true, platform.Now().Add(time.Minute), platform.Env{}, "", nil, line)
+	if len(got) != 1 || got[0] != line || stdout.Len() != 0 {
+		t.Fatalf("emitted %d lines, stdout %q; want the one line and no direct print", len(got), stdout.String())
+	}
+}

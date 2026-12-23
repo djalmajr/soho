@@ -49,6 +49,8 @@ Use [env] only when an item cannot execute in this environment because of a name
 Count of files changed, each file listed in a `## Files changed` section (path + one line each), the verification command and its output, and every skipped case with the reason. The `wait` reads only the `## Files changed` section when it checks the report's changed-file claims against the recorded tree, so a file the report merely reads or cites elsewhere is never flagged.
 
 When a task removes a condition, behavior guard or assertion, report each removal under `## Behavior changes` using a dash bullet ``- `path:old-line`: description``. Use the exact repository-relative path, the line number before the change, and a nonempty visible description of the change. If the task removed none, the section may be omitted.
+
+When the task changes or removes a value that other files can repeat (a message, a label, an identifier, an exit code, a version, a limit), search the whole repository for the old value and list it under `## Changed values`: ``- `old` → `new` ``, or ``- removed `old` ``. Declare a number there: `wait` searches a number only when it is declared. For a use that stays on purpose, name its `path:line` with the reason on a line of `## Changed values` or `## Sweep`; for a use outside Owned files, write the `blocked-by-scope` marker.
 </report>
 
 When you replace a mutation copy with a newer one, release the old one with `soho copies release <path>` from outside the copy; keep the copy whose files your report cites for the worker’s release.

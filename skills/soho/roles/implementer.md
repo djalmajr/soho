@@ -114,6 +114,8 @@ When the brief names a review with a `Review:` line, the report carries a `## Re
 
 When a task removes a condition, behavior guard or assertion, report each removal under `## Behavior changes` using a dash bullet ``- `path:old-line`: description``. Use the exact repository-relative path, the line number before the change, and a nonempty visible description of the change. If the task removed none, the section may be omitted.
 
+When the task changes or removes a value that other files can repeat (a message, a label, an identifier, an exit code, a version, a limit), search the whole repository for the old value and list it under `## Changed values`: ``- `old` → `new` ``, or ``- removed `old` ``. Declare a number there: `wait` searches a number only when it is declared. For a use that stays on purpose, name its `path:line` with the reason on a line of `## Changed values` or `## Sweep`; for a use outside Owned files, write the `blocked-by-scope` marker.
+
 In a full correction brief, read the `## Class variants` entries as separate acceptance cases. Write and run a distinct named test or subtest for each variant of a finding you claim as fixed. Under `## Class variant evidence`, cite each exact ID and one literal test name in the form ``- F2.1: `TestReport/owner_stays_the_same` ``; use a test name, not a shell command, and do not reuse one test name for two variants of the same finding. The separate class-variant evidence check reads those citations: on a dispatch with recorded variant IDs, it withholds a `fixed` claim from the fixed count when the distinct citations are missing or ambiguous, without changing the command's status or exit code.
 </report>
 
