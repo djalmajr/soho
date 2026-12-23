@@ -139,7 +139,7 @@ func collectStaleValues(ctx context.Context, env platform.Env, baseline guardDis
 			key := hit.path + "\x00" + strconv.Itoa(hit.line)
 			// An answer names the path as it is or as the outputs show it.
 			shown := EscapeStalePath(hit.path)
-			if seen[key] || blocked[hit.path] || blocked[shown] || !candidate.means(hit.path, hit.text) ||
+			if seen[key] || blocked[hit.path] || blocked[filepath.ToSlash(shown)] || !candidate.means(hit.path, hit.text) ||
 				declared.Explains(baseline.worktree, hit.path, hit.line, candidate.value) ||
 				declared.Explains(baseline.worktree, shown, hit.line, candidate.value) {
 				continue

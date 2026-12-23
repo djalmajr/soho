@@ -74,6 +74,12 @@ func TestChangedValuesExplainsWindowsPath(t *testing.T) {
 	if answers.Explains("C:/work/other", "docs/a.md", 9, "v") {
 		t.Error("an answer for another root holds")
 	}
+	escaped := ChangedValues("## Sweep\n- `docs/a\\u009bb.md:9` describes the old release\n")
+	for _, root := range []string{"C:/work/tree", "/work/tree"} {
+		if !escaped.Explains(root, `docs/a\u009bb.md`, 9, "v") {
+			t.Errorf("root %s: the answer with the escaped path does not hold", root)
+		}
+	}
 }
 
 // Bare spans after removed or renamed are old values only when their list ends
