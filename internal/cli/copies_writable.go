@@ -63,6 +63,9 @@ func makeCopyFoldersWritable(dir *os.Root, name string) (changed bool) {
 // refuse what macOS 15 refuses.
 var renameCopyEntry = (*os.Root).Rename
 
+// setCopyFolderMode is openCopyFolder for that rename; tests make it fail.
+var setCopyFolderMode = openCopyFolder
+
 // renameCopyFolder renames the folder from to to inside dir. macOS up to 15
 // refuses to rename a folder that the user cannot write, even beside itself:
 // the folder then gets u+rwx for the rename and its own mode back right after.
@@ -79,14 +82,14 @@ func renameCopyFolder(dir *os.Root, from, to string) error {
 		return err
 	}
 	keep := info.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
-	if !openCopyFolder(dir, from, info, keep|0o700) {
+	if !setCopyFolderMode(dir, from, info, keep|0o700) {
 		return err
 	}
 	if err = renameCopyEntry(dir, from, to); err != nil {
-		openCopyFolder(dir, from, info, keep)
+		setCopyFolderMode(dir, from, info, keep)
 		return err
 	}
-	if openCopyFolder(dir, to, info, keep) {
+	if setCopyFolderMode(dir, to, info, keep) {
 		return nil
 	}
 	err = errors.New("the mode of its folder cannot be restored")

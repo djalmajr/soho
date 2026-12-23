@@ -831,26 +831,91 @@ func TestCopiesReleaseWhereAClosedFolderCannotBeRenamed(t *testing.T) {
 	}
 }
 
-// The mode goes back after the rename, in both directions.
+// The mode goes back after the rename, whole, and in both directions: the
+// second one is the undo of a release whose registry write failed.
 func TestRenameCopyFolderGivesTheModeBack(t *testing.T) {
 	needModeBits(t)
+	const mode = 0o500 | fs.ModeSticky
+	parent, dir := closedCopyFolder(t, mode)
+	refused := refuseClosedRename(t)
+	if err := renameCopyFolder(dir, "copy", "discard"); err != nil {
+		t.Fatal(err)
+	}
+	wantCopyFolder(t, dir, "discard", mode)
+	info, err := statByHandle(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := restoreDiscard(filepath.Join(parent, "discard"), filepath.Join(parent, "copy"), info); err != nil {
+		t.Fatal(err)
+	}
+	wantCopyFolder(t, dir, "copy", mode)
+	if *refused != 2 {
+		t.Fatalf("refused renames=%d; want one in each direction", *refused)
+	}
+}
+
+// A failure in the middle leaves the folder under its own name, says so, and
+// never reports the rename as done: a removal after it would find the folder
+// open and skip the second decision.
+func TestRenameCopyFolderFailures(t *testing.T) {
+	needModeBits(t)
+	t.Run("the second rename fails", func(t *testing.T) {
+		_, dir := closedCopyFolder(t, 0o500)
+		refused, broken := refuseClosedRename(t), errors.New("disk error")
+		closed := renameCopyEntry
+		renameCopyEntry = func(dir *os.Root, from, to string) error {
+			if *refused > 0 {
+				return broken
+			}
+			return closed(dir, from, to)
+		}
+		if err := renameCopyFolder(dir, "copy", "discard"); !errors.Is(err, broken) {
+			t.Fatalf("err=%v; want the error of the second rename", err)
+		}
+		wantCopyFolder(t, dir, "copy", 0o500)
+	})
+	t.Run("the mode does not go back", func(t *testing.T) {
+		_, dir := closedCopyFolder(t, 0o500)
+		refuseClosedRename(t)
+		old, calls := setCopyFolderMode, 0
+		t.Cleanup(func() { setCopyFolderMode = old })
+		setCopyFolderMode = func(dir *os.Root, name string, checked fs.FileInfo, mode fs.FileMode) bool {
+			calls++
+			return calls == 1 && old(dir, name, checked, mode)
+		}
+		if err := renameCopyFolder(dir, "copy", "discard"); err == nil || !strings.Contains(err.Error(), "cannot be restored") {
+			t.Fatalf("err=%v; want it to say that the mode cannot be restored", err)
+		}
+		wantCopyFolder(t, dir, "copy", 0o700)
+	})
+}
+
+// closedCopyFolder makes a folder "copy" with the mode and opens its parent.
+func closedCopyFolder(t *testing.T, mode fs.FileMode) (string, *os.Root) {
+	t.Helper()
 	parent := t.TempDir()
 	if err := os.Mkdir(filepath.Join(parent, "copy"), 0o700); err != nil {
 		t.Fatal(err)
 	}
-	lockFolders(t, 0o500, filepath.Join(parent, "copy"))
-	refuseClosedRename(t)
+	lockFolders(t, mode, filepath.Join(parent, "copy"))
 	dir, err := os.OpenRoot(parent)
 	if err != nil {
 		t.Fatal(err)
 	}
-	defer dir.Close()
-	for _, step := range [][2]string{{"copy", "discard"}, {"discard", "copy"}} {
-		if err := renameCopyFolder(dir, step[0], step[1]); err != nil {
-			t.Fatal(err)
-		}
-		if info, err := dir.Lstat(step[1]); err != nil || info.Mode().Perm() != 0o500 {
-			t.Fatalf("%s: mode=%v err=%v; want 0500", step[1], info, err)
-		}
+	t.Cleanup(func() { _ = dir.Close() })
+	return parent, dir
+}
+
+// wantCopyFolder checks that name, with the mode, is all the parent holds.
+func wantCopyFolder(t *testing.T, dir *os.Root, name string, mode fs.FileMode) {
+	t.Helper()
+	names, err := fs.Glob(dir.FS(), "*")
+	if err != nil || len(names) != 1 || names[0] != name {
+		t.Fatalf("folders=%v err=%v; want only %s", names, err, name)
+	}
+	info, err := dir.Lstat(name)
+	if err != nil || info.Mode()&(fs.ModePerm|fs.ModeSticky) != mode {
+		t.Fatalf("%s: info=%v err=%v; want mode %v", name, info, err, mode)
 	}
 }
