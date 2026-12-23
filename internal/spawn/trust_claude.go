@@ -82,7 +82,7 @@ func claudeTrustDir(o spawnOptions, env, workerEnv platform.Env) (dir, note stri
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		dir = claudeSentConfigDir(o)
 		if o.loginShell != "" && !claudeEnvDropped(o, claudeConfigDirEnv) {
-			note = claudeTrustLoginShellNote
+			note = o.loginShellSetting.NameKey(claudeTrustLoginShellNote)
 		}
 		if dir != "" && !filepath.IsAbs(dir) {
 			dir = filepath.Join(o.cwd, dir)

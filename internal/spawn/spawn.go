@@ -1203,6 +1203,7 @@ type spawnOptions struct {
 	launchProfile      kinds.LaunchProfile
 	nativeArgsSnapshot string
 	loginShell         string
+	loginShellSetting  core.LoginShellSetting // the login_shell key that decided loginShell
 	// hooksOff is the resolved worker.hooks_off value (SOH-633), "" when
 	// absent or invalid; the fresh start wraps it as SOHO_HOOKS_OFF.
 	hooksOff string
@@ -1613,9 +1614,19 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	warnBeforeAdmission(func() { warnDistributedKind(o.role, res); warnDroppedConfigDir(res, ctx, env, warn) })
 	// R316: login_shell=on starts a native worker through the caller's login
-	// shell. Refused here, before any warning, reuse or terminal; the roster
-	// and the JSON keep the agent's own argv.
-	o.loginShell = resolveLoginShell(ctx, env, kind)
+	// shell. Refused here, before any reuse or terminal; the roster and the
+	// JSON keep the agent's own argv. login_shell.<kind> decides first, and a
+	// general on that the kind cannot use only warns.
+	loginShell, loginShellWarning, loginShellSetting := resolveLoginShell(ctx, env, kind, func() string {
+		if reopenName && res.KindFrom == "flag" {
+			return "the reopened worker"
+		}
+		return core.RoleKindOrigin(o.role, res, ctx, env, cwd)
+	})
+	o.loginShell, o.loginShellSetting = loginShell, loginShellSetting
+	if loginShellWarning != "" {
+		warnBeforeAdmission(func() { warn(loginShellWarning, ctx, env, "spawn") })
+	}
 	o.hooksOff = core.WorkerHooksOff(ctx, o.role, env)
 	// SOH-781: worker.path_prepend prepends absolute directories to the
 	// native worker's PATH at exec. Resolved and validated here, before any
@@ -2573,7 +2584,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if kind == "fx" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked {
 		reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible"}, transport.Call{})
 		if ev := startup.EvaluateFxSignIn(reply.Value, reply.Err == nil && reply.Valid); ev.Refuses() {
-			Warn(fxSignInScreenWarning(o.name), ctx, env, "spawn")
+			Warn(o.loginShellSetting.NameKey(fxSignInScreenWarning(o.name)), ctx, env, "spawn")
 		}
 	}
 	contextWindow := ""
@@ -3316,7 +3327,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 						_ = pishutdown.DiscardLaunch(o.registryDir, rep.Value)
 					}
 					managed = nil
-					warnHcStartup(o, env, piKeyStartupRefusal(o))
+					warnHcStartup(o, env, o.loginShellSetting.NameKey(piKeyStartupRefusal(o)))
 					_, _ = fmt.Fprint(platform.Stdout, o.outputText(screen.Value))
 					platform.Die("", 7)
 				}

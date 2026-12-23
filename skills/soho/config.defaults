@@ -371,8 +371,11 @@ footprint_warn_gb=5
 # Total size of the project's `.tmp/` directory at which `doctor` warns. Positive integer, MB (1 MB = 1024^2 bytes); the measurement stops after 2 s or 200000 entries and the warning then says "at least".
 tmp_max_size_mb=2048
 
-# Native transport (transport=hc) only: on = `spawn` starts the worker through the caller's login shell (SHELL: an absolute path to zsh, bash, ksh or sh; not on Windows; not for opencode) so the shell profile runs first, then the agent replaces the shell. Use it when the profile provides the worker's PATH or provider keys. off = the worker starts from Core's own environment. Ignored on the legacy transport.
+# Native transport (transport=hc) only: on = `spawn` starts the worker through the caller's login shell (SHELL: an absolute path to zsh, bash, ksh or sh; not on Windows) so the shell profile runs first, then the agent replaces the shell. Use it when the profile provides the worker's PATH or provider keys. off = the worker starts from Core's own environment. Ignored on the legacy transport.
+# login_shell.<kind>=on|off sets it for one assistant and wins over login_shell whatever file sets either one. opencode cannot use the login shell: with login_shell=on it starts without it and spawn warns until login_shell.opencode=off; login_shell.opencode=on makes spawn exit 2.
 login_shell=off
+# login_shell.pi=on
+# login_shell.opencode=off
 
 # State root: briefs, reports, roster. Relative paths are under the repo root.
 # Must be writable by every worker sandbox (Codex denies .agents/ and .codex/).

@@ -568,9 +568,10 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	for _, w := range hooksOffWarnings(ctx, env) {
 		s.Warning(w)
 	}
-	declared, warnings := kinds.OwnProviderDoctorLines(ctx, env, cwd)
+	piLoginShell := core.LoginShellFor(ctx, "pi", env)
+	declared, warnings := kinds.OwnProviderDoctorLines(ctx, loginShellReaderEnv(piLoginShell, env), cwd)
 	for _, w := range warnings {
-		s.Warning(w)
+		s.Warning(piLoginShell.NameKey(w))
 	}
 	if declared && len(warnings) == 0 {
 		s.Ok("own providers: no known trap")
@@ -704,6 +705,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	// SOH-860 stage b: one warning per worker.env key of the project and
 	// user files the family refuses or mis-spells (worker_env.go).
 	doctorWorkerEnv(ctx, env, s)
+	doctorLoginShell(ctx, env, cwd, s)
 	doctorProjectRoles(env, cwd, s)
 	doctorOrphans(ctx, svc, env, cwd, s)
 	doctorNativeOrphanChildren(ctx, svc, env, cwd, s)

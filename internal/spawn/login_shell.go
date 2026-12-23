@@ -1,18 +1,22 @@
 package spawn
 
 import (
+	"fmt"
 	"os"
 	"path/filepath"
+	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/startup"
 )
 
+// The login shell refusals. The first %s is the key that asked for the login
+// shell, the last one the layer and file that set it.
 const (
-	loginShellNeedsShell = "spawn: login_shell=on needs SHELL to be an absolute path to zsh, bash, ksh or sh"
-	loginShellOnWindows  = "spawn: login_shell=on is not supported on Windows"
-	loginShellOpencode   = "spawn: login_shell=on is not supported for opencode workers"
+	loginShellNeedsShell = "spawn: %s=on needs SHELL to be an absolute path to zsh, bash, ksh or sh; set by %s"
+	loginShellOnWindows  = "spawn: %s=on is not supported on Windows; set by %s"
+	loginShellNoKind     = "spawn: %s=on is not supported for %s workers; set by %s"
 )
 
 // loginShellSupported lists the base names of the shells whose `-l -c` pair
@@ -20,28 +24,41 @@ const (
 var loginShellSupported = map[string]bool{"zsh": true, "bash": true, "ksh": true, "sh": true}
 
 // resolveLoginShell returns the absolute path of the login shell a native
-// worker starts through, or "" when it starts directly. Only login_shell=on
-// on transport=hc has an effect: off, an invalid value (it applies as off, like
-// trust_cwd) and the legacy transport return "" without a word. With the key
-// on, a platform, kind or SHELL that cannot honor it ends the spawn with exit
-// 2 here, before any terminal exists.
-func resolveLoginShell(ctx *core.Config, env platform.Env, kind string) string {
-	if env.Get("SOHO_TRANSPORT") != "hc" || core.Cfg(ctx, "login_shell", "off", env) != "on" {
-		return ""
+// worker starts through, or "" when it starts directly, with the setting that
+// decided it. Only transport=hc reads the key: the legacy transport returns
+// "" without a word, and so do off and an invalid value (it applies as off,
+// like trust_cwd).
+//
+// A kind that cannot use the login shell starts directly when only the general
+// login_shell=on reaches it, and warning is the line to print. An explicit
+// login_shell.<kind>=on for that kind, a platform or a SHELL that cannot honor
+// the key ends the spawn with exit 2 here, before any terminal exists.
+func resolveLoginShell(ctx *core.Config, env platform.Env, kind string, kindOrigin func() string) (shell, warning string, setting core.LoginShellSetting) {
+	if env.Get("SOHO_TRANSPORT") != "hc" {
+		return "", "", core.LoginShellSetting{}
+	}
+	setting = core.LoginShellFor(ctx, kind, env)
+	if !setting.On {
+		return "", "", setting
+	}
+	if core.LoginShellUnsupported(kind) {
+		if setting.Scoped {
+			core.DieFriction(fmt.Sprintf(loginShellNoKind, setting.Key, kind, setting.Origin), 2, "", "spawn")
+		}
+		return "", fmt.Sprintf("spawn: %s=on (%s) does not apply to %s workers (kind from %s); the worker starts without the login shell. Set login_shell.%s=off to end this warning",
+			setting.Key, setting.Origin, kind, kindOrigin(), strings.ToLower(kind)), setting
 	}
 	if startup.CurrentPlatform() == "win32" {
-		core.DieFriction(loginShellOnWindows, 2, "", "spawn")
+		core.DieFriction(fmt.Sprintf(loginShellOnWindows, setting.Key, setting.Origin), 2, "", "spawn")
 	}
-	if kind == "opencode" {
-		core.DieFriction(loginShellOpencode, 2, "", "spawn")
-	}
-	shell := env.Get("SHELL")
+	needsShell := fmt.Sprintf(loginShellNeedsShell, setting.Key, setting.Origin)
+	shell = env.Get("SHELL")
 	if !filepath.IsAbs(shell) || !loginShellSupported[filepath.Base(shell)] {
-		core.DieFriction(loginShellNeedsShell, 2, "", "spawn")
+		core.DieFriction(needsShell, 2, "", "spawn")
 	}
 	info, err := os.Stat(shell)
 	if err != nil || !info.Mode().IsRegular() || info.Mode().Perm()&0o111 == 0 {
-		core.DieFriction(loginShellNeedsShell, 2, "", "spawn")
+		core.DieFriction(needsShell, 2, "", "spawn")
 	}
-	return shell
+	return shell, "", setting
 }
