@@ -78,7 +78,7 @@ func (f fixture) commit(t *testing.T, message string) {
 
 func (f fixture) pack(t *testing.T, cwd string) string {
 	t.Helper()
-	out, err := Pack(NewRunner(f.env, cwd), cwd, "HEAD~1", "HEAD")
+	out, _, err := Pack(NewRunner(f.env, cwd), cwd, "HEAD~1", "HEAD")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -304,7 +304,7 @@ func TestPackEmptySectionsAndBadRevision(t *testing.T) {
 			t.Errorf("missing %q:\n%s", section, got)
 		}
 	}
-	if _, err := Pack(NewRunner(f.env, f.repo), f.repo, "no-such-revision", "HEAD"); err == nil {
+	if _, _, err := Pack(NewRunner(f.env, f.repo), f.repo, "no-such-revision", "HEAD"); err == nil {
 		t.Error("a bad revision was accepted")
 	}
 }
@@ -365,7 +365,7 @@ func TestPackFakeRunnerOrdersTestHitsLast(t *testing.T) {
 	grep := grepRecord("z_test.go", "2", "var _ = Consult() // test first in Git order") +
 		grepRecord("dir/a:b.go", "4", "var _ = Consult() // issue:42:end") +
 		grepRecord("dir/new\nline.go", "7", "var _ = Consult() // newline path")
-	got, err := Pack(fakeRunner{replies: fakeReplies(grep, "")}, "/repo", "base", "head")
+	got, _, err := Pack(fakeRunner{replies: fakeReplies(grep, "")}, "/repo", "base", "head")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -392,7 +392,7 @@ func TestPackFakeRunnerCapsMixedHits(t *testing.T) {
 	for i := 0; i < 8; i++ {
 		grep.WriteString(grepRecord(fmt.Sprintf("test-%02d_test.go", i), "2", "var _ = Consult() // test"))
 	}
-	got, err := Pack(fakeRunner{replies: fakeReplies(grep.String(), "")}, "/repo", "base", "head")
+	got, _, err := Pack(fakeRunner{replies: fakeReplies(grep.String(), "")}, "/repo", "base", "head")
 	if err != nil {
 		t.Fatal(err)
 	}

@@ -420,6 +420,9 @@ func cmdReviewSnapshot(args []string, ctx *core.Config, env platform.Env, cwd st
 	if err = json.NewEncoder(platform.Stdout).Encode(map[string]string{"snapshot": path, "base": base, "sha": sha, "patch": patchPath, "patch_sha256": sum, "owner": owner}); err != nil {
 		returnCode = 4
 	}
+	// The snapshot commit sits on the base, so the source HEAD is the head
+	// whose history can lack it.
+	warnReviewBase("review-snapshot", base, "the source HEAD "+sourceHead, dispatch.BaseAncestry(env, src, base, sourceHead))
 	return returnCode
 }
 func readReviewSnapshots(sd string) ([][]string, error) {

@@ -915,6 +915,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if reviewGuard.EqualMessage != "" {
 		core.DieFriction(reviewGuard.EqualMessage, 2, frictionLogPath, "dispatch")
 	}
+	if reviewGuard.AncestryMessage != "" {
+		if findings.Mode == "strict" {
+			core.DieFriction(reviewGuard.AncestryMessage+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+		}
+		core.Warn(reviewGuard.AncestryMessage, frictionLogPath, "dispatch")
+	}
 	if reviewGuard.DirtyMessage != "" {
 		if findings.Mode == "strict" {
 			core.DieFriction(reviewGuard.DirtyMessage+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
@@ -1411,7 +1417,11 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			return
 		}
 		equal, dirty := reviewGuardRecheckProbe(reviewGuard, env, reviewGuardProbeWindow(ceiling))
-		if equal == "" && dirty == "" {
+		ancestry := ""
+		if equal == "" {
+			ancestry = reviewGuard.RecheckAncestry(env, reviewGuardProbeWindow(ceiling))
+		}
+		if equal == "" && ancestry == "" && dirty == "" {
 			// SOH-535 amend: the re-probe must not overrun the shared
 			// --no-wait ceiling and then send anyway. Past the deadline this
 			// pre-write boundary takes the shared exit 10, whose recovery
@@ -1420,8 +1430,14 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			return
 		}
 		if equal == "" && findings.Mode != "strict" {
-			core.Warn(dirty, frictionLogPath, "dispatch")
-			reviewGuard.DirtyMessage = dirty
+			if ancestry != "" {
+				core.Warn(ancestry, frictionLogPath, "dispatch")
+				reviewGuard.AncestryMessage = ancestry
+			}
+			if dirty != "" {
+				core.Warn(dirty, frictionLogPath, "dispatch")
+				reviewGuard.DirtyMessage = dirty
+			}
 			ceiling.abort("the review worktree recheck", 10)
 			return
 		}
@@ -1431,6 +1447,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		published = false
 		if equal != "" {
 			core.DieFriction(equal, 2, frictionLogPath, "dispatch")
+		}
+		if ancestry != "" {
+			core.DieFriction(ancestry+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
 		}
 		core.DieFriction(dirty+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
 	}
@@ -2082,21 +2101,34 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				return 0, false
 			}
 			equal, dirty := reviewGuardRecheckProbe(reviewGuard, env, reviewGuardProbeWindow(ceiling))
-			if equal == "" && dirty == "" {
+			ancestry := ""
+			if equal == "" {
+				ancestry = reviewGuard.RecheckAncestry(env, reviewGuardProbeWindow(ceiling))
+			}
+			if equal == "" && ancestry == "" && dirty == "" {
 				if ceiling.softHit("the review worktree recheck") {
 					return notReceivedHeld("no arrival proof before the --no-wait ceiling"), true
 				}
 				return 0, false
 			}
 			if equal == "" && findings.Mode != "strict" {
-				core.Warn(dirty, frictionLogPath, "dispatch")
-				reviewGuard.DirtyMessage = dirty
+				if ancestry != "" {
+					core.Warn(ancestry, frictionLogPath, "dispatch")
+					reviewGuard.AncestryMessage = ancestry
+				}
+				if dirty != "" {
+					core.Warn(dirty, frictionLogPath, "dispatch")
+					reviewGuard.DirtyMessage = dirty
+				}
 				if ceiling.softHit("the review worktree recheck") {
 					return notReceivedHeld("no arrival proof before the --no-wait ceiling"), true
 				}
 				return 0, false
 			}
 			if equal == "" {
+				if ancestry != "" {
+					dirty = ancestry
+				}
 				core.Warn(dirty+" (brief_lint=strict): the retry was suppressed, delivery stays unconfirmed; the prompt may have arrived, so the task state was left in place", frictionLogPath, "dispatch")
 			} else {
 				core.Warn(reviewGuardEqualSuppression(reviewGuard), frictionLogPath, "dispatch")

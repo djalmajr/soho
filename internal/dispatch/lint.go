@@ -948,6 +948,12 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has Type: review and no 'Baseline: <ref>' line: nothing tells the reviewer which behavior is already on the base", brief))
 		}
 	}
+	// SOH-970: strict refuses this warning, so it also joins UnseenPaths, the
+	// list its callers refuse from.
+	if message := lintBaselineAncestry(brief, body, options, env); message != "" {
+		result.Warnings = append(result.Warnings, message)
+		result.UnseenPaths = append(result.UnseenPaths, message)
+	}
 	// SOH-623 (stage c2): a malformed Read-only: line, or one naming a path
 	// the brief owns, joins the fault list — warn warns, strict refuses —
 	// like the malformed Verify lines above; brief_lint=off already

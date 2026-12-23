@@ -579,3 +579,274 @@ func TestReviewGuardMessagesSanitized(t *testing.T) {
 		t.Fatalf("git-less recheck must be silent: %q %q", equal, dirty)
 	}
 }
+
+// ancestryGit runs git with a commit identity and returns the trimmed stdout.
+func ancestryGit(t *testing.T, env platform.Env, dir string, args ...string) string {
+	t.Helper()
+	return strings.TrimSpace(repoTestGitOut(t, env, dir, append([]string{"-c", "user.name=Test", "-c", "user.email=test@example.invalid"}, args...)...))
+}
+
+// ancestryCommit adds an empty commit on the checked-out branch of dir.
+func ancestryCommit(t *testing.T, env platform.Env, dir, subject string) string {
+	t.Helper()
+	ancestryGit(t, env, dir, "commit", "--allow-empty", "-qm", subject)
+	return ancestryGit(t, env, dir, "rev-parse", "HEAD")
+}
+
+// ancestryTree is reviewGuardTree with the release line moved on: main holds
+// first and ahead, the linked worktree holds first and head.
+func ancestryTree(t *testing.T, env platform.Env) (main, tree, first, head, ahead string) {
+	t.Helper()
+	tree, first, head = reviewGuardTree(t, env)
+	main = filepath.Dir(ancestryGit(t, env, tree, "rev-parse", "--path-format=absolute", "--git-common-dir"))
+	ahead = ancestryCommit(t, env, main, "release work after the branch")
+	return main, tree, first, head, ahead
+}
+
+func ancestryMessage(t *testing.T, env platform.Env, tree, baseline, mode string) string {
+	t.Helper()
+	f := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, baseline), "", "reviewer", mode, env)
+	if !f.Applicable || f.EqualMessage != "" {
+		t.Fatalf("Baseline %q: the fixture must reach the ancestry check: %+v", baseline, f)
+	}
+	return f.AncestryMessage
+}
+
+// The Baseline is ahead of the branch base: the guard names the merge base,
+// whatever form the ref has and wherever the declared tree lives.
+func TestReviewGuardBaselineAncestryNamesMergeBase(t *testing.T) {
+	env := repoTestEnv(t)
+	main, tree, first, head, ahead := ancestryTree(t, env)
+	ancestryGit(t, env, main, "branch", "release-line", ahead)
+	ancestryGit(t, env, main, "tag", "-a", "v9", "-m", "annotated", ahead)
+	ancestryCommit(t, env, main, "one")
+	ancestryCommit(t, env, main, "two")
+	ancestryGit(t, env, main, "branch", "later")
+	check := func(t *testing.T, tree, baseline, mode string) {
+		t.Helper()
+		got := ancestryMessage(t, env, tree, baseline, mode)
+		for _, want := range []string{"brief brief.md declares Baseline: " + baseline, "not an ancestor of HEAD", tree, "`Baseline: " + first + "`", "if the branch was rebased, the right Baseline is the commit that it starts from now"} {
+			if !strings.Contains(got, want) {
+				t.Fatalf("Baseline %q: message %q lacks %q", baseline, got, want)
+			}
+		}
+		if strings.Contains(got, head) || strings.Contains(got, "one of") || strings.Contains(got, "in reverse") {
+			t.Fatalf("Baseline %q: message must name only the one merge base: %q", baseline, got)
+		}
+	}
+	for name, ref := range map[string]string{"full sha": ahead, "short sha": ahead[:12], "branch": "release-line", "annotated tag": "v9", "relative": "later~2"} {
+		t.Run(name, func(t *testing.T) { check(t, tree, ref, "warn") })
+	}
+	t.Run("strict carries the same text", func(t *testing.T) { check(t, tree, ahead, "strict") })
+	t.Run("detached HEAD", func(t *testing.T) {
+		detached := filepath.Join(t.TempDir(), "detached")
+		ancestryGit(t, env, main, "worktree", "add", "-q", "--detach", detached, head)
+		check(t, detached, ahead, "warn")
+	})
+	t.Run("bare repository", func(t *testing.T) {
+		bare := filepath.Join(t.TempDir(), "bare.git")
+		ancestryGit(t, env, main, "clone", "-q", "--bare", main, bare)
+		ancestryGit(t, env, bare, "symbolic-ref", "HEAD", "refs/heads/wt")
+		check(t, bare, ahead, "warn")
+	})
+	t.Run("HEAD~2 of the branch is an ancestor", func(t *testing.T) {
+		deep := filepath.Join(t.TempDir(), "deep")
+		ancestryGit(t, env, main, "worktree", "add", "-q", "-b", "deep", deep, head)
+		ancestryCommit(t, env, deep, "three")
+		if got := ancestryMessage(t, env, deep, "HEAD~2", "warn"); got != "" {
+			t.Fatalf("HEAD~2 warned: %q", got)
+		}
+	})
+}
+
+func TestReviewGuardBaselineAncestrySilentForAncestors(t *testing.T) {
+	env := repoTestEnv(t)
+	main, tree, first, head, ahead := ancestryTree(t, env)
+	silent := func(t *testing.T, baseline string) {
+		t.Helper()
+		for _, mode := range []string{"warn", "strict"} {
+			if got := ancestryMessage(t, env, tree, baseline, mode); got != "" {
+				t.Fatalf("mode %s: an ancestor warned: %q", mode, got)
+			}
+		}
+	}
+	t.Run("root commit", func(t *testing.T) {
+		if parents := strings.Fields(ancestryGit(t, env, main, "rev-list", "--parents", "-n1", first)); len(parents) != 1 {
+			t.Fatalf("fixture: %s is not the root: %v", first, parents)
+		}
+		silent(t, first)
+	})
+	t.Run("a correction round keeps the original Baseline", func(t *testing.T) {
+		ancestryCommit(t, env, tree, "correction")
+		silent(t, first)
+		silent(t, head)
+	})
+	t.Run("the release branch merged into the work branch", func(t *testing.T) {
+		if ancestryMessage(t, env, tree, ahead, "warn") == "" {
+			t.Fatal("control: before the merge the release tip must warn")
+		}
+		ancestryGit(t, env, tree, "merge", "-q", "--no-ff", "-m", "merge release", ahead)
+		silent(t, ahead)
+	})
+}
+
+func TestReviewGuardBaselineAncestryWithoutOneMergeBase(t *testing.T) {
+	env := repoTestEnv(t)
+	main, tree, first, head, ahead := ancestryTree(t, env)
+	t.Run("unrelated history suggests no commit", func(t *testing.T) {
+		orphan := ancestryGit(t, env, main, "commit-tree", "-m", "orphan", first+"^{tree}")
+		got := ancestryMessage(t, env, tree, orphan, "warn")
+		if !strings.Contains(got, "no common history") || strings.Contains(got, "`Baseline:") || strings.Count(got, orphan) != 1 {
+			t.Fatalf("message must say so and suggest nothing: %q", got)
+		}
+		for _, id := range []string{first, head, ahead} {
+			if strings.Contains(got, id) {
+				t.Fatalf("message names commit %s: %q", id, got)
+			}
+		}
+	})
+	t.Run("criss-cross merges name one base and say there are more", func(t *testing.T) {
+		left := ancestryGit(t, env, main, "commit-tree", "-p", ahead, "-p", head, "-m", "left", first+"^{tree}")
+		cross := filepath.Join(t.TempDir(), "cross")
+		ancestryGit(t, env, main, "worktree", "add", "-q", "--detach", cross, head)
+		ancestryGit(t, env, cross, "merge", "-q", "--no-ff", "-m", "right", ahead)
+		got := ancestryMessage(t, env, cross, left, "warn")
+		if !strings.Contains(got, "(one of 2)") || strings.Count(got, "`Baseline: ") != 1 ||
+			strings.Contains(got, "`Baseline: "+ahead+"`") == strings.Contains(got, "`Baseline: "+head+"`") {
+			t.Fatalf("message must name exactly one of %s and %s: %q", ahead, head, got)
+		}
+	})
+	t.Run("a branch behind the Baseline is not told to use HEAD", func(t *testing.T) {
+		behind := filepath.Join(t.TempDir(), "behind")
+		ancestryGit(t, env, main, "worktree", "add", "-q", "--detach", behind, first)
+		got := ancestryMessage(t, env, behind, ahead, "warn")
+		if !strings.Contains(got, "merge base is HEAD itself") || strings.Contains(got, "`Baseline:") {
+			t.Fatalf("a suggestion of HEAD would meet the equality refusal: %q", got)
+		}
+	})
+}
+
+// Every answer that is not a proof stays silent.
+func TestReviewGuardBaselineAncestryUnprovenIsSilent(t *testing.T) {
+	env := repoTestEnv(t)
+	main, tree, first, head, ahead := ancestryTree(t, env)
+	for _, ref := range []string{"no-such-ref", "--all", "--output=" + filepath.Join(tree, "written"), "$(touch written)"} {
+		if got := ancestryMessage(t, env, tree, ref, "warn"); got != "" {
+			t.Fatalf("Baseline %q warned: %q", ref, got)
+		}
+	}
+	if _, err := os.Stat(filepath.Join(tree, "written")); !os.IsNotExist(err) {
+		t.Fatalf("a hostile ref wrote a file: %v", err)
+	}
+
+	resolved := func(isAncestor, shallow, all fakecli.Rule) []fakecli.Rule {
+		isAncestor.Argv = []string{"-C", tree, "merge-base", "--is-ancestor", ahead, head}
+		shallow.Argv = []string{"-C", tree, "rev-parse", "--is-shallow-repository"}
+		all.Argv = []string{"-C", tree, "merge-base", "--all", ahead, head}
+		return []fakecli.Rule{
+			{Argv: []string{"-C", tree, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"}, Stdout: head + "\n"},
+			{Argv: []string{"-C", tree, "rev-parse", "--verify", "--end-of-options", ahead + "^{commit}"}, Stdout: ahead + "\n"},
+			{Argv: []string{"-C", tree, "status"}}, isAncestor, shallow, all,
+		}
+	}
+	no, full, base := fakecli.Rule{Code: 1}, fakecli.Rule{Stdout: "false\n"}, fakecli.Rule{Stdout: first + "\n"}
+	for _, tc := range []struct {
+		name  string
+		rules []fakecli.Rule
+		warns bool
+	}{
+		{"control: a proven answer warns", resolved(no, full, base), true},
+		{"the ancestry probe fails", resolved(fakecli.Rule{Code: 128}, full, base), false},
+		{"the repository is shallow", resolved(no, fakecli.Rule{Stdout: "true\n"}, base), false},
+		{"the shallow probe fails", resolved(no, fakecli.Rule{Code: 128}, base), false},
+		{"the merge base probe fails", resolved(no, full, fakecli.Rule{Code: 128}), false},
+		{"the merge base is not a commit id", resolved(no, full, fakecli.Rule{Stdout: "main\n"}), false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			fake := reviewGuardFakeGit(t, t.TempDir(), tc.rules...)
+			if got := ancestryMessage(t, fake, tree, ahead, "warn"); (got != "") != tc.warns {
+				t.Fatalf("warned=%v, want %v: %q", got != "", tc.warns, got)
+			}
+		})
+	}
+	t.Run("the ancestry probe reaches the time bound", func(t *testing.T) {
+		finding := ReviewWorktreeFinding{Applicable: true, Brief: "brief.md", Tree: tree, Baseline: ahead, mode: "warn"}
+		slow := no
+		// Inside the default five-second cap, past the two seconds given here:
+		// only the caller's own bound cuts it off.
+		slow.Delay = 3500
+		started := time.Now()
+		if got := finding.RecheckAncestry(reviewGuardFakeGit(t, t.TempDir(), resolved(slow, full, base)...), 2*time.Second); got != "" {
+			t.Fatalf("a timed-out probe warned: %q", got)
+		}
+		if spent := time.Since(started); spent > 10*time.Second {
+			t.Fatalf("the Git child outlived its bound: %s", spent)
+		}
+		if finding.RecheckAncestry(reviewGuardFakeGit(t, t.TempDir(), resolved(no, full, base)...), 30*time.Second) == "" {
+			t.Fatal("control: the fast probe must warn")
+		}
+	})
+	t.Run("shallow clone", func(t *testing.T) {
+		clone := filepath.Join(t.TempDir(), "clone")
+		url := "file://" + filepath.ToSlash(main)
+		if !strings.HasPrefix(filepath.ToSlash(main), "/") {
+			url = "file:///" + filepath.ToSlash(main)
+		}
+		ancestryGit(t, env, main, "clone", "-q", "--depth", "1", "--no-single-branch", "--branch", "wt", url, clone)
+		if got := ancestryMessage(t, env, clone, ahead, "warn"); got != "" {
+			t.Fatalf("a truncated history proves nothing: %q", got)
+		}
+		ancestryGit(t, env, clone, "fetch", "-q", "--unshallow")
+		if got := ancestryMessage(t, env, clone, ahead, "warn"); !strings.Contains(got, "`Baseline: "+first+"`") {
+			t.Fatalf("control: the whole history must warn: %q", got)
+		}
+	})
+}
+
+// off runs no ancestry probe: only the two commit resolutions of the
+// equality check start.
+func TestReviewGuardBaselineAncestryOffRunsNoProbe(t *testing.T) {
+	env := repoTestEnv(t)
+	_, tree, _, head, ahead := ancestryTree(t, env)
+	bin := t.TempDir()
+	fake := reviewGuardFakeGit(t, bin,
+		fakecli.Rule{Argv: []string{"-C", tree, "rev-parse", "--verify", "--end-of-options", "HEAD^{commit}"}, Stdout: head + "\n"},
+		fakecli.Rule{Argv: []string{"-C", tree, "rev-parse", "--verify", "--end-of-options", ahead + "^{commit}"}, Stdout: ahead + "\n"},
+		fakecli.Rule{Argv: []string{"-C", tree}, Code: 1},
+	)
+	if got := ancestryMessage(t, fake, tree, ahead, "off"); got != "" {
+		t.Fatalf("off warned: %q", got)
+	}
+	if n := reviewGuardFakeStarts(t, bin); n != 2 {
+		t.Fatalf("off started %d git processes, want the two resolutions", n)
+	}
+	off := ReviewWorktreeFinding{Applicable: true, Tree: tree, Baseline: ahead, mode: "off"}
+	if got := off.RecheckAncestry(fake, 0); got != "" || reviewGuardFakeStarts(t, bin) != 2 {
+		t.Fatalf("off probed at the recheck: %q", got)
+	}
+}
+
+// A rebase during the wait drops the Baseline from the branch.
+func TestReviewGuardBaselineAncestryRecheckSeesRebase(t *testing.T) {
+	env := repoTestEnv(t)
+	tree, first, stage := reviewGuardTree(t, env)
+	writeFileAt(t, tree, "b.txt", "slice\n")
+	ancestryGit(t, env, tree, "add", "-A")
+	ancestryCommit(t, env, tree, "slice")
+	f := ReviewWorktreeGuard("brief.md", reviewGuardBrief(tree, stage), "", "reviewer", "warn", env)
+	if !f.Applicable || f.AncestryMessage != "" || f.RecheckAncestry(env, 0) != "" {
+		t.Fatalf("the fixture must start with an ancestor: %+v", f)
+	}
+	ancestryGit(t, env, tree, "rebase", "-q", "--onto", first, stage)
+	got := f.RecheckAncestry(env, 0)
+	if !strings.Contains(got, "`Baseline: "+first+"`") {
+		t.Fatalf("the recheck missed the rebase: %q", got)
+	}
+	if skipped := f.RecheckAncestry(env, -1); skipped != "" {
+		t.Fatalf("a recheck past the deadline must answer unknown: %q", skipped)
+	}
+	f.AncestryMessage = got
+	if again := f.RecheckAncestry(env, 0); again != "" {
+		t.Fatalf("a reported finding must not repeat: %q", again)
+	}
+}

@@ -153,7 +153,7 @@ func TestPackLargeGrepOutputAllocation(t *testing.T) {
 	runner := fakeRunner{replies: fakeReplies(grep, "")}
 	var before, after runtime.MemStats
 	runtime.ReadMemStats(&before)
-	got, err := Pack(runner, "/repo", "base", "head")
+	got, _, err := Pack(runner, "/repo", "base", "head")
 	runtime.ReadMemStats(&after)
 	if err != nil {
 		t.Fatal(err)
@@ -339,7 +339,7 @@ func TestPackChangedFileAndDocumentCaps(t *testing.T) {
 	excerpt := "   file-000.txt " + strings.Repeat("界", 200-len("   file-000.txt "))
 	replies[fakeKey("cat-file", "blob", fakeHead+":"+doc)] = excerpt + "終\r\n" +
 		strings.Repeat("file-000.txt other hit\n", 11) + "file-300.txt hit beyond changed-file cap\n"
-	got, err := Pack(fakeRunner{replies: replies}, "/repo", "base", "head")
+	got, _, err := Pack(fakeRunner{replies: replies}, "/repo", "base", "head")
 	if err != nil {
 		t.Fatal(err)
 	}

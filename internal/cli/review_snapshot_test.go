@@ -331,3 +331,37 @@ func review545SwapHeldParent(t *testing.T, from, to string) {
 		t.Fatal(err)
 	}
 }
+
+// A --base outside the history of the source HEAD keeps the two-point patch
+// and the JSON line, and adds one stderr line with the merge base.
+func TestReviewSnapshotNamesMergeBaseOfDivergedBase(t *testing.T) {
+	f := newSnapshotFixture(t)
+	git := func(dir string, args ...string) string {
+		t.Helper()
+		return strings.TrimSpace(fixtureGit(t, f.mutationCopyFixture, dir, args...))
+	}
+	fork := git(f.src, "rev-parse", "HEAD")
+	if err := os.WriteFile(filepath.Join(f.source, "release-only.txt"), []byte("release\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git(f.source, "add", "release-only.txt")
+	git(f.source, "commit", "-qm", "release work")
+	release := git(f.source, "rev-parse", "HEAD")
+	git(f.src, "commit", "--allow-empty", "-qm", "slice")
+
+	code, out, stderr := f.run(t, "review-snapshot", f.src, "--name", "diverged", "--base", release)
+	if code != 0 || strings.Count(stderr, "\n") != 1 || !strings.Contains(stderr, "base "+release+" is not an ancestor of the source HEAD") || !strings.HasSuffix(stderr, "merge base: "+fork+"\n") {
+		t.Fatalf("code=%d err=%q", code, stderr)
+	}
+	var obj map[string]string
+	if err := json.Unmarshal([]byte(out), &obj); err != nil || len(obj) != 6 || obj["base"] != release {
+		t.Fatalf("stdout changed: %q %v", out, err)
+	}
+	patch, err := os.ReadFile(obj["patch"])
+	if err != nil || !strings.Contains(string(patch), "deleted file mode 100644") || !strings.Contains(string(patch), "a/release-only.txt") {
+		t.Fatalf("the patch must stay the two-point diff: %v\n%s", err, patch)
+	}
+	if code, _, stderr = f.run(t, "review-snapshot", f.src, "--name", "ancestor", "--base", fork); code != 0 || stderr != "" {
+		t.Fatalf("ancestor: code=%d err=%q", code, stderr)
+	}
+}
