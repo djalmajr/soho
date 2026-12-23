@@ -63,7 +63,7 @@ func TestSoh973ClaudeLegacySpawnAndReopen(t *testing.T) {
 		t.Fatalf("a launch that denies the tool must not warn: %q", stderr)
 	}
 
-	CmdSpawnReopen([]string{"worker", "--fresh", "--kind", "claude", "--name", "worker", "--cwd", f.cwd, "--pane", "w0test:p0a", "--force", "--", "--add-dir", "/extra"}, f.ctx, f.env, f.cwd)
+	CmdSpawnReopen([]string{"worker", "--fresh", "--kind", "claude", "--name", "worker", "--cwd", f.cwd, "--pane", "w0test:p0a", "--force", "--", "--add-dir", "/extra"}, f.ctx, f.env, f.cwd, false)
 	calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "herdr.calls.jsonl"))
 	if err != nil {
 		t.Fatal(err)
@@ -90,7 +90,7 @@ func TestSoh973ClaudeReopenDoesNotRepeatTheDeny(t *testing.T) {
 	if code != 0 {
 		t.Fatalf("exit=%d stdout=%q stderr=%q", code, stdout, stderr)
 	}
-	CmdSpawnReopen([]string{"worker", "--fresh", "--kind", "claude", "--name", "worker", "--cwd", f.cwd, "--pane", "w0test:p0a", "--force", "--", handed}, f.ctx, f.env, f.cwd)
+	CmdSpawnReopen([]string{"worker", "--fresh", "--kind", "claude", "--name", "worker", "--cwd", f.cwd, "--pane", "w0test:p0a", "--force", "--", handed}, f.ctx, f.env, f.cwd, false)
 	calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "herdr.calls.jsonl"))
 	if err != nil {
 		t.Fatal(err)
@@ -158,7 +158,7 @@ func TestSoh973ClaudeCoreSpawnAndReopen(t *testing.T) {
 	t.Cleanup(func() { platform.Stdout, platform.Stderr = oldOut, oldErr })
 	cmdSpawnPrepared([]string{"implementer", "--fresh", "--kind", "claude", "--name", "implementer", "--cwd", cwd, "--force", "--", "--add-dir", "/extra"}, ctx, env, cwd, func(c *core.Config, o *spawnOptions, k string, e platform.Env, a []string) {
 		startHcAgentUsingServices(c, o, k, e, a, backend.NewWithClient(e, client))
-	}, false, true)
+	}, false, true, false)
 	// The recorded args and the configured ones both ride, as before; the deny
 	// rides once.
 	want = []string{"--permission-mode", "auto", "--disallowedTools=AskUserQuestion,EnterPlanMode", "--add-dir", "/extra", "--add-dir", "/extra"}
