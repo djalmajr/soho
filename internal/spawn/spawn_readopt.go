@@ -5,6 +5,7 @@ import (
 	"fmt"
 	"path/filepath"
 	"strings"
+	"unicode"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/herdr"
@@ -96,12 +97,15 @@ func tryReadoptReleasedWorker(svc transport.Services, sd string, o spawnOptions,
 			liveCwd = live.CurrentCwd
 		}
 		liveKind := readoptLiveKind(live, row)
-		failure := readoptLiveFailure(svc, env, live, liveKind, kind, func() string {
-			if readoptSamePath(liveCwd, o.cwd) {
-				return ""
-			}
-			return fmt.Sprintf("cwd differs (%s vs %s)", liveCwd, o.cwd)
-		})
+		failure := ""
+		switch {
+		case !readoptIdle(live):
+			failure = "busy"
+		case !readoptSamePath(liveCwd, o.cwd):
+			failure = fmt.Sprintf("cwd differs (%s vs %s)", liveCwd, o.cwd)
+		default:
+			failure = readoptOwnerFailure(svc, env, live, liveKind, kind)
+		}
 		fields := []string(nil)
 		if failure == "" && row.Row == "" {
 			failure = "released before its settings were kept"
@@ -135,9 +139,6 @@ func tryReadoptReleasedWorker(svc transport.Services, sd string, o spawnOptions,
 	return false
 }
 
-// readoptBusy is the failure of a released terminal that is not idle or done.
-const readoptBusy = "busy"
-
 // releasedTerminal finds the live terminal at a released pane's address.
 func releasedTerminal(live []transport.Terminal, pane string) *transport.Terminal {
 	for i := range live {
@@ -157,19 +158,14 @@ func readoptLiveKind(live *transport.Terminal, row core.ReleasedPane) string {
 	return row.Kind
 }
 
-// readoptLiveFailure is the liveness check spawn, dispatch and reopen share:
-// the terminal is idle or done, runs the wanted kind and, on native Core, is a
-// child of the caller. cwdFailure is spawn's own directory check (nil for a
-// command that names no directory).
-func readoptLiveFailure(svc transport.Services, env platform.Env, live *transport.Terminal, liveKind, wantKind string, cwdFailure func() string) string {
-	if live.State != "idle" && live.State != "done" {
-		return readoptBusy
-	}
-	if cwdFailure != nil {
-		if failure := cwdFailure(); failure != "" {
-			return failure
-		}
-	}
+func readoptIdle(live *transport.Terminal) bool {
+	return live.State == "idle" || live.State == "done"
+}
+
+// readoptOwnerFailure is the check spawn, dispatch and reopen share that
+// waiting does not change: the terminal runs the wanted kind and, on native
+// Core, is a child of the caller.
+func readoptOwnerFailure(svc transport.Services, env platform.Env, live *transport.Terminal, liveKind, wantKind string) string {
 	if liveKind != wantKind {
 		return fmt.Sprintf("kind differs (%s vs %s)", liveKind, wantKind)
 	}
@@ -241,27 +237,30 @@ func AdoptReleasedWorker(command, untouched string, svc transport.Services, sd, 
 		}
 	}
 	var gone []core.ReleasedPane
+	var goneRespawn []string
 	for _, row := range candidates {
-		respawn := readoptSpawnCommand(row)
-		reopen := fmt.Sprintf("Run: soho release %s --close, then: %s", name, respawn)
+		// Built before anything below removes the read-only file it reads.
+		respawn := readoptSpawnCommand(sd, row)
 		live := releasedTerminal(reply.Value, row.Pane)
 		if live == nil {
 			gone = append(gone, row)
+			goneRespawn = append(goneRespawn, respawn)
 			continue
 		}
 		if live.Name != name {
 			fail(row, "its terminal now has another name", "Run: "+respawn)
 			continue
 		}
+		closing := fmt.Sprintf("soho release %s --close", name)
+		if !readoptIdle(live) {
+			// A release without --force refuses such a terminal.
+			closing += " --force (discards its running work)"
+		}
+		reopen := "Run: " + closing + ", then: " + respawn
+		// The state comes last: waiting solves none of the causes before it.
 		liveKind := readoptLiveKind(live, row)
-		if failure := readoptLiveFailure(svc, env, live, liveKind, row.Kind, nil); failure != "" {
-			remedy := reopen
-			if failure == readoptBusy {
-				// A release without --force refuses such a terminal too.
-				failure = "it is not idle (" + text.SanitizeCause(live.State) + ")"
-				remedy = fmt.Sprintf("Run the same command again when it is idle, or discard its running work with: soho release %s --close --force", name)
-			}
-			fail(row, failure, remedy)
+		if failure := readoptOwnerFailure(svc, env, live, liveKind, row.Kind); failure != "" {
+			fail(row, failure, reopen)
 			continue
 		}
 		if row.Row == "" {
@@ -277,14 +276,21 @@ func AdoptReleasedWorker(command, untouched string, svc transport.Services, sd, 
 			fail(row, fmt.Sprintf("kind differs (%s vs %s)", text.SanitizeCause(fields[2]), liveKind), reopen)
 			continue
 		}
+		if !readoptIdle(live) {
+			fail(row, "it is not idle ("+text.SanitizeCause(live.State)+")", fmt.Sprintf("Run the same command again when it is idle, or discard its running work with: soho release %s --close --force", name))
+			continue
+		}
 		enforceReadoptCapacity(command, untouched, name, sd, fields, ctx, env, cwd)
 		restoreReleasedRow(sd, row.Pane, fields, ctx, env, cwd)
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: %s: '%s' was outside the team (released without --close) and its terminal %s is still open; it is back in the team\n", command, name, row.Pane)
 		return
 	}
-	for _, row := range gone {
+	for i, row := range gone {
 		core.ReleasedPanesForget(ctx, env, cwd, row.Pane)
-		fail(row, "its terminal is gone", "Run: "+readoptSpawnCommand(row))
+		fail(row, "its terminal is gone", "Run: "+goneRespawn[i])
+	}
+	if len(gone) == len(candidates) {
+		RemoveJailReadOnlySidecar(sd, name)
 	}
 	refuse(failedRow, failedCause, failedRemedy)
 }
@@ -300,14 +306,55 @@ func releasedRowsOf(name string, ctx *core.Config, env platform.Env, cwd string)
 	return rows
 }
 
-// readoptSpawnCommand is the spawn that opens the worker again. The role comes
-// from decoded data, so only a plain role name is printed.
-func readoptSpawnCommand(row core.ReleasedPane) string {
+// readoptSpawnCommand is the spawn that opens the worker again, with a clause
+// in parentheses on what it does not carry. It carries the stored jail, with
+// the kind, the directory and the recorded read-only paths. The row is
+// decoded data, so only a plain role name and a known kind are printed.
+func readoptSpawnCommand(sd string, row core.ReleasedPane) string {
+	const jailLost = " (the old worker ran in a jail that cannot be read back: add --ai-jail to keep the new one in it)"
+	fields, whole := row.StoredFields()
 	role := "<role>"
-	if fields, ok := row.StoredFields(); ok && AgentNameRE.MatchString(fields[3]) {
+	if whole && AgentNameRE.MatchString(fields[3]) {
 		role = fields[3]
 	}
-	return fmt.Sprintf("soho spawn %s --name %s", role, row.Name)
+	command := fmt.Sprintf("soho spawn %s --name %s", role, row.Name)
+	paths, pathsErr := ReadJailReadOnlySidecar(sd, row.Name)
+	if !whole {
+		if strings.Contains(row.Row, jailMarkerPrefix) || len(paths) != 0 || pathsErr != nil {
+			return command + jailLost
+		}
+		return command
+	}
+	jail, err := RosterAIJail(fields)
+	if err != nil {
+		return command + jailLost
+	}
+	if jail == "" {
+		return command + " (it opens in the current directory with the defaults of the role)"
+	}
+	if has(core.KnownKinds, fields[2]) {
+		command += " --kind " + fields[2]
+	}
+	// Without --fresh spawn refuses a jail, and the directory is part of what
+	// the jail lets the worker write.
+	command += " --fresh"
+	if dir := fields[6]; dir != "" && !strings.ContainsFunc(dir, unicode.IsControl) {
+		command += " --cwd " + readoptShellQuote(dir)
+	}
+	command += " --ai-jail " + readoptShellQuote(jail)
+	lost := ""
+	if pathsErr != nil || strings.ContainsFunc(strings.Join(paths, ""), unicode.IsControl) {
+		paths, lost = nil, " and without its read-only paths, which cannot be read back"
+	}
+	for _, path := range paths {
+		command += " --jail-read-only " + readoptShellQuote(path)
+	}
+	return command + " (it opens with the defaults of the role for the rest" + lost + ")"
+}
+
+// readoptShellQuote keeps a path one shell word.
+func readoptShellQuote(value string) string {
+	return "'" + strings.ReplaceAll(value, "'", `'\''`) + "'"
 }
 
 // enforceReadoptCapacity refuses an adoption that a new worker of the same
@@ -324,8 +371,12 @@ func enforceReadoptCapacity(command, untouched, name, sd string, fields []string
 		temporary := fields[12] == "burst" && flexSlotFree(ctx, env, sd, cwd, role)
 		if d.N >= d.Capacity && !temporary {
 			remedy := "Raise its capacity, then retry."
-			if len(d.Occupants) != 0 {
-				remedy = fmt.Sprintf("Release one (soho release %s --close), then retry.", d.Occupants[0])
+			switch {
+			case d.Candidate == "" && d.State == "working":
+				// A release would refuse it; the wait ends with it idle.
+				remedy = fmt.Sprintf("Wait for one (soho wait %s), release it (soho release %s --close), then retry.", d.Name, d.Name)
+			case len(d.Occupants) != 0:
+				remedy = fmt.Sprintf("Release one (soho release %s --close), then retry.", defaultValue(d.Candidate, defaultValue(d.Name, d.Occupants[0])))
 			}
 			core.DieFriction(fmt.Sprintf("%s: lane '%s' is full (%d of %d: %s). %s. %s", command, lane, d.N, d.Capacity, strings.Join(d.Occupants, " "), stays, remedy), 10, "", command)
 		}

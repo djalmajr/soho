@@ -8,6 +8,7 @@ import (
 	"encoding/base64"
 	"encoding/json"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"strings"
 	"testing"
@@ -196,7 +197,9 @@ func TestDispatchReleasedWorkerComesBack(t *testing.T) {
 }
 
 func TestDispatchReleasedWorkerRefusals(t *testing.T) {
-	const close = "Run: soho release worker --close, then: soho spawn implementer --name worker"
+	const spawnAgain = "soho spawn implementer --name worker (it opens in the current directory with the defaults of the role)"
+	const close = "Run: soho release worker --close, then: " + spawnAgain
+	const force = "Run: soho release worker --close --force (discards its running work), then: "
 	const busy = "Run the same command again when it is idle, or discard its running work with: soho release worker --close --force"
 	const closeNoRole = "Run: soho release worker --close, then: soho spawn <role> --name worker"
 	row := adoptRow("worker", "t7", "implementer", "/tmp/work")
@@ -208,15 +211,19 @@ func TestDispatchReleasedWorkerRefusals(t *testing.T) {
 		{name: "busy", terminal: adoptTerminal("t7", "worker", "t1", "working", "codex"), stored: row, want: "it is not idle (working); %s. " + busy},
 		{name: "blocked", terminal: adoptTerminal("t7", "worker", "t1", "blocked", "codex"), stored: row, want: "it is not idle (blocked); %s. " + busy},
 		{name: "other_parent", terminal: adoptTerminal("t7", "worker", "t2", "idle", "codex"), stored: row, want: "not a child of this terminal; %s. " + close},
+		// Waiting solves none of these, so the state is not the cause given.
+		{name: "busy_other_parent", terminal: adoptTerminal("t7", "worker", "t2", "working", "codex"), stored: row, want: "not a child of this terminal; %s. " + force + spawnAgain},
+		{name: "busy_other_kind", terminal: adoptTerminal("t7", "worker", "t1", "working", "claude-code"), stored: row, want: "kind differs (claude vs codex); %s. " + force + spawnAgain},
+		{name: "busy_no_stored_row", terminal: adoptTerminal("t7", "worker", "t1", "blocked", "codex"), want: "it was released before its settings were kept; %s. " + force + "soho spawn <role> --name worker"},
 		{name: "no_stored_row", terminal: adoptIdleWorker, want: "it was released before its settings were kept; %s. " + closeNoRole},
 		{name: "other_kind", terminal: adoptTerminal("t7", "worker", "t1", "idle", "claude-code"), stored: row, want: "kind differs (claude vs codex); %s. " + close},
 		{name: "stored_kind_differs", terminal: adoptIdleWorker, stored: strings.Replace(row, "\tcodex\t", "\tgrok\t", 1), want: "kind differs (grok vs codex); %s. " + close},
-		{name: "renamed", terminal: adoptTerminal("t7", "someone", "t1", "idle", "codex"), stored: row, want: "its terminal now has another name; %s. Run: soho spawn implementer --name worker"},
+		{name: "renamed", terminal: adoptTerminal("t7", "someone", "t1", "idle", "codex"), stored: row, want: "its terminal now has another name; %s. Run: " + spawnAgain},
 		{name: "fewer_columns", terminal: adoptIdleWorker, stored: strings.Join(fields[:15], "\t"), want: "its stored roster row is malformed; %s. " + closeNoRole},
 		{name: "other_identity", terminal: adoptIdleWorker, stored: adoptRow("worker", "t8", "implementer", "/tmp/work"), want: "its stored roster row is malformed; %s. " + closeNoRole},
 		{name: "second_line", terminal: adoptIdleWorker, stored: row + "\nevil\tt1\tcodex\timplementer", want: "its stored roster row is malformed; %s. " + closeNoRole},
 		{name: "no_role", terminal: adoptIdleWorker, stored: adoptRow("worker", "t7", "", "/tmp/work"), want: "its stored roster row is malformed; %s. " + closeNoRole},
-		{name: "gone", terminal: adoptTerminal("t8", "other", "t1", "idle", "codex"), stored: row, want: "its terminal is gone; %s. Run: soho spawn implementer --name worker", retired: true},
+		{name: "gone", terminal: adoptTerminal("t8", "other", "t1", "idle", "codex"), stored: row, want: "its terminal is gone; %s. Run: " + spawnAgain, retired: true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newAdoptFixture(t)
@@ -641,6 +648,173 @@ func TestReleasedWorkerJailReadOnlyPaths(t *testing.T) {
 	})
 }
 
+// printedCommands reads the soho commands of a refusal the way a shell would:
+// each one ends at its note in parentheses or at ", then:".
+func printedCommands(t *testing.T, stderr string) [][]string {
+	t.Helper()
+	parts := strings.Split(strings.TrimSuffix(stderr, "\n"), "soho ")[1:]
+	var commands [][]string
+	for _, part := range parts {
+		part, _, _ = strings.Cut(part, " (")
+		part = strings.TrimSuffix(strings.TrimSpace(part), ", then:")
+		if strings.HasPrefix(part, "dispatch: ") || strings.HasPrefix(part, "reopen: ") {
+			continue
+		}
+		part = strings.Replace(part, "<role>", "implementer", 1)
+		if !strings.Contains(part, "'") {
+			commands = append(commands, strings.Fields(part))
+			continue
+		}
+		out, err := exec.Command("/bin/sh", "-c", "printf '%s\\n' "+part).Output()
+		if err != nil {
+			t.Fatalf("sh cannot read %q: %v", part, err)
+		}
+		commands = append(commands, strings.Split(strings.TrimSuffix(string(out), "\n"), "\n"))
+	}
+	if len(commands) == 0 {
+		t.Fatalf("no command in %q", stderr)
+	}
+	return commands
+}
+
+// The spawn a refusal prints keeps a jailed worker in its jail, and the row of
+// a gone terminal takes the read-only file with it.
+func TestReleasedWorkerPrintedSpawnKeepsTheJail(t *testing.T) {
+	const jailRow = 20
+	gone := adoptTerminal("t8", "other", "t1", "idle", "codex")
+	for _, tc := range []struct {
+		name, terminal string
+		paths          bool
+	}{
+		{"gone", gone, true},
+		{"gone_without_read_only_paths", gone, false},
+		{"other_parent", adoptTerminal("t7", "worker", "t2", "idle", "claude-code"), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, idle := newReleasedJailFixture(t)
+			gate := filepath.Join(f.cwd, "it's a gate.sh")
+			if err := os.WriteFile(gate, []byte("fixture\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			f.body = gate + "\n"
+			if tc.paths {
+				soh623SeedSidecar(t, f.reopenHcFixture, f.body)
+			} else if err := os.Remove(f.sidecar); err != nil {
+				t.Fatal(err)
+			}
+			marker := strings.Split(core.RosterLine(f.sd, "worker"), "\t")[jailRow]
+			f.runOK(t, "release", "worker")
+			script := func(terminal string) {
+				writeLifecycleRules(t, f.bin, append([]fakecli.Rule{{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[` + terminal + `]}`}}, idle...))
+			}
+			script(tc.terminal)
+			code, _, stderr := f.run(t, "dispatch", "worker", f.brief(t), "--no-wait")
+			if code != 3 || !strings.Contains(stderr, "(it opens with the defaults of the role for the rest)") {
+				t.Fatalf("dispatch: code=%d stderr=%q", code, stderr)
+			}
+			f.assertSidecar(t, "refusal", tc.paths && tc.terminal != gone)
+			for _, command := range printedCommands(t, stderr) {
+				f.runOK(t, command...)
+				if command[0] == "release" {
+					script("")
+				}
+			}
+			row := strings.Split(core.RosterLine(f.sd, "worker"), "\t")
+			if len(row) <= jailRow || row[jailRow] != marker || row[2] != "claude" {
+				t.Fatalf("the new worker is not in the jail %q: %q", marker, row)
+			}
+			request, err := os.ReadFile(f.rpcRequest)
+			if err != nil || !strings.Contains(string(request), "ai-jail") || row[6] != f.cwd || strings.Contains(string(request), soh623Canonical(t, f.reopenHcFixture, gate)) != tc.paths {
+				t.Fatalf("launch=%s err=%v, want the read-only path: %v", request, err, tc.paths)
+			}
+			f.assertSidecar(t, "spawn", tc.paths)
+		})
+	}
+	// What cannot be read back is said, never dropped.
+	for _, tc := range []struct{ name, note string }{
+		{"unreadable_paths", "(it opens with the defaults of the role for the rest and without its read-only paths, which cannot be read back)"},
+		{"malformed_jail", "(the old worker ran in a jail that cannot be read back: add --ai-jail to keep the new one in it)"},
+		{"malformed_row", "(the old worker ran in a jail that cannot be read back: add --ai-jail to keep the new one in it)"},
+		{"no_stored_row", "(the old worker ran in a jail that cannot be read back: add --ai-jail to keep the new one in it)"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, idle := newReleasedJailFixture(t)
+			row := core.RosterLine(f.sd, "worker")
+			switch tc.name {
+			case "unreadable_paths":
+				soh623SeedSidecar(t, f.reopenHcFixture, "relative.sh\n")
+			case "malformed_jail":
+				row = strings.Replace(row, "ai-jail:v1:", "ai-jail:v1:relative", 1)
+			case "malformed_row":
+				if err := os.Remove(f.sidecar); err != nil {
+					t.Fatal(err)
+				}
+				row = strings.Replace(row, "\tt7\t", "\tt6\t", 1)
+			case "no_stored_row":
+				row = ""
+			}
+			if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte("# header\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(f.sd, "released-panes.tsv"), []byte(adoptRegistryRow("worker", "t7", "claude", row)+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			writeLifecycleRules(t, f.bin, append([]fakecli.Rule{{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[` + gone + `]}`}}, idle...))
+			if code, _, stderr := f.run(t, "dispatch", "worker", f.brief(t), "--no-wait"); code != 3 || !strings.HasSuffix(stderr, tc.note+"\n") {
+				t.Fatalf("code=%d stderr=%q want the note %q", code, stderr, tc.note)
+			}
+		})
+	}
+	// One row is gone, and the other one still names a live terminal.
+	t.Run("another_row_is_alive", func(t *testing.T) {
+		f, idle := newReleasedJailFixture(t)
+		row := core.RosterLine(f.sd, "worker")
+		if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte("# header\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		rows := adoptRegistryRow("worker", "t9", "claude", strings.Replace(row, "\tt7\t", "\tt9\t", 1)) + "\n" + adoptRegistryRow("worker", "t7", "claude", row) + "\n"
+		if err := os.WriteFile(filepath.Join(f.sd, "released-panes.tsv"), []byte(rows), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeLifecycleRules(t, f.bin, append([]fakecli.Rule{
+			{Argv: []string{"get", "t9", "--json"}, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`},
+			{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[` + adoptTerminal("t7", "worker", "t1", "working", "claude-code") + `]}`},
+		}, idle...))
+		code, _, stderr := f.run(t, "dispatch", "worker", f.brief(t), "--no-wait")
+		if code != 3 || !strings.Contains(stderr, "'worker' (t7) was not taken back: it is not idle (working)") {
+			t.Fatalf("code=%d stderr=%q", code, stderr)
+		}
+		if registry, err := os.ReadFile(filepath.Join(f.sd, "released-panes.tsv")); err != nil || strings.Contains(string(registry), "t9") || !strings.Contains(string(registry), "worker\tt7\t") {
+			t.Fatalf("registry=%q err=%v", registry, err)
+		}
+		f.assertSidecar(t, "refusal", true)
+	})
+}
+
+// A full lane names a worker that a release can close now, or the wait that
+// makes one closable.
+func TestDispatchReleasedWorkerFullLaneNamesTheWayOut(t *testing.T) {
+	for _, tc := range []struct{ name, other, third, want string }{
+		{"all_working", "working", "working", "Wait for one (soho wait other), release it (soho release other --close), then retry.\n"},
+		{"one_idle", "working", "idle", "Release one (soho release third --close), then retry.\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAdoptFixture(t)
+			f.env["SOHO_LANES"], f.env["SOHO_LANE_BUILD_PANES"], f.env["SOHO_MAX_WORKERS"] = "on", "2", "4"
+			f.release(t)
+			f.writeRoster(t, adoptRow("other", "t8", "implementer", f.root), adoptRow("third", "t6", "implementer", f.root))
+			writeLifecycleRules(t, f.bin, append([]fakecli.Rule{
+				{Argv: []string{"get", "other", "--json"}, Stdout: adoptTerminal("t8", "other", "t1", tc.other, "codex")},
+				{Argv: []string{"get", "third", "--json"}, Stdout: adoptTerminal("t6", "third", "t1", tc.third, "codex")},
+			}, adoptRules(adoptIdleWorker)...))
+			code, _, stderr := runCommandOutput(t, []string{"dispatch", "worker", f.brief, "--no-wait"}, f.env)
+			if want := "soho: dispatch: lane 'build' is full (2 of 2: other third). 'worker' stays released; nothing was sent. " + tc.want; code != 10 || stderr != want {
+				t.Fatalf("code=%d stderr=%q want 10 %q", code, stderr, want)
+			}
+		})
+	}
+}
+
 // Every command a refusal prints is run as printed, in order.
 func TestDispatchReleasedWorkerRemediesWork(t *testing.T) {
 	listing := func(state, name, parent, app string) string {
@@ -652,6 +826,8 @@ func TestDispatchReleasedWorkerRemediesWork(t *testing.T) {
 		{"blocked", listing("blocked", "worker", "t1", "codex"), row},
 		{"other_parent", listing("idle", "worker", "t2", "codex"), row},
 		{"other_kind", listing("idle", "worker", "t1", "claude-code"), row},
+		{"busy_other_parent", listing("working", "worker", "t2", "codex"), row},
+		{"blocked_other_kind", listing("blocked", "worker", "t1", "claude-code"), row},
 		{"no_stored_row", listing("idle", "worker", "t1", "codex"), ""},
 		{"malformed_row", listing("idle", "worker", "t1", "codex"), "worker\tt7"},
 		{"renamed", listing("idle", "someone", "t1", "codex"), row},
@@ -689,14 +865,9 @@ func TestDispatchReleasedWorkerRemediesWork(t *testing.T) {
 			if code != 3 {
 				t.Fatalf("dispatch: code=%d stderr=%q", code, stderr)
 			}
-			commands := strings.Split(strings.TrimSuffix(stderr, "\n"), "soho ")[1:]
-			if len(commands) == 0 {
-				t.Fatalf("no command in %q", stderr)
-			}
-			for _, command := range commands {
-				command = strings.TrimSuffix(strings.TrimSpace(command), ", then:")
-				f.runOK(t, strings.Fields(strings.Replace(command, "<role>", "implementer", 1))...)
-				if strings.HasPrefix(command, "release") {
+			for _, command := range printedCommands(t, stderr) {
+				f.runOK(t, command...)
+				if command[0] == "release" {
 					script("")
 				}
 			}
