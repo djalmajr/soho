@@ -76,7 +76,8 @@ func piBarePrintenvWarnings(ctx *core.Config, env platform.Env) []string {
 	if ctx == nil {
 		ctx = &core.Config{}
 	}
-	if env.Get("SOHO_TRANSPORT") != "hc" || core.Cfg(ctx, "login_shell", "off", env) == "on" {
+	loginShell := core.LoginShellFor(ctx, "pi", env)
+	if env.Get("SOHO_TRANSPORT") != "hc" || loginShell.On {
 		return nil
 	}
 	file := filepath.Join(PiAgentDir(env), "models.json")
@@ -109,10 +110,10 @@ func piBarePrintenvWarnings(ctx *core.Config, env platform.Env) []string {
 		case 0:
 			continue
 		case piCoreEnvAbsent:
-			warnings = append(warnings, fmt.Sprintf("pi provider '%s': %s is not set in the Core environment, so its workers cannot read the key; set login_shell=on or use a key command such as !/usr/bin/env -u ZDOTDIR /bin/zsh -c 'printenv %s' to load the profile", name, variable, variable))
+			warnings = append(warnings, loginShell.NameKey(fmt.Sprintf("pi provider '%s': %s is not set in the Core environment, so its workers cannot read the key; set login_shell=on or use a key command such as !/usr/bin/env -u ZDOTDIR /bin/zsh -c 'printenv %s' to load the profile", name, variable, variable)))
 			continue
 		}
-		warnings = append(warnings, fmt.Sprintf("pi provider '%s': worker inherits only the Core environment; %s may be missing there. Set login_shell=on or use a key command such as !/usr/bin/env -u ZDOTDIR /bin/zsh -c 'printenv %s' to load the profile", name, variable, variable))
+		warnings = append(warnings, loginShell.NameKey(fmt.Sprintf("pi provider '%s': worker inherits only the Core environment; %s may be missing there. Set login_shell=on or use a key command such as !/usr/bin/env -u ZDOTDIR /bin/zsh -c 'printenv %s' to load the profile", name, variable, variable)))
 	}
 	return warnings
 }

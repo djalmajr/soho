@@ -183,6 +183,6 @@ func enforcePiKeyPresent(o *spawnOptions, env platform.Env) {
 // refusePiKeyMissing refuses a fresh pi spawn whose declared key variable
 // is absent, with the startup family's exit 7, before any terminal exists.
 func refusePiKeyMissing(o *spawnOptions, env platform.Env, decl piKeyDeclaration) {
-	warnHcStartup(o, env, piKeyMissingRefusal(o, env, decl))
+	warnHcStartup(o, env, o.loginShellSetting.NameKey(piKeyMissingRefusal(o, env, decl)))
 	platform.Die("", 7)
 }
