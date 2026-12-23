@@ -447,7 +447,7 @@ func TestTypeSectionWarnings(t *testing.T) {
 
 func TestBriefLintFindingsTypeSectionGating(t *testing.T) {
 	// All standard sections present, so only the new check speaks.
-	body := "Type: backend\n# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite it.\n## Checklist\n- [ ] one\n"
+	body := "Type: backend\n# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\n- src/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite it.\n## Checklist\n- [ ] one\n"
 	run := func(t *testing.T, env platform.Env, options BriefLintOptions) BriefLintResult {
 		t.Helper()
 		file := filepath.Join(t.TempDir(), "brief.md")

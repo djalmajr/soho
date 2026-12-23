@@ -646,115 +646,30 @@ func sidecarCitationTree(sd, report string, pointer *jsonjs.Object) string {
 	return tree
 }
 
-// OwnedFilesFromBrief reads the brief's Owned files section: one
-// pattern per bullet (backticks dropped, the first token of each
-// comma-separated item taken), in brief order. A pattern is a file, a
-// directory prefix or a glob, matched by MatchOwnedFile. Fenced
-// examples do not count. The heading is matched by the same rule the
-// brief lint uses for that section: an ATX heading whose normalized
-// title starts with "Owned files" or "Owned", or with "Arquivos" at a
-// strict word boundary.
+// OwnedFilesFromBrief returns the Owned files patterns of a composed brief,
+// in brief order, as the settled audit reads them. When dispatch recorded its
+// reading in the prompt (gittree.OwnedReadingFromPrompt), that list is the
+// answer: it holds the inherited patterns and the resolved bare names, which
+// the brief text alone does not. Otherwise the items of the section
+// (gittree.OwnedLines) go through the shared item reader, an absolute path
+// resolved against the declared Worktree:. Two items are no pattern here:
+// `inherit: previous brief` (its list is only in the recorded reading) and
+// `new tests` (it covers only a new file, which this reader cannot tell).
 func OwnedFilesFromBrief(body string) []string {
-	out := []string{}
-	inSection := false
-	sectionLevel := 0
-	fence := ""
-	for _, raw := range strings.Split(body, "\n") {
-		if fence != "" {
-			if close := metricsFenceClose.FindStringSubmatch(raw); close != nil && close[1][0] == fence[0] && len(close[1]) >= len(fence) {
-				fence = ""
-			}
-			continue
-		}
-		if open := metricsFenceOpen.FindStringSubmatch(raw); open != nil {
-			fence = open[1]
-			continue
-		}
-		trim := strings.TrimSpace(raw)
-		if level, owned := ownedFilesHeading(trim); owned {
-			inSection, sectionLevel = true, level
-			continue
-		} else if level > 0 && inSection && level <= sectionLevel {
-			inSection = false
-			continue
-		}
-		if !inSection || trim == "" {
-			continue
-		}
-		if lvl, _ := ownedFilesHeading(trim); lvl > 0 {
-			// A deeper heading inside the section is structure, not a
-			// pattern; its lines still belong to the section.
-			continue
-		}
-		entry := strings.TrimSpace(strings.TrimPrefix(strings.TrimPrefix(trim, "- "), "* "))
-		entry = strings.TrimSpace(strings.TrimPrefix(entry, "+ "))
-		for _, part := range strings.Split(entry, ",") {
-			fields := strings.Fields(part)
-			if len(fields) == 0 {
-				continue
-			}
-			pattern := strings.Trim(fields[0], "` ,")
-			if pattern != "" {
-				out = append(out, pattern)
-			}
-		}
+	if paths, ok := gittree.OwnedReadingFromPrompt(body); ok {
+		return paths
 	}
-	return out
-}
-
-// ownedFilesHeading reports whether trim is an ATX heading (one to three
-// `#`, then a space) the brief lint accepts as the Owned files section,
-// and its level. The title match is the lint's: normalized (lowercased,
-// marks stripped) prefix "owned files"/"owned" without a boundary, or
-// "arquivos" with a strict boundary (the next word char must not be a
-// letter or digit).
-func ownedFilesHeading(trim string) (int, bool) {
-	level := 0
-	for level < len(trim) && level < 4 && trim[level] == '#' {
-		level++
-	}
-	if level < 1 || level > 3 || level >= len(trim) || trim[level] != ' ' {
-		return 0, false
-	}
-	title := strings.TrimSpace(strings.TrimRight(trim[level:], "# \t"))
-	normalized := text.StripMarksNFD(text.JSLower(title))
-	if strings.HasPrefix(normalized, "owned") {
-		return level, true
-	}
-	if strings.HasPrefix(normalized, "arquivos") {
-		rest := strings.TrimLeftFunc(normalized[len("arquivos"):], unicode.IsSpace)
-		if rest == "" {
-			return level, true
-		}
-		if r, _ := firstRune(rest); !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			return level, true
-		}
-	}
-	return level, false
-}
-
-func firstRune(s string) (rune, int) {
-	for _, r := range s {
-		return r, len(string(r))
-	}
-	return 0, 0
+	tree, _ := verifyDeclaredWorktree(body)
+	lines, _ := gittree.OwnedLines(body, nil)
+	return gittree.OwnedSectionPaths(lines, tree)
 }
 
 // MatchOwnedFile reports whether file (a slash-separated tree-relative
-// path) is covered by one Owned files pattern: an exact file, a glob, or
-// a directory given with or without its trailing slash.
+// path) is covered by one Owned files pattern: an exact file, a glob (`**`
+// included) or a directory given with or without its trailing slash. It is
+// the audit's matcher.
 func MatchOwnedFile(file, pattern string) bool {
-	pattern = strings.TrimSuffix(filepath.ToSlash(pattern), "/")
-	if pattern == "" {
-		return false
-	}
-	if strings.ContainsAny(pattern, "*?[") {
-		if ok, err := path.Match(pattern, file); err == nil && ok {
-			return true
-		}
-		return strings.HasPrefix(file, pattern+"/")
-	}
-	return file == pattern || strings.HasPrefix(file, pattern+"/")
+	return pattern != "" && gittree.OwnedPathCovers(filepath.ToSlash(pattern), file)
 }
 
 // BlockedOwnedWarnings builds one warning per blocked-by-scope marker

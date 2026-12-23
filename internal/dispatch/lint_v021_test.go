@@ -54,7 +54,7 @@ func defaultsCtx(t *testing.T, overrides map[string]string) *core.Config {
 
 // ptBRBrief uses the five Portuguese headings of the shipped default
 // (Arquivos próprios only the default accepts) plus the "Sem commit" line.
-const ptBRBrief = "## Objetivo\nFazer a fatia.\n## Resultado esperado\nFeito.\n## Arquivos próprios\nsrc/a.go\n## Proibido\nSem commit.\n## Relatório\nFeito.\n## Lista de tarefas\n- [ ] um\n"
+const ptBRBrief = "## Objetivo\nFazer a fatia.\n## Resultado esperado\nFeito.\n## Arquivos próprios\n- src/a.go\n## Proibido\nSem commit.\n## Relatório\nFeito.\n## Lista de tarefas\n- [ ] um\n"
 
 func TestShippedPortugueseDefaultAliases(t *testing.T) {
 	t.Run("the shipped default adds the Portuguese headings the built-in map rejects", func(t *testing.T) {
@@ -89,7 +89,7 @@ func TestShippedPortugueseDefaultAliases(t *testing.T) {
 	t.Run("'Arquivos proibidos' does not stand for Owned files", func(t *testing.T) {
 		// The default has no bare 'Arquivos' alias: a prefix match would let the
 		// forbidden-files heading satisfy the owned-files section.
-		body := strings.Replace(ptBRBrief, "## Arquivos próprios\nsrc/a.go\n", "## Arquivos proibidos\nsrc/b.go\n", 1)
+		body := strings.Replace(ptBRBrief, "## Arquivos próprios\n- src/a.go\n", "## Arquivos proibidos\n- src/b.go\n", 1)
 		aliases, _ := ParseBriefLintAliases(shippedBriefLintDefaults(t)["brief_lint_aliases"])
 		if got := BriefMissingSections(body, false, aliases); got != " [Owned files]" {
 			t.Fatalf("missing = %q, want [Owned files]", got)
@@ -121,7 +121,7 @@ func TestShippedPortugueseDefaultAliases(t *testing.T) {
 	})
 	t.Run("the comparison folds case and accents on both sides", func(t *testing.T) {
 		aliases, _ := ParseBriefLintAliases(shippedBriefLintDefaults(t)["brief_lint_aliases"])
-		base := "# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\n"
+		base := "# Goal\nDo it.\n# Expected result\nDone.\n# Owned files\n- src/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\n"
 		for _, tc := range []struct{ name, section, heading string }{
 			{"uppercase and accentless 'ARQUIVOS PROPRIOS'", "Owned files", "ARQUIVOS PROPRIOS"},
 			{"uppercase 'ACEITE'", "Expected result", "ACEITE"},

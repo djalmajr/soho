@@ -105,7 +105,7 @@ func TestSoh618DeclaredPrevious(t *testing.T) {
 // E3: a bad Previous: path warns in the lint, never refuses — the same
 // contract as Review:.
 func TestSoh618PreviousLintWarns(t *testing.T) {
-	wellFormed := "# Goal\nDo it.\n# Expected result\nTests pass.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite the report.\n## Checklist\n- [ ] one\n"
+	wellFormed := "# Goal\nDo it.\n# Expected result\nTests pass.\n# Owned files\n- src/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite the report.\n## Checklist\n- [ ] one\n"
 	writeBrief := func(t *testing.T, body string) string {
 		t.Helper()
 		file := filepath.Join(t.TempDir(), "brief.md")
