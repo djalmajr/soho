@@ -395,7 +395,7 @@ soho setup --no-hooks           # instruction block only
 
 `setup --local` leaves tracked managed files unchanged; refresh them with `soho setup` on a work branch.
 
-`setup` generates exactly these project hooks. Do not add other project soho hooks by hand. The feedback hook is user-managed only: put it in `$CLAUDE_CONFIG_DIR/settings.json`, or `$HOME/.claude/settings.json` when that variable is unset; setup never writes user settings.
+`setup` generates exactly these project hooks. Do not add other project soho hooks by hand. The feedback hook is user-managed only: put it in `$CLAUDE_CONFIG_DIR/settings.json`, or `$HOME/.claude/settings.json` when that variable is unset, and in the `settings.json` of each `config_dir` that a lane or a role sets for claude; setup never writes user settings.
 
 | Assistant | File | Event | Command | What it does |
 |---|---|---|---|---|

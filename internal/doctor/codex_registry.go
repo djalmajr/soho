@@ -3,7 +3,6 @@ package doctor
 import (
 	"fmt"
 	"os"
-	"path/filepath"
 	"sort"
 	"strings"
 
@@ -15,16 +14,21 @@ import (
 // DisplayVariables are the graphical session variables examined by doctor and dispatch.
 var DisplayVariables = []string{"DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE_SIGNATURE"}
 
+// doctorCodexRegistryPolicy checks the config.toml of every codex account.
 func doctorCodexRegistryPolicy(ctx *core.Config, env platform.Env, cwd string, s *Say) {
-	home := env.Get("CODEX_HOME")
-	if home == "" {
-		home = filepath.Join(platform.HomeDir(platform.Current(), env), ".codex")
+	accounts, _ := doctorAccounts("codex", ctx, env, cwd)
+	for _, account := range accounts {
+		doctorCodexAccountPolicy(account, ctx, env, cwd, s)
 	}
-	path := filepath.Join(home, "config.toml")
+}
+
+func doctorCodexAccountPolicy(account doctorAccount, ctx *core.Config, env platform.Env, cwd string, s *Say) {
+	path := codexConfigPath(account.env)
 	data, err := os.ReadFile(path)
 	if err != nil {
 		return
 	}
+	path = account.display(path)
 	patterns, present, valid := registryIncludeOnly(string(data))
 	if !valid {
 		s.Warning("codex: invalid TOML in " + path + "; cannot check shell_environment_policy include_only")
@@ -34,7 +38,7 @@ func doctorCodexRegistryPolicy(ctx *core.Config, env platform.Env, cwd string, s
 		return
 	}
 
-	if codexenv.HasIncludeFilter(patterns) && uiRoleUsesCodex(ctx, env, cwd) {
+	if codexenv.HasIncludeFilter(patterns) && uiRoleUsesCodex(ctx, env, cwd, account.holds) {
 		var dropped []string
 		for _, name := range DisplayVariables {
 			if env.Get(name) != "" && !includeOnlyAdmits(patterns, name) {
@@ -69,13 +73,16 @@ func doctorCodexRegistryPolicy(ctx *core.Config, env platform.Env, cwd string, s
 	}
 }
 
-func uiRoleUsesCodex(ctx *core.Config, env platform.Env, cwd string) bool {
+// uiRoleUsesCodex reports whether a UI role runs codex on an account that
+// runsOn accepts by its config_dir.
+func uiRoleUsesCodex(ctx *core.Config, env platform.Env, cwd string, runsOn func(dir string) bool) bool {
 	for _, role := range []string{"designer", "inspector", "ui-reviewer"} {
 		key := "role_" + strings.ReplaceAll(role, "-", "_") + "_kind"
 		if core.LanesEnabled(ctx, env) && core.LaneOfRole(ctx, role, env) == "" && core.Cfg(ctx, key, "", env) == "" {
 			continue
 		}
-		if core.ResolveRoleSettings(role, ctx, env, cwd, core.RoleFlags{}).Kind == "codex" {
+		res := core.ResolveRoleSettings(role, ctx, env, cwd, core.RoleFlags{})
+		if res.Kind == "codex" && runsOn(roleConfigDir(res, ctx, env)) {
 			return true
 		}
 	}

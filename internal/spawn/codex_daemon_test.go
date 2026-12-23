@@ -16,9 +16,9 @@ import (
 func stubCodexHelp(t *testing.T, supported bool) *int {
 	t.Helper()
 	old := codexHelp
-	oldSupported := CodexSupportsNoDaemon(platform.Env{"PATH": t.TempDir()}, t.TempDir())
+	oldFixed, oldAnswers := codexNoDaemonAnswers.fixed, codexNoDaemonAnswers.byAccount
 	calls := new(int)
-	codexNoDaemonOnce = sync.Once{}
+	codexNoDaemonAnswers.fixed, codexNoDaemonAnswers.byAccount = nil, map[string]func() bool{}
 	codexHelp = func(platform.Env, string) platform.RunResult {
 		*calls++
 		code := 0
@@ -30,8 +30,7 @@ func stubCodexHelp(t *testing.T, supported bool) *int {
 	}
 	t.Cleanup(func() {
 		codexHelp = old
-		codexNoDaemonOnce = sync.Once{}
-		codexNoDaemonOnce.Do(func() { codexNoDaemonSupported = oldSupported })
+		codexNoDaemonAnswers.fixed, codexNoDaemonAnswers.byAccount = oldFixed, oldAnswers
 	})
 	return calls
 }
