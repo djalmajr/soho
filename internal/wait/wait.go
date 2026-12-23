@@ -1800,7 +1800,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 						admitted = true
 					}
 				}
-				jsonLine(line)
+				stale := emitWithStaleValues(jsonLine, sd, agent, report, text, readErr == nil, deadline, env, cwd, matches, line)
 				if admitted {
 					// The list is silent about a part of the audit that was not
 					// read whole, so the warning names that part. Without an
@@ -1880,7 +1880,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				if verifyRes.Ran && verifyMode(ctx, env) == "on" {
 					metricsPartial += verifyRes.Failed
 				}
-				recordMetrics(sd, agent, report, text, header, metricsPartial, verifyRes, ctx, env)
+				recordMetrics(sd, agent, report, text, header, metricsPartial, stale.Total, verifyRes, ctx, env)
 				for _, warning := range HeaderWarnings(agent, header, core.IsReviewRole(role)) {
 					sendWarning(warning.Message)
 				}

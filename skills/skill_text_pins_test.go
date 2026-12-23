@@ -167,3 +167,27 @@ func TestTestDisclosureTexts(t *testing.T) {
 		}
 	}
 }
+
+// TestEditRolesListChangedValues pins the section that wait reads (SOH-893) in
+// every role that edits, and in the report template and the user texts.
+func TestEditRolesListChangedValues(t *testing.T) {
+	files := map[string][]string{
+		"soho/templates/report.md": {"## Changed values", "- `116` → `117`", "- removed `old-id`"},
+		"soho/SKILL.md":            {"**Stale values advisory.**", "`stale_values`", "a number is searched only when it is declared", "No output carries the old value", "`from`", "import line"},
+		"../docs/guide.md":         {"`## Changed values`", "`stale_values`"},
+	}
+	for _, role := range []string{"implementer", "critical-implementer", "tasker", "designer", "tester", "documenter"} {
+		files["soho/roles/"+role+".md"] = []string{"list it under `## Changed values`: ``- `old` → `new` ``, or ``- removed `old` ``", "`wait` searches a number only when it is declared"}
+	}
+	for name, needles := range files {
+		data, err := os.ReadFile(filepath.FromSlash(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, needle := range needles {
+			if !strings.Contains(string(data), needle) {
+				t.Errorf("%s misses %q", name, needle)
+			}
+		}
+	}
+}

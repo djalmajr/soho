@@ -47,7 +47,7 @@ var (
 // settle-time verification result (SOH-587 stage b3): the caller adds the
 // failed verify lines to partial under verify=on, and the line gains the
 // three verify counts when the run happened.
-func recordMetrics(sd, agent, report, text string, header *reportscan.ReviewHeaderResult, partial int, summary verifySummary, ctx *core.Config, env platform.Env) {
+func recordMetrics(sd, agent, report, text string, header *reportscan.ReviewHeaderResult, partial, stale int, summary verifySummary, ctx *core.Config, env platform.Env) {
 	if core.Cfg(ctx, "metrics", "off", env) != "on" {
 		return
 	}
@@ -57,7 +57,7 @@ func recordMetrics(sd, agent, report, text string, header *reportscan.ReviewHead
 	}
 	f, err := os.OpenFile(filepath.Join(sd, "metrics.jsonl"), os.O_APPEND|os.O_CREATE|os.O_WRONLY, 0o666)
 	if err == nil {
-		_, werr := f.WriteString(metricsLine(sd, agent, report, text, header, partial, summary) + "\n")
+		_, werr := f.WriteString(metricsLine(sd, agent, report, text, header, partial, stale, summary) + "\n")
 		cerr := f.Close()
 		if werr != nil || cerr != nil {
 			if werr != nil {
@@ -83,7 +83,7 @@ func recordMetrics(sd, agent, report, text string, header *reportscan.ReviewHead
 // its three counts join the line when the run happened, and the partial it
 // records is the one the caller passed — under verify=on (decision 4) the
 // failed verify lines are added to it there.
-func metricsLine(sd, agent, report, text string, header *reportscan.ReviewHeaderResult, partial int, summary verifySummary) string {
+func metricsLine(sd, agent, report, text string, header *reportscan.ReviewHeaderResult, partial, stale int, summary verifySummary) string {
 	line := jsonjs.O("ts", platform.Now().UTC().Format(time.RFC3339), "agent", agent, "report", filepath.Base(report))
 	roster := strings.Split(core.RosterLine(sd, agent), "\t")
 	role := TaskRole(sd, agent)
@@ -147,6 +147,13 @@ func metricsLine(sd, agent, report, text string, header *reportscan.ReviewHeader
 		}
 	}
 	line.Set("items", items)
+	// SOH-893: how many leftovers of changed values the settle found. A count
+	// only: the values and the paths stay out of the line.
+	if stale > 0 {
+		line.Set("stale_values", stale)
+	} else if stale == staleTimedOut {
+		line.Set("stale_skipped", "timeout")
+	}
 	// SOH-587 stage b3 (decision 5): the verify run's outcome counts, only
 	// when the run happened. Counts only — no command, no path (package
 	// contract): the evidence directory stays out of the line.
