@@ -26,13 +26,16 @@ type laneReuseRequest struct {
 	ompSeen                                                                    map[string]ompReuseState
 	ctx                                                                        *core.Config
 	env                                                                        platform.Env
-	processCwd                                                                 string
+	// catalogEnv is the environment of the account the request opens with: the
+	// model catalog and its effort limit are read from it, never from env.
+	catalogEnv platform.Env
+	processCwd string
 }
 
 func newLaneReuseRequest(o spawnOptions, res core.RoleSettings, sd, nativeArgs string, ctx *core.Config, env platform.Env, cwd string) laneReuseRequest {
 	return laneReuseRequest{
 		role: o.role, lane: res.Lane, kind: res.Kind, model: o.model, effort: o.effort, approvals: o.approvals, mcp: o.mcp,
-		workerCwd: o.cwd, sd: sd, nativeArgs: nativeArgs, configDir: o.configDir, kindFlag: o.kind != "", ctx: ctx, env: env, processCwd: cwd,
+		workerCwd: o.cwd, sd: sd, nativeArgs: nativeArgs, configDir: o.configDir, kindFlag: o.kind != "", ctx: ctx, env: env, catalogEnv: env, processCwd: cwd,
 		ompPolicyPath: o.ompPolicyPath, ompSeen: make(map[string]ompReuseState),
 	}
 }
@@ -53,7 +56,7 @@ func (r laneReuseRequest) ompState(f []string) ompReuseState {
 func (r laneReuseRequest) forModel(model string) laneReuseRequest {
 	r.model = model
 	if r.kind == "codex" && r.effort != "" {
-		r.effort = kinds.ClampTo(r.effort, kinds.CodexEffortCeiling(model, r.env))
+		r.effort = kinds.ClampTo(r.effort, kinds.CodexEffortCeiling(model, r.catalogEnv))
 	}
 	return r
 }
@@ -89,7 +92,7 @@ func (r laneReuseRequest) openingEffort(f []string) string {
 		return f[14]
 	}
 	kindLayer := core.SpawnKindLayer(r.ctx, r.role, r.lane, r.kindFlag, r.env)
-	return legacyLaneSessionEffort(fieldAt(f, 3), r.lane, fieldAt(f, 2), kindLayer, r.ctx, r.env, r.processCwd, fieldAt(f, 8))
+	return legacyLaneSessionEffort(fieldAt(f, 3), r.lane, fieldAt(f, 2), kindLayer, r.ctx, r.env, r.processCwd, fieldAt(f, 8), f)
 }
 
 func (r laneReuseRequest) differences(f []string) []reuseDifference {
@@ -279,7 +282,7 @@ func diagnosticValue(value string) string {
 func (r laneReuseRequest) listedModelDifferences(models []string, fields []string) (string, []reuseDifference) {
 	recordedModel := fieldAt(fields, 8)
 	for _, spec := range models {
-		resolved, _ := kinds.ResolveModel(r.kind, spec, r.effort, r.env, func(string) {})
+		resolved, _ := kinds.ResolveModel(r.kind, spec, r.effort, r.catalogEnv, func(string) {})
 		if resolved == recordedModel {
 			return spec, r.forModel(resolved).differences(fields)
 		}
@@ -362,10 +365,7 @@ func (r laneReuseRequest) planLaneSpawn(o spawnOptions, models []string, rt tran
 		}
 	case "busy", "absent":
 		// Flex is an existing alternative creation path for these cases.
-		p.burst = core.PaneMode(r.ctx, r.env) == "flex" &&
-			has(core.SplitRoles(core.Cfg(r.ctx, "flex_roles", "reviewer,documenter", r.env)), r.role) &&
-			(d.Decision == "busy" || d.Capacity == 0) &&
-			len(core.LiveBurstWorkers(r.sd, r.ctx, r.env, r.processCwd)) < core.FlexExtra(r.ctx, r.env)
+		p.burst = (d.Decision == "busy" || d.Capacity == 0) && flexSlotFree(r.ctx, r.env, r.sd, r.processCwd, r.role)
 		if p.burst || d.Decision == "absent" && d.Capacity > 0 {
 			p.action = "open"
 			break
@@ -383,6 +383,13 @@ func (r laneReuseRequest) planLaneSpawn(o spawnOptions, models []string, rt tran
 		}
 	}
 	return p
+}
+
+// flexSlotFree reports whether pane_mode=flex has an extra slot for the role.
+func flexSlotFree(ctx *core.Config, env platform.Env, sd, cwd, role string) bool {
+	return core.PaneMode(ctx, env) == "flex" &&
+		has(core.SplitRoles(core.Cfg(ctx, "flex_roles", "reviewer,documenter", env)), role) &&
+		len(core.LiveBurstWorkers(sd, ctx, env, cwd)) < core.FlexExtra(ctx, env)
 }
 
 // resolveName applies both limits to a request for a different worker name.

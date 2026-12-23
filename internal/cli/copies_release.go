@@ -29,7 +29,7 @@ func restoreDiscard(discard, original string, parent fs.FileInfo) error {
 	if _, err := root.Lstat(old); !errors.Is(err, fs.ErrNotExist) {
 		return fmt.Errorf("original path is occupied or cannot be checked")
 	}
-	if err := root.Rename(base, old); err != nil {
+	if err := renameCopyFolder(root, base, old); err != nil {
 		return err
 	}
 	if info, err := root.Lstat(originMarkerPath(base)); err == nil && info.Mode().IsRegular() {

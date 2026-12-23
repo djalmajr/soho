@@ -12,11 +12,13 @@ package spawn
 // Windows applies the family: environment values carry no list separator.
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/text"
 )
 
 const (
@@ -221,4 +223,104 @@ func effectivePreSpawnEnv(env platform.Env, o *spawnOptions) platform.Env {
 		out[name] = value
 	}
 	return out
+}
+
+// workerLaunchEnv is the environment a fresh launch of kind reads its account
+// from (SOH-981): the caller's environment, then the explicit channels
+// (effectivePreSpawnEnv), then config_dir, then the --env-drop filter. Every
+// fresh-launch reader of a file of the worker's account uses it. The result
+// is a private copy; the caller's environment never changes.
+//
+// Native Core does not send the caller's own profile variable to the worker,
+// so a CLAUDE_CONFIG_DIR or CODEX_HOME that only the caller has does not
+// count there, unless the worker starts through the login shell: the shell
+// profile then sets the variable again, and the caller's value is the best
+// evidence of what it sets (callerProfileAccount). A dropped PATH stays: soho finds its own tools (git, sqlite3,
+// the assistant's CLI) with it, and it names no account.
+func workerLaunchEnv(o *spawnOptions, kind string, env platform.Env) platform.Env {
+	out := platform.Env(configDirOverrides(*o, kind, effectivePreSpawnEnv(env, o))).Clone()
+	if name, unsent := unsentProfileVariable(o, kind, env); unsent && o.loginShell == "" {
+		delete(out, name)
+	}
+	for name := range out {
+		if name != "PATH" && envDropRemoves(o.envDrop, name, platform.Current()) {
+			delete(out, name)
+		}
+	}
+	return out
+}
+
+// unsentProfileVariable names the profile variable of kind, and reports
+// whether native Core starts the worker without any channel that sends it.
+func unsentProfileVariable(o *spawnOptions, kind string, env platform.Env) (string, bool) {
+	name, ok := configDirEnvName(kind)
+	if !ok || env.Get("SOHO_TRANSPORT") != "hc" || o.configDir != "" {
+		return name, false
+	}
+	_, sent := preSpawnEnvOverrides(o)[name]
+	return name, !sent
+}
+
+// callerProfileAccount is the profile folder soho takes from the caller only
+// because the login shell probably sets it again, or "" when the folder is
+// known: a channel sends it, --env-drop removes it after the profile, or the
+// caller has none.
+func callerProfileAccount(o *spawnOptions, kind string, env platform.Env) string {
+	name, unsent := unsentProfileVariable(o, kind, env)
+	if !unsent || o.loginShell == "" {
+		return ""
+	}
+	return workerLaunchEnv(o, kind, env).Get(name)
+}
+
+// codexAccountLoginShellNote is the line of a codex launch whose account soho
+// cannot be sure of, like the note of the Claude trust line.
+const codexAccountLoginShellNote = "spawn: codex account: soho reads %s for '%s'; login_shell=on: the shell profile decides, and one that does not set CODEX_HOME to this folder makes the worker read another one\n"
+
+// noteCodexLoginShellAccount prints that line for a fresh codex launch.
+func noteCodexLoginShellAccount(o *spawnOptions, kind string, env platform.Env) {
+	if kind != "codex" {
+		return
+	}
+	if folder := callerProfileAccount(o, kind, env); folder != "" {
+		_, _ = fmt.Fprintf(platform.Stderr, o.loginShellSetting.NameKey(codexAccountLoginShellNote), text.QuoteControls(folder), text.QuoteControls(o.name))
+	}
+}
+
+// envDropRemoves reports whether the --env-drop names remove name from the
+// worker. It compares as the final filter does: exactly on Unix, and without
+// case on Windows, where the environment itself has no case.
+func envDropRemoves(dropped []string, name, goos string) bool {
+	for _, drop := range dropped {
+		if drop == name || goos == "win32" && strings.EqualFold(drop, name) {
+			return true
+		}
+	}
+	return false
+}
+
+// LiveWorkerEnv is the environment a reader of a live worker's account uses:
+// the caller's, with the config_dir the roster row records on top. The roster
+// records nothing else of the worker's environment, so nothing else is
+// guessed. Without a recorded directory, or for a kind without a profile
+// variable, it returns the caller's environment unchanged.
+func LiveWorkerEnv(env platform.Env, kind string, fields []string) platform.Env {
+	dir, err := RosterConfigDir(fields)
+	name, ok := configDirEnvName(kind)
+	if err != nil || dir == "" || !ok {
+		return env
+	}
+	out := env.Clone()
+	out[name] = dir
+	return out
+}
+
+// ConfigDirEnv is env with the profile variable of kind set to dir: the
+// account a lane or a role config_dir selects. An empty dir, or a kind
+// without a profile variable, returns env unchanged.
+func ConfigDirEnv(env platform.Env, kind, dir string) platform.Env {
+	if _, ok := configDirEnvName(kind); !ok {
+		return env
+	}
+	return configDirOverrides(spawnOptions{configDir: dir}, kind, env)
 }

@@ -86,8 +86,14 @@ func nestedCopyDirs(resolved string) (out []string, unread bool) {
 	if !ok || !filepath.IsAbs(source) {
 		return nil, false
 	}
+	source = filepath.Clean(source)
+	if volume := filepath.VolumeName(source); strings.HasSuffix(volume, ":") {
+		// A drive ("D:") is never a folder of the copy, and Windows answers
+		// "invalid name" for it, not "absent": the path would count as unread.
+		source = strings.TrimPrefix(source, volume)
+	}
 	parts := []string{}
-	for _, part := range strings.Split(filepath.Clean(source), string(os.PathSeparator)) {
+	for _, part := range strings.Split(source, string(os.PathSeparator)) {
 		if part != "" {
 			parts = append(parts, part)
 		}
@@ -486,7 +492,7 @@ func renameToDiscard(resolved string, parentInfo fs.FileInfo) (string, error) {
 		if _, err := root.Lstat(originMarkerPath(name)); !errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		if err := root.Rename(base, name); err != nil {
+		if err := renameCopyFolder(root, base, name); err != nil {
 			return "", err
 		}
 		if info, err := root.Lstat(originMarkerPath(base)); err == nil && info.Mode().IsRegular() {

@@ -323,3 +323,23 @@ func TestReopenRefusesItsOwnTerminal(t *testing.T) {
 		})
 	}
 }
+
+// A worker that was released without --close is out of the roster, and reopen
+// takes such a worker back before it closes it: from its own terminal the
+// command is refused all the same.
+func TestReopenRefusesItsOwnReleasedTerminal(t *testing.T) {
+	f := newReopenFixture(t, "idle")
+	setReopenRules(t, f)
+	if err := os.WriteFile(filepath.Join(f.state, "agents.tsv"), []byte("# roster\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.state, "released-panes.tsv"), []byte("# header\n"+releasedRow("worker", "p-worker")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.env["HERDR_PANE_ID"] = "p-worker"
+	before := treeState(t, f.state)
+	r := f.reopen(t, "worker")
+	wantSelfRefusal(t, r.code, r.stdout, r.stderr, "reopen", "worker", "p-worker")
+	wantSameTree(t, f.state, before)
+	wantOnlyReads(t, filepath.Join(f.fakeDir, "herdr.calls.jsonl"))
+}

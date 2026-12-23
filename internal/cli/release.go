@@ -305,7 +305,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 
 	refuseSelfTarget("release", agent, sd, env)
 	if closePane && core.RosterLine(sd, agent) == "" {
-		refuseReleasedSelf(agent, ctx, env, cwd)
+		refuseReleasedSelf("release", agent, ctx, env, cwd)
 	}
 
 	// One transport per release, before the first Herdr call.
@@ -358,6 +358,11 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	// SOH-434: capture the open task before RetireTaskReportPointer below
 	// clears it, so a forced release can name what may still be held.
 	openTask := releaseOpenTask(sd, agent)
+	hardGap := ""
+	// The report may have settled under another name, as the wait reads it.
+	if named := waitpkg.ResolveRenamedReport(sd, agent, report, env); closes && named != "" && !reportEmpty(sd, agent, named) {
+		hardGap = waitpkg.HardVerifyGap(sd, agent, named, env, cwd)
+	}
 	// A participant of an active collaboration is never released — not with
 	// --force: the cycle only ends through an explicit stop and finalize
 	// verdict, and a release must not pretend that outcome. Agents outside
@@ -438,6 +443,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 
+	terminalClosed := false
 	if closes {
 		if created == "1" {
 			// SOH-562 stage e: the --close warning for a slice whose
@@ -481,6 +487,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 					closed = svc.Terminal.GetGone(context.Background(), transport.Target{ID: pane}, transport.Call{}).Value
 				}
 			}
+			terminalClosed = closed
 			if closed {
 				if observer.Generation != "" {
 					ompevents.Cleanup(context.Background(), sd, agent, observer.Generation)
@@ -550,7 +557,11 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	}
 	releaseReviewSnapshots(sd, agent, keepCopies, env, cwd)
 	releaseProcs(sd, agent, keepProcs, env)
-	spawn.RemoveJailReadOnlySidecar(sd, agent)
+	if terminalClosed {
+		// A worker whose terminal stays open can come back, and a later
+		// reopen maps the same read-only paths.
+		spawn.RemoveJailReadOnlySidecar(sd, agent)
+	}
 	_ = os.Remove(core.LastReportPath(sd, agent))
 	// SOH-826b: the dispatch-time escape snapshot lives next to the marker
 	// and dies with it.
@@ -585,16 +596,24 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 	if !closes && pane != "" && created == "1" {
+		// A row from an older soho lacks columns, so a dispatch would refuse it.
+		again := ""
+		if _, ok := (core.ReleasedPane{Name: agent, Pane: pane, Row: line}).StoredFields(); ok {
+			again = fmt.Sprintf(", or use it again with: soho dispatch %s <brief>", agent)
+		}
 		if hcMode {
-			_, _ = fmt.Fprintf(platform.Stderr, "soho: release: terminal %s stays open outside the roster; close it later with: soho release %s --close\n", pane, agent)
+			_, _ = fmt.Fprintf(platform.Stderr, "soho: release: terminal %s stays open outside the roster; close it later with: soho release %s --close%s\n", pane, agent, again)
 		} else {
-			_, _ = fmt.Fprintf(platform.Stderr, "soho: release: the pane %s stays open; close it later with: soho release %s --close\n", pane, agent)
+			_, _ = fmt.Fprintf(platform.Stderr, "soho: release: the pane %s stays open; close it later with: soho release %s --close%s\n", pane, agent, again)
 		}
 	}
 
 	releaseLeftoverWorktrees(wdir, env)
 	if forcedForeign {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: release: '%s' was forced out of the roster; its terminal %s was not created by soho and stays open\n", agent, pane)
+	}
+	if hardGap != "" {
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: release: the Hard verify check of '%s' %s; the worker was closed without acceptance\n", agent, hardGap)
 	}
 	if force && openTask {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: release: '%s' had an open task; anything it took outside soho (a lock, a lease, a queue ticket) is still held — check the project's holders\n", agent)
@@ -730,6 +749,7 @@ func releaseOrphan(name string, force bool, ctx *core.Config, env platform.Env, 
 			discardManagedLegacyByPane(sd, orphan.Pane)
 		}
 		core.ReleasedPanesForget(ctx, env, cwd, orphan.Pane)
+		spawn.RemoveJailReadOnlySidecar(sd, name)
 		if observer.Generation != "" {
 			ompevents.Cleanup(context.Background(), sd, name, observer.Generation)
 		}

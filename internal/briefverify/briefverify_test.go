@@ -160,3 +160,19 @@ func TestIsUnfilteredSuite(t *testing.T) {
 		}
 	}
 }
+
+// SOH-944: Hard verify: has the grammar of Verify:, and neither kind reads
+// the lines of the other.
+func TestParseHard(t *testing.T) {
+	body := "Verify: soft → ok\nHard verify: a -> b → exit 3\n Hard verify: indented → ok\n```\nHard verify: fenced → ok\n```\nHard verify: none\nHard verify: x → exit 256\nHard verify: y → text"
+	verifies, malformed := ParseHard(body)
+	if want := []Verify{{Line: 2, Command: "a -> b", Expect: "exit", ExitCode: 3}, {Line: 9, Command: "y", Expect: "text", Text: "text"}}; !reflect.DeepEqual(verifies, want) {
+		t.Errorf("hard = %+v, want %+v", verifies, want)
+	}
+	if want := []Malformed{{Line: 7, Reason: "missing the → <expected> part"}, {Line: 8, Reason: "exit expects an integer from 0 to 255"}}; !reflect.DeepEqual(malformed, want) {
+		t.Errorf("malformed = %+v, want %+v", malformed, want)
+	}
+	if soft, bad := Parse(body); len(soft) != 1 || soft[0].Command != "soft" || len(bad) != 0 {
+		t.Errorf("Verify: read a hard line: %+v %+v", soft, bad)
+	}
+}

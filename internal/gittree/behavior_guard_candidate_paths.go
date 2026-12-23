@@ -35,6 +35,16 @@ import (
 func guardCandidatePaths(ctx context.Context, env platform.Env, baseline guardDispatchBaseline) ([]string, bool) {
 	ctx, cancel := context.WithTimeout(ctx, guardPatchTimeout)
 	defer cancel()
+	capture, ok := captureGuardNumstat(ctx, env, baseline)
+	if !ok {
+		return nil, false
+	}
+	return guardCandidateEvidence(ctx, capture, baseline.dirty)
+}
+
+// captureGuardNumstat runs the one numstat command that the guard inventory
+// and the test inventory share.
+func captureGuardNumstat(ctx context.Context, env platform.Env, baseline guardDispatchBaseline) (guardCapture, bool) {
 	// The baseline supplies the verified worktree and commit, and -- ends
 	// option parsing with no pathspec, so every tracked path is inventoried.
 	// --no-replace-objects is a global option, so replacement refs cannot
@@ -61,11 +71,7 @@ func guardCandidatePaths(ctx context.Context, env platform.Env, baseline guardDi
 		baseline.base,
 		"--",
 	}
-	capture, ok := captureGuardCommand(ctx, env, args)
-	if !ok {
-		return nil, false
-	}
-	return guardCandidateEvidence(ctx, capture, baseline.dirty)
+	return captureGuardCommand(ctx, env, args)
 }
 
 // guardCandidateEvidence decides one collected inventory. Evidence is

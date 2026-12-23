@@ -20,6 +20,11 @@ const (
 	guardJSAssert       guardCategory = "assert("
 	guardJSAssertMember guardCategory = "assert.*("
 	guardSQLWhere       guardCategory = "WHERE"
+
+	// The test categories come from the test audit (collectGuardTests), never
+	// from removedBehaviorGuard.
+	guardTestSkipped guardCategory = "test skipped"
+	guardTestRemoved guardCategory = "test removed"
 )
 
 // removedBehaviorGuard classifies one removed old-side diff line from its

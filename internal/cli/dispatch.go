@@ -395,6 +395,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// resolving the command's state path before the baseline position.
 	stateDirExists := frictionLogPath != ""
 	if stateDirExists {
+		// A worker released without --close comes back before anything below
+		// reads its roster row. An amendment has no open task to amend, and a
+		// missing brief is refused below with the worker still released.
+		if info, err := os.Stat(brief); !amend && err == nil && info.Mode().IsRegular() {
+			spawn.AdoptReleasedWorker("dispatch", "nothing was sent", newDispatchServices(env), core.StateDirPath(ctx, env, cwd), agent, ctx, env, cwd)
+		}
 		dispatchLiveRunPreflight(agent, brief, ctx, env, cwd)
 	}
 	// One shared ceiling for every --no-wait wait. The deferred recovery
@@ -761,7 +767,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		core.DieFriction(message, 2, frictionLogPath, "dispatch")
 	}
-	if kind == "codex" && !dispatchNativeArg(at(13), "--no-daemon") && !dispatchNativeArg(at(13), "--remote") && dispatchCodexSupportsNoDaemon(env, cwd) {
+	if kind == "codex" && !dispatchNativeArg(at(13), "--no-daemon") && !dispatchNativeArg(at(13), "--remote") && dispatchCodexSupportsNoDaemon(spawn.LiveWorkerEnv(env, kind, rosterFields), cwd) {
 		fmt.Fprintf(platform.Stderr, "soho: dispatch: '%s' was started without --no-daemon: codex runs its commands through a shared server that may carry another pane's identity, so its procs, copies and send can land in another workspace. Release it with --close and spawn it again\n", agent)
 	}
 	roleFile := core.RoleFile(role, env, cwd)
@@ -800,7 +806,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	guardOMPDispatchPolicy(rosterFields, role, at(3), agent, explicitRole, svc, env, cwd)
 	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, noWait, ctx, env, cwd, writer)
 	warnSecurityBrief(briefRaw, brief, agent, at(3), at(14), cwd, ctx, env)
-	warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, env)
+	warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, spawn.LiveWorkerEnv(env, kind, rosterFields))
 	// The report and the composed prompt follow the state dir only when the
 	// worker can reach it: a sandboxed worker writes inside its own cwd, so
 	// a sandboxed codex (approvals other than unsandboxed) with a non-empty
@@ -936,6 +942,15 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// state dir, the composed brief, the task file, the sidecar, the pointer
 	// and the send).
 	guardDispatchRounds(briefRaw, sd, agent, kind, role, amend, noWait, ctx, env, cwd, writer)
+	// SOH-944: an amendment inherits the Hard verify: lines of the open task;
+	// one that could not hold them is refused before anything is sent.
+	var hardPrior waitpkg.HardVerifyTask
+	if amend {
+		hardPrior = waitpkg.ReadHardVerifyTask(sd, agent)
+		if refusal := hardPrior.AmendRefusal(role, env, cwd); refusal != "" {
+			core.DieFriction("dispatch: --amend to '"+agent+"': "+refusal+"; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+	}
 	if timeoutRaw == "" {
 		timeoutRaw = strconv.FormatInt(core.RoleTimeoutMs(role, ctx, env, cwd), 10)
 	}
@@ -1332,7 +1347,18 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if composition.AtomicReportPublish {
 		pointer.Set(taskreport.AtomicReportKey, 1)
 	}
+	// SOH-944: the Hard verify: lines are kept in the state folder before the
+	// task is published or sent, so the settle never depends on the brief.
+	hardLines, err := waitpkg.KeepHardVerifyLines(sd, agent, report, prompt, hardPrior)
+	if err != nil {
+		cause := "could not keep the Hard verify lines: " + sanitizeDispatchCause(err.Error())
+		return writeDispatchError(agent, role, kind, composed, report, taskReport, sd, cause, 4, cause+"; nothing was sent", writer)
+	}
+	if hardLines {
+		pointer.Set(waitpkg.HardVerifyKey, 1)
+	}
 	if err := taskreport.WriteTaskReportPointer(sd, agent, pointer); err != nil {
+		waitpkg.DropHardVerifyLines(sd, agent, report)
 		panic(err)
 	}
 	published = true
@@ -1557,7 +1583,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		var path string
 		switch kind {
 		case "claude":
-			path = svc.Legacy.ClaudeTranscriptPath(context.Background(), transport.Target{ID: agent}).Value
+			path = accountServices(svc, env, kind, rosterFields).Legacy.ClaudeTranscriptPath(context.Background(), transport.Target{ID: agent}).Value
 		case "pi":
 			path = svc.Legacy.PiSessionPath(context.Background(), transport.Target{ID: agent}).Value
 		default:
@@ -3321,6 +3347,11 @@ func writeTaskTitleFile(path, value string) error { return platform.AtomicWrite(
 func writeNotReceivedMarker(path, value string) error { return platform.AtomicWrite(path, value) }
 
 func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *jsonjs.Object, priorSnap []byte) error {
+	// SOH-944: the kept Hard verify: lines of the task that was not sent go
+	// with its pointer; the previous task keeps its own.
+	if refused := pointerCurrent(taskreport.ReadTaskReportPointer(sd, agent)); refused != "" && refused != pointerCurrent(prior) {
+		waitpkg.DropHardVerifyLines(sd, agent, refused)
+	}
 	if prior == nil {
 		_ = os.Remove(taskreport.TaskReportPointerPath(sd, agent))
 	} else {
@@ -3344,6 +3375,16 @@ func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *js
 		return nil
 	}
 	return writeReportPointer(lastPath, string(priorLast))
+}
+
+// pointerCurrent is the current report of a task pointer, or "".
+func pointerCurrent(pointer *jsonjs.Object) string {
+	if pointer == nil {
+		return ""
+	}
+	value, _ := pointer.Get("current")
+	current, _ := value.(string)
+	return current
 }
 
 // dispatchPreviousPrompt attaches a Previous: declaration (SOH-618) to
@@ -3865,7 +3906,7 @@ func emitDispatchResultW(agent, role, kind, composed, report, taskReport, status
 		out.Set("amend", true)
 	}
 	if last != nil {
-		for _, key := range []string{"dialog", "verdict", "findings", "severity", "partial", "verdict_effective", "reference_parity", "test_layers", "validation", "finding_marks", "review_responses", "evidence_references", "env", "decisions", "ruled_out", "idle_alerts", "behavior_changes_omitted"} {
+		for _, key := range []string{"dialog", "hard_failed", "verdict", "findings", "severity", "partial", "verdict_effective", "reference_parity", "test_layers", "validation", "finding_marks", "review_responses", "evidence_references", "env", "decisions", "ruled_out", "idle_alerts", "behavior_changes_omitted", "stale_values"} {
 			if v, ok := last.Get(key); ok {
 				out.Set(key, v)
 			}

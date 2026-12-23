@@ -44,17 +44,17 @@ func refuseSelfTarget(command, agent, sd string, env platform.Env) {
 	}
 }
 
-// refuseReleasedSelf is refuseSelfTarget for release --close on a name that
-// is no longer in the roster: the released-panes registry holds the caller's
+// refuseReleasedSelf is refuseSelfTarget for release --close and reopen on a
+// name that is no longer in the roster: the released-panes registry holds the caller's
 // terminal under that name.
-func refuseReleasedSelf(agent string, ctx *core.Config, env platform.Env, cwd string) {
+func refuseReleasedSelf(command, agent string, ctx *core.Config, env platform.Env, cwd string) {
 	self := selfTerminal(env)
 	if self == "" {
 		return
 	}
 	for _, row := range core.ReleasedPanes(ctx, env, cwd) {
 		if row.Name == agent && row.Pane == self {
-			dieSelfTarget("release", agent, self)
+			dieSelfTarget(command, agent, self)
 		}
 	}
 }

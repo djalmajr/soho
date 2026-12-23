@@ -17,9 +17,18 @@ Role: <role> · Agent: <agent-name> · Kind: <kind> · Run: <run-id>
 
 ## Behavior changes
 
-Omit this section when the task removed no condition, behavior guard or assertion. Otherwise, one dash bullet per removal, with the exact repository-relative path, the line number before the change, and a nonempty visible description:
+Omit this section when the task removed no condition, behavior guard or assertion and disabled or removed no test. Otherwise, one dash bullet per change, with the exact repository-relative path, the line number before the change (for a removed test, the line of its name; for a disabled test, the line of the skip itself after the change), and a nonempty visible description:
 
 - `path/to/file.go:42`: the retry path no longer repeats a write after a timeout
+- `path/to/file_test.go:18`: test skipped on Windows, which has no such signal
+- `path/to/old_test.go:7`: test removed with the command it covered
+
+## Changed values
+
+Omit this section when the task changed no value that other files can repeat. Otherwise, one bullet per old value, numbers included. `wait` never prints these values, but this report does: name a secret by its place, not by its text. After the old value, or on a line of `## Sweep`, name each use that stays with its reason:
+
+- `116` → `117`
+- removed `old-id`: `docs/history.md:12` describes the old release
 
 ## Tests and checks
 
