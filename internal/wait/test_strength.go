@@ -6,8 +6,9 @@ package wait
 // settled implementer, critical-implementer or tester report answers its
 // brief's test-strength rules without the evidence they promise: no killed
 // obligation mutant under ## Obligation mutants, an obligation mutant whose
-// result is not killed, or a correction brief (a Review: line outside fenced
-// code) answered without a ## Sweep section. The role is the resolved role
+// result is not killed by a named test, a killed one without a log path, or a
+// correction brief (a Review: line outside fenced code) answered without a
+// ## Sweep section. The role is the resolved role
 // string, exactly as stage 1's prompt match reads it, and test_strength=off
 // (SOHO_TEST_STRENGTH=off included) silences every warning. A report with a
 // scope block and no recorded edits, or whose Files changed is only None
@@ -30,20 +31,22 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/text"
 )
 
-// Warning kinds of the three test-strength settle warnings (SOH-835 stage
-// 2). All three are warnings only: none carries a status or an exit change.
+// Warning kinds of the test-strength settle warnings (SOH-835 stage 2,
+// SOH-984). All are warnings only: none carries a status or an exit change.
 // The keys are distinct from every other settle warning kind, and the
 // marker file below is distinct from every other settle marker, so no
 // warning of another kind ever silences one and none silences another.
 const (
 	WarningTestStrengthMutants   = "test-strength-mutants"
 	WarningTestStrengthNotKilled = "test-strength-not-killed"
+	WarningTestStrengthNoLog     = "test-strength-no-log"
 	WarningTestStrengthSweep     = "test-strength-sweep"
 )
 
@@ -91,31 +94,41 @@ func checkTestStrength(sd, agent, report, text, role string, ctx *core.Config, e
 	warnTestStrength(sd, agent, report, warnings)
 }
 
-// TestStrengthWarnings builds the warnings of one settled report: at most
-// one obligation-mutant warning and at most one sweep warning. The mutants
-// warning is the missing-section warning when the section is absent or
-// carries no item of the item shape (an empty section, wrong-form lines
-// only), and the not-killed warning naming the count and the behaviors when
-// the section has items whose result is not killed — a result other than
-// killed, or killed without the documented `by `<test>` (<log>)` tail,
-// which proves nothing. The sweep warning stands when the brief names a
-// Review: line outside fenced code and the report has no ## Sweep section
-// or an empty one.
+// testStrengthItemForm is the item form both item warnings show.
+const testStrengthItemForm = "- <behavior>: <mutation> → killed by `<test>` (<log path>)"
+
+// TestStrengthWarnings builds the warnings of one settled report. The
+// missing-mutant warning stands when the section is absent or carries no item
+// of the item shape (an empty section, wrong-form lines only). Otherwise the
+// not-killed warning names the count and the behaviors of the items whose
+// result is not `killed by` a test named in backticks, and says how many of
+// them only lack the name; and the softer no-log warning gives the number of
+// killed items without a log path, unless a line of the section that is not
+// an item names the log of all of them. The sweep warning stands when the
+// brief names a Review: line outside fenced code and the report has no
+// ## Sweep section or an empty one.
 func TestStrengthWarnings(agent, reportText, briefBody string) []ReportWarning {
 	out := []ReportWarning{}
-	section, found := testStrengthSection(reportText, "obligation mutants")
-	items, notKilled, behaviors := testStrengthObligationItems(section)
-	switch {
-	case !found || items == 0:
+	section, subheadings, found := testStrengthSection(reportText, "obligation mutants")
+	mutants := testStrengthObligationItems(section, subheadings)
+	if !found || mutants.items == 0 {
 		out = append(out, ReportWarning{WarningTestStrengthMutants, fmt.Sprintf("report of '%s' has no killed obligation mutant under '## Obligation mutants': list each behavior's suppression mutant and the test that killed it", agent)})
-	case notKilled > 0:
+	}
+	if mutants.notKilled > 0 {
+		unnamed := ""
+		if mutants.unnamed > 0 {
+			unnamed = fmt.Sprintf("; the test name is missing in %d of them, which say killed without a test in backticks", mutants.unnamed)
+		}
 		// The count is items, not unique behavior names: two surviving items
 		// for one behavior are two mutants, while the preview may list each
 		// behavior once.
-		out = append(out, ReportWarning{WarningTestStrengthNotKilled, fmt.Sprintf("report of '%s' has %d obligation mutant(s) not killed under '## Obligation mutants' (%s): each behavior's suppression mutant must be killed by a named test", agent, notKilled, testStrengthBehaviorPreview(behaviors))})
+		out = append(out, ReportWarning{WarningTestStrengthNotKilled, fmt.Sprintf("report of '%s' has %d obligation mutant(s) not killed under '## Obligation mutants' (%s): each behavior's suppression mutant must be killed by a named test%s; expected '%s'", agent, mutants.notKilled, testStrengthBehaviorPreview(mutants.behaviors), unnamed, testStrengthItemForm)})
+	}
+	if mutants.noLog > 0 && !mutants.sectionLog {
+		out = append(out, ReportWarning{WarningTestStrengthNoLog, fmt.Sprintf("report of '%s' has %d killed obligation mutant(s) without a log path under '## Obligation mutants'; expected '%s', or one line that names the log of the whole section", agent, mutants.noLog, testStrengthItemForm)})
 	}
 	if briefHasReviewLine(briefBody) {
-		sweep, sweepFound := testStrengthSection(reportText, "sweep")
+		sweep, _, sweepFound := testStrengthSection(reportText, "sweep")
 		if !sweepFound || len(sweep) == 0 {
 			out = append(out, ReportWarning{WarningTestStrengthSweep, fmt.Sprintf("report of '%s' answers a correction brief without '## Sweep'", agent)})
 		}
@@ -162,11 +175,51 @@ func warnTestStrength(sd, agent, report string, warnings []ReportWarning) {
 // reads, and any heading closes or restructures a section.
 var testStrengthHeadingRE = regexp.MustCompile(`^ {0,3}(#{1,6})(?:[ \t]+(.*?))?[ \t]*$`)
 
-// testStrengthKilledTailRE matches the documented tail of a killed item:
-// `by `<test>` (<log>)` — the killing test in backticks and the log path
-// in parentheses, the form the stage 1 prompt documents. An item whose
-// result is killed but whose tail is missing or malformed proves nothing.
-var testStrengthKilledTailRE = regexp.MustCompile("^by[ \t]+`[^`]+`[ \t]*\\([^)]+\\)$")
+// The item grammar of ## Obligation mutants (SOH-984).
+var (
+	// testStrengthMarkerRE matches the list marker that opens a new item.
+	testStrengthMarkerRE = regexp.MustCompile(`^[ \t]*(?:[-*+]|[0-9]+[.)])[ \t]+`)
+	testStrengthArrowRE  = regexp.MustCompile(`→|->`)
+	// testStrengthResultRE matches a result word right after an arrow, past
+	// spaces, emphasis and other marks (few, so a run of arrows stays cheap).
+	testStrengthResultRE = regexp.MustCompile(`(?i)^[^\pL\pN→]{0,16}(killed|survived|not[ \t]+killed|not[ \t-]+run)\b`)
+	testStrengthByRE     = regexp.MustCompile(`(?i)\bby\b`)
+	testStrengthSpanRE   = regexp.MustCompile("`+([^`]+)`+")
+	// testStrengthSentenceEndRE matches the end of the statement that names the
+	// killing test; a code span after it is about something else.
+	testStrengthSentenceEndRE = regexp.MustCompile(`[.;!?][ \t]`)
+	// testStrengthDenialRE matches a denial right before a span: "not by the",
+	// "none of", "no test named", "not a test".
+	testStrengthDenialRE = regexp.MustCompile(`(?i)\b(?:(?:not|nor|never)[ \t]+by\b[^,;:()]*|(?:not|no|none|neither|nor|without|instead|rather|não|nem|nenhum|nenhuma)(?:[ \t]+(?:than|of|by|in|the|an?|any|one|single|new|named|both|either|(?:sub)?tests?|cases?|por|pel[oa]s?|d[eoa]s?|os?|as|testes?))*[ \t]*[(\[]?)$`)
+	testStrengthButRE    = regexp.MustCompile(`(?i)\bbut\b`)
+	// testStrengthJoinerRE matches the text between two spans of one list, where
+	// a denial of the first covers the second.
+	testStrengthJoinerRE = regexp.MustCompile(`(?i)^[ \t]*(?:,|and|or|nor)*[ \t]*(?:and|or|nor)?[ \t]*$`)
+	// testStrengthCommandRE matches a span that is a command, not a name: an
+	// option, or a program with arguments, after any VAR=value. The programs
+	// that are also English words need an argument of a command, so a test
+	// title such as "make sure it closes" stays a name.
+	testStrengthCommandRE     = regexp.MustCompile(`^(?:-|(?:[A-Z_][A-Z0-9_]*=\S*[ \t]+)+\S|(?:go|gofmt|npm|npx|pnpm|yarn|bun|bunx|deno|tsc|cargo|rustc|python3?|pytest|uv|pip|git|gh|docker|kubectl|bash|zsh|sh|soho|hc|gradle|\./gradlew|mvn|dotnet|swift|xcodebuild|vitest|jest|playwright|biome|eslint|golangci-lint|staticcheck|grep|rg|sed|curl)[ \t]+\S|make[ \t]+(?:-\S.*|[\w./-]+)$|node[ \t]+(?:-|\S+\.[cm]?[jt]s\b))`)
+	testStrengthTestFuncRE    = regexp.MustCompile(`^Test[\p{Lu}\d_]`)
+	testStrengthLogWordOnlyRE = regexp.MustCompile(`(?i)^(?:logs?|<[^<>]*\blog\b[^<>]*>)$`)
+	// testStrengthFormNoteRE matches prose that describes the columns of the
+	// items ("behavior → mutation → killed by → log").
+	testStrengthFormNoteRE = regexp.MustCompile(`(?i)^[ \t]+by[ \t]*(?:→|->)`)
+	// testStrengthLogFileRE matches a path that ends like a log, never a call
+	// such as console.log(x) nor a folder.
+	testStrengthLogFileRE = regexp.MustCompile(`(?i)[^\s.]\.(?:log|txt|out)(?:$|[^\pL\pN_(/\\])`)
+	// testStrengthReportDirRE matches a path in the report folder of a soho
+	// state directory.
+	testStrengthReportDirRE = regexp.MustCompile("(?:^|[^\\pL\\pN_])\\.soho[/\\\\](?:[^\\s`]*[/\\\\])?reports[/\\\\][^\\s`]")
+	// testStrengthLogIntroRE matches the word log that introduces a path: "Logs:
+	// `out/`", "the logs are in ./mut/". The word inside a path introduces none.
+	testStrengthLogIntroRE = regexp.MustCompile("(?i)(?:^|[\\s(\\[_])logs?(?:[^`/\\\\.;]{0,80}?(?:[:=]|\\b(?:in|at|is|are|to|under|files?|paths?|folder|dir|directory|em)[ \t])|[ \t])[ \t]*[(\\[]?(?:`([^`]*[/\\\\.][^`]*)`|((?:[.~]{0,2}/|[^\\s`/]+/)[^\\s`]*|[^\\s`]+\\.jsonl?\\b))")
+	testStrengthNoLogRE    = regexp.MustCompile(`(?i)\b(?:no|not|without|missing)\b`)
+	testStrengthSourceRE   = regexp.MustCompile(`(?i)\.(?:go|[cm]?[jt]sx?|py|rs|rb|sh|java|kt|swift|c|h|cc|cpp|cs|md|ya?ml|toml|css|html?)(?:$|[^\pL\pN_])`)
+	// testStrengthLogNoteRE matches a parenthesized word that stands for a log:
+	// (`log`), (<log path>).
+	testStrengthLogNoteRE = regexp.MustCompile("(?i)\\([ \t]*`?(?:logs?|<[^<>()]*\\blog\\b[^<>()]*>)`?[ \t]*\\)")
+)
 
 // testStrengthSection returns the content lines of the level-2 ATX section
 // whose normalized title equals title, in report order, and whether the
@@ -176,10 +229,10 @@ var testStrengthKilledTailRE = regexp.MustCompile("^by[ \t]+`[^`]+`[ \t]*\\([^)]
 // blank line hidden in fenced code or a comment never counts. The section
 // closes on the next heading of level 2 or less; a deeper heading inside is
 // structure and its lines still belong to the section, as the files-changed
-// reader decides. Blank lines and heading lines never count as content.
-func testStrengthSection(reportText, title string) ([]string, bool) {
-	out := []string{}
-	found := false
+// reader decides. Blank lines and heading lines never count as content; the
+// deeper headings come back apart, because one may name the section's log.
+func testStrengthSection(reportText, title string) (out, subheadings []string, found bool) {
+	out = []string{}
 	inSection := false
 	fence := ""
 	inComment := false
@@ -215,6 +268,8 @@ func testStrengthSection(reportText, title string) ([]string, bool) {
 			}
 			if level == 2 && testStrengthTitle(m[2]) == title {
 				inSection, found = true, true
+			} else if inSection {
+				subheadings = append(subheadings, m[2])
 			}
 			continue
 		}
@@ -222,7 +277,7 @@ func testStrengthSection(reportText, title string) ([]string, bool) {
 			out = append(out, masked)
 		}
 	}
-	return out, found
+	return out, subheadings, found
 }
 
 // testStrengthHeadingCloseRE matches the CommonMark closing sequence of an
@@ -244,62 +299,247 @@ func testStrengthTitle(title string) string {
 	return text.StripMarksNFD(text.JSLower(title))
 }
 
-// testStrengthObligationItems reads the section's item lines: the count of
-// the items of the item shape (an optional list marker, a behavior, a colon,
-// a mutation and the → arrow with a result), the count of the items whose
-// result is not killed — an empty mutation, a result other than killed, or
-// killed without the documented tail — and the behaviors of those items,
-// each named once, in report order. Lines without the item shape are not
-// items; they are what an empty or wrong-form-only section consists of.
-func testStrengthObligationItems(section []string) (items, notKilled int, behaviors []string) {
-	behaviors = []string{}
-	seen := map[string]bool{}
-	for _, line := range section {
-		rest := strings.TrimSpace(reviewReachListPrefixRE.ReplaceAllString(line, ""))
-		// A trailing HTML comment masks to a run of NULs (reviewReachMask):
-		// the runs are the comment, not the item, and never change the parse.
-		rest = strings.TrimRight(rest, "\x00")
-		if rest == "" {
-			continue
-		}
-		behavior, remainder, ok := strings.Cut(rest, ":")
-		if !ok {
-			continue
-		}
-		behavior = strings.TrimSpace(behavior)
-		if behavior == "" {
-			continue
-		}
-		arrow := strings.Index(remainder, "→")
-		if arrow < 0 {
-			continue
-		}
-		items++
-		// The mutation text between the colon and the arrow: an item with no
-		// mutation proves nothing, so its result never counts as killed.
-		// A comment inside the mutation masks to NULs: it is not mutation
-		// text, so a comment-only mutation is empty.
-		mutation := strings.TrimSpace(strings.ReplaceAll(remainder[:arrow], "\x00", " "))
-		after := strings.TrimSpace(remainder[arrow+len("→"):])
-		word, tail, _ := strings.Cut(after, " ")
-		if mutation != "" && strings.EqualFold(word, "killed") && testStrengthKilledTailRE.MatchString(testStrengthTailText(tail)) {
-			continue
-		}
-		notKilled++
-		if !seen[behavior] {
-			seen[behavior] = true
-			behaviors = append(behaviors, behavior)
-		}
-	}
-	return items, notKilled, behaviors
+// testStrengthMutants is the reading of one ## Obligation mutants section.
+type testStrengthMutants struct {
+	items     int      // lines of the item shape
+	notKilled int      // items whose result is not killed by a named test
+	unnamed   int      // the not-killed items that say killed but name no test
+	noLog     int      // killed items without a log path of their own
+	behaviors []string // the behaviors of the not-killed items, each once
+	// sectionLog is true when a line that is not an item names a log.
+	sectionLog bool
 }
 
-// testStrengthTailText cleans the tail for the killed-tail match: trailing
-// comment NULs and the stray backticks the stage 1 prompt's own outer-
-// backtick example leaves after the log parenthesis are artifacts of the
-// writing, never of the proof.
-func testStrengthTailText(tail string) string {
-	return strings.TrimRight(strings.TrimSpace(tail), " `\x00\t")
+// testStrengthObligationItems reads the section's items: an optional list
+// marker, a behavior, a colon, a mutation and an arrow with a result, on one
+// line or wrapped. Lines without the item shape are not items; they are what
+// an empty or wrong-form-only section consists of, and one of them may name
+// the log of every item, as a subheading may.
+func testStrengthObligationItems(section, subheadings []string) testStrengthMutants {
+	out := testStrengthMutants{behaviors: []string{}}
+	for _, heading := range subheadings {
+		out.sectionLog = out.sectionLog || testStrengthNamesLog(heading)
+	}
+	seen := map[string]bool{}
+	for _, line := range testStrengthJoinWrapped(section) {
+		item, ok := testStrengthParseItem(line)
+		if !ok {
+			out.sectionLog = out.sectionLog || testStrengthNamesLog(line)
+			continue
+		}
+		out.items++
+		if item.killed && item.named && item.mutated {
+			if !item.logged {
+				out.noLog++
+			}
+			continue
+		}
+		out.notKilled++
+		if item.killed && !item.named {
+			out.unnamed++
+		}
+		if !seen[item.behavior] {
+			seen[item.behavior] = true
+			out.behaviors = append(out.behaviors, item.behavior)
+		}
+	}
+	return out
+}
+
+// testStrengthJoinWrapped joins each wrapped item into one line. A line
+// without a list marker continues the line before it when it is indented,
+// unless both already carry a result of their own; an unindented one does so
+// only when it brings the result the open list item still lacks. The work is
+// linear in the section: only the pieces are read here, never the joined text.
+func testStrengthJoinWrapped(section []string) []string {
+	out := []string{}
+	pieces := []string{}
+	marked, hasResult := false, false
+	flush := func() {
+		if len(pieces) > 0 {
+			out = append(out, strings.Join(pieces, " "))
+		}
+		pieces, marked, hasResult = nil, false, false
+	}
+	for _, raw := range section {
+		// A comment masks to a run of NULs (reviewReachMask): it is not text
+		// of the item, so it never changes the parse.
+		line := strings.TrimRight(strings.ReplaceAll(raw, "\x00", " "), " \t\r")
+		_, _, lineResult := testStrengthResult(line)
+		isMarked := testStrengthMarkerRE.MatchString(line)
+		joins := false
+		if len(pieces) > 0 && !isMarked && !strings.HasPrefix(strings.TrimSpace(line), "|") {
+			item, ok := testStrengthParseItem(line)
+			ownItem := ok && item.result
+			if line != "" && (line[0] == ' ' || line[0] == '\t') {
+				joins = !ownItem || !hasResult
+			} else if marked && !ownItem {
+				last := strings.ToLower(pieces[len(pieces)-1])
+				joins = !hasResult && (lineResult || strings.HasSuffix(last, "→") || strings.HasSuffix(last, "->")) || strings.HasSuffix(last, "killed by")
+			}
+		}
+		if !joins {
+			flush()
+			marked = isMarked
+		}
+		pieces = append(pieces, line)
+		hasResult = hasResult || lineResult
+	}
+	flush()
+	return out
+}
+
+// testStrengthItem is one parsed item.
+type testStrengthItem struct {
+	behavior string
+	mutated  bool // the mutation is not empty
+	result   bool // an arrow is followed by a result word
+	killed   bool // that word is killed
+	named    bool // `by` and a test in backticks follow it (testStrengthNamesTest)
+	logged   bool // a log follows it
+}
+
+// testStrengthParseItem parses one joined line; ok is false when it has not
+// the item shape: no behavior before the colon, or no arrow after it. An
+// arrow without a result word still makes an item, of unknown result, but
+// only the → of the documented form: a bare -> is too common in plain notes.
+// A line without a list marker that only describes the form is no item.
+func testStrengthParseItem(line string) (item testStrengthItem, ok bool) {
+	rest := strings.TrimSpace(reviewReachListPrefixRE.ReplaceAllString(line, ""))
+	behavior, remainder, found := strings.Cut(rest, ":")
+	item.behavior = strings.Trim(behavior, " \t|")
+	if !found || item.behavior == "" {
+		return item, false
+	}
+	at, word, found := testStrengthResult(remainder)
+	if !found {
+		return item, strings.Contains(remainder, "→")
+	}
+	if testStrengthFormNoteRE.MatchString(remainder[word.end:]) && !testStrengthMarkerRE.MatchString(line) {
+		return item, false
+	}
+	item.result = true
+	mutation := testStrengthArrowRE.ReplaceAllString(remainder[:at], "")
+	item.mutated = strings.Trim(mutation, " \t|`") != ""
+	item.killed = strings.EqualFold(word.text, "killed")
+	if item.killed {
+		tail := strings.TrimLeft(strings.ReplaceAll(remainder[word.end:], "*", ""), "`_")
+		item.named = testStrengthNamesTest(tail)
+		item.logged = testStrengthNamesLog(tail) || testStrengthLogNoteRE.MatchString(tail)
+	}
+	return item, true
+}
+
+// testStrengthNamesTest reports whether the text after the word killed names
+// the killing test: after `by`, a span in backticks that is a name, with any
+// words, brackets or parentheses around them. A command, a log and a span
+// denied right before it name no test, and the search goes on to the next
+// span until the sentence ends.
+func testStrengthNamesTest(tail string) bool {
+	by, denied, end := false, false, 0
+	for _, span := range testStrengthSpanRE.FindAllStringSubmatchIndex(tail, -1) {
+		gap := tail[end:span[0]]
+		if testStrengthSentenceEndRE.MatchString(gap) {
+			return false
+		}
+		by = by || testStrengthByRE.MatchString(gap)
+		// "not by hand but by `T`" denies only what comes before the but.
+		near := gap
+		if but := testStrengthButRE.FindAllStringIndex(gap, -1); but != nil {
+			near = gap[but[len(but)-1][1]:]
+		}
+		denied = testStrengthDenialRE.MatchString(near) || denied && testStrengthJoinerRE.MatchString(gap)
+		if by && !denied && testStrengthIsName(tail[span[2]:span[3]]) {
+			return true
+		}
+		end = span[1]
+	}
+	return false
+}
+
+// testStrengthIsName reports whether a code span can be the name of a test:
+// it has a letter or a digit and is neither a command nor a log.
+func testStrengthIsName(span string) bool {
+	span = strings.TrimSpace(span)
+	if testStrengthTestFuncRE.MatchString(span) {
+		return true
+	}
+	return strings.IndexFunc(span, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) >= 0 &&
+		!testStrengthCommandRE.MatchString(span) && !testStrengthLogWordOnlyRE.MatchString(span) &&
+		!testStrengthLogFileRE.MatchString(span) && !testStrengthReportDirRE.MatchString(span)
+}
+
+// testStrengthResultWindow bounds the bytes read after one arrow, so a line
+// with many arrows stays linear: the marks and the result word fit in it.
+const testStrengthResultWindow = 128
+
+// testStrengthWord is a result word and the offset right after it.
+type testStrengthWord struct {
+	text string
+	end  int
+}
+
+// testStrengthResult finds the result of a line: the last arrow followed by a
+// result word, because the mutation itself may contain arrows. An arrow in a
+// code span is quoted text (a mutation, a subtest name), so it decides only
+// when no arrow outside one does, as in an item wrapped whole in backticks.
+func testStrengthResult(line string) (at int, word testStrengthWord, found bool) {
+	quoted := testStrengthCodeSpans(line)
+	outside := false
+	for _, arrow := range testStrengthArrowRE.FindAllStringIndex(line, -1) {
+		for len(quoted) > 0 && quoted[0][1] <= arrow[0] {
+			quoted = quoted[1:]
+		}
+		inside := len(quoted) > 0 && quoted[0][0] < arrow[0]
+		if inside && outside {
+			continue
+		}
+		after := line[arrow[1]:]
+		m := testStrengthResultRE.FindStringSubmatchIndex(after[:min(len(after), testStrengthResultWindow)])
+		if m == nil {
+			continue
+		}
+		at, found, outside = arrow[0], true, !inside
+		word = testStrengthWord{line[arrow[1]+m[2] : arrow[1]+m[3]], arrow[1] + m[3]}
+	}
+	return at, word, found
+}
+
+// testStrengthCodeSpans returns the [start, end) offsets of the backtick
+// spans of a line, each closed by the next backtick.
+func testStrengthCodeSpans(line string) [][2]int {
+	spans := [][2]int{}
+	open := -1
+	for i := 0; i < len(line); i++ {
+		if line[i] != '`' {
+			continue
+		}
+		if open < 0 {
+			open = i
+			continue
+		}
+		spans = append(spans, [2]int{open, i + 1})
+		open = -1
+	}
+	return spans
+}
+
+// testStrengthNamesLog reports whether a text names a log: a path that ends
+// like a log or is in the report folder, or the word log introducing a path
+// that is not a source file, without a negation.
+func testStrengthNamesLog(line string) bool {
+	if testStrengthLogFileRE.MatchString(line) || testStrengthReportDirRE.MatchString(line) {
+		return true
+	}
+	if testStrengthNoLogRE.MatchString(line) {
+		return false
+	}
+	for _, m := range testStrengthLogIntroRE.FindAllStringSubmatch(line, -1) {
+		if !testStrengthSourceRE.MatchString(m[1] + m[2]) {
+			return true
+		}
+	}
+	return false
 }
 
 // testStrengthBehaviorBound is the excerpt bound one named behavior keeps:
