@@ -60,6 +60,11 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		}
 	}
 	sd := core.StateDirPath(ctx, env, cwd)
+	if !redispatch {
+		// Release retired the task, so --redispatch has no brief to send and
+		// keeps the refusal below; the plain reopen takes the worker back.
+		spawn.AdoptReleasedWorker("reopen", "nothing was closed", backend.New(env), sd, agent, ctx, env, cwd)
+	}
 	line := core.RosterLine(sd, agent)
 	if line == "" {
 		message := fmt.Sprintf("agent '%s' is not in the roster", agent)

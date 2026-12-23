@@ -580,10 +580,15 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 	if !closes && pane != "" && created == "1" {
+		// A row from an older soho lacks columns, so a dispatch would refuse it.
+		again := ""
+		if _, ok := (core.ReleasedPane{Name: agent, Pane: pane, Row: line}).StoredFields(); ok {
+			again = fmt.Sprintf(", or use it again with: soho dispatch %s <brief>", agent)
+		}
 		if hcMode {
-			_, _ = fmt.Fprintf(platform.Stderr, "soho: release: terminal %s stays open outside the roster; close it later with: soho release %s --close\n", pane, agent)
+			_, _ = fmt.Fprintf(platform.Stderr, "soho: release: terminal %s stays open outside the roster; close it later with: soho release %s --close%s\n", pane, agent, again)
 		} else {
-			_, _ = fmt.Fprintf(platform.Stderr, "soho: release: the pane %s stays open; close it later with: soho release %s --close\n", pane, agent)
+			_, _ = fmt.Fprintf(platform.Stderr, "soho: release: the pane %s stays open; close it later with: soho release %s --close%s\n", pane, agent, again)
 		}
 	}
 

@@ -7,6 +7,7 @@ import (
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
@@ -81,13 +82,7 @@ func tryReadoptReleasedWorker(svc transport.Services, sd string, o spawnOptions,
 	}
 	firstFailure := ""
 	for _, row := range candidates {
-		var live *transport.Terminal
-		for i := range reply.Value {
-			if reply.Value[i].PaneID == row.Pane {
-				live = &reply.Value[i]
-				break
-			}
-		}
+		live := releasedTerminal(reply.Value, row.Pane)
 		if live == nil || live.Name != o.name {
 			// The released terminal is gone (or its pane now carries another
 			// agent, which is never adopted): drop the stale row, warn once
@@ -96,25 +91,17 @@ func tryReadoptReleasedWorker(svc transport.Services, sd string, o spawnOptions,
 			Warn(fmt.Sprintf("spawn: released worker '%s' (%s) is gone; ignoring its registry row", o.name, row.Pane), ctx, env, "spawn")
 			continue
 		}
-		failure := ""
 		liveCwd := live.Cwd
 		if liveCwd == "" {
 			liveCwd = live.CurrentCwd
 		}
-		liveKind := kinds.KindFromProgramHints(live.ProgramHints)
-		if liveKind == "" {
-			liveKind = row.Kind
-		}
-		switch {
-		case live.State != "idle" && live.State != "done":
-			failure = "busy"
-		case !readoptSamePath(liveCwd, o.cwd):
-			failure = fmt.Sprintf("cwd differs (%s vs %s)", liveCwd, o.cwd)
-		case liveKind != kind:
-			failure = fmt.Sprintf("kind differs (%s vs %s)", liveKind, kind)
-		case env.Get("SOHO_TRANSPORT") == "hc" && !readoptNativeParent(svc, env, live):
-			failure = "not a child of this terminal"
-		}
+		liveKind := readoptLiveKind(live, row)
+		failure := readoptLiveFailure(svc, env, live, liveKind, kind, func() string {
+			if readoptSamePath(liveCwd, o.cwd) {
+				return ""
+			}
+			return fmt.Sprintf("cwd differs (%s vs %s)", liveCwd, o.cwd)
+		})
 		fields := []string(nil)
 		if failure == "" && row.Row == "" {
 			failure = "released before its settings were kept"
@@ -132,10 +119,7 @@ func tryReadoptReleasedWorker(svc transport.Services, sd string, o spawnOptions,
 		if ompReadOnly {
 			finishAdmission()
 		}
-		// Restore exactly the roster row kept at release (extended columns
-		// included), keeping the pane, kind and cwd of the live terminal.
-		core.RosterAppend(sd, fields)
-		core.ReleasedPanesForget(ctx, env, cwd, row.Pane)
+		restoreReleasedRow(sd, row.Pane, fields, ctx, env, cwd)
 		sameTreeEditors(o.name, o.role, liveCwd, sd, env, cwd, ctx)
 		family := fieldAt(fields, 4)
 		if family == "" {
@@ -149,6 +133,203 @@ func tryReadoptReleasedWorker(svc transport.Services, sd string, o spawnOptions,
 		refuse(firstFailure)
 	}
 	return false
+}
+
+// readoptBusy is the failure of a released terminal that is not idle or done.
+const readoptBusy = "busy"
+
+// releasedTerminal finds the live terminal at a released pane's address.
+func releasedTerminal(live []transport.Terminal, pane string) *transport.Terminal {
+	for i := range live {
+		if live[i].PaneID == pane {
+			return &live[i]
+		}
+	}
+	return nil
+}
+
+// readoptLiveKind is the assistant the terminal runs now; a terminal that
+// names no known one keeps the kind release recorded.
+func readoptLiveKind(live *transport.Terminal, row core.ReleasedPane) string {
+	if kind := kinds.KindFromProgramHints(live.ProgramHints); kind != "" {
+		return kind
+	}
+	return row.Kind
+}
+
+// readoptLiveFailure is the liveness check spawn, dispatch and reopen share:
+// the terminal is idle or done, runs the wanted kind and, on native Core, is a
+// child of the caller. cwdFailure is spawn's own directory check (nil for a
+// command that names no directory).
+func readoptLiveFailure(svc transport.Services, env platform.Env, live *transport.Terminal, liveKind, wantKind string, cwdFailure func() string) string {
+	if live.State != "idle" && live.State != "done" {
+		return readoptBusy
+	}
+	if cwdFailure != nil {
+		if failure := cwdFailure(); failure != "" {
+			return failure
+		}
+	}
+	if liveKind != wantKind {
+		return fmt.Sprintf("kind differs (%s vs %s)", liveKind, wantKind)
+	}
+	if env.Get("SOHO_TRANSPORT") == "hc" && !readoptNativeParent(svc, env, live) {
+		return "not a child of this terminal"
+	}
+	return ""
+}
+
+// restoreReleasedRow writes back exactly the roster row kept at release
+// (extended columns included) and only then forgets the registry row.
+func restoreReleasedRow(sd, pane string, fields []string, ctx *core.Config, env platform.Env, cwd string) {
+	core.RosterAppend(sd, fields)
+	core.ReleasedPanesForget(ctx, env, cwd, pane)
+}
+
+// readoptLifecycleLock is core.LockWorkerLifecycle; a test replaces it to act
+// between the first roster read and the one made under the lock.
+var readoptLifecycleLock = core.LockWorkerLifecycle
+
+// AdoptReleasedWorker puts a worker that release without --close left running
+// back in the roster, for a command that names it (dispatch, reopen). It does
+// nothing, and takes no lock, when the roster has the name, when the
+// released-panes registry does not, or under SOHO_NOWRITE. Otherwise it takes
+// the worker back or refuses with the command's own error: exit 3 for a failed
+// check, 10 for a full lane and 8 for a full max_workers, as a spawn exits.
+// untouched is the command's words for what it did not do ("nothing was sent").
+//
+// The lifecycle lock covers the second roster read, the checks and both
+// writes. The capacity count is not reserved against a spawn or an adoption of
+// another name at the same moment, the same window a spawn has. The registry
+// write drops the row of a pane that is gone.
+func AdoptReleasedWorker(command, untouched string, svc transport.Services, sd, name string, ctx *core.Config, env platform.Env, cwd string) {
+	if core.Nowrite(env) || core.RosterLine(sd, name) != "" || len(releasedRowsOf(name, ctx, env, cwd)) == 0 {
+		return
+	}
+	if !core.WorkerLifecycleHeld(sd, name) {
+		unlock, err := readoptLifecycleLock(sd, name)
+		if err != nil {
+			core.DieFriction(command+": "+err.Error(), 4, "", command)
+		}
+		defer unlock()
+	}
+	// Another command may have taken the worker back, or closed it, while this
+	// one waited for the lock.
+	if core.RosterLine(sd, name) != "" {
+		return
+	}
+	candidates := releasedRowsOf(name, ctx, env, cwd)
+	if len(candidates) == 0 {
+		return
+	}
+	refuse := func(row core.ReleasedPane, cause, remedy string) {
+		core.DieFriction(fmt.Sprintf("%s: released worker '%s' (%s) was not taken back: %s; %s. %s", command, name, text.SanitizeCause(row.Pane), cause, untouched, remedy), 3, "", command)
+	}
+	reply := svc.Runtime.List(context.Background(), transport.Scope{All: true}, transport.Call{Timeout: herdr.Timeout})
+	if reply.Err != nil || !reply.Valid {
+		cause := "no valid list"
+		if reply.Err != nil {
+			cause = text.SanitizeCause(reply.Err.Message)
+		}
+		refuse(candidates[0], "the terminal list failed ("+cause+")", "Retry when it answers")
+	}
+	var failedRow core.ReleasedPane
+	failedCause, failedRemedy := "", ""
+	fail := func(row core.ReleasedPane, cause, remedy string) {
+		if failedCause == "" {
+			failedRow, failedCause, failedRemedy = row, cause, remedy
+		}
+	}
+	var gone []core.ReleasedPane
+	for _, row := range candidates {
+		respawn := readoptSpawnCommand(row)
+		reopen := fmt.Sprintf("Run: soho release %s --close, then: %s", name, respawn)
+		live := releasedTerminal(reply.Value, row.Pane)
+		if live == nil {
+			gone = append(gone, row)
+			continue
+		}
+		if live.Name != name {
+			fail(row, "its terminal now has another name", "Run: "+respawn)
+			continue
+		}
+		liveKind := readoptLiveKind(live, row)
+		if failure := readoptLiveFailure(svc, env, live, liveKind, row.Kind, nil); failure != "" {
+			if failure == readoptBusy {
+				failure = "it is not idle (" + text.SanitizeCause(live.State) + ")"
+			}
+			fail(row, failure, reopen)
+			continue
+		}
+		if row.Row == "" {
+			fail(row, "it was released before its settings were kept", reopen)
+			continue
+		}
+		fields, ok := row.StoredFields()
+		if !ok {
+			fail(row, "its stored roster row is malformed", reopen)
+			continue
+		}
+		if fields[2] != liveKind {
+			fail(row, fmt.Sprintf("kind differs (%s vs %s)", text.SanitizeCause(fields[2]), liveKind), reopen)
+			continue
+		}
+		enforceReadoptCapacity(command, untouched, name, sd, fields, ctx, env, cwd)
+		restoreReleasedRow(sd, row.Pane, fields, ctx, env, cwd)
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: %s: '%s' was outside the team (released without --close) and its terminal %s is still open; it is back in the team\n", command, name, row.Pane)
+		return
+	}
+	for _, row := range gone {
+		core.ReleasedPanesForget(ctx, env, cwd, row.Pane)
+		fail(row, "its terminal is gone", "Run: "+readoptSpawnCommand(row))
+	}
+	refuse(failedRow, failedCause, failedRemedy)
+}
+
+// releasedRowsOf lists the registry rows of one name, in file order.
+func releasedRowsOf(name string, ctx *core.Config, env platform.Env, cwd string) []core.ReleasedPane {
+	rows := []core.ReleasedPane{}
+	for _, row := range core.ReleasedPanes(ctx, env, cwd) {
+		if row.Name == name {
+			rows = append(rows, row)
+		}
+	}
+	return rows
+}
+
+// readoptSpawnCommand is the spawn that opens the worker again. The role comes
+// from decoded data, so only a plain role name is printed.
+func readoptSpawnCommand(row core.ReleasedPane) string {
+	role := "<role>"
+	if fields, ok := row.StoredFields(); ok && AgentNameRE.MatchString(fields[3]) {
+		role = fields[3]
+	}
+	return fmt.Sprintf("soho spawn %s --name %s", role, row.Name)
+}
+
+// enforceReadoptCapacity refuses an adoption that a new worker of the same
+// role would be refused for. A role outside every lane takes no slot.
+func enforceReadoptCapacity(command, untouched, name, sd string, fields []string, ctx *core.Config, env platform.Env, cwd string) {
+	role := fields[3]
+	if !core.RosterRoleAdmitted(ctx, env, cwd, role) {
+		return
+	}
+	stays := fmt.Sprintf("'%s' stays released; %s", name, untouched)
+	if core.LanesEnabled(ctx, env) {
+		lane := core.RosterRowLane(ctx, env, cwd, fields)
+		d := core.LaneDecideAt(ctx, lane, role, env, sd, cwd, false)
+		temporary := fields[12] == "burst" && flexSlotFree(ctx, env, sd, cwd, role)
+		if d.N >= d.Capacity && !temporary {
+			remedy := "Raise its capacity, then retry."
+			if len(d.Occupants) != 0 {
+				remedy = fmt.Sprintf("Release one (soho release %s --close), then retry.", d.Occupants[0])
+			}
+			core.DieFriction(fmt.Sprintf("%s: lane '%s' is full (%d of %d: %s). %s. %s", command, lane, d.N, d.Capacity, strings.Join(d.Occupants, " "), stays, remedy), 10, "", command)
+		}
+	}
+	if capacity := core.WorkerCapacityAt(ctx, env, cwd, sd); capacity.Full {
+		core.DieFriction(fmt.Sprintf("%s: max_workers=%s reached (%d live: %s). %s. Release a finished worker (release <name> --close) or raise max_workers.", command, capacity.Limit, capacity.Count, strings.Join(capacity.Names, " "), stays), 8, "", command)
+	}
 }
 
 // readoptNativeParent reports whether a native Core terminal is a child of
@@ -169,7 +350,7 @@ func readoptNativeParent(svc transport.Services, env platform.Env, live *transpo
 // --approvals and --mcp set their own flag bits, so a flag equal to the
 // role's default still counts. Unset flags never fail.
 func readoptSettingsFailure(o spawnOptions, row core.ReleasedPane, fields []string, kind, liveKind, lane, modelChoice string, ctx *core.Config, env platform.Env, cwd string) string {
-	if len(fields) < 16 || fields[0] != row.Name || fields[1] != row.Pane {
+	if !core.RosterRowIdentity(fields, row.Name, row.Pane) {
 		return fmt.Sprintf("stored row identity differs (%s/%s vs %s/%s)", fieldAt(fields, 0), fieldAt(fields, 1), row.Name, row.Pane)
 	}
 	// The restored row keeps its own role: a re-adopt under another role

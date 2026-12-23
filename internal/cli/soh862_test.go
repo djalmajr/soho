@@ -1,0 +1,441 @@
+package cli
+
+// SOH-862: a worker released without --close is taken back by dispatch and
+// reopen. Every case releases or names the worker through Run, against a fake
+// hc or herdr, and reads the roster and the registry back from disk.
+
+import (
+	"encoding/base64"
+	"encoding/json"
+	"os"
+	"path/filepath"
+	"strings"
+	"testing"
+
+	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
+)
+
+const adoptedLine = "'worker' was outside the team (released without --close) and its terminal t7 is still open; it is back in the team\n"
+
+func adoptRow(name, pane, role, cwd string) string {
+	return strings.Join([]string{name, pane, "codex", role, "openai", "1", cwd, "20261223T100000", "gpt-5", "task", role, "build", "", "--no-daemon", "high", "none"}, "\t")
+}
+
+func adoptTerminal(address, name, parent, state, app string) string {
+	return `{"address":"` + address + `","name":"` + name + `","state":"live","turn":5,"reported":true,"parent":"` + parent + `","labels":{"soho.session":"sX"},"status":{"state":"` + state + `","app":"` + app + `"}}`
+}
+
+// adoptRules script a live caller t1, worker at t7 as Core lists it, and a
+// send that starts.
+func adoptRules(terminals ...string) []fakecli.Rule {
+	listing := `{"terminals":[` + strings.Join(terminals, ",") + `]}`
+	return append(guardProbeRules(),
+		fakecli.Rule{Argv: []string{"get", "t1", "--json"}, Stdout: hcDispatchCaller},
+		fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: hcWorkerGet(5, "idle")},
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcWorkerGet(5, "idle")},
+		fakecli.Rule{Argv: []string{"get", "other", "--json"}, Stdout: `{"address":"t8","name":"other","state":"live","turn":1,"reported":true,"status":{"state":"idle"}}`},
+		fakecli.Rule{Argv: []string{"get", "t9", "--json"}, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`},
+		fakecli.Rule{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: listing},
+		fakecli.Rule{Argv: []string{"send"}, ArgvPrefix: true, Stdout: `{"turn":6,"started":true}`},
+		fakecli.Rule{Argv: []string{"read"}, ArgvPrefix: true, Stdout: `{"text":""}`},
+		fakecli.Rule{Argv: []string{"kill"}, ArgvPrefix: true, Stdout: `{}`},
+		fakecli.Rule{Argv: []string{"rm"}, ArgvPrefix: true, Stdout: `{}`},
+	)
+}
+
+var adoptIdleWorker = adoptTerminal("t7", "worker", "t1", "idle", "codex")
+
+type adoptFixture struct {
+	*dispatchHcFixture
+	row string
+}
+
+func newAdoptFixture(t *testing.T) *adoptFixture {
+	t.Helper()
+	f := &adoptFixture{dispatchHcFixture: newDispatchHcFixture(t, nil)}
+	f.env["SOHO_PROMPT_SETTLE_SECONDS"] = "0"
+	f.row = adoptRow("worker", "t7", "implementer", f.root)
+	f.writeRoster(t, f.row)
+	writeLifecycleRules(t, f.bin, adoptRules(adoptIdleWorker))
+	return f
+}
+
+func (f *adoptFixture) writeRoster(t *testing.T, rows ...string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte(strings.Join(append([]string{"# header"}, rows...), "\n")+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// release releases the worker without --close through the command.
+func (f *adoptFixture) release(t *testing.T) {
+	t.Helper()
+	code, out, stderr := runCommandOutput(t, []string{"release", "worker"}, f.env)
+	want := "soho: release: terminal t7 stays open outside the roster; close it later with: soho release worker --close, or use it again with: soho dispatch worker <brief>\n"
+	if code != 0 || out != "released worker\n" || stderr != want {
+		t.Fatalf("release: code=%d out=%q stderr=%q want %q", code, out, stderr, want)
+	}
+	if rows := core.RosterRows(f.sd); len(rows) != 0 {
+		t.Fatalf("rows after release: %q", rows)
+	}
+}
+
+func (f *adoptFixture) file(t *testing.T, name string) string {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(f.sd, name))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return string(raw)
+}
+
+func adoptRegistryRow(name, pane, kind, row string) string {
+	line := name + "\t" + pane + "\t" + kind + "\t20261223T100000"
+	if row != "" {
+		line += "\t" + base64.StdEncoding.EncodeToString([]byte(row))
+	}
+	return line
+}
+
+func (f *adoptFixture) assertAdopted(t *testing.T) {
+	t.Helper()
+	if rows := core.RosterRows(f.sd); len(rows) != 1 || rows[0] != f.row {
+		t.Fatalf("roster rows=%q want only %q", rows, f.row)
+	}
+	if registry := f.file(t, "released-panes.tsv"); strings.Contains(registry, "worker") {
+		t.Fatalf("the registry row survived: %q", registry)
+	}
+}
+
+// Both transports, and every delivery form, go on as if the row had stayed.
+func TestDispatchReleasedWorkerComesBack(t *testing.T) {
+	oldWait := dispatchWaitFor
+	dispatchWaitFor = func([]string, string, *core.Config, platform.Env, float64, bool, string) int { return 0 }
+	t.Cleanup(func() { dispatchWaitFor = oldWait })
+	for _, tc := range []struct {
+		name  string
+		flags []string
+	}{{"no_wait", []string{"--no-wait"}}, {"queue", []string{"--queue", "--no-wait"}}, {"blocking", nil}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAdoptFixture(t)
+			f.release(t)
+			code, out, stderr := runCommandOutput(t, append([]string{"dispatch", "worker", f.brief}, tc.flags...), f.env)
+			if code != 0 || strings.Count(stderr, "soho: dispatch: "+adoptedLine) != 1 {
+				t.Fatalf("dispatch: code=%d out=%q stderr=%q", code, out, stderr)
+			}
+			f.assertAdopted(t)
+			sends := hcSends(f.hcCalls(t))
+			if len(sends) != 1 || !strings.Contains(strings.Join(sends[0].Argv, " "), " worker Read the file ") {
+				t.Fatalf("sends=%#v, want the one task", sends)
+			}
+		})
+	}
+	t.Run("legacy", func(t *testing.T) {
+		// The listing the adoption reads says idle; the arrival script then
+		// shows the turn the prompt started.
+		f := newDispatchArrivalFixture(t, "working", 5, 6, "", "0")
+		sd := filepath.Join(f.state, "ws")
+		row := adoptRow("worker", "w0test:p0a", "implementer", f.root)
+		if err := os.WriteFile(filepath.Join(sd, "agents.tsv"), []byte(row+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		config := filepath.Join(f.bin, "herdr.json")
+		raw, err := os.ReadFile(config)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var script struct {
+			Log   string         `json:"log"`
+			Rules []fakecli.Rule `json:"rules"`
+		}
+		if err := json.Unmarshal(raw, &script); err != nil {
+			t.Fatal(err)
+		}
+		script.Rules = append([]fakecli.Rule{
+			{Argv: []string{"agent", "list"}, Stdout: `{"result":{"agents":[{"name":"worker","pane_id":"w0test:p0a","agent_status":"idle","agent":"codex"}]}}`},
+			{Argv: []string{"pane", "get", "w0test:p0a"}, Stdout: `{"result":{"pane":{"pane_id":"w0test:p0a"}}}`},
+			{Argv: []string{"pane", "list"}, ArgvPrefix: true, Stdout: `{"result":{"panes":[]}}`},
+			{Argv: []string{"pane", "report-metadata"}, ArgvPrefix: true},
+			{Argv: []string{"tab"}, ArgvPrefix: true, Code: 1},
+		}, script.Rules...)
+		raw, err = json.Marshal(script)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(config, raw, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		// --force skips the state read, which the arrival script counts.
+		code, _, stderr := runCommandOutput(t, []string{"release", "worker", "--force"}, f.env)
+		if code != 0 || !strings.Contains(stderr, "the pane w0test:p0a stays open; close it later with: soho release worker --close, or use it again with: soho dispatch worker <brief>\n") {
+			t.Fatalf("release: code=%d stderr=%q", code, stderr)
+		}
+		// The read-only commands name the way back and take nothing back.
+		code, _, stderr = runCommandOutput(t, []string{"wait", "worker"}, f.env)
+		if code != 3 || !strings.Contains(stderr, "or use it again with: soho dispatch worker <brief>") || len(core.RosterRows(sd)) != 0 {
+			t.Fatalf("wait: code=%d stderr=%q rows=%q", code, stderr, core.RosterRows(sd))
+		}
+		code, _, stderr = f.run(t, "worker", f.brief, "--no-wait")
+		if code != 0 || strings.Count(stderr, "its terminal w0test:p0a is still open; it is back in the team\n") != 1 {
+			t.Fatalf("dispatch: code=%d stderr=%q", code, stderr)
+		}
+		if rows := core.RosterRows(sd); len(rows) != 1 || rows[0] != row {
+			t.Fatalf("roster rows=%q want %q", rows, row)
+		}
+		if registry, err := os.ReadFile(filepath.Join(sd, "released-panes.tsv")); err != nil || strings.Contains(string(registry), "worker") {
+			t.Fatalf("registry=%q err=%v", registry, err)
+		}
+	})
+}
+
+func TestDispatchReleasedWorkerRefusals(t *testing.T) {
+	const close = "Run: soho release worker --close, then: soho spawn implementer --name worker"
+	const closeNoRole = "Run: soho release worker --close, then: soho spawn <role> --name worker"
+	row := adoptRow("worker", "t7", "implementer", "/tmp/work")
+	fields := strings.Split(row, "\t")
+	for _, tc := range []struct {
+		name, terminal, kind, stored, want string
+		retired                            bool
+	}{
+		{name: "busy", terminal: adoptTerminal("t7", "worker", "t1", "working", "codex"), stored: row, want: "it is not idle (working); %s. " + close},
+		{name: "blocked", terminal: adoptTerminal("t7", "worker", "t1", "blocked", "codex"), stored: row, want: "it is not idle (blocked); %s. " + close},
+		{name: "other_parent", terminal: adoptTerminal("t7", "worker", "t2", "idle", "codex"), stored: row, want: "not a child of this terminal; %s. " + close},
+		{name: "no_stored_row", terminal: adoptIdleWorker, want: "it was released before its settings were kept; %s. " + closeNoRole},
+		{name: "other_kind", terminal: adoptTerminal("t7", "worker", "t1", "idle", "claude-code"), stored: row, want: "kind differs (claude vs codex); %s. " + close},
+		{name: "stored_kind_differs", terminal: adoptIdleWorker, stored: strings.Replace(row, "\tcodex\t", "\tgrok\t", 1), want: "kind differs (grok vs codex); %s. " + close},
+		{name: "renamed", terminal: adoptTerminal("t7", "someone", "t1", "idle", "codex"), stored: row, want: "its terminal now has another name; %s. Run: soho spawn implementer --name worker"},
+		{name: "fewer_columns", terminal: adoptIdleWorker, stored: strings.Join(fields[:15], "\t"), want: "its stored roster row is malformed; %s. " + closeNoRole},
+		{name: "other_identity", terminal: adoptIdleWorker, stored: adoptRow("worker", "t8", "implementer", "/tmp/work"), want: "its stored roster row is malformed; %s. " + closeNoRole},
+		{name: "second_line", terminal: adoptIdleWorker, stored: row + "\nevil\tt1\tcodex\timplementer", want: "its stored roster row is malformed; %s. " + closeNoRole},
+		{name: "no_role", terminal: adoptIdleWorker, stored: adoptRow("worker", "t7", "", "/tmp/work"), want: "its stored roster row is malformed; %s. " + closeNoRole},
+		{name: "gone", terminal: adoptTerminal("t8", "other", "t1", "idle", "codex"), stored: row, want: "its terminal is gone; %s. Run: soho spawn implementer --name worker", retired: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAdoptFixture(t)
+			for _, command := range []struct {
+				name, untouched string
+				argv            []string
+			}{
+				{"dispatch", "nothing was sent", []string{"dispatch", "worker", f.brief, "--no-wait"}},
+				{"reopen", "nothing was closed", []string{"reopen", "worker"}},
+			} {
+				f.writeRoster(t)
+				writeHcReleasedPanes(t, f.dispatchHcFixture, adoptRegistryRow("worker", "t7", "codex", tc.stored))
+				writeLifecycleRules(t, f.bin, adoptRules(tc.terminal))
+				roster, registry := f.file(t, "agents.tsv"), f.file(t, "released-panes.tsv")
+				code, _, stderr := runCommandOutput(t, command.argv, f.env)
+				want := "soho: " + command.name + ": released worker 'worker' (t7) was not taken back: " + strings.Replace(tc.want, "%s", command.untouched, 1) + "\n"
+				if code != 3 || stderr != want {
+					t.Fatalf("%s: code=%d stderr=%q want 3 %q", command.name, code, stderr, want)
+				}
+				if got := f.file(t, "agents.tsv"); got != roster {
+					t.Fatalf("%s changed the roster: %q", command.name, got)
+				}
+				got := f.file(t, "released-panes.tsv")
+				if tc.retired && strings.Contains(got, "worker") || !tc.retired && got != registry {
+					t.Fatalf("%s registry=%q before=%q", command.name, got, registry)
+				}
+			}
+			for _, call := range f.hcCalls(t) {
+				if isRealSend(call.Argv) || call.Argv[0] == "kill" || call.Argv[0] == "rm" || call.Argv[0] == "connect" {
+					t.Fatalf("a refused adoption called hc %q", call.Argv)
+				}
+			}
+		})
+	}
+}
+
+func TestDispatchReleasedWorkerRespectsCapacity(t *testing.T) {
+	for _, tc := range []struct {
+		name, key, value string
+		code             int
+		want             string
+	}{
+		{"lane", "SOHO_LANE_BUILD_PANES", "1", 10, "soho: dispatch: lane 'build' is full (1 of 1: other). 'worker' stays released; nothing was sent. Release one (soho release other --close), then retry.\n"},
+		{"max_workers", "SOHO_MAX_WORKERS", "1", 8, "soho: dispatch: max_workers=1 reached (1 live: other). 'worker' stays released; nothing was sent. Release a finished worker (release <name> --close) or raise max_workers.\n"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAdoptFixture(t)
+			f.env["SOHO_LANES"], f.env["SOHO_LANE_BUILD_PANES"], f.env["SOHO_MAX_WORKERS"] = "on", "2", "4"
+			f.release(t)
+			other := adoptRow("other", "t8", "implementer", f.root)
+			f.writeRoster(t, other)
+			writeLifecycleRules(t, f.bin, adoptRules(adoptIdleWorker, adoptTerminal("t8", "other", "t1", "idle", "codex")))
+			registry, allowed := f.file(t, "released-panes.tsv"), f.env[tc.key]
+			f.env[tc.key] = tc.value
+			code, _, stderr := runCommandOutput(t, []string{"dispatch", "worker", f.brief, "--no-wait"}, f.env)
+			if code != tc.code || stderr != tc.want {
+				t.Fatalf("code=%d stderr=%q want %d %q", code, stderr, tc.code, tc.want)
+			}
+			if rows := core.RosterRows(f.sd); len(rows) != 1 || rows[0] != other || f.file(t, "released-panes.tsv") != registry || len(hcSends(f.hcCalls(t))) != 0 {
+				t.Fatalf("the refusal changed something: rows=%q calls=%#v", rows, f.hcCalls(t))
+			}
+			// Control: the same team with one more slot takes it back.
+			f.env[tc.key] = allowed
+			code, _, stderr = runCommandOutput(t, []string{"dispatch", "worker", f.brief, "--no-wait"}, f.env)
+			if code != 0 || !strings.Contains(stderr, adoptedLine) || core.RosterLine(f.sd, "worker") != f.row {
+				t.Fatalf("control: code=%d stderr=%q row=%q", code, stderr, core.RosterLine(f.sd, "worker"))
+			}
+		})
+	}
+}
+
+func TestDispatchReleasedWorkerRegistryRows(t *testing.T) {
+	t.Run("first_gone_second_alive", func(t *testing.T) {
+		f := newAdoptFixture(t)
+		f.writeRoster(t)
+		writeHcReleasedPanes(t, f.dispatchHcFixture,
+			adoptRegistryRow("worker", "t9", "codex", adoptRow("worker", "t9", "implementer", f.root)),
+			adoptRegistryRow("worker", "t7", "codex", f.row))
+		code, _, stderr := runCommandOutput(t, []string{"dispatch", "worker", f.brief, "--no-wait"}, f.env)
+		if code != 0 || strings.Count(stderr, adoptedLine) != 1 {
+			t.Fatalf("code=%d stderr=%q", code, stderr)
+		}
+		f.assertAdopted(t)
+	})
+	// The name has a roster row: a new worker took it, or a crash left the
+	// registry row of the same terminal behind.
+	for name, pane := range map[string]string{"roster_row_wins": "t6", "crash_between_the_writes": "t7"} {
+		t.Run(name, func(t *testing.T) {
+			f := newAdoptFixture(t)
+			writeHcReleasedPanes(t, f.dispatchHcFixture, adoptRegistryRow("worker", pane, "codex", adoptRow("worker", pane, "implementer", "/tmp/old")))
+			registry := f.file(t, "released-panes.tsv")
+			code, _, stderr := runCommandOutput(t, []string{"dispatch", "worker", f.brief, "--no-wait"}, f.env)
+			if code != 0 || strings.Contains(stderr, "outside the team") {
+				t.Fatalf("code=%d stderr=%q", code, stderr)
+			}
+			if rows := core.RosterRows(f.sd); len(rows) != 1 || rows[0] != f.row || f.file(t, "released-panes.tsv") != registry {
+				t.Fatalf("rows=%q registry=%q", rows, f.file(t, "released-panes.tsv"))
+			}
+		})
+	}
+	t.Run("burst_worker_was_closed", func(t *testing.T) {
+		f := newAdoptFixture(t)
+		fields := strings.Split(f.row, "\t")
+		fields[12] = "burst"
+		f.writeRoster(t, strings.Join(fields, "\t"))
+		if code, out, stderr := runCommandOutput(t, []string{"release", "worker"}, f.env); code != 0 || !strings.Contains(out, "closed terminal t7 (temporary)") || strings.Contains(stderr, "use it again") {
+			t.Fatalf("release: code=%d out=%q stderr=%q", code, out, stderr)
+		}
+		code, _, stderr := runCommandOutput(t, []string{"dispatch", "worker", f.brief}, f.env)
+		if code != 3 || !strings.Contains(stderr, "is not in this skill's roster") || strings.Contains(stderr, "use it again") || len(core.RosterRows(f.sd)) != 0 {
+			t.Fatalf("dispatch: code=%d stderr=%q", code, stderr)
+		}
+	})
+}
+
+// Forms that need an open task, and commands that only read, leave the worker
+// released and say how to take it back.
+func TestDispatchReleasedWorkerFormsThatDoNotAdopt(t *testing.T) {
+	const hint = "terminal t7 named 'worker' is still open outside the roster (released without --close); close it with: soho release worker --close, or use it again with: soho dispatch worker <brief>"
+	f := newAdoptFixture(t)
+	f.release(t)
+	roster, registry := f.file(t, "agents.tsv"), f.file(t, "released-panes.tsv")
+	for _, tc := range []struct {
+		name    string
+		argv    []string
+		nowrite bool
+		code    int
+		noHint  bool
+	}{
+		{name: "amend", argv: []string{"dispatch", "worker", f.brief, "--amend"}, code: 3},
+		{name: "redispatch", argv: []string{"reopen", "worker", "--redispatch"}, code: 3},
+		{name: "nowrite", argv: []string{"dispatch", "worker", f.brief, "--no-wait"}, nowrite: true, code: 2, noHint: true},
+		{name: "nowrite_reopen", argv: []string{"reopen", "worker"}, nowrite: true, code: 2, noHint: true},
+		{name: "missing_brief", argv: []string{"dispatch", "worker", f.brief + ".none"}, code: 2, noHint: true},
+		{name: "wait", argv: []string{"wait", "worker"}, code: 3},
+		{name: "status", argv: []string{"status", "worker"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := f.env.Clone()
+			if tc.nowrite {
+				env["SOHO_NOWRITE"] = "1"
+			}
+			code, out, stderr := runCommandOutput(t, tc.argv, env)
+			if code != tc.code || strings.Contains(stderr, hint) == tc.noHint {
+				t.Fatalf("code=%d out=%q stderr=%q want %d", code, out, stderr, tc.code)
+			}
+			if f.file(t, "agents.tsv") != roster || f.file(t, "released-panes.tsv") != registry || len(hcSends(f.hcCalls(t))) != 0 {
+				t.Fatalf("state changed: roster=%q registry=%q", f.file(t, "agents.tsv"), f.file(t, "released-panes.tsv"))
+			}
+		})
+	}
+}
+
+// Two processes dispatch the same released worker. The first listing waits on
+// a gate, so the second one starts while the first holds the worker's lock.
+func TestDispatchReleasedWorkerTwiceAdoptsOnce(t *testing.T) {
+	f := newAdoptFixture(t)
+	f.release(t)
+	gate := filepath.Join(f.root, "list-go")
+	rules := adoptRules(adoptIdleWorker)
+	for i := range rules {
+		if rules[i].Argv[0] == "ls" {
+			rules[i].WaitFile = gate
+		}
+	}
+	writeLifecycleRules(t, f.bin, rules)
+	listed := len(callsTo(f.hcCalls(t), "ls", "--json"))
+	first := startLifecycleCommand(t, f.dispatchHcFixture, "dispatch", "worker", f.brief, "--no-wait")
+	awaitLifecycle(t, func() bool { return len(callsTo(f.hcCalls(t), "ls", "--json")) > listed })
+	second := startLifecycleCommand(t, f.dispatchHcFixture, "dispatch", "worker", f.brief, "--no-wait")
+	callers := len(callsTo(f.hcCalls(t), "get", "t1", "--json"))
+	awaitLifecycle(t, func() bool { return len(callsTo(f.hcCalls(t), "get", "t1", "--json")) > callers })
+	if err := os.WriteFile(gate, nil, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	<-first.done
+	<-second.done
+	out := first.out.String() + second.out.String()
+	if strings.Count(out, adoptedLine) != 1 || !strings.Contains(first.out.String(), "lifecycle-code=0") || strings.Contains(second.out.String(), "lifecycle-code=3") {
+		t.Fatalf("first:\n%s\nsecond:\n%s", first.out.String(), second.out.String())
+	}
+	f.assertAdopted(t)
+}
+
+func TestReopenReleasedWorkerKeepsItsSettings(t *testing.T) {
+	f := newReopenHcFixture(t)
+	row := strings.Join([]string{"worker", "t7", "claude", "implementer", "anthropic", "1", f.cwd, "now", "claude-opus-5-5", "ask", "implementer", "build", "", "", "high", "none"}, "\t")
+	if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte(row+"\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	config := filepath.Join(f.bin, "hc.json")
+	raw, err := os.ReadFile(config)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var script struct {
+		Rules []fakecli.Rule `json:"rules"`
+	}
+	if err := json.Unmarshal(raw, &script); err != nil {
+		t.Fatal(err)
+	}
+	writeLifecycleRules(t, f.bin, append(script.Rules, fakecli.Rule{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[` + adoptTerminal("t7", "worker", "t1", "idle", "claude-code") + `]}`}))
+	if code, _, stderr := f.run(t, "release", "worker"); code != 0 || core.RosterLine(f.sd, "worker") != "" {
+		t.Fatalf("release: code=%d stderr=%q", code, stderr)
+	}
+	code, out, stderr := f.run(t, "reopen", "worker")
+	if code != 0 || strings.Count(stderr, "soho: reopen: "+adoptedLine) != 1 {
+		t.Fatalf("reopen: code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	for _, want := range []string{`"name": "worker"`, `"kind": "claude"`, `"role": "implementer"`, `"model": "claude-opus-5-5"`, `"effort": "high"`, `"created_pane": true`} {
+		if !spawnJSONHasFieldCLI(t, out, want) {
+			t.Fatalf("spawn output=%q, missing %s", out, want)
+		}
+	}
+	calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "hc.calls.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if kills := callsTo(calls, "kill", "t7", "--json"); len(kills) != 1 {
+		t.Fatalf("kill calls=%v, want the old terminal closed once", kills)
+	}
+	if rows := core.RosterRows(f.sd); len(rows) != 1 || !strings.HasPrefix(rows[0], "worker\tt7\tclaude\timplementer\t") || !strings.HasSuffix(rows[0], "\thigh\tnone") {
+		t.Fatalf("roster rows=%q", rows)
+	}
+	if registry, err := os.ReadFile(filepath.Join(f.sd, "released-panes.tsv")); err != nil || strings.Contains(string(registry), "worker") {
+		t.Fatalf("registry=%q err=%v", registry, err)
+	}
+}

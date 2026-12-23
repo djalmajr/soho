@@ -395,6 +395,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// resolving the command's state path before the baseline position.
 	stateDirExists := frictionLogPath != ""
 	if stateDirExists {
+		// A worker released without --close comes back before anything below
+		// reads its roster row. An amendment has no open task to amend, and a
+		// missing brief is refused below with the worker still released.
+		if info, err := os.Stat(brief); !amend && err == nil && info.Mode().IsRegular() {
+			spawn.AdoptReleasedWorker("dispatch", "nothing was sent", newDispatchServices(env), core.StateDirPath(ctx, env, cwd), agent, ctx, env, cwd)
+		}
 		dispatchLiveRunPreflight(agent, brief, ctx, env, cwd)
 	}
 	// One shared ceiling for every --no-wait wait. The deferred recovery
