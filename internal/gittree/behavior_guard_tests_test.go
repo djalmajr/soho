@@ -869,11 +869,18 @@ func TestAuditTestHostileSource(t *testing.T) {
 			const small, factor, bound = 4 << 10, 16, 5
 			quickest := func(size, times int, best time.Duration) time.Duration {
 				lines := strings.Split(strings.Repeat(unit, size/len(unit)), "\n")
-				start := time.Now()
-				for range times {
-					scanTestSource(path, lines)
+				start, passes := time.Now(), 0
+				var total time.Duration
+				// The Windows clock advances in steps of up to 16 ms, so a
+				// quick scan is repeated until the time is measurable.
+				for total < 40*time.Millisecond {
+					for range times {
+						scanTestSource(path, lines)
+					}
+					passes++
+					total = time.Since(start)
 				}
-				if elapsed := time.Since(start); best == 0 || elapsed < best {
+				if elapsed := total / time.Duration(passes); best == 0 || elapsed < best {
 					return elapsed
 				}
 				return best

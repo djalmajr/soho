@@ -2,7 +2,9 @@ package gittree
 
 import (
 	"context"
+	"errors"
 	"io"
+	"os"
 	"path/filepath"
 	"slices"
 	"sort"
@@ -823,7 +825,10 @@ func newScope(file guardTestFile, skip testSkip, weakened []int) bool {
 // readGuardUntracked reads one regular file of at most limit bytes, refusing a
 // symlink in its last component.
 func readGuardUntracked(file string, limit int64) (string, bool) {
-	f, err := platform.OpenRegularFileNoFollow(file)
+	f, err := openGuardNoFollow(file)
+	if errors.Is(err, errors.ErrUnsupported) {
+		f, err = openGuardChecked(file)
+	}
 	if err != nil {
 		return "", false
 	}
@@ -833,6 +838,31 @@ func readGuardUntracked(file string, limit int64) (string, bool) {
 		return "", false
 	}
 	return string(data), true
+}
+
+// openGuardNoFollow is a seam: a system without an atomic no-follow open
+// (Windows) answers errors.ErrUnsupported.
+var openGuardNoFollow = platform.OpenRegularFileNoFollow
+
+// openGuardChecked is the open of such a system: the name must be a regular
+// file, and the opened file must be that same one.
+func openGuardChecked(file string) (*os.File, error) {
+	before, err := os.Lstat(file)
+	if err != nil {
+		return nil, err
+	}
+	if !before.Mode().IsRegular() {
+		return nil, platform.ErrNotRegular
+	}
+	f, err := platform.OpenRegularFile(file)
+	if err != nil {
+		return nil, err
+	}
+	if opened, err := f.Stat(); err != nil || !os.SameFile(before, opened) {
+		_ = f.Close()
+		return nil, platform.ErrNotRegular
+	}
+	return f, nil
 }
 
 // guardPatchArgs is the read-only single-file diff of the guard collectors,

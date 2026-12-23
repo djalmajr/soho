@@ -183,6 +183,7 @@ func TestReuseCodexWorkerOfTheRequestedAccount(t *testing.T) {
 				args = append(args, "--model", "shared")
 			}
 			model := "gpt-9-shared"
+			env["USERPROFILE"] = env["HOME"]
 			writeCodexCatalog(t, filepath.Join(env["HOME"], ".codex"), model, "high")
 			if tc.workerEnv {
 				model = "gpt-5-shared"

@@ -213,6 +213,11 @@ func (r ChangedValuesResult) Explains(root, path string, line int, value string)
 	if path == "" {
 		return false
 	}
+	if windowsRoot(root) {
+		// relativeAnswer turns every backslash of the answer, the ones of an
+		// escaped control character too.
+		path = strings.ReplaceAll(path, `\`, "/")
+	}
 	for _, answer := range r.Answers {
 		if len(answer.old) > 0 && !holdsAny(value, answer.old) {
 			continue
@@ -289,7 +294,7 @@ func wordRune(r rune) bool {
 // relativeAnswer drops root and "./" where they start a path. A root with a
 // drive letter is a Windows path, which a report can write with backslashes.
 func relativeAnswer(text, root string) string {
-	if len(root) > 1 && root[1] == ':' {
+	if windowsRoot(root) {
 		root, text = strings.ReplaceAll(root, `\`, "/"), strings.ReplaceAll(text, `\`, "/")
 	}
 	if root = strings.TrimRight(root, "/"); root != "" {
@@ -297,6 +302,8 @@ func relativeAnswer(text, root string) string {
 	}
 	return dropPathStart(text, "./")
 }
+
+func windowsRoot(root string) bool { return len(root) > 1 && root[1] == ':' }
 
 func dropPathStart(text, start string) string {
 	var out strings.Builder
