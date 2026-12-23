@@ -34,7 +34,7 @@ func TestLintCommandReadOnlyAndExitModes(t *testing.T) {
 			}
 		}
 		brief := filepath.Join(root, "brief with spaces.md")
-		valid := "# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\n## Checklist\n- [ ] one\nTest layers: unit\n"
+		valid := "# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\n- src/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\n## Checklist\n- [ ] one\nTest layers: unit\n"
 		if err := os.WriteFile(brief, []byte(valid), 0o600); err != nil {
 			t.Fatal(err)
 		}
@@ -58,11 +58,11 @@ func TestLintCommandReadOnlyAndExitModes(t *testing.T) {
 		stderr.Reset()
 		// SOH-287: --role with a read-only role reports the conflict the
 		// dispatch would refuse when the brief lists owned files.
-		if code := Run([]string{"lint", brief, "--role", "reviewer"}, env); code != 2 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "asks for edits (Owned files: line 6: 'src/a.go') but 'reviewer' is a read-only role") {
+		if code := Run([]string{"lint", brief, "--role", "reviewer"}, env); code != 2 || stdout.Len() != 0 || !strings.Contains(stderr.String(), "asks for edits (Owned files: line 6: '- src/a.go') but 'reviewer' is a read-only role") {
 			t.Fatalf("read-only role with owned files: code=%d stdout=%q stderr=%q", code, stdout.String(), stderr.String())
 		}
 
-		noOwned := strings.Replace(valid, "# Owned files\nsrc/a.go\n", "", 1)
+		noOwned := strings.Replace(valid, "# Owned files\n- src/a.go\n", "", 1)
 		if err := os.WriteFile(brief, []byte(noOwned), 0o600); err != nil {
 			t.Fatal(err)
 		}

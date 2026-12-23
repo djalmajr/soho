@@ -120,7 +120,7 @@ func TestSoh761InheritCommentFilterVariants(t *testing.T) {
 		{
 			// A decimal point is not a list marker: the content stays.
 			"decimal point is not a list marker",
-			"1.5 src/fake.txt\n",
+			"<!-- a --> 1.5 src/fake.txt\n",
 			[]string{"- 1.5 src/fake.txt"},
 			nil,
 		},
@@ -128,14 +128,14 @@ func TestSoh761InheritCommentFilterVariants(t *testing.T) {
 			// Correction round F2: a leading ". " is not a list marker (the
 			// digits > 0 guard of stripListMarker); the line stays whole.
 			"dot prefix is not a list marker",
-			". src/x.txt\n",
+			"<!-- a --> . src/x.txt\n",
 			[]string{"- . src/x.txt"},
 			nil,
 		},
 		{
 			// A leading ") " is not a list marker either.
 			"paren prefix is not a list marker",
-			") src/x.txt\n",
+			"<!-- a --> ) src/x.txt\n",
 			[]string{"- ) src/x.txt"},
 			nil,
 		},

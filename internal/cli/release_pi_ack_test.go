@@ -62,6 +62,9 @@ func TestReleaseHcManagedPiLostAcknowledgementKeepsStateWhenPresent(t *testing.T
 	launch := addManagedPiChannel(t, f, "t7")
 	answerManagedRequest(t, launch)
 	shortManagedBounds(f)
+	// The whole close shares this bound, and the test is about the answer to
+	// the removal: on a loaded host 500 ms can end before it is asked.
+	f.env["SOHO_PI_CLOSE_DEADLINE_MS"] = "10000"
 	code, _, stderr := f.run(t, "worker", "--close")
 	calls := f.hcCalls(t)
 	if code != 4 || len(hcCallIndexes(calls, []string{"rm", "t7"})) != 1 || len(hcCallIndexes(calls, []string{"kill", "t7"})) != 0 {

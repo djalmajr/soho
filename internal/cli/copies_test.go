@@ -137,7 +137,7 @@ func (f *copiesFixture) run(t *testing.T, env platform.Env, argv ...string) (int
 	var out, errOut bytes.Buffer
 	platform.Stdout, platform.Stderr = &out, &errOut
 	t.Cleanup(func() { platform.Stdout, platform.Stderr = oldOut, oldErr })
-	code := Run(argv, env)
+	code := Run(argv, orchestratorEnv(env, argv))
 	return code, out.String(), errOut.String()
 }
 
@@ -2002,6 +2002,14 @@ func (g *idleGc) failRemoval(t *testing.T) func() {
 	}
 	t.Cleanup(func() { _ = release() })
 	fail := true
+	oldRetry := removeRetryHook
+	removeRetryHook = func(_ string, repaired bool) {
+		if fail && repaired && runtime.GOOS != "windows" {
+			// The second try finds the folder locked again.
+			_ = os.Chmod(locked, 0o500)
+		}
+	}
+	t.Cleanup(func() { removeRetryHook = oldRetry })
 	g.atRemoval(t, func(string) {
 		if !fail {
 			return
@@ -2054,7 +2062,7 @@ func TestGcIdleOwnerFailedRemovalLeavesTheDiscard(t *testing.T) {
 		writeTestOriginMarker(t, g.copy, gitCommonDirOf(t, g.f.repo, g.f.env), g.f.repo)
 		succeed := g.failRemoval(t)
 		code, out, errOut := g.f.run(t, g.f.env, "gc", "--yes")
-		if code != 0 || !strings.HasPrefix(out, gcPressureNone+"\nkept "+g.discard()+" (") || !strings.HasSuffix(out, "; not offered again; remove it by hand)\nkept: 1 copy not removed (listed above)\nnothing to remove\n") || strings.Contains(out, "\nremoved ") {
+		if code != 0 || !strings.HasPrefix(out, gcPressureNone+"\nkept "+g.discard()+" (") || !strings.HasSuffix(out, "; nothing else to do now: soho gc does not list it, so name it in the report and the orchestrator removes it by hand)\nkept: 1 copy not removed (listed above)\nnothing to remove\n") || strings.Contains(out, "\nremoved ") {
 			t.Fatalf("code=%d out=%q err=%q; want the discard kept, to remove by hand", code, out, errOut)
 		}
 		if rows := g.f.copiesRows(t); len(rows) != 0 {
@@ -2083,7 +2091,7 @@ func TestGcIdleOwnerFailedRemovalLeavesTheDiscard(t *testing.T) {
 		writeTestOriginMarker(t, g.copy, gitCommonDirOf(t, g.f.repo, g.f.env), g.f.repo)
 		succeed := g.failRemoval(t)
 		code, out, errOut := g.f.run(t, g.f.env, "gc", "--yes")
-		if code != 0 || !strings.HasPrefix(out, gcPressureNone+"\nkept "+g.discard()+" (") || !strings.HasSuffix(out, "; gc --include-unregistered removes it once older than --older-than)\nkept: 1 copy not removed (listed above)\nnothing to remove\n") || strings.Contains(out, "\nremoved ") {
+		if code != 0 || !strings.HasPrefix(out, gcPressureNone+"\nkept "+g.discard()+" (") || !strings.HasSuffix(out, "; nothing else to do now: the orchestrator's 'soho gc --yes --include-unregistered' removes it once it is older than --older-than and the terminal that made it is gone)\nkept: 1 copy not removed (listed above)\nnothing to remove\n") || strings.Contains(out, "\nremoved ") {
 			t.Fatalf("code=%d out=%q err=%q; want the discard kept, for gc --include-unregistered", code, out, errOut)
 		}
 		if rows := g.f.copiesRows(t); len(rows) != 0 {
@@ -2122,7 +2130,7 @@ func TestGcIdleOwnerFailedRemovalLeavesTheDiscard(t *testing.T) {
 
 // The reviewer's probe (review-3-20261019T212602,
 // TestReview392RegisteredDiscardStaysOwned): a discard a worker registered
-// again with copies add, for an open task, is a registered copy of a
+// again with an earlier copies add, for an open task, is a registered copy of a
 // working owner. No gc removes it, with --include-unregistered either, even
 // past --older-than, and its line stays.
 func TestGcRegisteredDiscardStaysOwned(t *testing.T) {
@@ -2133,9 +2141,9 @@ func TestGcRegisteredDiscardStaysOwned(t *testing.T) {
 			writeFileAt(t, filepath.Join(path, "active.txt"), "OPEN TASK", time.Now())
 			writeTestOriginMarker(t, path, gitCommonDirOf(t, g.f.repo, g.f.env), g.f.repo)
 			writeTaskPointer(t, g.sd, "worker", g.task, filepath.Join(g.f.root, "new-open-report.md"))
-			if code, out, errOut := g.f.run(t, g.f.env, "copies", "add", path); code != 0 {
-				t.Fatalf("copies add: code=%d out=%q err=%q", code, out, errOut)
-			}
+			// copies add refuses a discard since SOH-921; the line is one an
+			// earlier soho wrote.
+			g.f.writeCopies(t, []core.CopyRow{{Path: path, Owner: "worker", Pane: "p-worker", Created: core.FrictionISO(platform.Now()), Source: "-", Origin: "add", Task: g.task, Report: filepath.Join(g.f.root, "new-open-report.md")}})
 			registered := g.f.copiesRows(t)
 			if len(registered) != 1 || registered[0].Owner != "worker" {
 				t.Fatalf("registry rows=%#v; want the worker's line", registered)

@@ -303,6 +303,11 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 
+	refuseSelfTarget("release", agent, sd, env)
+	if closePane && core.RosterLine(sd, agent) == "" {
+		refuseReleasedSelf(agent, ctx, env, cwd)
+	}
+
 	// One transport per release, before the first Herdr call.
 	svc := newReleaseServices(env)
 	hcMode := env.Get("SOHO_TRANSPORT") == "hc"
@@ -1039,7 +1044,15 @@ func releaseCopies(sd, agent string, keepCopies bool, env platform.Env, cwd stri
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, cause)
 			continue
 		}
-		if err := removeCopy(resolved, parentInfo, removalGate{sd: sd, snapshot: rows}); err != nil {
+		if err := removeCopy(resolved, parentInfo, removalGate{sd: sd, snapshot: rows, env: env, cwd: cwd, owner: row.Owner}); err != nil {
+			var kept *nestedKeepError
+			if errors.As(err, &kept) && kept.kind == keptByRead {
+				return fmt.Errorf("%s: kept: %s", row.Path, kept.cause)
+			}
+			if errors.As(err, &kept) && (kept.kind == keptByGuard || kept.kind == keptByCore) {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", row.Path, kept.cause)
+				continue
+			}
 			if errors.Is(err, errCopyChanged) {
 				_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (changed after the check)\n", row.Path)
 			} else {
@@ -1049,6 +1062,14 @@ func releaseCopies(sd, agent string, keepCopies bool, env platform.Env, cwd stri
 		}
 		removed[row.Path] = true
 		_, _ = fmt.Fprintf(platform.Stdout, "removed copy %s\n", row.Path)
+	}
+	// A copy of the agent inside a closed folder of another one could not be
+	// read when its line came up, and left with that one afterwards.
+	for _, row := range rows {
+		if _, err := os.Lstat(row.Path); row.Owner == agent && !removed[row.Path] && errors.Is(err, fs.ErrNotExist) {
+			removed[row.Path] = true
+			_, _ = fmt.Fprintf(platform.Stdout, "dropped missing copy %s\n", row.Path)
+		}
 	}
 	if len(removed) == 0 {
 		return releaseUnregisteredCopies(sd, agent, env, cwd, svc)
@@ -1160,7 +1181,12 @@ func releaseUnregisteredCopies(sd, agent string, env platform.Env, cwd string, s
 			_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, cause)
 			return true
 		}
-		if err := removeCopy(copyResolved, parentInfo, removalGate{sd: sd, snapshot: rows}); err != nil {
+		if err := removeCopy(copyResolved, parentInfo, removalGate{sd: sd, snapshot: rows, env: env, cwd: cwd, owner: agent}); err != nil {
+			var kept *nestedKeepError
+			if errors.As(err, &kept) && (kept.kind == keptByGuard || kept.kind == keptByCore) {
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", path, kept.cause)
+				return true
+			}
 			if errors.Is(err, errCopyChanged) {
 				_, _ = fmt.Fprintf(platform.Stderr, "release: kept copy %s (changed after the check)\n", path)
 			} else {

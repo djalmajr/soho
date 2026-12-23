@@ -103,7 +103,7 @@ func TestLintCommandTypeSectionWarningsExitModes(t *testing.T) {
 	}
 	brief := filepath.Join(root, "brief.md")
 	// Every standard section is present; only the new check speaks.
-	if err := os.WriteFile(brief, []byte("# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\nType: backend\n"), 0o600); err != nil {
+	if err := os.WriteFile(brief, []byte("# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\n- src/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\nType: backend\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
 	env := platform.Env{
@@ -247,7 +247,7 @@ func TestLintCommandUnfilledMutationsWarnEmpty(t *testing.T) {
 	defer func() { platform.Stdout, platform.Stderr = oldOut, oldErr }()
 	// This fixture exercises only section shape, so it declares no behavior
 	// for the separate result-to-mutation coverage check.
-	const head = "# Goal\nDo the slice.\n# Expected result\nn/a: this fixture checks only the Mutations section\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\nType: backend\nTest layers: unit\n" +
+	const head = "# Goal\nDo the slice.\n# Expected result\nn/a: this fixture checks only the Mutations section\n# Owned files\n- src/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\nType: backend\nTest layers: unit\n" +
 		"## Risk markers\n- [boundary] b\n- [lifetime] l\n- [shared] s\n- [identity] i\n- [hostile] h\n## Checklist\n- [ ] one\n## Mutations\n"
 	empty := "soho: warning: brief %s 'Mutations' section is empty"
 	cases := []struct {

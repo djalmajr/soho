@@ -5,6 +5,7 @@ import (
 	"unicode"
 	"unicode/utf8"
 
+	"github.com/djalmajr/soho/internal/gittree"
 	"github.com/djalmajr/soho/internal/wait"
 )
 
@@ -106,7 +107,9 @@ func briefHasOwnedItems(body string, matches func(title string) bool, skip ...fu
 			}
 			end++
 		}
-		filtered, _ := OwnedSectionLines(lines[i+1 : end])
+		// The signal asks whether something was assigned, so prose counts
+		// here; it reads no path.
+		filtered := gittree.OwnedSectionLinesWithMask(lines[i+1:end], mask[i+1:end])
 		for offset, line := range filtered {
 			if _, ok := lintHeadingPrefix(strings.TrimSuffix(line, "\r")); ok {
 				continue

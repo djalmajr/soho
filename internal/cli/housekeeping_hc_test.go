@@ -46,7 +46,8 @@ func hcHkInstall(t *testing.T, env platform.Env, fakeDir string, rules []fakecli
 	env["SOHO_TRANSPORT"] = "hc"
 	env["HC_TERMINAL_ID"] = "p-worker"
 	env["SOHO_FAKECLI_CONFIG"] = fakeDir
-	all := append([]fakecli.Rule{{Argv: []string{"get", "p-worker", "--json"}, ArgvPrefix: true, Stdout: hcHkCaller}}, rules...)
+	all := append([]fakecli.Rule{{Argv: []string{"get", "p-worker", "--json"}, ArgvPrefix: true, Stdout: hcHkCaller},
+		{Argv: []string{"get", "p-orch", "--json"}, ArgvPrefix: true, Stdout: `{"address":"p-orch","state":"live","labels":{"soho.session":"ws"}}`}}, rules...)
 	if _, err := fakecli.Install(t, fakeDir, "hc", all); err != nil {
 		t.Fatal(err)
 	}
@@ -92,7 +93,7 @@ func hcHkRun(t *testing.T, env platform.Env, args ...string) (int, string, strin
 	platform.Stdout, platform.Stderr = &out, &errOut
 	code := func() int {
 		defer func() { platform.Stdout, platform.Stderr = oldOut, oldErr }()
-		return Run(append([]string{}, args...), env.Clone())
+		return Run(append([]string{}, args...), orchestratorEnv(env.Clone(), args))
 	}()
 	return code, out.String(), errOut.String()
 }
@@ -446,6 +447,7 @@ func hcHkMutationCopy(t *testing.T, workerRule fakecli.Rule) (mutationCopyFixtur
 	dir := t.TempDir()
 	rules := []fakecli.Rule{
 		{Argv: []string{"get", "t-copy", "--json"}, Stdout: `{"address":"t-copy","state":"live","labels":{"soho.session":"native-session"}}`},
+		{Argv: []string{"get", "t-orch", "--json"}, Stdout: `{"address":"t-orch","state":"live","labels":{"soho.session":"native-session"}}`},
 		workerRule,
 		{Argv: []string{"ls", "--label", "soho.session=native-session", "--json"}, ArgvPrefix: true, Stdout: `{"terminals":[]}`},
 	}

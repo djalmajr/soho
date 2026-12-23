@@ -304,60 +304,34 @@ func escapeMainCheckout(env platform.Env, tree string) (string, bool) {
 // escapeOwnedLiteralPaths returns one brief body's literal owned paths:
 // the `Owned files` items that name a single file path — no glob
 // character (`*`, `?`, `[`) and no trailing `/`, which marks a directory
-// item — in brief order. The items are read with the same reader the
-// brief lint and the slice-size counter use
-// (gittree.OwnedItemLintTokensAnchored over the anchored token rule, the
-// backticked spans of gittree.OwnedQuotedPaths and the plain-token
-// fallback of gittree.OwnedItemPaths), so a path the lint masks cannot
-// slip into the snapshot and a backticked token counts exactly as
-// written — including a comma inside the quotes (SOH-826c review F1).
-// The reader's root argument is "" here: the shape rule alone decides,
-// the snapshot records the brief's spelling, never a live-tree guess.
-// What the shared reader returns that cannot be a literal — a glob
-// character or a trailing `/` — is refused, and so is what cannot be a
-// repository-relative path at all: empty, absolute, a `..` component or
-// NUL. A hostile item therefore never reaches a read, and a valid one
-// keeps its exact bytes (SOH-826c [identity], [hostile]).
+// item — in brief order. When dispatch recorded its reading in the prompt,
+// that list is read: it holds the inherited paths and the resolved bare
+// names. Otherwise the items go through the same reader the brief lint and
+// the slice-size counter use (gittree.OwnedItemLintTokensAnchored), so a path
+// the lint masks cannot slip into the snapshot and a backticked token counts
+// exactly as written — including a comma or an outer space inside the quotes
+// (SOH-826c review F1). This is the one difference from OwnedFilesFromBrief,
+// whose patterns are cleaned for matching: the snapshot keeps exact bytes.
+// The reader's root argument is "" here: the shape rule alone decides, the
+// snapshot records the brief's spelling, never a live-tree guess. What cannot
+// be a literal — a glob character or a trailing `/` — is refused, and so is
+// what cannot be a repository-relative path at all: empty, absolute, a `..`
+// component or NUL. A hostile item therefore never reaches a read, and a
+// valid one keeps its exact bytes (SOH-826c [identity], [hostile]).
 func escapeOwnedLiteralPaths(body string) []string {
+	tokens, recorded := gittree.OwnedReadingFromPrompt(body)
+	if !recorded {
+		lines, _ := gittree.OwnedLines(body, nil)
+		for _, line := range lines {
+			// An exempt line (inherit, new tests, no files) has no token.
+			read, _ := gittree.OwnedItemLintTokensAnchored(line, "")
+			tokens = append(tokens, read...)
+		}
+	}
 	out := []string{}
-	inSection := false
-	sectionLevel := 0
-	fence := ""
-	for _, raw := range strings.Split(body, "\n") {
-		if fence != "" {
-			if close := metricsFenceClose.FindStringSubmatch(raw); close != nil && close[1][0] == fence[0] && len(close[1]) >= len(fence) {
-				fence = ""
-			}
-			continue
-		}
-		if open := metricsFenceOpen.FindStringSubmatch(raw); open != nil {
-			fence = open[1]
-			continue
-		}
-		trim := strings.TrimSpace(raw)
-		if level, owned := ownedFilesHeading(trim); owned {
-			inSection, sectionLevel = true, level
-			continue
-		} else if level > 0 && inSection && level <= sectionLevel {
-			inSection = false
-			continue
-		}
-		if !inSection || trim == "" {
-			continue
-		}
-		if lvl, _ := ownedFilesHeading(trim); lvl > 0 {
-			// A deeper heading inside the section is structure, not a
-			// pattern; its lines still belong to the section.
-			continue
-		}
-		tokens, skip := gittree.OwnedItemLintTokensAnchored(trim, "")
-		if skip {
-			continue
-		}
-		for _, token := range tokens {
-			if p, ok := escapeLiteralToken(token); ok {
-				out = append(out, p)
-			}
+	for _, token := range tokens {
+		if p, ok := escapeLiteralToken(token); ok {
+			out = append(out, p)
 		}
 	}
 	return out

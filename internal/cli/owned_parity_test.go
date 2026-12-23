@@ -50,7 +50,7 @@ func TestOwnedFilesReaderParity(t *testing.T) {
 		{
 			name:       "prose-only section",
 			section:    "Os da rodada 12.",
-			normalized: []string{"Os da rodada 12."},
+			normalized: []string{},
 			lintWarns:  true,
 		},
 	}

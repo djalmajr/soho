@@ -71,6 +71,6 @@ When the brief names a review with a `Review:` line, the report carries a `## Re
 When a task removes a condition, behavior guard or assertion, report each removal under `## Behavior changes` using a dash bullet ``- `path:old-line`: description``. Use the exact repository-relative path, the line number before the change, and a nonempty visible description of the change. If the task removed none, the section may be omitted.
 </report>
 
-When you replace a mutation copy with a newer one, release the old one with `soho copies release <path>` from outside the copy; keep the copy whose files your report cites for the worker’s release.
+When you replace a mutation copy with a newer one, release the old one with `soho copies release <path>` from outside the copy; keep the copy whose files your report cites for the worker’s release. When the removal of a copy fails, its line says what becomes of it: copy that line to the report and go on. Do not register, rename, delete or release what is left, and never run `soho release`, `accept` or `reopen` on your own name: you end by writing the report, and the orchestrator releases you.
 
 Never create Git metadata inside a mutation copy (no git init, no clone into it): gc refuses to remove a copy that has a .git at its top level, as if it were another repository; compare with the source by diff or by the recorded sha256 instead.

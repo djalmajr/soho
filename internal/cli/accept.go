@@ -57,6 +57,8 @@ func cmdAccept(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		core.DieFriction("accept: give an agent name", 2, frictionLogPath, "accept")
 	}
 
+	refuseSelfTarget("accept", agent, core.StateDirPath(ctx, env, cwd), env)
+
 	inRoster, complete := acceptReportComplete(ctx, env, cwd, agent)
 	if inRoster && !complete {
 		platform.Die(fmt.Sprintf("accept: %s has no complete report yet; arm soho wait %s --wake", agent, agent), 9)

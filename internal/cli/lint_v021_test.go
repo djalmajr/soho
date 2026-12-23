@@ -15,10 +15,10 @@ import (
 // The pt-BR brief uses the five Portuguese headings of the shipped
 // brief_lint_aliases default (Arquivos próprios is accepted only by the
 // default) plus the "Sem commit" line: no mark may come out of the lint.
-const ptBRLintBrief = "Test layers: unit\n## Objetivo\nFazer a fatia.\n## Resultado esperado\nFeito.\n## Arquivos próprios\nsrc/a.go\n## Proibido\nSem commit.\n## Relatório\nFeito.\n## Lista de tarefas\n- [ ] um\n"
+const ptBRLintBrief = "Test layers: unit\n## Objetivo\nFazer a fatia.\n## Resultado esperado\nFeito.\n## Arquivos próprios\n- src/a.go\n## Proibido\nSem commit.\n## Relatório\nFeito.\n## Lista de tarefas\n- [ ] um\n"
 
 // English brief with every section and a WORKTREE_PATH on line 11.
-const placeholderLintBrief = "# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\nworktree: WORKTREE_PATH\n## Checklist\n- [ ] one\nTest layers: unit\n"
+const placeholderLintBrief = "# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\n- src/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\nworktree: WORKTREE_PATH\n## Checklist\n- [ ] one\nTest layers: unit\n"
 
 func lintV021Fixture(t *testing.T, briefBody string) (root, brief string, env platform.Env) {
 	t.Helper()
@@ -127,7 +127,7 @@ func TestLintCommandUnfilledPlaceholder(t *testing.T) {
 		}
 	})
 	t.Run("a project brief_lint_placeholders item produces its own mark", func(t *testing.T) {
-		root, brief, env := lintV021Fixture(t, "# Goal\nslot MY_SLOT here\n# Expected result\nDone.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\n")
+		root, brief, env := lintV021Fixture(t, "# Goal\nslot MY_SLOT here\n# Expected result\nDone.\n# Owned files\n- src/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\n")
 		if err := os.MkdirAll(filepath.Join(root, ".agents"), 0o700); err != nil {
 			t.Fatal(err)
 		}
