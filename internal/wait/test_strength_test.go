@@ -941,7 +941,7 @@ func TestStrengthNoLog(t *testing.T) {
 		})
 	}
 	for name, section := range map[string]string{
-		"no log kept":           "No log was kept for `internal/x.go`.\n\n" + items,
+		"no log kept":           "No log was kept in `mut/`.\n\n" + items,
 		"a word only":           "The logs follow.\n\n" + items,
 		"a call":                "The mutants edit `console.log(x)`.\n\n" + items,
 		"F4: a source folder":   "The `internal/log/x.go` file changed.\n\n" + items,

@@ -633,6 +633,7 @@ func TestLayers(text string) TestLayersResult {
 type layerLevel struct {
 	seen   bool
 	indent int
+	blank  bool // the line before was blank
 }
 
 // skips reports whether a line of the section is no layer line: prose, a
@@ -640,10 +641,14 @@ type layerLevel struct {
 // its evidence. Nested means indented by two columns or more than it; one
 // column more is a sibling, as Markdown shows it. Any other list line, with a
 // result or not, is the new last layer line, so a list indented as a whole
-// still counts whole. An unindented line that is no list line ends the list,
-// and the next list line sets the level again. A tab advances to the next
+// still counts whole. An unindented line that is no list line ends the list
+// when a blank line comes before it, and the next list line sets the level
+// again; right under a list line it is a wrapped part of that item, as
+// Markdown reads it. A tab advances to the next
 // multiple of four columns.
 func (l *layerLevel) skips(raw, trim string) bool {
+	afterBlank := l.blank
+	l.blank = trim == ""
 	if trim == "" || layerIsStructuralRow(trim) {
 		return true
 	}
@@ -659,7 +664,7 @@ func (l *layerLevel) skips(raw, trim string) bool {
 		}
 	}
 	if !layerIsListLine(trim) {
-		if indent == 0 {
+		if indent == 0 && afterBlank {
 			*l = layerLevel{}
 		}
 		return true
