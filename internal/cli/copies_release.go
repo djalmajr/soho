@@ -356,14 +356,14 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 			if guardErr != nil {
 				clearRemovingClaim(sd, r.path)
 				clearRemovingClaim(sd, r.discard)
-				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %v\n", r.discard, guardErr)
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %v; %s\n", r.discard, guardErr, discardNext(r.discard, env, cwd))
 				failed = true
 				continue
 			}
 			if held != "" {
 				clearRemovingClaim(sd, r.path)
 				clearRemovingClaim(sd, r.discard)
-				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", r.discard, held)
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; %s\n", r.discard, held, discardNext(r.discard, env, cwd))
 				failed = true
 				continue
 			}
@@ -377,13 +377,13 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 			if scan := liveHerdrCoreScan(resolved); scan.kept() {
 				clearRemovingClaim(sd, r.path)
 				clearRemovingClaim(sd, r.discard)
-				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; the copy stays at %s\n", r.path, scan.keptLine(resolved), r.discard)
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; the copy stays at %s; %s\n", r.path, scan.keptLine(resolved), r.discard, discardNext(r.discard, env, cwd))
 				continue
 			}
 			if cause := liveNestedCoreKeptFresh(r.path, sd, rows, func(p string) string { return r.discard + strings.TrimPrefix(p, r.path) }); cause != "" {
 				clearRemovingClaim(sd, r.path)
 				clearRemovingClaim(sd, r.discard)
-				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; the copy stays at %s\n", r.path, cause, r.discard)
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; the copy stays at %s; %s\n", r.path, cause, r.discard, discardNext(r.discard, env, cwd))
 				continue
 			}
 			size = copyDirSize(resolved)
@@ -395,7 +395,7 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 					// slice 2) — the same kept line as the checks above, a
 					// kept line and not a failed run.
 					clearRemovingClaim(sd, r.path)
-					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; the copy stays at %s\n", r.path, nested.cause, r.discard)
+					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; the copy stays at %s; %s\n", r.path, nested.cause, r.discard, discardNext(r.discard, env, cwd))
 					continue
 				}
 				clearRemovingClaim(sd, r.path)

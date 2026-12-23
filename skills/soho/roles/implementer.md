@@ -119,4 +119,4 @@ In a full correction brief, read the `## Class variants` entries as separate acc
 
 Never create Git metadata inside a mutation copy (no git init, no clone into it): gc refuses to remove a copy that has a .git at its top level, as if it were another repository; compare with the source by diff or by the recorded sha256 instead.
 
-When you replace a mutation copy with a newer one, release the old one with `soho copies release <path>` from outside the copy; keep the copy whose files your report cites for the worker’s release.
+When you replace a mutation copy with a newer one, release the old one with `soho copies release <path>` from outside the copy; keep the copy whose files your report cites for the worker’s release. When the removal of a copy fails, its line says what becomes of it: copy that line to the report and go on. Do not register, rename, delete or release what is left, and never run `soho release`, `accept` or `reopen` on your own name: you end by writing the report, and the orchestrator releases you.

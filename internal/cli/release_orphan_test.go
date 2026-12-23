@@ -232,7 +232,7 @@ func TestReleaseCloseSameNameOtherPaneIsNotAnOrphan(t *testing.T) {
 
 func TestReleaseCloseOrchestratorPaneIsNeverClosed(t *testing.T) {
 	// Even released by this project, the orchestrator's own pane is never
-	// closed: today's not-in-roster error.
+	// closed: the terminal would be closing itself (SOH-921, exit 2).
 	agents := `[{"name":"review","pane_id":"ws:p0","agent_status":"idle"}]`
 	panes := `[{"pane_id":"ws:p0"},{"pane_id":"ws:p2"}]`
 	f := newOrphanReleaseFixture(t, agents, panes, "ws:p0", []string{releasedRow("review", "ws:p0")}, []fakecli.Rule{
@@ -240,7 +240,7 @@ func TestReleaseCloseOrchestratorPaneIsNeverClosed(t *testing.T) {
 		{Argv: []string{"pane", "close", "ws:p0"}},
 	})
 	r := f.run(t, "review", "--close")
-	if r.code != 3 || !strings.Contains(r.stderr, "agent 'review' is not in the roster") || len(callsTo(r.calls, "pane", "close", "ws:p0")) != 0 {
+	if r.code != 2 || !strings.Contains(r.stderr, "'review' is the worker of this terminal (ws:p0)") || len(callsTo(r.calls, "pane", "close", "ws:p0")) != 0 {
 		t.Fatalf("release status=%d stderr=%q calls=%#v", r.code, r.stderr, r.calls)
 	}
 }

@@ -303,6 +303,11 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 
+	refuseSelfTarget("release", agent, sd, env)
+	if closePane && core.RosterLine(sd, agent) == "" {
+		refuseReleasedSelf(agent, ctx, env, cwd)
+	}
+
 	// One transport per release, before the first Herdr call.
 	svc := newReleaseServices(env)
 	hcMode := env.Get("SOHO_TRANSPORT") == "hc"

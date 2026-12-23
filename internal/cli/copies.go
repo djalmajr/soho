@@ -273,7 +273,14 @@ func removeCopy(resolved string, parentInfo fs.FileInfo, gate removalGate) error
 		clearRemovingClaim(gate.sd, resolved)
 		return &nestedKeepError{cause: cause}
 	}
-	err := removeVerifiedCopy(resolved, parentInfo)
+	err := removeVerifiedCopy(resolved, parentInfo, func() string {
+		// A folder without r or x hides what is inside it: the live-core
+		// checks that ran before could not see a core there.
+		if scan := liveHerdrCoreScan(resolved); scan.kept() {
+			return scan.keptLine(resolved)
+		}
+		return gate.keepCause(resolved)
+	})
 	clearRemovingClaim(gate.sd, resolved)
 	return err
 }
@@ -332,7 +339,14 @@ func clearRemovingClaim(sd, path string) {
 // the same verified parent descriptor, best effort and only when it is a
 // regular file: a parent swapped after the copy's removal cannot redirect
 // the marker's removal outside that directory either.
-func removeVerifiedCopy(resolved string, parentInfo fs.FileInfo) error {
+//
+// A removal that fails with a permission error runs once more, after
+// makeCopyFoldersWritable gave the user's own folders of the copy u+rwx
+// through the same descriptor (SOH-921). No mode changes before that first
+// failure. recheck runs between the two: a non-empty cause keeps what is
+// left of the copy (nestedKeepError). The caller's removal claim stays held
+// for both. When the second removal fails, its error is the result.
+func removeVerifiedCopy(resolved string, parentInfo fs.FileInfo, recheck func() string) error {
 	parent := filepath.Dir(resolved)
 	base := filepath.Base(resolved)
 	root, err := openVerifiedParent(resolved, parentInfo)
@@ -340,7 +354,21 @@ func removeVerifiedCopy(resolved string, parentInfo fs.FileInfo) error {
 		return err
 	}
 	defer root.Close()
-	if err := root.RemoveAll(base); err != nil {
+	err = root.RemoveAll(base)
+	if errors.Is(err, fs.ErrPermission) {
+		if removeRetryHook != nil {
+			removeRetryHook(resolved, false)
+		}
+		makeCopyFoldersWritable(root, base)
+		if removeRetryHook != nil {
+			removeRetryHook(resolved, true)
+		}
+		if cause := recheck(); cause != "" {
+			return &nestedKeepError{cause: cause}
+		}
+		err = root.RemoveAll(base)
+	}
+	if err != nil {
 		return err
 	}
 	if removeMarkerHook != nil {
@@ -430,6 +458,16 @@ func openVerifiedParent(resolved string, parentInfo fs.FileInfo) (*os.Root, erro
 		return nil, errCopyChanged
 	}
 	return root, nil
+}
+
+// discardNamePattern matches the names renameToDiscard gives. The case is
+// ignored because macOS and Windows volumes open the same directory under
+// any case.
+var discardNamePattern = regexp.MustCompile(`(?i)\.soho-gc-[0-9]+-[0-9]+$`)
+
+// isDiscardName reports whether the last component of path is a discard.
+func isDiscardName(path string) bool {
+	return discardNamePattern.MatchString(filepath.Base(path))
 }
 
 // gcDiscardNameTries bounds the search for a free discard name.
@@ -1021,7 +1059,7 @@ func gcRemoveIdleOwnerCopy(cand gcCandidate, sd string, env platform.Env, svc tr
 		core.DieFriction(fmt.Sprintf("%s: kept: %v", discard, guardErr), 4, frictionLogPath, "gc")
 	}
 	if held != "" {
-		_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", discard, held)
+		_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; %s\n", discard, held, discardNext(discard, env, cwd))
 		return false
 	}
 	// The copy moved to its discard name after the first check (the
@@ -1114,17 +1152,23 @@ func gcDiscardIdleOwnerCopy(cand gcCandidate, sd string, env platform.Env, cwd s
 }
 
 // gcDiscardLeft prints the kept line of a discard whose removal failed,
-// with what becomes of it. It has no registry line, so only the block of
-// the unregistered copies (gcUnregistered) can offer it again: a
-// soho-mutation-* directory directly below TMPDIR, removed by
-// --include-unregistered past --older-than when its marker names this
-// project. Any other discard is removed by hand.
+// with what becomes of it.
 func gcDiscardLeft(discard, cause string, env platform.Env, cwd string) {
-	next := "not offered again; remove it by hand"
+	_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s; %s)\n", discard, cause, discardNext(discard, env, cwd))
+}
+
+// discardNext says what becomes of a discard that stays, so a worker does
+// not try to register or release it again (SOH-921). It has no registry
+// line, so only the block of the unregistered copies (gcUnregistered) can
+// offer it again: a soho-mutation-* directory directly below TMPDIR or
+// copies_dir, removed by --include-unregistered past --older-than when its
+// marker names this project and no live terminal. gc never lists any other
+// discard, and the line says so instead of promising it.
+func discardNext(discard string, env platform.Env, cwd string) string {
 	if gcUnregisteredOffers(discard, env, cwd) {
-		next = "gc --include-unregistered removes it once older than --older-than"
+		return "nothing else to do now: the orchestrator's 'soho gc --yes --include-unregistered' removes it once it is older than --older-than and the terminal that made it is gone"
 	}
-	_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s; %s)\n", discard, cause, next)
+	return "nothing else to do now: soho gc does not list it, so name it in the report and the orchestrator removes it by hand"
 }
 
 // gcUnregisteredOffers reports whether gcUnregistered lists path, while it
@@ -1225,6 +1269,10 @@ func copiesAdd(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		return 2
 	}
 	resolved, err := filepath.EvalSymlinks(path)
+	if isDiscardName(path) || (err == nil && isDiscardName(resolved)) {
+		_, _ = fmt.Fprintf(platform.Stderr, "copies add: refusing '%s': it is what a removal left behind, not a copy; %s\n", path, discardNext(path, env, cwd))
+		return 2
+	}
 	if err != nil || !isExistingDir(resolved) {
 		_, _ = fmt.Fprintf(platform.Stderr, "copies add: refusing '%s': not an existing directory\n", path)
 		return 2
@@ -1619,7 +1667,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		}
 		guarded[cand.path] = held
 	}
-	unregistered := gcUnregistered(env, rows, now, threshold, cwd)
+	unregistered := gcUnregistered(env, rows, now, threshold, cwd, svc)
 	orphanProcs := gcProjectOrphans(sd, procRows, env, cwd)
 	// Worker-exit roots are scanned with the same reads: darwin/linux only,
 	// under the /tmp literal, and measured before anything is printed or
@@ -2319,11 +2367,12 @@ func (listing *gcUnregisteredListing) summary() {
 	_, _ = fmt.Fprintf(platform.Stdout, "%d unregistered %s of other projects (%s) %s not listed; 'soho gc --verbose' lists them\n", listing.count, noun, humanSize(listing.size), verb)
 }
 
-// unregisteredHasThisProject reports whether at least one unregistered copy
-// may be removed (its marker names the current project).
+// unregisteredHasThisProject reports whether the marker of at least one
+// unregistered copy names the current project, a copy kept for its live
+// terminal included.
 func unregisteredHasThisProject(entries []gcUnregisteredCopy) bool {
 	for _, entry := range entries {
-		if entry.origin == originThisProject {
+		if strings.HasPrefix(entry.origin, originThisProject) {
 			return true
 		}
 	}
@@ -2386,7 +2435,7 @@ func sameOriginProject(marker, current string) bool {
 // carries the class of the marker beside it, computed against the git
 // common dir of cwd (the current project's identity; "" when cwd is not in
 // a git repository).
-func gcUnregistered(env platform.Env, rows []core.CopyRow, now time.Time, threshold time.Duration, cwd string) []gcUnregisteredCopy {
+func gcUnregistered(env platform.Env, rows []core.CopyRow, now time.Time, threshold time.Duration, cwd string, svc transport.Services) []gcUnregisteredCopy {
 	current := ""
 	if project, err := gitCommonDirResolved(cwd, env); err == nil {
 		current = project
@@ -2394,9 +2443,38 @@ func gcUnregistered(env platform.Env, rows []core.CopyRow, now time.Time, thresh
 	entries := core.UnregisteredCopies(mutationCopyScanDirs(env, cwd), rows, now, threshold)
 	out := make([]gcUnregisteredCopy, 0, len(entries))
 	for _, entry := range entries {
-		out = append(out, gcUnregisteredCopy{path: entry.Path, age: entry.Age, origin: copyOrigin(entry.Path, current)})
+		origin := copyOrigin(entry.Path, current)
+		if origin == originThisProject {
+			origin += markerTerminalHolds(entry.Path, env, svc)
+		}
+		out = append(out, gcUnregisteredCopy{path: entry.Path, age: entry.Age, origin: origin})
 	}
 	return out
+}
+
+// markerTerminalHolds is what a copy of this project adds to its origin on
+// native Core when the terminal its marker names is live, or when the
+// listing could not say (SOH-921): two sessions of one project have
+// different state directories and the same project=, so the copy of a live
+// worker of the other session is unregistered here. The longer origin is
+// not originThisProject, so gc lists the copy and never removes it. A
+// marker without a terminal ("", or the "-" and "unverified" that stand for
+// an unidentified one) adds nothing.
+func markerTerminalHolds(path string, env platform.Env, svc transport.Services) string {
+	if env.Get("SOHO_TRANSPORT") != "hc" {
+		return ""
+	}
+	marker, ok := core.ReadCopyOriginMarkerFull(originMarkerPath(path))
+	if !ok || marker.Terminal == registrantUnverifiedPane {
+		return ""
+	}
+	switch terminalOwnership(svc, marker.Terminal) {
+	case terminalLive:
+		return "; its terminal " + marker.Terminal + " is live"
+	case terminalUnknown:
+		return "; its terminal " + marker.Terminal + " could not be checked"
+	}
+	return ""
 }
 
 // mutationCopyScanDirs deduplicates aliases so a copy is offered only once.

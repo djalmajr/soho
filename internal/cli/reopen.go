@@ -60,6 +60,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		}
 	}
 	sd := core.StateDirPath(ctx, env, cwd)
+	refuseSelfTarget("reopen", agent, sd, env)
 	line := core.RosterLine(sd, agent)
 	if line == "" {
 		message := fmt.Sprintf("agent '%s' is not in the roster", agent)

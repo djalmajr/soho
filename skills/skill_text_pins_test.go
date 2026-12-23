@@ -68,3 +68,28 @@ func TestRolesThatRunCommandsStopOnAChangedOutsideFile(t *testing.T) {
 		})
 	}
 }
+
+// TestSkillTextWorkerNeverReleasesItself pins what a worker does when the
+// removal of its copy fails (SOH-921): report the line and go on.
+func TestSkillTextWorkerNeverReleasesItself(t *testing.T) {
+	for rel, wants := range map[string][]string{
+		"roles/implementer.md":          {"copy that line to the report and go on", "never run `soho release`"},
+		"roles/critical-implementer.md": {"copy that line to the report and go on", "never run `soho release`"},
+		"roles/reviewer.md":             {"copy that line to the report and go on", "never run `soho release`"},
+		"roles/security-reviewer.md":    {"copy that line to the report and go on", "never run `soho release`"},
+		"roles/tester.md":               {"copy that line to the report and go on", "never run `soho release`"},
+		"roles/tasker.md":               {"copy that line to the report and go on", "never run `soho release`"},
+		"SKILL.md":                      {"reports the printed line and goes on", "a worker cannot release itself"},
+		"references/commands.md":        {"the worker reports it and goes on", "a release of the terminal it runs in is refused (exit 2)"},
+	} {
+		data, err := os.ReadFile(filepath.Join("soho", filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range wants {
+			if !strings.Contains(string(data), want) {
+				t.Errorf("%s does not say %q", rel, want)
+			}
+		}
+	}
+}

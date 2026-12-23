@@ -351,7 +351,7 @@ func (f *procsFixture) run(t *testing.T, argv ...string) (int, string, string) {
 	oldOut, oldErr := platform.Stdout, platform.Stderr
 	var out, errOut bytes.Buffer
 	platform.Stdout, platform.Stderr = &out, &errOut
-	code := Run(argv, f.env)
+	code := Run(argv, orchestratorEnv(f.env, argv))
 	platform.Stdout, platform.Stderr = oldOut, oldErr
 	return code, out.String(), errOut.String()
 }
@@ -980,7 +980,7 @@ func (f *procsFixture) runWithEnv(t *testing.T, env platform.Env, argv ...string
 	oldOut, oldErr := platform.Stdout, platform.Stderr
 	var out, errOut bytes.Buffer
 	platform.Stdout, platform.Stderr = &out, &errOut
-	code := Run(argv, env)
+	code := Run(argv, orchestratorEnv(env, argv))
 	platform.Stdout, platform.Stderr = oldOut, oldErr
 	return code, out.String(), errOut.String()
 }
