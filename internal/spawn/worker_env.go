@@ -12,11 +12,13 @@ package spawn
 // Windows applies the family: environment values carry no list separator.
 
 import (
+	"fmt"
 	"sort"
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/text"
 )
 
 const (
@@ -231,14 +233,14 @@ func effectivePreSpawnEnv(env platform.Env, o *spawnOptions) platform.Env {
 //
 // Native Core does not send the caller's own profile variable to the worker,
 // so a CLAUDE_CONFIG_DIR or CODEX_HOME that only the caller has does not
-// count there. A dropped PATH stays: soho finds its own tools (git, sqlite3,
+// count there, unless the worker starts through the login shell: the shell
+// profile then sets the variable again, and the caller's value is the best
+// evidence of what it sets (callerProfileAccount). A dropped PATH stays: soho finds its own tools (git, sqlite3,
 // the assistant's CLI) with it, and it names no account.
 func workerLaunchEnv(o *spawnOptions, kind string, env platform.Env) platform.Env {
 	out := platform.Env(configDirOverrides(*o, kind, effectivePreSpawnEnv(env, o))).Clone()
-	if name, ok := configDirEnvName(kind); ok && env.Get("SOHO_TRANSPORT") == "hc" && o.configDir == "" {
-		if _, sent := preSpawnEnvOverrides(o)[name]; !sent {
-			delete(out, name)
-		}
+	if name, unsent := unsentProfileVariable(o, kind, env); unsent && o.loginShell == "" {
+		delete(out, name)
 	}
 	for name := range out {
 		if name != "PATH" && envDropRemoves(o.envDrop, name, platform.Current()) {
@@ -246,6 +248,43 @@ func workerLaunchEnv(o *spawnOptions, kind string, env platform.Env) platform.En
 		}
 	}
 	return out
+}
+
+// unsentProfileVariable names the profile variable of kind, and reports
+// whether native Core starts the worker without any channel that sends it.
+func unsentProfileVariable(o *spawnOptions, kind string, env platform.Env) (string, bool) {
+	name, ok := configDirEnvName(kind)
+	if !ok || env.Get("SOHO_TRANSPORT") != "hc" || o.configDir != "" {
+		return name, false
+	}
+	_, sent := preSpawnEnvOverrides(o)[name]
+	return name, !sent
+}
+
+// callerProfileAccount is the profile folder soho takes from the caller only
+// because the login shell probably sets it again, or "" when the folder is
+// known: a channel sends it, --env-drop removes it after the profile, or the
+// caller has none.
+func callerProfileAccount(o *spawnOptions, kind string, env platform.Env) string {
+	name, unsent := unsentProfileVariable(o, kind, env)
+	if !unsent || o.loginShell == "" {
+		return ""
+	}
+	return workerLaunchEnv(o, kind, env).Get(name)
+}
+
+// codexAccountLoginShellNote is the line of a codex launch whose account soho
+// cannot be sure of, like the note of the Claude trust line.
+const codexAccountLoginShellNote = "spawn: codex account: soho reads %s for '%s'; login_shell=on: the shell profile decides, and one that does not set CODEX_HOME to this folder makes the worker read another one\n"
+
+// noteCodexLoginShellAccount prints that line for a fresh codex launch.
+func noteCodexLoginShellAccount(o *spawnOptions, kind string, env platform.Env) {
+	if kind != "codex" {
+		return
+	}
+	if folder := callerProfileAccount(o, kind, env); folder != "" {
+		_, _ = fmt.Fprintf(platform.Stderr, o.loginShellSetting.NameKey(codexAccountLoginShellNote), text.QuoteControls(folder), text.QuoteControls(o.name))
+	}
 }
 
 // envDropRemoves reports whether the --env-drop names remove name from the

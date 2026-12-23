@@ -4163,6 +4163,9 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		}
 	}
 	refuseLegacyOpenCodeModel(o, kind, ctx, env, warn)
+	if !admissionOnly {
+		noteCodexLoginShellAccount(&o, kind, env)
+	}
 	if kind == "grok" && kinds.GrokClaudeHooksRisk(workerLaunchEnv(&o, kind, env), platform.ProjectRoot(env, o.cwd)) == kinds.GrokHooksWarn {
 		warnOnce("grok-claude-hooks", kinds.GrokClaudeHooksWarningText, ctx, env, o.cwd, admissionOnly, warn)
 	}

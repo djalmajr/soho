@@ -215,6 +215,35 @@ func TestDoctorAccountFolderThatCannotBeUsed(t *testing.T) {
 	}
 }
 
+// An existing folder with a control character is checked, and its name is
+// escaped in every line about it.
+func TestDoctorAccountFolderNameIsEscaped(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("Windows file names cannot hold control characters")
+	}
+	const name, shown = "a\x1b[31mb", `a\x1b[31mb`
+	for kind, wants := range map[string][]string{
+		"claude": {missingHook + "ROOT/settings.json:"},
+		"codex":  {"include_only in ROOT/config.toml drops SOHO_* variables", "codex: shell_environment_policy in ROOT/config.toml drops HERDR_* ("},
+	} {
+		t.Run(kind, func(t *testing.T) {
+			f := newAccountsFixture(t, lanesOn(kind))
+			dir := f.folder(t, name)
+			f.set("lane_review_config_dir", dir)
+			f.write(t, filepath.Join(dir, "config.toml"), "[shell_environment_policy]\ninclude_only = ['PATH']\n")
+			out := f.run(t)
+			for _, want := range wants {
+				if want = strings.ReplaceAll(want, "ROOT", filepath.Join(f.root, shown)); countLines(out, want) != 1 {
+					t.Errorf("want one line %q:\n%q", want, out)
+				}
+			}
+			if strings.Contains(out, "\x1b") {
+				t.Errorf("a raw control character:\n%q", out)
+			}
+		})
+	}
+}
+
 func TestDoctorCodexPolicyOfEachAccount(t *testing.T) {
 	const drops = "[shell_environment_policy]\ninclude_only = ['PATH']\n"
 	f := newAccountsFixture(t, lanesOn("codex"))

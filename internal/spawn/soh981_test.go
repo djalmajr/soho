@@ -98,9 +98,21 @@ func TestWorkerEnvCodexCatalogOfTheAccount(t *testing.T) {
 
 // The message about an unlisted model names the catalog that was read.
 func TestConfigDirCodexUnlistedModelNamesTheCatalog(t *testing.T) {
+	folders := map[string]string{"account": "account"}
+	if runtime.GOOS != "windows" {
+		folders["a\x1b[31mb"] = `a\x1b[31mb`
+	}
+	for name, shown := range folders {
+		t.Run(shown, func(t *testing.T) { codexUnlistedModelLine(t, name, shown) })
+	}
+}
+
+func codexUnlistedModelLine(t *testing.T, name, shown string) {
+	t.Helper()
 	cwd, bin, _, env, ctx := hcSpawnFixture(t, "reviewer", "codex")
 	writeCodexCatalog(t, filepath.Join(env["HOME"], ".codex"), "gpt-home", "max")
-	dir := writeCodexCatalog(t, filepath.Join(t.TempDir(), "account"), "gpt-other", "max")
+	root := t.TempDir()
+	dir := writeCodexCatalog(t, filepath.Join(root, name), "gpt-other", "max")
 	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "codex", "idle")})
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)
@@ -108,7 +120,7 @@ func TestConfigDirCodexUnlistedModelNamesTheCatalog(t *testing.T) {
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 	seedWorkerExitReceipt(t, conn)
 	_, stderr, _ := spawnHcWithConn(t, bin, []string{"reviewer", "--config-dir", dir, "--model", "gpt-home", "--effort", "max"}, ctx, env, cwd, conn)
-	if want := "codex model gpt-home is not in " + filepath.Join(dir, "models_cache.json") + "; effort 'max' clamped to 'xhigh'"; !strings.Contains(stderr.String(), want) {
+	if want := "codex model gpt-home is not in " + filepath.Join(root, shown, "models_cache.json") + "; effort 'max' clamped to 'xhigh'"; !strings.Contains(stderr.String(), want) || strings.Contains(stderr.String(), "\x1b") {
 		t.Fatalf("stderr=%q want %q", stderr.String(), want)
 	}
 }
@@ -264,6 +276,146 @@ func TestWorkerEnvCodexMcpListOfTheAccount(t *testing.T) {
 	}
 	if len(calls) != 2 || calls[0].Env["CODEX_HOME"] != "" || calls[1].Env["CODEX_HOME"] != "/worker" {
 		t.Fatalf("listings=%+v, want one without CODEX_HOME and one with /worker", calls)
+	}
+}
+
+// TestSpawnLoginShellCodexAccount: through the login shell the shell profile
+// sets the caller's CODEX_HOME again, so the model, the effort limit and the
+// MCP arguments come from that account and one line says so. Every case where
+// the account is known has no line. Each account has its own model, top effort
+// and MCP server.
+func TestSpawnLoginShellCodexAccount(t *testing.T) {
+	skipLoginShellOnWindows(t)
+	type account struct{ model, effort, server string }
+	callerAccount := account{"gpt-9-shared", "max", "callersrv"}
+	homeAccount := account{"gpt-5-shared", "high", "homesrv"}
+	sentAccount := account{"gpt-7-shared", "medium", "sentsrv"}
+	const noteHead = "spawn: codex account: soho reads "
+	for _, tc := range []struct {
+		name, general, codex string
+		noCaller, sent, flag bool
+		drop                 []string
+		want                 account
+		noteKey              string
+	}{
+		{name: "general on", general: "on", want: callerAccount, noteKey: "login_shell"},
+		{name: "codex on", codex: "on", want: callerAccount, noteKey: "login_shell.codex"},
+		{name: "off", general: "off", want: homeAccount},
+		{name: "codex off over general on", general: "on", codex: "off", want: homeAccount},
+		{name: "worker.env sends it", general: "on", sent: true, want: sentAccount},
+		{name: "config_dir sends it", general: "on", flag: true, want: sentAccount},
+		{name: "dropped", general: "on", drop: []string{"CODEX_HOME"}, want: homeAccount},
+		{name: "HOME and CODEX_HOME dropped", general: "on", drop: []string{"HOME", "CODEX_HOME"}, want: homeAccount},
+		{name: "caller without the variable", general: "on", noCaller: true, want: homeAccount},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cwd, bin, _, env, ctx := hcSpawnFixture(t, "reviewer", "codex")
+			root, home := t.TempDir(), env["HOME"]
+			t.Cleanup(platform.SetCurrentUserHomeForTest(func() (string, error) { return home, nil }))
+			folders := map[string]account{filepath.Join(root, "caller"): callerAccount, filepath.Join(home, ".codex"): homeAccount, filepath.Join(root, "sent"): sentAccount}
+			// The real PATH lookup is not needed: the script uses only builtins.
+			script := "#!/bin/sh\ncase \"$*\" in *'mcp list'*) ;; *) exit 0;; esac\ncase \"$CODEX_HOME\" in\n"
+			for folder, a := range folders {
+				writeCodexCatalog(t, folder, a.model, a.effort)
+				pattern := "'" + folder + "'"
+				if a == homeAccount {
+					pattern = "''"
+				}
+				script += pattern + `) echo '[{"name":"` + a.server + `","enabled":true}]';;` + "\n"
+			}
+			codex := filepath.Join(bin, "codex")
+			if err := os.Remove(codex); err != nil {
+				t.Fatal(err)
+			}
+			writeAccountFile(t, codex, script+"esac\n")
+			if err := os.Chmod(codex, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			env["SHELL"] = "/bin/sh"
+			if tc.general != "" {
+				env["SOHO_LOGIN_SHELL"] = tc.general
+			}
+			if tc.codex != "" {
+				env["SOHO_LOGIN_SHELL_CODEX"] = tc.codex
+			}
+			if !tc.noCaller {
+				env["CODEX_HOME"] = filepath.Join(root, "caller")
+			}
+			args := []string{"reviewer", "--fresh", "--model", "shared", "--effort", "max", "--mcp", "none"}
+			if tc.sent {
+				setWorkerEnv(ctx, "CODEX_HOME", filepath.Join(root, "sent"))
+			}
+			if tc.flag {
+				args = append(args, "--config-dir", filepath.Join(root, "sent"))
+			}
+			for _, name := range tc.drop {
+				args = append(args, "--env-drop", name)
+			}
+			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "codex", "idle")})
+			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+				t.Fatal(err)
+			}
+			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+			seedWorkerExitReceipt(t, conn)
+			out, stderr, _ := spawnHcWithConn(t, bin, args, ctx, env, cwd, conn)
+			if !spawnJSONHasField(t, out.String(), `"model": "`+tc.want.model+`"`) {
+				t.Errorf("model: want %s: %s", tc.want.model, out)
+			}
+			if !spawnJSONHasField(t, out.String(), `"effort": "`+tc.want.effort+`"`) {
+				t.Errorf("effort: want %s: %s", tc.want.effort, out)
+			}
+			_, params := parseTerminalRunReq(t, conn.getWritten())
+			argv := strings.Join(runArgv(t, params), " ")
+			if !strings.Contains(argv, "mcp_servers."+tc.want.server+".enabled=false") || strings.Count(argv, "mcp_servers.") != 1 {
+				t.Errorf("MCP arguments: want only %s off: %s", tc.want.server, argv)
+			}
+			wantNote := ""
+			if tc.noteKey != "" {
+				wantNote = noteHead + env["CODEX_HOME"] + " for 'reviewer'; " + tc.noteKey + "=on: the shell profile decides, and one that does not set CODEX_HOME to this folder makes the worker read another one\n"
+			}
+			if got := strings.Count(stderr.String(), noteHead); wantNote == "" && got != 0 || wantNote != "" && (got != 1 || !strings.Contains(stderr.String(), wantNote)) {
+				t.Errorf("note: want %q once: %s", wantNote, stderr)
+			}
+		})
+	}
+}
+
+// TestTrustCodexRootWithoutHome: --env-drop HOME keeps the trust argument. The
+// home of the operating system's user then decides which roots are refused.
+func TestTrustCodexRootWithoutHome(t *testing.T) {
+	for _, tc := range []struct {
+		name     string
+		drop     []string
+		userHome string // "" is an operating system without a home for the user
+		trusted  bool
+	}{
+		{"HOME dropped", []string{"HOME"}, "home", true},
+		{"HOME and CODEX_HOME dropped", []string{"HOME", "CODEX_HOME"}, "home", true},
+		{"the root is the user's home", []string{"HOME"}, "repo", false},
+		{"no home at all", []string{"HOME"}, "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			base, env := trustTestEnv(t)
+			repo := trustRepo(t, base, "repo")
+			delete(env, "USERPROFILE")
+			env["SOHO_TRUST_CWD"], env["SOHO_NOWRITE"], env["CODEX_HOME"] = "on", "1", filepath.Join(base, "account")
+			t.Cleanup(platform.SetCurrentUserHomeForTest(func() (string, error) {
+				if tc.userHome == "" {
+					return "", os.ErrNotExist
+				}
+				return filepath.Join(base, tc.userHome), nil
+			}))
+			stubCodexHelp(t, false)
+			old, stderr := platform.Stderr, &strings.Builder{}
+			platform.Stderr = stderr
+			defer func() { platform.Stderr = old }()
+			o := spawnOptions{name: "w", role: "worker", cwd: repo, kind: "codex", approvals: "auto", mcp: "inherit", envDrop: tc.drop}
+			_, argv := freshSpawnArgs(o, "", "codex", &core.Config{Entries: map[string]core.ConfigEntry{}}, env, repo, core.RoleSettings{Kind: "codex"}, false)
+			trusted := strings.Contains(strings.Join(argv, " "), "trust_level='trusted'")
+			if trusted != tc.trusted || strings.Contains(stderr.String(), "trust_cwd:") == tc.trusted {
+				t.Fatalf("trusted=%v want %v: %s", trusted, tc.trusted, stderr)
+			}
+		})
 	}
 }
 
