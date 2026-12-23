@@ -9,6 +9,7 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -115,22 +116,41 @@ func TestHardVerifyPassChangesNothing(t *testing.T) {
 func TestHardVerifyNotRunIsAFailure(t *testing.T) {
 	dir := t.TempDir()
 	missing := filepath.Join(dir, "missing")
+	const (
+		correct = "send a correction"
+		maybe   = "if the line itself is wrong, dispatch a new brief, not an amendment"
+		newLine = "; dispatch a new brief, not an amendment, with the line fixed or removed"
+		repair  = "repair the environment and ask for a new report"
+	)
+	next := map[string][]string{
+		"shell syntax": {newLine}, "relative worktree": {newLine}, "malformed": {newLine},
+		"no worktree": {repair}, "timeout": {repair}, "no such program": {maybe, repair},
+		"failed": {correct, maybe}, "no test matched": {correct, maybe}, "blocked by scope": {correct},
+	}
 	for _, tc := range []struct{ name, report, brief, command, reason string }{
+		{"failed", hardCleanReport, verifyBrief(dir, "Hard verify: false → ok"), "false", "exit 1"},
 		{"shell syntax", hardCleanReport, verifyBrief(dir, "Hard verify: true && true → ok"), "true && true", "shell syntax"},
 		{"no worktree", hardCleanReport, verifyBrief(missing, "Hard verify: true → ok"), "true", "does not exist"},
 		{"relative worktree", hardCleanReport, verifyBrief("rel", "Hard verify: true → ok"), "true", "not an absolute path"},
 		{"timeout", hardCleanReport, verifyBrief(dir, "Hard verify: sleep 30 → ok"), "sleep 30", "timeout"},
 		{"no such program", hardCleanReport, verifyBrief(dir, "Hard verify: soh944-no-such-program → ok"), "soh944-no-such-program", "start failed"},
 		{"no test matched", hardCleanReport, verifyBrief(dir, "Hard verify: echo go test -run X [no test files] testing: warning: no tests to run → ok"), "echo go test -run X [no test files] testing: warning: no tests to run", "no test matched"},
-		{"changed nothing", hardCleanReport + "\n## Files changed\n\n- None\n", verifyBrief(dir, "Hard verify: true → ok"), "true", "changed nothing"},
 		{"blocked by scope", hardCleanReport + "- x [partial] blocked-by-scope: a.go:1 — change it\n", verifyBrief(dir, "Hard verify: true → ok"), "true", "blocked by scope"},
 		{"malformed", hardCleanReport, verifyBrief(dir, "Hard verify: true"), "true", "malformed"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := hardFixture(t, metricsImplementerRoster, tc.report, tc.brief)
 			f.set("verify_timeout_seconds", "1")
-			out, _, _, code := f.run(t)
+			out, errText, _, code := f.run(t)
 			hardWant(t, out, code, tc.command, tc.reason)
+			// The warning names what to do in this case, and nothing else.
+			_, advice, _ := strings.Cut(errText, "The report cannot be accepted: ")
+			advice = "; " + advice
+			for _, part := range []string{correct, maybe, newLine, repair} {
+				if got := strings.Contains(advice, part); got != slices.Contains(next[tc.name], part) {
+					t.Fatalf("advice %q: holds %q = %v", advice, part, got)
+				}
+			}
 			// The reason is kept with the result.
 			out, _, _, code = f.run(t)
 			hardWant(t, out, code, tc.command, tc.reason)
@@ -240,9 +260,9 @@ func TestHardVerifyConcurrentWaitsRunOnce(t *testing.T) {
 	}
 }
 
-func TestHardVerifyInterruptedOrUnreadableRunFails(t *testing.T) {
+func TestHardVerifyUnreadableRecordFails(t *testing.T) {
 	for _, tc := range []struct{ name, edit, reason string }{
-		{"died in the middle", `"state":"running"`, "ended before the check finished"},
+		{"unknown state", `"state":"other"`, "unknown state"},
 		{"corrupt", "", "cannot be read"},
 		{"other version", `"version":9`, "cannot be read"},
 		{"line missing", `"items":[]`, "does not name this line"},
@@ -253,13 +273,7 @@ func TestHardVerifyInterruptedOrUnreadableRunFails(t *testing.T) {
 			if _, _, _, code := f.run(t); code != 0 {
 				t.Fatalf("control exit = %d", code)
 			}
-			files, _ := filepath.Glob(filepath.Join(f.sd, "wait", "worker.hard-verify-*"))
-			record := ""
-			for _, file := range files {
-				if !strings.HasSuffix(file, "-warned") && !strings.HasSuffix(file, ".lock") {
-					record = file
-				}
-			}
+			record := hardRecord(t, f)
 			raw, err := os.ReadFile(record)
 			if err != nil {
 				t.Fatal(err)
@@ -372,6 +386,10 @@ func TestHardVerifyAmendmentKeepsTheOriginalLines(t *testing.T) {
 	out, _, _, code := f.run(t)
 	hardWant(t, out, code, "false", "exit 1")
 	pointer()
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(f.report, later, later); err != nil {
+		t.Fatal(err)
+	}
 	if out, _, _, code := f.run(t); code != 0 {
 		t.Fatalf("a new task inherited a line of another one: exit %d %s", code, out)
 	}
@@ -488,6 +506,261 @@ func TestHardVerifyRankAcrossAgents(t *testing.T) {
 					t.Fatalf("exit = %d, want %d: %s %s", code, tc.want, out, errText)
 				}
 			})
+		}
+	}
+}
+
+// hardRecord is the kept result of the fixture's one report.
+func hardRecord(t *testing.T, f *verifyFixture) string {
+	t.Helper()
+	files, err := filepath.Glob(filepath.Join(f.sd, "wait", "worker.hard-verify-*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, file := range files {
+		if !strings.HasSuffix(file, "-warned") && !strings.HasSuffix(file, ".lock") {
+			return file
+		}
+	}
+	t.Fatal("no kept result")
+	return ""
+}
+
+// hardSetRunning leaves the record as a killed wait does.
+func hardSetRunning(t *testing.T, record string) {
+	t.Helper()
+	raw, err := os.ReadFile(record)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var fields map[string]any
+	if err := json.Unmarshal(raw, &fields); err != nil {
+		t.Fatal(err)
+	}
+	fields["state"], fields["items"] = "running", nil
+	edited, _ := json.Marshal(fields)
+	if err := os.WriteFile(record, edited, 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// A wait that was killed left the record running: the next wait runs the
+// lines, and only while nobody holds the lock.
+func TestHardVerifyKilledRunRunsAgain(t *testing.T) {
+	dir := t.TempDir()
+	f := hardFixture(t, metricsImplementerRoster, hardCleanReport, verifyBrief(dir, "Hard verify: "+hardCounted(dir)+" → ok"))
+	f.run(t)
+	record := hardRecord(t, f)
+	hardSetRunning(t, record)
+	unlock, err := core.TryLockPath(record + ".lock")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		out  string
+		code int
+	}
+	done := make(chan result, 1)
+	go func() {
+		out, _, _, code := f.run(t)
+		done <- result{out, code}
+	}()
+	time.Sleep(700 * time.Millisecond)
+	held := hardRuns(t, dir)
+	select {
+	case got := <-done:
+		t.Fatalf("a wait answered while another one held the check: %+v", got)
+	default:
+	}
+	unlock()
+	got := <-done
+	if held != 1 || got.code != 0 || hardFailed(t, got.out) != nil || hardRuns(t, dir) != 2 {
+		t.Fatalf("held runs %d, exit %d, runs %d: %s", held, got.code, hardRuns(t, dir), got.out)
+	}
+	if _, _, _, code := f.run(t); code != 0 || hardRuns(t, dir) != 2 {
+		t.Fatalf("the second result was not kept: exit %d, %d runs", code, hardRuns(t, dir))
+	}
+}
+
+// The child terminals of a killed wait can outlast it, so the next run takes
+// other names and then removes the finished ones.
+func TestHardVerifyKilledRunTakesOtherChildNames(t *testing.T) {
+	resetVerifyConfigWarned(t)
+	runner := &fakeVerifyRunner{address: "addr-1"}
+	installVerifyCoreServices(t, runner)
+	f := newVerifyFixture(t, metricsImplementerRoster, hardCleanReport, verifyBrief(t.TempDir(), "Hard verify: probe → ok\nHard verify: probe two → ok"))
+	env := f.env.Clone()
+	env["HC_TERMINAL_ID"] = "t1"
+	check := func() []hardVerifyItem {
+		return checkHardVerify(f.sd, "worker", f.report, "implementer", jsonjs.O(), f.ctx, env, "").Failed
+	}
+	if got := check(); len(got) != 0 {
+		t.Fatalf("control: %+v", got)
+	}
+	hardSetRunning(t, hardRecord(t, f))
+	runner.removed = nil
+	if got := check(); len(got) != 0 {
+		t.Fatalf("second run: %+v", got)
+	}
+	names := []string{}
+	for _, run := range runner.runs {
+		names = append(names, run.Name)
+	}
+	if fmt.Sprint(names) != "[verify-worker-1 verify-worker-2 verify-worker-3 verify-worker-4]" {
+		t.Fatalf("child names = %v", names)
+	}
+	if !slices.Contains(runner.removed, "verify-worker-1") || !slices.Contains(runner.removed, "verify-worker-2") {
+		t.Fatalf("the children of the killed run stay: removed %v", runner.removed)
+	}
+}
+
+// A report that changed no file runs the lines, and their result decides.
+func TestHardVerifyReportThatChangedNothingRuns(t *testing.T) {
+	report := hardCleanReport + "\n## Files changed\n\n- None\n"
+	for expect, want := range map[string]int{"ok": 0, "exit 9": 16} {
+		dir := t.TempDir()
+		f := hardFixture(t, metricsImplementerRoster, report, verifyBrief(dir, "Hard verify: "+hardCounted(dir)+" → "+expect))
+		if out, _, _, code := f.run(t); code != want || hardRuns(t, dir) != 1 {
+			t.Fatalf("%s: exit %d, %d runs: %s", expect, code, hardRuns(t, dir), out)
+		}
+	}
+}
+
+// hardRename makes the fixture's report one the worker wrote under another
+// dispatch-shaped name, and returns the dispatched path.
+func hardRename(t *testing.T, f *verifyFixture, brief string) string {
+	t.Helper()
+	dir := filepath.Dir(f.report)
+	dispatched := filepath.Join(dir, "worker-20261223T100000.md")
+	renamed := filepath.Join(dir, "worker-20261223T110000.md")
+	for _, err := range []error{
+		os.Rename(f.report, renamed),
+		os.Remove(filepath.Join(dir, "worker.brief.md")),
+		os.WriteFile(filepath.Join(dir, "worker-20261223T100000.brief.md"), []byte(brief), 0o600),
+		os.WriteFile(core.LastReportPath(f.sd, "worker"), []byte(dispatched+"\n"), 0o600),
+	} {
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	later := time.Now().Add(time.Hour)
+	if err := os.Chtimes(renamed, later, later); err != nil {
+		t.Fatal(err)
+	}
+	f.report = renamed
+	return dispatched
+}
+
+func TestHardVerifyRenamedReport(t *testing.T) {
+	dir := t.TempDir()
+	brief := verifyBrief(dir, "Hard verify: false → ok")
+	f := hardFixture(t, metricsImplementerRoster, hardCleanReport, brief)
+	hardRename(t, f, brief)
+	// The other name can be the one of an earlier task, with its own brief:
+	// the dispatched task decides.
+	for _, stale := range []string{"", verifyBrief(dir, "")} {
+		if stale != "" {
+			if err := os.WriteFile(strings.TrimSuffix(f.report, ".md")+".brief.md", []byte(stale), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}
+		out, _, _, code := f.run(t)
+		hardWant(t, out, code, "false", "exit 1")
+		if got := verifyDoneLine(t, out)["report"]; got != f.report {
+			t.Fatalf("settled %v, want the renamed %s", got, f.report)
+		}
+		if err := os.Remove(hardRecord(t, f)); err != nil {
+			t.Fatal(err)
+		}
+	}
+}
+
+func TestHardVerifyRenamedAmendment(t *testing.T) {
+	dir := t.TempDir()
+	f := hardFixture(t, metricsImplementerRoster, hardCleanReport, "x")
+	dispatched := hardRename(t, f, verifyBrief(dir, "Hard verify: true → ok"))
+	original := filepath.Join(filepath.Dir(f.report), "worker-20261223T090000.md")
+	if err := os.WriteFile(strings.TrimSuffix(original, ".md")+".brief.md", []byte(verifyBrief(dir, "Hard verify: false → ok")), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := taskreport.WriteTaskReportPointer(f.sd, "worker", jsonjs.O("version", 1, "task_report", filepath.Join(f.sd, "reports", "worker.current.md"), "current", dispatched, "history", []any{original}, "role", "implementer")); err != nil {
+		t.Fatal(err)
+	}
+	out, _, _, code := f.run(t)
+	hardWant(t, out, code, "false", "exit 1")
+}
+
+// A task without kept lines: the failure an earlier wait kept still refuses
+// the report when the brief is gone or lost its line, and a kept pass stays.
+func TestHardVerifyKeptResultOutlivesTheBrief(t *testing.T) {
+	for _, tc := range []struct {
+		name, line, edited string
+		later              bool
+		want               int
+	}{
+		{"failed, brief gone", "false → ok", "", false, 16},
+		{"failed, line removed", "false → ok", "Hard verify: true → ok", false, 16},
+		{"failed, brief gone, report rewritten", "false → ok", "", true, 16},
+		{"passed, brief gone", "true → ok", "", false, 0},
+		{"passed, another line", "true → ok", "Hard verify: false → ok", false, 16},
+		{"passed, another line that passes", "true → ok", "Hard verify: echo hi → ok", false, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			f := hardFixture(t, metricsImplementerRoster, hardCleanReport, verifyBrief(dir, "Hard verify: "+tc.line))
+			f.run(t)
+			brief := filepath.Join(filepath.Dir(f.report), "worker.brief.md")
+			err := os.Remove(brief)
+			if tc.edited != "" {
+				err = os.WriteFile(brief, []byte(verifyBrief(dir, tc.edited)), 0o600)
+			}
+			if tc.later && err == nil {
+				later := time.Now().Add(time.Hour)
+				err = os.Chtimes(f.report, later, later)
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			out, _, _, code := f.run(t)
+			if code != tc.want || (hardFailed(t, out) != nil) != (tc.want == 16) {
+				t.Fatalf("exit %d, want %d: %s", code, tc.want, out)
+			}
+		})
+	}
+}
+
+// A task the dispatch marked fails when its kept lines are missing or
+// unreadable, also without a brief that says so.
+func TestHardVerifyMarkedTaskWithoutLinesFails(t *testing.T) {
+	for _, damaged := range []bool{false, true} {
+		dir := t.TempDir()
+		f := hardFixture(t, metricsImplementerRoster, hardCleanReport, verifyBrief(dir, ""))
+		mark, err := KeepHardVerifyLines(f.sd, "worker", f.report, verifyBrief(dir, "Hard verify: true → ok"), HardVerifyTask{})
+		if err != nil || !mark {
+			t.Fatalf("mark = %v, %v", mark, err)
+		}
+		if err := taskreport.WriteTaskReportPointer(f.sd, "worker", jsonjs.O("version", 1, "task_report", f.report, "current", f.report, "history", []any{}, "role", "implementer", HardVerifyKey, 1)); err != nil {
+			t.Fatal(err)
+		}
+		if out, _, _, code := f.run(t); code != 0 {
+			t.Fatalf("control: exit %d: %s", code, out)
+		}
+		files, _ := filepath.Glob(filepath.Join(f.sd, "wait", "worker.hard-lines-*"))
+		if len(files) != 1 {
+			t.Fatalf("kept lines = %v", files)
+		}
+		if damaged {
+			err = os.WriteFile(files[0], []byte("{}"), 0o600)
+		} else {
+			err = os.Remove(files[0])
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		out, errText, _, code := f.run(t)
+		hardWant(t, out, code, "", "cannot be read")
+		if !strings.Contains(errText, "dispatch the brief again, not as an amendment") {
+			t.Fatalf("stderr = %q", errText)
 		}
 	}
 }

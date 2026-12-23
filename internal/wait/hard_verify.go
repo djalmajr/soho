@@ -3,16 +3,24 @@
 // wait's exit code: anything other than verified makes a done report exit
 // HardVerifyExit, and `soho accept` refuses it.
 //
+// The dispatch keeps the lines themselves before it sends the task, in
+// <state>/wait/<agent>.hard-lines-<hash of the report path>, and marks the
+// task pointer. The settle reads them from there, so a brief that is gone or
+// edited changes nothing. Only a task without either (an older binary sent
+// it) reads the composed brief.
+//
 // Every path that cannot prove a pass is a failure. The result is kept in
 // <state>/wait/<agent>.hard-verify-<hash of the report path>, tied to the
 // identity of the report file, so a later wait answers from the record
 // without running anything. A lock the OS drops with its process serializes
 // the waits on one report: the loser reads the winner's result, and a record
-// still marked running after the lock is free means the run died.
+// still marked running after the lock is free means the run died, so the
+// lines run again.
 
 package wait
 
 import (
+	"context"
 	"crypto/sha256"
 	"encoding/hex"
 	"encoding/json"
@@ -30,6 +38,7 @@ import (
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
+	"github.com/djalmajr/soho/internal/transport"
 )
 
 // HardVerifyExit is the exit code of a wait on a done report whose
@@ -51,10 +60,14 @@ type hardVerifyItem struct {
 	Reason  string `json:"reason,omitempty"`
 }
 
-// hardVerifyRecord is the kept result of one report.
+// hardVerifyRecord is the kept result of one report. Report is the identity
+// of the report file alone, Identity adds the lines it answers. Attempt
+// counts the earlier runs of the same report that died.
 type hardVerifyRecord struct {
 	Version  int              `json:"version"`
 	Identity string           `json:"identity"`
+	Report   string           `json:"report"`
+	Attempt  int              `json:"attempt,omitempty"`
 	State    string           `json:"state"`
 	Items    []hardVerifyItem `json:"items"`
 	Log      string           `json:"log,omitempty"`
@@ -69,19 +82,42 @@ type hardVerifyOutcome struct {
 	Identity string
 }
 
-// hardVerifyPlan is what the briefs of the task declare: the lines to run,
-// the malformed ones (they never run, so they never pass) and the body whose
-// Worktree: line applies.
+// HardVerifyKey is the task pointer field that says the dispatch kept Hard
+// verify: lines for the task.
+const HardVerifyKey = "hard_verify"
+
+// hardVerifyLines is what the dispatch keeps: every line that holds for the
+// task, its Worktree: line and the number of the first item, after the
+// Verify: lines of the same brief.
+type hardVerifyLines struct {
+	Version   int                  `json:"version"`
+	Worktree  string               `json:"worktree"`
+	First     int                  `json:"first"`
+	Lines     []briefverify.Verify `json:"lines"`
+	Malformed []hardVerifyItem     `json:"malformed"`
+}
+
+// hardVerifyPlan is what a task declares: the lines to run, the malformed
+// ones (they never run, so they never pass), the body whose Worktree: line
+// applies and the number of the first item. lost says why the lines of a
+// task that has some cannot be read.
 type hardVerifyPlan struct {
 	lines     []briefverify.Verify
 	malformed []hardVerifyItem
 	body      string
+	first     int
+	lost      string
 }
 
-func (p hardVerifyPlan) empty() bool { return len(p.lines)+len(p.malformed) == 0 }
+func (p hardVerifyPlan) empty() bool { return p.lost == "" && len(p.lines)+len(p.malformed) == 0 }
+
+func (p hardVerifyPlan) total() int { return len(p.failAll("")) }
 
 // failAll is every declared line not-run for one reason.
 func (p hardVerifyPlan) failAll(reason string) []hardVerifyItem {
+	if p.lost != "" {
+		return []hardVerifyItem{{Status: "not-run", Reason: p.lost}}
+	}
 	items := make([]hardVerifyItem, 0, len(p.lines)+len(p.malformed))
 	for _, v := range p.lines {
 		items = append(items, hardVerifyItem{Line: v.Line, Command: v.Command, Status: "not-run", Reason: reason})
@@ -89,53 +125,137 @@ func (p hardVerifyPlan) failAll(reason string) []hardVerifyItem {
 	return append(items, p.malformed...)
 }
 
-// readHardVerifyPlan collects the hard lines that hold for a report: those
-// of its own brief and, for an amendment, those of every earlier brief of the
-// same task, because an amendment leaves the rest of the brief in force. A
-// report settled under another name reads the brief of the dispatched path.
+// add joins the lines of one composed brief to the plan.
+func (p *hardVerifyPlan) add(body string) {
+	verifies, malformed := briefverify.ParseHard(body)
+	for _, v := range verifies {
+		if !slices.ContainsFunc(p.lines, func(have briefverify.Verify) bool {
+			have.Line = v.Line
+			return have == v
+		}) {
+			p.lines = append(p.lines, v)
+		}
+	}
+	lines := strings.Split(body, "\n")
+	for _, m := range malformed {
+		raw := strings.TrimSpace(strings.TrimPrefix(lines[m.Line-1], "Hard verify:"))
+		p.malformed = append(p.malformed, hardVerifyItem{Line: m.Line, Command: raw, Status: "not-run", Reason: hardVerifyMalformed + m.Reason})
+	}
+}
+
+// setBody names the brief whose Worktree: line and Verify: count apply.
+func (p *hardVerifyPlan) setBody(body string) {
+	soft, _ := briefverify.Parse(body)
+	p.body, p.first = body, 1+len(soft)
+}
+
+// readHardVerifyPlan returns the lines that hold for a report. A report that
+// settled under another name answers for the dispatched one, so the task is
+// always the dispatched path. Its kept lines decide; a task marked without
+// readable lines is lost.
 func readHardVerifyPlan(sd, agent, report string) hardVerifyPlan {
-	current := ""
+	task := core.LastReport(sd, agent)
+	if task == "" {
+		task = report
+	}
+	current, marked := "", false
 	var history []any
 	if pointer := taskreport.ReadTaskReportPointer(sd, agent); pointer != nil {
 		current, _ = sidecarString(pointer, "current")
 		value, _ := pointer.Get("history")
 		history, _ = value.([]any)
+		_, marked = pointer.Get(HardVerifyKey)
 	}
-	last := core.LastReport(sd, agent)
-	plan := hardVerifyPlan{body: composedBriefBody(sd, report)}
-	if plan.body == "" && last != "" && last != report {
-		plan.body = composedBriefBody(sd, last)
+	open := current != "" && (current == report || current == task)
+	raw, err := os.ReadFile(hardVerifyLinesFile(sd, agent, task))
+	switch {
+	case err == nil:
+		var kept hardVerifyLines
+		if json.Unmarshal(raw, &kept) != nil || kept.Version != 1 || kept.First < 1 || len(kept.Lines)+len(kept.Malformed) == 0 {
+			return hardVerifyPlan{lost: hardVerifyLost}
+		}
+		return hardVerifyPlan{lines: kept.Lines, malformed: kept.Malformed, body: kept.Worktree, first: kept.First}
+	case !errors.Is(err, os.ErrNotExist) || marked && open:
+		return hardVerifyPlan{lost: hardVerifyLost}
 	}
-	bodies := []string{}
+	return hardVerifyBriefPlan(sd, report, task, open, history)
+}
+
+// hardVerifyBriefPlan reads the lines from the composed briefs, for a task
+// an older binary sent: those of its own brief and, for an amendment, those
+// of every earlier brief of the same task, because an amendment leaves the
+// rest of the brief in force.
+func hardVerifyBriefPlan(sd, report, task string, open bool, history []any) hardVerifyPlan {
+	plan := hardVerifyPlan{}
+	body := composedBriefBody(sd, task)
+	if body == "" {
+		body = composedBriefBody(sd, report)
+	}
+	plan.setBody(body)
 	// The history belongs to this report only while the pointer names the
 	// task the wait follows.
-	if current != "" && (current == report || current == last) {
+	if open {
 		for _, member := range history {
-			if path, ok := member.(string); ok && path != "" && path != current {
-				bodies = append(bodies, composedBriefBody(sd, path))
+			if path, ok := member.(string); ok && path != "" && path != task {
+				plan.add(composedBriefBody(sd, path))
 			}
 		}
 	}
-	bodies = append(bodies, plan.body)
-	for _, body := range bodies {
-		verifies, malformed := briefverify.ParseHard(body)
-		for _, v := range verifies {
-			if !slices.ContainsFunc(plan.lines, func(have briefverify.Verify) bool {
-				have.Line = v.Line
-				return have == v
-			}) {
-				plan.lines = append(plan.lines, v)
-			}
-		}
-		if len(malformed) > 0 {
-			lines := strings.Split(body, "\n")
-			for _, m := range malformed {
-				raw := strings.TrimSpace(strings.TrimPrefix(lines[m.Line-1], "Hard verify:"))
-				plan.malformed = append(plan.malformed, hardVerifyItem{Line: m.Line, Command: raw, Status: "not-run", Reason: "malformed Hard verify line: " + m.Reason})
-			}
-		}
-	}
+	plan.add(body)
 	return plan
+}
+
+// HardVerifyTask is the obligation of one agent's open task, which an
+// amendment inherits.
+type HardVerifyTask struct{ plan hardVerifyPlan }
+
+// ReadHardVerifyTask reads the obligation of the open task.
+func ReadHardVerifyTask(sd, agent string) HardVerifyTask {
+	return HardVerifyTask{plan: readHardVerifyPlan(sd, agent, core.LastReport(sd, agent))}
+}
+
+// AmendRefusal says why the task cannot take an amendment for role, or "".
+// A role that never runs the lines would drop them, and lines that cannot be
+// read cannot be carried over.
+func (t HardVerifyTask) AmendRefusal(role string, env platform.Env, cwd string) string {
+	if t.plan.empty() {
+		return ""
+	}
+	if t.plan.lost != "" {
+		return t.plan.lost + "; dispatch a new brief, not an amendment"
+	}
+	if applies, _ := hardVerifyRole(role, env, cwd); !applies {
+		return fmt.Sprintf("the open task has %d Hard verify line(s), and role '%s' cannot edit, so it never runs them; amend with an edit role, or dispatch a new brief", t.plan.total(), role)
+	}
+	return ""
+}
+
+// KeepHardVerifyLines keeps the lines of the composed brief, after those the
+// amended task already has, and reports whether there are any. It runs
+// before the task pointer is published and before anything is sent.
+func KeepHardVerifyLines(sd, agent, report, composed string, prior HardVerifyTask) (bool, error) {
+	plan := hardVerifyPlan{lines: slices.Clone(prior.plan.lines), malformed: slices.Clone(prior.plan.malformed)}
+	plan.add(composed)
+	if plan.empty() {
+		return false, nil
+	}
+	plan.setBody(composed)
+	worktree, _ := verifyWorktreeLine(composed)
+	raw, err := json.Marshal(hardVerifyLines{Version: 1, Worktree: worktree, First: plan.first, Lines: plan.lines, Malformed: plan.malformed})
+	if err != nil {
+		return false, err
+	}
+	return true, platform.AtomicWrite(hardVerifyLinesFile(sd, agent, report), string(raw)+"\n")
+}
+
+// DropHardVerifyLines removes the kept lines of a task that was not sent.
+func DropHardVerifyLines(sd, agent, report string) {
+	_ = os.Remove(hardVerifyLinesFile(sd, agent, report))
+}
+
+func hardVerifyLinesFile(sd, agent, report string) string {
+	sum := sha256.Sum256([]byte(report))
+	return filepath.Join(sd, "wait", agent+".hard-lines-"+hex.EncodeToString(sum[:])[:16])
 }
 
 // hardVerifyRole reports whether the lines apply to the role, and a reason
@@ -157,22 +277,24 @@ func hardVerifyRole(role string, env platform.Env, cwd string) (applies bool, re
 // so does a pass.
 func checkHardVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *core.Config, env platform.Env, cwd string) hardVerifyOutcome {
 	plan := readHardVerifyPlan(sd, agent, report)
-	if plan.empty() {
-		return hardVerifyOutcome{}
-	}
-	applies, reason := hardVerifyRole(role, env, cwd)
-	if !applies {
-		return hardVerifyOutcome{}
-	}
-	out := hardVerifyOutcome{Total: len(plan.lines) + len(plan.malformed)}
-	if reason != "" {
-		out.Failed = plan.failAll(reason)
+	reportID, identity, unread := hardVerifyIdentity(sd, agent, report, plan)
+	out := hardVerifyOutcome{Total: plan.total(), Identity: identity}
+	if failed, total, log := keptHardVerifyFailure(sd, agent, report, reportID, plan); len(failed) > 0 {
+		out.Failed, out.Total, out.Log = failed, total, log
 	} else {
-		out.Identity, reason = hardVerifyIdentity(sd, agent, report, plan)
-		if reason != "" {
+		if plan.empty() {
+			return hardVerifyOutcome{}
+		}
+		applies, reason := hardVerifyRole(role, env, cwd)
+		switch {
+		case !applies:
+			return hardVerifyOutcome{}
+		case plan.lost != "" || reason != "":
 			out.Failed = plan.failAll(reason)
-		} else {
-			out.Failed, out.Log = settleHardVerify(sd, agent, report, plan, out.Identity, ctx, env)
+		case unread != "":
+			out.Failed = plan.failAll(unread)
+		default:
+			out.Failed, out.Log = settleHardVerify(sd, agent, report, plan, reportID, identity, ctx, env)
 		}
 	}
 	if len(out.Failed) == 0 {
@@ -189,10 +311,34 @@ func checkHardVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *c
 	return out
 }
 
+// keptHardVerifyFailure returns the failure an earlier wait kept for this
+// very report: it refuses the report whatever can still be read of the
+// brief. Without a plan, a record that proves no pass of this report is a
+// failure too, because only a report with hard lines has one.
+func keptHardVerifyFailure(sd, agent, report, reportID string, plan hardVerifyPlan) (failed []hardVerifyItem, total int, log string) {
+	rec, found, err := readHardVerifyRecord(hardVerifyFile(sd, agent, report))
+	if err == nil && !found {
+		return nil, 0, ""
+	}
+	same := err == nil && reportID != "" && rec.Report == reportID && rec.State == hardVerifyDone
+	if same {
+		for _, item := range rec.Items {
+			if item.Status != "verified" {
+				failed = append(failed, item)
+			}
+		}
+	}
+	proved := same && len(rec.Items) > 0
+	if len(failed) == 0 && plan.empty() && !proved {
+		return []hardVerifyItem{{Status: "not-run", Reason: hardVerifyLost}}, 1, ""
+	}
+	return failed, len(rec.Items), rec.Log
+}
+
 // settleHardVerify answers from the kept result, or takes the report's lock
 // and runs the lines. It returns the lines that did not pass and the evidence
 // directory.
-func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, identity string, ctx *core.Config, env platform.Env) ([]hardVerifyItem, string) {
+func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, reportID, identity string, ctx *core.Config, env platform.Env) ([]hardVerifyItem, string) {
 	file := hardVerifyFile(sd, agent, report)
 	if rec, found, err := readHardVerifyRecord(file); err == nil && found && rec.Identity == identity && rec.State == hardVerifyDone {
 		return hardVerifyFailures(plan, rec), rec.Log
@@ -223,29 +369,41 @@ func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, identity st
 	if err != nil {
 		return plan.failAll("the kept result cannot be read: " + err.Error()), ""
 	}
-	if found && rec.Identity == identity {
+	// The lock is free, so a record of this report that still says running
+	// belongs to a wait that was killed: its lines run again.
+	died := found && rec.Identity == identity && rec.State == hardVerifyRunning
+	if found && rec.Identity == identity && !died {
 		return hardVerifyFailures(plan, rec), rec.Log
+	}
+	attempt := 0
+	if died {
+		attempt = rec.Attempt + 1
 	}
 	// The Core path can end the process (an invalid SOHO_BIN), so it resolves
 	// before the record says that the run started.
 	child := verifyCorePath(ctx, env)
-	rec = hardVerifyRecord{Version: 1, Identity: identity, State: hardVerifyRunning}
+	rec = hardVerifyRecord{Version: 1, Identity: identity, Report: reportID, Attempt: attempt, State: hardVerifyRunning}
 	if err := writeHardVerifyRecord(file, rec); err != nil {
 		return plan.failAll("the result cannot be kept: " + err.Error()), ""
 	}
-	if skip := verifyReportSkipReason(verifyReportText(sd, agent, report)); skip != "" {
+	// A report that changed no file still runs the lines: their result decides.
+	if skip := verifyReportSkipReason(verifyReportText(sd, agent, report)); skip == verifySkipBlocked {
 		rec.Items = plan.failAll(skip)
 	} else {
-		first := 1
-		if soft, _ := briefverify.Parse(plan.body); len(soft) > 0 {
-			first += len(soft)
-		}
+		// The child terminals of a killed wait can still run, so another
+		// attempt takes other names.
+		first := plan.first + attempt*len(plan.lines)
 		var items []any
 		items, rec.Log = runVerifyItems(sd, agent, plan.body, plan.lines, first, child, ctx, env)
 		for _, entry := range items {
 			rec.Items = append(rec.Items, hardVerifyItemOf(entry))
 		}
 		rec.Items = append(rec.Items, plan.malformed...)
+		if child != nil {
+			for n := plan.first; n < first; n++ {
+				_ = child.runner.RemoveFinishedChild(context.Background(), verifyChildName(agent, n), transport.Call{})
+			}
+		}
 	}
 	rec.State = hardVerifyDone
 	if err := writeHardVerifyRecord(file, rec); err != nil {
@@ -255,10 +413,10 @@ func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, identity st
 }
 
 // hardVerifyFailures reads a record against the plan: every declared line
-// needs its own verified item. A record that never finished passes nothing.
+// needs its own verified item. A record in an unknown state passes nothing.
 func hardVerifyFailures(plan hardVerifyPlan, rec hardVerifyRecord) []hardVerifyItem {
 	if rec.State != hardVerifyDone {
-		return plan.failAll("an earlier wait ended before the check finished")
+		return plan.failAll("the kept result has an unknown state")
 	}
 	failed := []hardVerifyItem{}
 	// By position: two briefs of one task can hold the same command on the
@@ -289,26 +447,27 @@ func hardVerifyItemOf(entry any) hardVerifyItem {
 	return item
 }
 
-// hardVerifyIdentity ties a kept result to one report file and to the lines
+// hardVerifyIdentity ties a kept result to one report file, and to the lines
 // it answers: a path that is used again has another time or content.
-func hardVerifyIdentity(sd, agent, report string, plan hardVerifyPlan) (identity, reason string) {
+func hardVerifyIdentity(sd, agent, report string, plan hardVerifyPlan) (reportID, identity, reason string) {
 	info, err := core.StatReport(sd, agent, report)
 	if err != nil {
-		return "", "the report cannot be read: " + err.Error()
+		return "", "", "the report cannot be read: " + err.Error()
 	}
 	text, err := core.ReadReportText(sd, agent, report)
 	if err != nil {
-		return "", "the report cannot be read: " + err.Error()
+		return "", "", "the report cannot be read: " + err.Error()
 	}
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "%q %d %d %q", report, info.Size(), info.ModTime().UnixNano(), text)
+	reportID = hex.EncodeToString(h.Sum(nil))
 	for _, v := range plan.lines {
 		_, _ = fmt.Fprintf(h, " %+q", []string{strconv.Itoa(v.Line), v.Command, v.Expect, strconv.Itoa(v.ExitCode), v.Text})
 	}
 	for _, m := range plan.malformed {
 		_, _ = fmt.Fprintf(h, " %d %q", m.Line, m.Command)
 	}
-	return hex.EncodeToString(h.Sum(nil)), ""
+	return reportID, hex.EncodeToString(h.Sum(nil)), ""
 }
 
 func hardVerifyFile(sd, agent, report string) string {
@@ -357,37 +516,90 @@ func warnHardVerify(sd, agent string, out hardVerifyOutcome) {
 	if out.Log != "" {
 		where = " (" + out.Log + ")"
 	}
-	sendWarning(fmt.Sprintf("Hard verify of '%s': %d of %d line(s) did not pass%s; first: '%s': %s. The report cannot be accepted: %s", agent, len(out.Failed), out.Total, where, first.Command, first.Reason, HardVerifyNext(agent)))
+	sendWarning(fmt.Sprintf("Hard verify of '%s': %d of %d line(s) did not pass%s; first: '%s': %s. The report cannot be accepted: %s", agent, len(out.Failed), out.Total, where, first.Command, first.Reason, hardVerifyNext(agent, out.Failed)))
 	if out.Identity != "" {
 		_ = platform.AtomicWrite(filepath.Join(sd, "wait", agent+"."+marker), out.Identity+"\n")
 	}
 }
 
-// HardVerifyNext says what the orchestrator can do with a report whose hard
-// check did not pass.
-func HardVerifyNext(agent string) string {
-	return fmt.Sprintf("send a correction, or close the worker without acceptance: soho release %s --close", agent)
+// The reasons that decide what the orchestrator can do.
+const (
+	hardVerifyMalformed = "malformed Hard verify line: "
+	hardVerifyLost      = "the Hard verify lines of the task cannot be read"
+)
+
+// HardVerifyNext says what the orchestrator can do with the failures of one
+// hard_failed list, given as status and reason pairs.
+func HardVerifyNext(agent string, failed [][2]string) string {
+	items := make([]hardVerifyItem, 0, len(failed))
+	for _, f := range failed {
+		items = append(items, hardVerifyItem{Status: f[0], Reason: f[1]})
+	}
+	return hardVerifyNext(agent, items)
 }
 
-// HardVerifyUnproved reports, without running or writing anything, whether
-// the report's task declares Hard verify: lines that no kept result proves.
-// It answers release --close, which still closes the worker.
-func HardVerifyUnproved(sd, agent, report string, env platform.Env, cwd string) bool {
+func hardVerifyNext(agent string, failed []hardVerifyItem) string {
+	var correction, maybeLine, line, environment, lost bool
+	for _, item := range failed {
+		reason := item.Reason
+		switch {
+		case reason == hardVerifyLost:
+			lost = true
+		case reason == verifySkipBlocked:
+			correction = true
+		case strings.HasPrefix(reason, hardVerifyMalformed), strings.HasPrefix(reason, verifyShellSyntaxReason), reason == verifyWorktreeReason:
+			line = true
+		case item.Status == "failed":
+			correction, maybeLine = true, true
+		case strings.HasPrefix(reason, verifyStartReason):
+			// A program that is missing, or one the line misspells.
+			environment, maybeLine = true, true
+		default:
+			environment = true
+		}
+	}
+	parts := []string{}
+	if correction {
+		parts = append(parts, "send a correction")
+	}
+	switch {
+	case line:
+		parts = append(parts, "dispatch a new brief, not an amendment, with the line fixed or removed")
+	case maybeLine:
+		parts = append(parts, "if the line itself is wrong, dispatch a new brief, not an amendment, with it fixed or removed")
+	}
+	if environment {
+		parts = append(parts, "repair the environment and ask for a new report")
+	}
+	if lost {
+		parts = append(parts, "dispatch the brief again, not as an amendment")
+	}
+	return strings.Join(append(parts, fmt.Sprintf("or close the worker without acceptance: soho release %s --close", agent)), "; ")
+}
+
+// HardVerifyGap says, without running or writing anything, how the Hard
+// verify: check of the report falls short: "did not pass", "did not run", or
+// "" when it passed or the task has no such line. It answers release
+// --close, which still closes the worker.
+func HardVerifyGap(sd, agent, report string, env platform.Env, cwd string) string {
 	plan := readHardVerifyPlan(sd, agent, report)
-	if plan.empty() {
-		return false
+	reportID, identity, _ := hardVerifyIdentity(sd, agent, report, plan)
+	failed, _, _ := keptHardVerifyFailure(sd, agent, report, reportID, plan)
+	if len(failed) > 0 && failed[0].Reason != hardVerifyLost {
+		return "did not pass"
 	}
-	applies, reason := hardVerifyRole(TaskRole(sd, agent), env, cwd)
-	if !applies {
-		return false
+	if len(failed) == 0 && plan.empty() {
+		return ""
 	}
-	if reason != "" {
-		return true
-	}
-	identity, reason := hardVerifyIdentity(sd, agent, report, plan)
-	if reason != "" {
-		return true
+	if applies, _ := hardVerifyRole(TaskRole(sd, agent), env, cwd); !applies {
+		return ""
 	}
 	rec, found, err := readHardVerifyRecord(hardVerifyFile(sd, agent, report))
-	return err != nil || !found || rec.Identity != identity || len(hardVerifyFailures(plan, rec)) > 0
+	if plan.lost != "" || err != nil || !found || rec.Identity != identity || rec.State != hardVerifyDone {
+		return "did not run"
+	}
+	if len(hardVerifyFailures(plan, rec)) > 0 {
+		return "did not pass"
+	}
+	return ""
 }

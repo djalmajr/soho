@@ -261,7 +261,7 @@ func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, first
 	}
 	dir, state := verifyWorkdir(sd, agent, body)
 	if state == verifyWorktreeInvalid {
-		return allVerifyItems(verifies, "Worktree line is not an absolute path"), logDir
+		return allVerifyItems(verifies, verifyWorktreeReason), logDir
 	}
 	if st, err := os.Stat(dir); err != nil || !st.IsDir() {
 		return allVerifyItems(verifies, fmt.Sprintf("worktree %s does not exist", dir)), logDir
@@ -331,29 +331,37 @@ func verifyWorkdir(sd, agent, body string) (string, verifyWorktreeState) {
 // unclosed backtick, an empty value — is its own state, not the absent one:
 // it refuses the run instead of selecting another directory.
 func verifyDeclaredWorktree(body string) (string, verifyWorktreeState) {
+	line, found := verifyWorktreeLine(body)
+	if !found {
+		return "", verifyWorktreeAbsent
+	}
+	value := strings.TrimSpace(strings.TrimPrefix(line, "Worktree:"))
+	tree := ""
+	if rest, quoted := strings.CutPrefix(value, "`"); quoted {
+		var closed bool
+		tree, _, closed = strings.Cut(rest, "`")
+		if !closed {
+			return "", verifyWorktreeInvalid
+		}
+	} else if fields := strings.Fields(value); len(fields) > 0 {
+		tree = fields[0]
+	}
+	if DeclaredPathAbs(tree) {
+		return tree, verifyWorktreePath
+	}
+	return "", verifyWorktreeInvalid
+}
+
+// verifyWorktreeLine is the first Worktree: line outside fenced code.
+func verifyWorktreeLine(body string) (string, bool) {
 	lines := strings.Split(body, "\n")
 	fenced := verifyFenceMask(lines)
 	for i, line := range lines {
-		if fenced[i] || !strings.HasPrefix(line, "Worktree:") {
-			continue
+		if !fenced[i] && strings.HasPrefix(line, "Worktree:") {
+			return line, true
 		}
-		value := strings.TrimSpace(strings.TrimPrefix(line, "Worktree:"))
-		tree := ""
-		if rest, quoted := strings.CutPrefix(value, "`"); quoted {
-			var closed bool
-			tree, _, closed = strings.Cut(rest, "`")
-			if !closed {
-				return "", verifyWorktreeInvalid
-			}
-		} else if fields := strings.Fields(value); len(fields) > 0 {
-			tree = fields[0]
-		}
-		if DeclaredPathAbs(tree) {
-			return tree, verifyWorktreePath
-		}
-		return "", verifyWorktreeInvalid
 	}
-	return "", verifyWorktreeAbsent
+	return "", false
 }
 
 // verifyFenceMask is internal/dispatch's briefFenceMask reproduced so the
@@ -431,7 +439,7 @@ func verifyShellSyntax(command string) string {
 // path resolved (SOH-587 stage b2), else through the gate in this process.
 func runVerifyItem(dir, logDir, agent string, n int, v briefverify.Verify, timeout time.Duration, child *verifyCore) *jsonjs.Object {
 	if token := verifyShellSyntax(v.Command); token != "" {
-		return verifyItem(v, "not-run", "shell syntax is not run ("+token+")")
+		return verifyItem(v, "not-run", verifyShellSyntaxReason+token+")")
 	}
 	if child != nil {
 		return runVerifyItemCore(child, dir, logDir, agent, n, v, timeout)
@@ -482,7 +490,7 @@ func compareGateOutcome(v briefverify.Verify, res gateResult, prefix string) *js
 	case res.ContextExpired:
 		return verifyItem(v, "not-run", "timeout")
 	case res.StartError != "":
-		return verifyItem(v, "not-run", "start failed: "+res.StartError)
+		return verifyItem(v, "not-run", verifyStartReason+res.StartError)
 	case res.Signal != "":
 		return verifyItem(v, "not-run", "killed by signal "+res.Signal)
 	case res.WaitError != "":
@@ -684,6 +692,14 @@ func verifyReportText(sd, agent, report string) string {
 	return text
 }
 
+// The reasons the Hard verify: message tells apart (hard_verify.go).
+const (
+	verifySkipBlocked       = "report is blocked by scope"
+	verifyShellSyntaxReason = "shell syntax is not run ("
+	verifyWorktreeReason    = "Worktree line is not an absolute path"
+	verifyStartReason       = "start failed: "
+)
+
 // verifyReportSkipReason is the SOH-670 skip: "" when the report changed
 // something, else the not-run reason every line takes. A scope block as
 // read by the canonical reportscan.BlockedByScope (the reader wait
@@ -720,14 +736,14 @@ func verifyReportSkipReason(text string) string {
 		}
 		if len(items) == 1 && verifyNoneItem(items[0]) {
 			if blocked {
-				return "report is blocked by scope"
+				return verifySkipBlocked
 			}
 			return "report changed nothing"
 		}
 		return ""
 	}
 	if blocked {
-		return "report is blocked by scope"
+		return verifySkipBlocked
 	}
 	return ""
 }

@@ -72,7 +72,7 @@ func cmdAccept(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	defer func() { platform.Stdout = previous }()
 	code := waitpkg.CmdWaitWithGuardOrigin([]string{agent}, ctx, env, cwd, snapshotOriginMatchesContext)
 	if code == waitpkg.HardVerifyExit {
-		_, _ = fmt.Fprintf(platform.Stderr, "soho: accept: '%s' is not accepted: a Hard verify line did not pass; %s\n", agent, waitpkg.HardVerifyNext(agent))
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: accept: '%s' is not accepted: a Hard verify line did not pass; %s\n", agent, waitpkg.HardVerifyNext(agent, acceptHardFailed(captured.String(), agent)))
 	}
 	if code != 0 {
 		return code
@@ -144,6 +144,28 @@ func acceptSettledReport(output, agent string) string {
 		}
 	}
 	return ""
+}
+
+// acceptHardFailed reads the status and the reason of each hard_failed item
+// out of the done JSON line wait printed for agent.
+func acceptHardFailed(output, agent string) [][2]string {
+	failed := [][2]string{}
+	for _, line := range strings.Split(output, "\n") {
+		var parsed struct {
+			Agent      string `json:"agent"`
+			HardFailed []struct {
+				Status string `json:"status"`
+				Reason string `json:"reason"`
+			} `json:"hard_failed"`
+		}
+		if json.Unmarshal([]byte(line), &parsed) != nil || parsed.Agent != agent {
+			continue
+		}
+		for _, item := range parsed.HardFailed {
+			failed = append(failed, [2]string{item.Status, item.Reason})
+		}
+	}
+	return failed
 }
 
 // writeAcceptanceRecord writes <state>/accepted/<agent> atomically: one
