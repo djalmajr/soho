@@ -4,6 +4,7 @@ import (
 	"regexp"
 	"strings"
 	"unicode"
+	"unicode/utf8"
 )
 
 // maxChangedValues bounds the declared values one report contributes; later
@@ -13,6 +14,8 @@ const maxChangedValues = 64
 var (
 	changedValueArrowRE   = regexp.MustCompile(`^[ \t]*(?:→|->|=>)[ \t]*`)
 	changedValueRemovedRE = regexp.MustCompile(`(?i)^removed:?[ \t]+`)
+	changedValueNextRE    = regexp.MustCompile(`^[ \t]*(?:[,;][ \t]*(?:and[ \t]+)?|and[ \t]+)`)
+	changedValuePathRE    = regexp.MustCompile(`/|\.[A-Za-z][A-Za-z0-9]{0,4}(?::[0-9]|$)`)
 	staleLineSuffixRE     = regexp.MustCompile(`^:([0-9]+)(?:-([0-9]+))?`)
 	staleLineMoreRE       = regexp.MustCompile(`^,[ \t]*([0-9]+)(?:-([0-9]+))?`)
 	staleItemStateRE      = regexp.MustCompile(`\[[^\]\n]*\]`)
@@ -20,11 +23,11 @@ var (
 )
 
 // StaleAnswer is one line of ## Changed values or ## Sweep that can answer for
-// a leftover of an old value. old is the value the line itself declares, empty
-// for every other line.
+// a leftover of an old value. old holds the values the line itself declares,
+// and text is what follows them.
 type StaleAnswer struct {
 	text string
-	old  string
+	old  []string
 }
 
 // ChangedValuesResult is what a report says about the values it changed: the
@@ -39,7 +42,9 @@ type ChangedValuesResult struct {
 // "## Sweep", outside fenced code and HTML comments. A declared value is a
 // bullet that starts with a code span followed by an arrow and a second code
 // span ("- `116` → `117`"), or with the word removed and a code span
-// ("- removed `old-id`"). Values are literal and have no minimum length.
+// ("- removed `old-id`"). One bullet can declare more: another pair, or another
+// span after removed, that follows a comma, a semicolon or "and". Values are
+// literal and have no minimum length.
 func ChangedValues(text string) ChangedValuesResult {
 	var out ChangedValuesResult
 	seen := map[string]bool{}
@@ -57,11 +62,13 @@ func ChangedValues(text string) ChangedValuesResult {
 		}
 		answer := StaleAnswer{text: line}
 		if section == "changed values" {
-			if old, ok := declaredOldValue(line); ok {
-				answer.old = old
-				if !seen[old] && len(out.Old) < maxChangedValues {
-					seen[old] = true
-					out.Old = append(out.Old, old)
+			if old, rest := declaredOldValues(line); len(old) > 0 {
+				answer = StaleAnswer{text: rest, old: old}
+				for _, value := range old {
+					if !seen[value] && len(out.Old) < maxChangedValues {
+						seen[value] = true
+						out.Old = append(out.Old, value)
+					}
 				}
 			}
 		}
@@ -70,27 +77,50 @@ func ChangedValues(text string) ChangedValuesResult {
 	return out
 }
 
-func declaredOldValue(line string) (string, bool) {
+// declaredOldValues reads the declarations that start a bullet and returns the
+// old values with the rest of the line.
+func declaredOldValues(line string) (old []string, rest string) {
 	trim := strings.TrimSpace(line)
 	bullet := layerBulletRE.FindString(trim)
 	if bullet == "" {
-		return "", false
+		return nil, ""
 	}
-	body := strings.TrimSpace(trim[len(bullet):])
-	if removed := changedValueRemovedRE.FindString(body); removed != "" {
-		old, _, ok := leadingCodeSpan(body[len(removed):])
-		return old, ok
+	rest = trim[len(bullet):]
+	removed := false
+	for {
+		value, after, word, ok := declaredOldValue(strings.TrimSpace(rest), removed)
+		if !ok {
+			return old, rest
+		}
+		old, rest, removed = append(old, value), after, word
+		next := changedValueNextRE.FindString(rest)
+		if next == "" {
+			return old, rest
+		}
+		if _, _, _, ok := declaredOldValue(rest[len(next):], removed); !ok {
+			return old, rest
+		}
+		rest = rest[len(next):]
 	}
-	old, rest, ok := leadingCodeSpan(body)
+}
+
+// declaredOldValue reads one declaration. after is true when the declaration
+// before it was a removed value: then a bare code span is one more, unless it
+// looks like a path, which belongs to an answer.
+func declaredOldValue(body string, after bool) (old, rest string, removed, ok bool) {
+	word := changedValueRemovedRE.FindString(body)
+	old, rest, ok = leadingCodeSpan(body[len(word):])
 	if !ok {
-		return "", false
+		return "", "", false, false
 	}
-	arrow := changedValueArrowRE.FindString(rest)
-	if arrow == "" {
-		return "", false
+	if word != "" {
+		return old, rest, true, true
 	}
-	_, _, ok = leadingCodeSpan(rest[len(arrow):])
-	return old, ok
+	if arrow := changedValueArrowRE.FindString(rest); arrow != "" {
+		_, rest, ok = leadingCodeSpan(rest[len(arrow):])
+		return old, rest, false, ok
+	}
+	return old, rest, true, after && !changedValuePathRE.MatchString(old)
 }
 
 // leadingCodeSpan reads the code span that starts s. One space of padding on
@@ -123,22 +153,99 @@ func leadingCodeSpan(s string) (value, rest string, ok bool) {
 
 // Explains reports whether one answer line names path with a reason. A name
 // with line numbers ("docs/a.md:12", "docs/a.md:12-14, 20") answers for those
-// lines only; a bare name answers for the file. A line that declares an old
-// value answers for that value only. A path without words of explanation
-// explains nothing.
-func (r ChangedValuesResult) Explains(path string, line int, value string) bool {
+// lines only; a bare name answers for the file. The path is relative to root;
+// "./docs/a.md" and an absolute path inside root name it too. A line that
+// declares old values answers only for a value that is one of them or holds one
+// of them as a whole word. A path without words of explanation explains
+// nothing.
+func (r ChangedValuesResult) Explains(root, path string, line int, value string) bool {
 	if path == "" {
 		return false
 	}
 	for _, answer := range r.Answers {
-		if answer.old != "" && answer.old != value {
+		if len(answer.old) > 0 && !holdsAny(value, answer.old) {
 			continue
 		}
-		if namesPathLine(answer.text, path, line) && hasStaleReason(answer.text, path) {
+		text := relativeAnswer(answer.text, root)
+		if namesPathLine(text, path, line) && hasStaleReason(text, path) {
 			return true
 		}
 	}
 	return false
+}
+
+func holdsAny(value string, words []string) bool {
+	for _, word := range words {
+		for from := 0; ; {
+			at := strings.Index(value[from:], word)
+			if at < 0 {
+				break
+			}
+			at += from
+			if WholeWordAt(value, at, at+len(word)) {
+				return true
+			}
+			from = at + 1
+		}
+	}
+	return false
+}
+
+// WholeWordAt reports whether text[from:to] is not a part of a longer word: a
+// letter, a digit or "_" at its edge has no other one beside it. The letter of
+// an escaped line break or tab ("\\n") before it is not a part of the word.
+func WholeWordAt(text string, from, to int) bool {
+	if from >= to {
+		return false
+	}
+	first, _ := utf8.DecodeRuneInString(text[from:to])
+	last, _ := utf8.DecodeLastRuneInString(text[from:to])
+	before, _ := utf8.DecodeLastRuneInString(text[:from])
+	after, _ := utf8.DecodeRuneInString(text[to:])
+	if wordRune(first) && wordRune(before) {
+		slashes := 0
+		if before == 'n' || before == 'r' || before == 't' {
+			for i := from - 2; i >= 0 && text[i] == '\\'; i-- {
+				slashes++
+			}
+		}
+		if slashes%2 == 0 {
+			return false
+		}
+	}
+	return !(wordRune(last) && wordRune(after))
+}
+
+func wordRune(r rune) bool {
+	return r != utf8.RuneError && (r == '_' || unicode.IsLetter(r) || unicode.IsDigit(r))
+}
+
+// relativeAnswer drops root and "./" where they start a path. A root with a
+// drive letter is a Windows path, which a report can write with backslashes.
+func relativeAnswer(text, root string) string {
+	if len(root) > 1 && root[1] == ':' {
+		root, text = strings.ReplaceAll(root, `\`, "/"), strings.ReplaceAll(text, `\`, "/")
+	}
+	if root = strings.TrimRight(root, "/"); root != "" {
+		text = dropPathStart(text, root+"/")
+	}
+	return dropPathStart(text, "./")
+}
+
+func dropPathStart(text, start string) string {
+	var out strings.Builder
+	for i := 0; i < len(text); {
+		if strings.HasPrefix(text[i:], start) && (i == 0 || !stalePathByte(text[i-1])) {
+			i += len(start)
+			for strings.HasPrefix(text[i:], "./") {
+				i += 2
+			}
+			continue
+		}
+		out.WriteByte(text[i])
+		i++
+	}
+	return out.String()
 }
 
 func namesPathLine(text, path string, line int) bool {

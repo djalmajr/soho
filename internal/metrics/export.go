@@ -27,7 +27,7 @@ import (
 var exportCopyKeys = []string{
 	"role", "kind", "model", "effort", "family", "type",
 	"duration_s", "amendment", "session", "arrival",
-	"items", "stale_values", "verdict", "findings", "severity", "verdict_effective",
+	"items", "stale_values", "stale_skipped", "verdict", "findings", "severity", "verdict_effective",
 }
 
 // exportForKeys are the only keys kept from each object of the input `for`

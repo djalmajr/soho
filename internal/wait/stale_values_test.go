@@ -80,3 +80,26 @@ func TestStaleEmitUsesTheGivenEmitter(t *testing.T) {
 		t.Fatalf("emitted %d lines, stdout %q; want the one line and no direct print", len(got), stdout.String())
 	}
 }
+
+// The JSON line is raw terminal output: unsafe characters of a path are
+// written as escapes, and an ordinary path stays as it is.
+func TestStalePathEscapes(t *testing.T) {
+	for path, want := range map[string]string{
+		"docs/ação \"a\"\\b.md": "docs/ação \"a\"\\b.md",
+		"a\u009bb\u202ec\nd.md": `a\u009bb\u202ec\nd.md`,
+	} {
+		if got := stalePath(path); got != want {
+			t.Errorf("stalePath(%q) = %q, want %q", path, got, want)
+		}
+	}
+}
+
+// Only the metrics line says that the time limit ended the audit.
+func TestStaleMetricsTimeout(t *testing.T) {
+	for total, want := range map[int]string{staleTimedOut: `"stale_skipped":"timeout"`, 3: `"stale_values":3`, 0: ""} {
+		out := metricsLine(t.TempDir(), "worker", "r.md", "", nil, 0, total, verifySummary{})
+		if want != "" && !strings.Contains(out, want) || strings.Count(out, "stale_") != min(len(want), 1) {
+			t.Errorf("total %d: %s, want %q", total, out, want)
+		}
+	}
+}

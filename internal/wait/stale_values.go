@@ -18,6 +18,9 @@ import (
 const (
 	staleWarningHits  = 5
 	staleWarningRunes = 80
+	// staleTimedOut is the Total of an audit that its time limit ended. It has
+	// no hits; only the metrics line says so.
+	staleTimedOut = -1
 )
 
 // emitWithStaleValues emits the settled report's JSON line, with the
@@ -49,12 +52,15 @@ func settledStaleValues(sd, report, text string, readOK bool, deadline time.Time
 		return gittree.StaleValues{}
 	}
 	stale, ok := gittree.AuditStaleValues(ctx, env, sidecar, cwd, text, matches)
+	if stale.TimedOut {
+		return gittree.StaleValues{Total: staleTimedOut}
+	}
 	if !ok || stale.Total == 0 || deadline.Sub(platform.Now()) <= 0 {
 		return gittree.StaleValues{}
 	}
 	entries := make([]any, len(stale.Hits))
 	for i, hit := range stale.Hits {
-		entries[i] = jsonjs.O("value", hit.Value, "path", hit.Path, "line", hit.Line, "source", hit.Source)
+		entries[i] = jsonjs.O("value", hit.Value, "path", stalePath(hit.Path), "line", hit.Line, "source", hit.Source)
 	}
 	line.Set("stale_values", entries)
 	return stale
@@ -62,7 +68,7 @@ func settledStaleValues(sd, report, text string, readOK bool, deadline time.Time
 
 // warnStaleValues sends the one warning of a report, once per report.
 func warnStaleValues(sd, agent, report string, stale gittree.StaleValues) {
-	if stale.Total == 0 {
+	if stale.Total <= 0 {
 		return
 	}
 	const marker = "stale-values-warned"
@@ -92,4 +98,21 @@ func staleWarningValue(value string) string {
 		value = string(runes[:staleWarningRunes]) + "…"
 	}
 	return strconv.Quote(value)
+}
+
+// stalePath writes the unsafe characters of a path as Go escapes, for the JSON
+// line; every other path stays as it is.
+func stalePath(path string) string {
+	if !strings.ContainsFunc(path, gittree.UnsafeStaleRune) {
+		return path
+	}
+	var out strings.Builder
+	for _, r := range path {
+		if gittree.UnsafeStaleRune(r) {
+			out.WriteString(strings.Trim(strconv.QuoteRuneToASCII(r), "'"))
+		} else {
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
 }

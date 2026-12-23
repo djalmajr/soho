@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"encoding/json"
 	"fmt"
 	"os"
@@ -12,6 +13,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
+	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
 const (
@@ -37,6 +39,11 @@ type staleCLILine struct {
 // document repeats, on uses lines, the message that the task then changes.
 func newStaleCLIFixture(t *testing.T, uses int) *guardWaitFixture {
 	t.Helper()
+	return newStaleCLIFixtureAt(t, staleCLIDoc, uses)
+}
+
+func newStaleCLIFixtureAt(t *testing.T, doc string, uses int) *guardWaitFixture {
+	t.Helper()
 	g := newGuardRepo(t)
 	g.env["SOHO_METRICS"] = "on"
 	write := func(name, body string) {
@@ -50,8 +57,8 @@ func newStaleCLIFixture(t *testing.T, uses int) *guardWaitFixture {
 		}
 	}
 	write("src/msg.go", "package src\n\nconst msg = \""+staleCLIOld+"\"\n")
-	write(staleCLIDoc, strings.Repeat("It prints: "+staleCLIOld+".\n", uses))
-	headGit(t, g.env, g.root, "add", "src/msg.go", staleCLIDoc)
+	write(doc, strings.Repeat("It prints: "+staleCLIOld+".\n", uses))
+	headGit(t, g.env, g.root, "add", "src/msg.go", doc)
 	headGit(t, g.env, g.root, "commit", "-m", "message")
 	if err := os.WriteFile(g.brief, []byte("# Goal\n\nChange the message.\n\n# Owned files\n\n- `src/msg.go`\n\n# Report\n\ndone\n"), 0o600); err != nil {
 		t.Fatal(err)
@@ -239,5 +246,81 @@ func TestStaleValuesDuplicateDispatch(t *testing.T) {
 	code := emitDuplicateDispatchResult("worker", "implementer", "codex", dup, last, 0, root, dispatchWriter{})
 	if code != 0 || !strings.Contains(out.String(), `"stale_values":[{"value":"old","path":"guide.md","line":1,"source":"line"}]`) {
 		t.Fatalf("exit=%d stdout=%s", code, out.String())
+	}
+}
+
+// A password whose key is only on the removed line reaches no output.
+func TestStaleValuesSecretReachesNoOutput(t *testing.T) {
+	const secret = "correct-horse-battery-staple"
+	g := newGuardRepo(t)
+	g.env["SOHO_METRICS"] = "on"
+	conf := filepath.Join(g.root, "conf.yml")
+	for file, body := range map[string]string{conf: "db_password: '" + secret + "'\n", filepath.Join(g.root, "run.sh"): "login " + secret + "\n"} {
+		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	headGit(t, g.env, g.root, "add", "conf.yml", "run.sh")
+	headGit(t, g.env, g.root, "commit", "-m", "conf")
+	_, g.report = firstDispatch(t, g.dispatchArrivalFixture)
+	if err := os.WriteFile(conf, []byte("db_password: ''\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	g.writeReport(t, "# Report\n\n- [done] rotated\n")
+	line, out, stderr := staleCLIWait(t, g)
+	if want := []staleCLIHit{{Value: "[redacted]", Path: "run.sh", Line: 1, Source: "string"}}; !reflect.DeepEqual(line.Stale, want) {
+		t.Fatalf("stale_values = %+v, want %+v", line.Stale, want)
+	}
+	if warnings := staleCLIWarnings(stderr); len(warnings) != 1 || !strings.Contains(warnings[0], `run.sh:1 "[redacted]"`) {
+		t.Fatalf("warnings = %q", warnings)
+	}
+	if got := staleCLIMetrics(t, g)["stale_values"]; got != float64(1) {
+		t.Fatalf("metrics stale_values = %v, want 1", got)
+	}
+	written := out + stderr
+	err := filepath.WalkDir(g.state, func(path string, entry os.DirEntry, err error) error {
+		if err != nil || !entry.Type().IsRegular() {
+			return err
+		}
+		raw, err := os.ReadFile(path)
+		written += string(raw)
+		return err
+	})
+	if err != nil || strings.Contains(written, secret) {
+		t.Fatalf("the secret is in an output or a state file (walk: %v)", err)
+	}
+}
+
+// When the time limit ends the audit, only the metrics line says so. The
+// origin check is the last step that the test can hold back.
+func TestStaleValuesTimeoutIsInTheMetrics(t *testing.T) {
+	g := newStaleCLIFixture(t, 1)
+	g.writeReport(t, "# Report\n\n- [done] message changed\n")
+	slow := func(ctx context.Context, _ platform.Env, _, _, _ string) bool {
+		<-ctx.Done()
+		return false
+	}
+	var out, stderr bytes.Buffer
+	oldOut, oldErr := platform.Stdout, platform.Stderr
+	platform.Stdout, platform.Stderr = &out, &stderr
+	code := waitpkg.WaitForWithGuardOrigin([]string{"worker"}, filepath.Join(g.state, "ws"), g.config, g.env, 60000, false, g.root, slow)
+	platform.Stdout, platform.Stderr = oldOut, oldErr
+	if code != 0 || strings.Contains(out.String(), "stale") || strings.Contains(stderr.String(), "old value") {
+		t.Fatalf("wait = %d; out=%s stderr=%s", code, out.String(), stderr.String())
+	}
+	line := staleCLIMetrics(t, g)
+	if _, ok := line["stale_values"]; ok || line["stale_skipped"] != "timeout" {
+		t.Fatalf("metrics = %v, want stale_skipped timeout and no count", line)
+	}
+}
+
+// The JSON line goes raw to the terminal: a control character in a path is
+// written as an escape there and in the warning.
+func TestStaleValuesPathWithControlCharacter(t *testing.T) {
+	g := newStaleCLIFixtureAt(t, "docs/a\u009bb.md", 1)
+	g.writeReport(t, "# Report\n\n- [done] message changed\n")
+	line, out, stderr := staleCLIWait(t, g)
+	if len(line.Stale) != 1 || line.Stale[0].Path != `docs/a\u009bb.md` || strings.Contains(out+stderr, "\u009b") {
+		t.Fatalf("stale_values = %+v; out=%q stderr=%q", line.Stale, out, stderr)
 	}
 }

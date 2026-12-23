@@ -151,6 +151,8 @@ func metricsLine(sd, agent, report, text string, header *reportscan.ReviewHeader
 	// only: the values and the paths stay out of the line.
 	if stale > 0 {
 		line.Set("stale_values", stale)
+	} else if stale == staleTimedOut {
+		line.Set("stale_skipped", "timeout")
 	}
 	// SOH-587 stage b3 (decision 5): the verify run's outcome counts, only
 	// when the run happened. Counts only — no command, no path (package

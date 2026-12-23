@@ -1,6 +1,7 @@
 package gittree
 
 import (
+	"bytes"
 	"context"
 	"errors"
 	"io"
@@ -11,6 +12,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
 
 	"github.com/djalmajr/soho/internal/platform"
@@ -55,6 +57,9 @@ type StaleValue struct {
 type StaleValues struct {
 	Hits  []StaleValue
 	Total int
+	// TimedOut is set, with no hits, when the time limit ended the audit of an
+	// admitted record.
+	TimedOut bool
 }
 
 // AuditStaleValues looks for what still uses a value the task changed. It
@@ -65,8 +70,9 @@ type StaleValues struct {
 // declares, and searches them with git grep in the tracked files the change
 // did not touch. It writes nothing.
 //
-// The second result is false, with an empty result, when the proof is missing,
-// a Git output was cut, or the shared time budget ended.
+// The second result is false, with no hits, when the proof is missing, a Git
+// output was cut, or the shared time budget ended; only the last one sets
+// TimedOut.
 func AuditStaleValues(ctx context.Context, env platform.Env, sidecar, repository, reportText string, matches GuardOriginMatcher) (StaleValues, bool) {
 	if matches == nil {
 		return StaleValues{}, false
@@ -90,12 +96,15 @@ func AuditStaleValues(ctx context.Context, env platform.Env, sidecar, repository
 		return verifyGuardDispatchBaseline(ctx, env, record.baseline) &&
 			matches(ctx, gitEnv, repository, record.baseline.worktree, marker)
 	}
+	unavailable := func() (StaleValues, bool) {
+		return StaleValues{TimedOut: errors.Is(ctx.Err(), context.DeadlineExceeded)}, false
+	}
 	if !live() {
-		return StaleValues{}, false
+		return unavailable()
 	}
 	result, ok := collectStaleValues(ctx, env, record.baseline, staleStateDir(sidecar, record.baseline.worktree), reportText)
 	if !ok || !live() || ctx.Err() != nil {
-		return StaleValues{}, false
+		return unavailable()
 	}
 	return result, true
 }
@@ -115,40 +124,119 @@ func collectStaleValues(ctx context.Context, env platform.Env, baseline guardDis
 	for _, file := range reportscan.BlockedByScopeFiles(reportText) {
 		blocked[staleReportPath(file, baseline.worktree)] = true
 	}
+	files := staleFiles{ctx: ctx, env: env, baseline: baseline, generated: map[string]bool{}, lines: map[string][]string{}}
 	var result StaleValues
 	seen := map[string]bool{}
-	generated := map[string]bool{}
 	for i, candidate := range candidates {
-		hits := found[i]
+		hits := files.counted(candidate, found[i])
 		if candidate.source != StaleSourceDeclared && candidate.common(hits) {
 			continue
 		}
 		for _, hit := range hits {
 			key := hit.path + "\x00" + strconv.Itoa(hit.line)
-			if seen[key] || blocked[hit.path] || staleIgnoredPath(hit.path) ||
-				!candidate.means(hit.path, hit.text) || declared.Explains(hit.path, hit.line, candidate.value) {
-				continue
-			}
-			isGenerated, known := generated[hit.path]
-			if !known {
-				isGenerated = staleGeneratedFile(filepath.Join(baseline.worktree, filepath.FromSlash(hit.path)))
-				generated[hit.path] = isGenerated
-			}
-			if isGenerated {
+			if seen[key] || blocked[hit.path] || !candidate.means(hit.path, hit.text) ||
+				declared.Explains(baseline.worktree, hit.path, hit.line, candidate.value) {
 				continue
 			}
 			seen[key] = true
 			result.Total++
 			if len(result.Hits) < staleMaxHits {
 				value := candidate.value
-				if staleSecret(value) {
+				if files.secret(candidate, hit) {
 					value = staleRedacted
 				}
 				result.Hits = append(result.Hits, StaleValue{Value: value, Path: hit.path, Line: hit.line, Source: candidate.source})
 			}
 		}
+		if ctx.Err() != nil {
+			return StaleValues{}, false
+		}
 	}
-	return result, ctx.Err() == nil
+	return result, true
+}
+
+// staleFiles reads, once each, the files that decide about a hit.
+type staleFiles struct {
+	ctx       context.Context
+	env       platform.Env
+	baseline  guardDispatchBaseline
+	generated map[string]bool
+	lines     map[string][]string
+}
+
+// counted drops the hits in files that do not count. For a derived value it
+// stops as soon as the rest cannot change that the value is common.
+func (f *staleFiles) counted(candidate staleCandidate, hits []staleHit) []staleHit {
+	var out []staleHit
+	paths := map[string]bool{}
+	for _, hit := range hits {
+		if f.ctx.Err() != nil {
+			return nil
+		}
+		if staleIgnoredPath(hit.path) {
+			continue
+		}
+		generated, known := f.generated[hit.path]
+		if !known {
+			generated = staleGeneratedFile(filepath.Join(f.baseline.worktree, filepath.FromSlash(hit.path)))
+			f.generated[hit.path] = generated
+		}
+		if generated {
+			continue
+		}
+		out = append(out, hit)
+		paths[hit.path] = true
+		if candidate.source != StaleSourceDeclared && len(paths) > staleCommonFiles {
+			break
+		}
+	}
+	return out
+}
+
+// secret reports whether the value of a hit must not be printed: the value,
+// a removed line that held it or the line of the hit looks like a secret,
+// alone or with the lines above it. A file that cannot be read counts as one.
+func (f *staleFiles) secret(candidate staleCandidate, hit staleHit) bool {
+	if staleSecret(candidate.value) || staleSecret(hit.text) || staleSecretAt(f.current(hit.path), hit.line) {
+		return true
+	}
+	for _, place := range candidate.from {
+		if staleSecretAt(f.old(place.path), place.line) {
+			return true
+		}
+	}
+	return false
+}
+
+func (f *staleFiles) old(name string) []string {
+	return f.read("old\x00"+name, func() (string, bool) {
+		return staleGitOutput(f.ctx, f.env, []string{
+			"--no-replace-objects", "-C", f.baseline.worktree, "--no-pager", "cat-file", "blob", f.baseline.base + ":" + name,
+		})
+	})
+}
+
+func (f *staleFiles) current(name string) []string {
+	return f.read("current\x00"+name, func() (string, bool) {
+		full := filepath.Join(f.baseline.worktree, filepath.FromSlash(name))
+		info, err := os.Lstat(full)
+		if err != nil || !info.Mode().IsRegular() || info.Size() > guardPatchLimit {
+			return "", false
+		}
+		data, err := os.ReadFile(full)
+		return string(data), err == nil
+	})
+}
+
+func (f *staleFiles) read(key string, load func() (string, bool)) []string {
+	lines, known := f.lines[key]
+	if !known {
+		if text, ok := load(); ok {
+			lines = strings.Split(text, "\n")
+		}
+		f.lines[key] = lines
+	}
+	return lines
 }
 
 func staleReportPath(file, tree string) string {
@@ -161,9 +249,12 @@ func staleReportPath(file, tree string) string {
 // when the previous old-side line was removed too, so a string can continue.
 type staleRemoved struct {
 	path   string
+	line   int
 	text   string
 	joined bool
 }
+
+func (r staleRemoved) place() stalePlace { return stalePlace{path: r.path, line: r.line} }
 
 // staleChange is the task's change: every changed path, the removed lines and
 // one text with all the added lines.
@@ -239,7 +330,7 @@ func staleGitOutput(ctx context.Context, env platform.Env, args []string) (strin
 // removed from a path that was dirty at dispatch are not the task's.
 func parseStalePatch(patch string, dirty map[string]bool, change *staleChange, added *strings.Builder) bool {
 	path := ""
-	oldLeft, newLeft := 0, 0
+	oldLine, oldLeft, newLeft := 0, 0, 0
 	joined := false
 	for raw := range strings.SplitSeq(patch, "\n") {
 		if oldLeft > 0 || newLeft > 0 {
@@ -254,8 +345,9 @@ func parseStalePatch(patch string, dirty map[string]bool, change *staleChange, a
 					return false
 				}
 				if !dirty[path] {
-					change.removed = append(change.removed, staleRemoved{path: path, text: content, joined: joined})
+					change.removed = append(change.removed, staleRemoved{path: path, line: oldLine, text: content, joined: joined})
 				}
+				oldLine++
 				joined = true
 			case '+':
 				newLeft--
@@ -284,11 +376,13 @@ func parseStalePatch(patch string, dirty map[string]bool, change *staleChange, a
 			}
 			path = strings.TrimPrefix(name, "a/")
 		case strings.HasPrefix(raw, "@@"):
-			_, oldCount, _, newCount, err := parseGuardHunkHeader(raw)
+			oldStart, oldCount, _, newCount, err := parseGuardHunkHeader(raw)
 			if err != nil {
 				return false
 			}
-			oldLeft, newLeft, joined = oldCount, newCount, false
+			oldLine, oldLeft, newLeft, joined = oldStart, oldCount, newCount, false
+			// Nothing continues from one hunk to the next.
+			added.WriteString("\x00\n")
 		}
 	}
 	return oldLeft == 0 && newLeft == 0
@@ -320,7 +414,8 @@ func staleStateDir(sidecar, tree string) string {
 
 // readStaleNewFiles adds the untracked files the task created to the added
 // lines: a value that moved into one of them is not stale. An untracked file
-// that was there at dispatch is not part of the change.
+// that was there at dispatch is not part of the change. A binary file, a link,
+// a file that cannot be read and a file above the size limit are skipped alone.
 func readStaleNewFiles(ctx context.Context, env platform.Env, tree, stateDir string, dirty map[string]bool, added *strings.Builder) bool {
 	list, ok := staleGitOutput(ctx, env, []string{
 		"--no-replace-objects", "-C", tree, "--no-pager",
@@ -339,20 +434,15 @@ func readStaleNewFiles(ctx context.Context, env platform.Env, tree, stateDir str
 		}
 		full := filepath.Join(tree, filepath.FromSlash(name))
 		info, err := os.Lstat(full)
-		if err != nil {
-			return false
-		}
-		if !info.Mode().IsRegular() {
+		if err != nil || !info.Mode().IsRegular() || info.Size() > left {
 			continue
 		}
-		if info.Size() > left {
-			return false
-		}
 		data, err := os.ReadFile(full)
-		if err != nil || int64(len(data)) > left {
-			return false
+		if err != nil || int64(len(data)) > left || bytes.IndexByte(data[:min(len(data), 8000)], 0) >= 0 {
+			continue
 		}
 		left -= int64(len(data))
+		added.WriteString("\x00\n")
 		added.WriteString(strings.ReplaceAll(string(data), "\r\n", "\n"))
 		added.WriteByte('\n')
 	}
@@ -478,14 +568,32 @@ func staleGeneratedFile(path string) bool {
 	return err == nil && staleGeneratedRE.Match(head)
 }
 
+// staleSecretName is the list of names of the project's redaction rules
+// (text.RedactSecrets and the opencode summary of internal/spawn), which match
+// a name with its value, plus the words credential and passphrase.
+const staleSecretName = `(?i:api[_-]?key|(?:access|secret|private)[_-]?key|(?-i:_KEY)|token|secret|passw(?:or)?d|passphrase|credential|authorization)[\w-]*`
+
 var (
-	staleSecretKeyRE   = regexp.MustCompile(`(?i)(?:api[_-]?key|token|secret|passw(?:or)?d|credential|private[_-]?key|authorization)["']?\s*[:=]\s*["']?[^\s"']{6,}`)
+	// A name with its value: an assignment with an optional type, an argument
+	// after a quoted name, a call, an XML element or a command-line flag.
+	// \x60 is the back quote.
+	staleSecretKeyRE = regexp.MustCompile(staleSecretName + `(?:` +
+		`["'\x60\])\\]*(?:\s+[\w.*\[\]]+)?\s*(?:=>|:=|==?|:)\s*["'\x60\\]*[^\s"'\x60].{5,}` +
+		`|\\?["'\x60]\s*,\s*\\?["'\x60]?[^\s"'\x60].{5,}` +
+		`|\(\s*["'\x60][^\s"'\x60].{5,}` +
+		`|>\s*[^\s<].{5,}` +
+		`)|--[\w-]*` + staleSecretName + `\s+\S{6,}`)
+	// A name whose value starts on the next line: nothing after the separator
+	// but the mark of a block, a string, a list, a call or a continued line,
+	// or a here-document with its end word.
+	staleSecretOpenRE = regexp.MustCompile(staleSecretName +
+		`["'\x60\])]*(?:\s+[\w.*\[\]]+)?\s*(?:(?:=>|:=|==?|:|\(|,|>)\s*([|>][-+0-9]*|"""|'{3}|["'\x60({\[\\])?|\\|.*<<-?\s*["']?(\w+)["']?)\s*(?:#.*)?$`)
 	staleSecretShapeRE = regexp.MustCompile(`(?:gh[pousr]_|github_pat_|glpat-|xox[abprs]-|AKIA|ASIA|AIza|eyJ|-----BEGIN )[A-Za-z0-9]`)
 	staleSecretWordRE  = regexp.MustCompile(`[A-Za-z0-9+/=_]{20,}`)
-	staleURLUserRE     = regexp.MustCompile(`://[^/\s:@]+:[^/\s@]+@`)
+	staleURLUserRE     = regexp.MustCompile(`://[^/\s:@]*:[^/\s]+@`)
 )
 
-// staleSecret reports a value that looks like a credential: a known key shape,
+// staleSecret reports a text that looks like a credential: a known key shape,
 // a key with a value, credentials in a URL, or a long word that mixes digits
 // with upper and lower case letters.
 func staleSecret(value string) bool {
@@ -501,14 +609,67 @@ func staleSecret(value string) bool {
 	return false
 }
 
-func staleText(value string) bool {
-	if !utf8.ValidString(value) {
+// staleSecretReach is how many lines above a value can name it.
+const staleSecretReach = 200
+
+// staleSecretAt reports whether a line, counted from 1, holds a secret in its
+// file: it looks like one, it is inside a key block, or a line above names it
+// with a key that has no value of its own. That line is the previous one, a
+// parent by indentation, or the start of a string that is still open.
+func staleSecretAt(lines []string, number int) bool {
+	at := number - 1
+	if at < 0 || at >= len(lines) || staleSecret(lines[at]) {
+		return true
+	}
+	indent, previous, block := staleIndent(lines[at]), true, true
+	for i := at - 1; i >= 0 && i >= at-staleSecretReach; i-- {
+		line := strings.TrimRight(lines[i], " \t\r")
+		if line == "" {
+			continue
+		}
+		if strings.Contains(line, "-----END ") {
+			block = false
+		} else if block && strings.Contains(line, "-----BEGIN ") {
+			return true
+		}
+		own := staleIndent(line)
+		if open := staleSecretOpenRE.FindStringSubmatch(line); open != nil {
+			if previous || own < indent || staleStillOpen(open[1]+open[2], lines[i+1:at]) {
+				return true
+			}
+		}
+		indent, previous = min(indent, own), false
+	}
+	return false
+}
+
+func staleIndent(line string) int { return len(line) - len(strings.TrimLeft(line, " \t")) }
+
+// staleStillOpen reports whether none of the lines ends the string that
+// starts with the given mark.
+func staleStillOpen(mark string, lines []string) bool {
+	mark = strings.Trim(mark, `"'`)
+	switch {
+	case mark == "`":
+	case mark == "" || strings.ContainsAny(mark, "|>({[\\"):
 		return false
 	}
-	for _, r := range value {
-		if r != '\t' && r < 0x20 || r == 0x7f {
+	for _, line := range lines {
+		if strings.Contains(line, mark) {
 			return false
 		}
 	}
 	return true
+}
+
+// staleText reports a value that is plain text of one line.
+func staleText(value string) bool {
+	return utf8.ValidString(value) && !strings.ContainsFunc(value, func(r rune) bool { return r != '\t' && UnsafeStaleRune(r) })
+}
+
+// UnsafeStaleRune reports a rune that can change how a terminal shows the text
+// around it: a control character of any range, a line or paragraph separator,
+// or a direction mark.
+func UnsafeStaleRune(r rune) bool {
+	return unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Bidi_Control)
 }

@@ -6,6 +6,8 @@ import (
 	"strings"
 	"unicode"
 	"unicode/utf8"
+
+	"github.com/djalmajr/soho/internal/reportscan"
 )
 
 // The limits that keep a derived value specific. They were set against the
@@ -19,6 +21,9 @@ const (
 	staleStringFreeRunes = 20
 	staleMinLetters      = 10
 	staleMaxValueBytes   = 1000
+	// The places of the candidate cap that only strings can take, so that many
+	// removed lines leave room for them.
+	staleStringPlaces = 150
 	// A derived value in more unchanged files than this is common.
 	staleCommonFiles = 3
 )
@@ -33,6 +38,16 @@ type staleCandidate struct {
 	code string
 	// test is true when only test files lost the value.
 	test bool
+	// span is true when only code spans of prose lost the value.
+	span bool
+	// from lists the removed lines that held the value.
+	from []stalePlace
+}
+
+// stalePlace is one line of a file.
+type stalePlace struct {
+	path string
+	line int
 }
 
 // in reports whether the line holds the value as a whole: a value that starts
@@ -46,7 +61,7 @@ func (c staleCandidate) in(line string) bool {
 // is an idiom, so it counts only inside a string there. A short string counts
 // in program code only as a whole quoted string.
 func (c staleCandidate) means(name, line string) bool {
-	ext := strings.ToLower(path.Ext(name))
+	ext := staleExt(name)
 	switch {
 	case c.source == StaleSourceLine && c.code != "" && c.code == ext:
 		return c.each(line, func(from, _ int) bool { return staleInsideQuotes(line[:from]) })
@@ -88,12 +103,7 @@ func (c staleCandidate) each(line string, accept func(from, to int) bool) bool {
 				break
 			}
 			at += from
-			before, _ := utf8.DecodeLastRuneInString(line[:at])
-			after, _ := utf8.DecodeRuneInString(line[at+len(form):])
-			first, _ := utf8.DecodeRuneInString(form)
-			last, _ := utf8.DecodeLastRuneInString(form)
-			if !(staleWordRune(first) && staleWordRune(before) && at > 0) &&
-				!(staleWordRune(last) && staleWordRune(after)) && accept(at, at+len(form)) {
+			if reportscan.WholeWordAt(line, at, at+len(form)) && accept(at, at+len(form)) {
 				return true
 			}
 			from = at + 1
@@ -107,40 +117,57 @@ func staleWordRune(r rune) bool {
 }
 
 // staleCandidates lists the values to search: the declared ones first, then
-// the whole removed lines, then their quoted strings. A derived value that an
-// added line still holds did not go away.
+// the whole removed lines, then their quoted strings. A derived value that the
+// added lines still hold as a whole did not go away.
 func staleCandidates(change staleChange, declared []string) []staleCandidate {
-	var out []staleCandidate
-	index := map[string]int{}
-	add := func(value, source, code string, test bool) {
-		if at, seen := index[value]; seen {
-			out[at].test = out[at].test && test
+	var fixed, lines, texts []*staleCandidate
+	known := map[string]*staleCandidate{}
+	addedLines := map[string]bool{}
+	for line := range strings.SplitSeq(change.added, "\n") {
+		addedLines[strings.TrimSpace(line)] = true
+	}
+	unwrapped := staleUnwrap(change.added)
+	add := func(list *[]*staleCandidate, value, source string, removed staleRemoved, span bool) {
+		test := staleTestPath(removed.path)
+		if candidate := known[value]; candidate != nil {
+			if source != StaleSourceDeclared && candidate.source != StaleSourceDeclared {
+				candidate.test = candidate.test && test
+				candidate.span = candidate.span && span
+				candidate.from = append(candidate.from, removed.place())
+			}
 			return
 		}
-		if len(out) >= staleMaxCandidates || len(value) > staleMaxValueBytes || !staleText(value) {
+		if len(*list) >= staleMaxCandidates || len(value) > staleMaxValueBytes || !staleText(value) {
 			return
 		}
-		candidate := staleCandidate{value: value, source: source, forms: staleForms(value), code: code, test: test}
-		if source != StaleSourceDeclared {
-			for _, form := range candidate.forms {
-				if strings.Contains(change.added, form) {
-					return
+		candidate := &staleCandidate{value: value, source: source, forms: staleForms(value), test: test, span: span}
+		if source == StaleSourceDeclared {
+			for _, removed := range change.removed {
+				if candidate.in(removed.text) {
+					candidate.from = append(candidate.from, removed.place())
 				}
 			}
+		} else {
+			if addedLines[value] || candidate.in(change.added) {
+				return
+			}
+			if staleProseExts[staleExt(removed.path)] && (staleCandidate{forms: []string{staleUnwrap(value)}}).in(unwrapped) {
+				return
+			}
+			candidate.from = []stalePlace{removed.place()}
+			if ext := staleExt(removed.path); source == StaleSourceLine && staleProgramExts[ext] {
+				candidate.code = ext
+			}
 		}
-		index[value] = len(out)
-		out = append(out, candidate)
+		known[value] = candidate
+		*list = append(*list, candidate)
 	}
 	for _, value := range declared {
-		add(value, StaleSourceDeclared, "", false)
+		add(&fixed, value, StaleSourceDeclared, staleRemoved{}, false)
 	}
 	for _, removed := range change.removed {
 		if line := strings.TrimSpace(removed.text); !staleIgnoredPath(removed.path) && staleSpecificLine(line) {
-			code := strings.ToLower(path.Ext(removed.path))
-			if !staleProgramExts[code] {
-				code = ""
-			}
-			add(line, StaleSourceLine, code, staleTestPath(removed.path))
+			add(&lines, line, StaleSourceLine, removed, false)
 		}
 	}
 	var scan staleStringScanner
@@ -152,15 +179,36 @@ func staleCandidates(change staleChange, declared []string) []staleCandidate {
 		if staleIgnoredPath(removed.path) || staleImportLine(removed.text) {
 			continue
 		}
+		prose := staleProseExts[staleExt(removed.path)]
 		for _, value := range values {
-			for _, part := range staleStringParts(value) {
+			for _, part := range staleStringParts(value.text) {
 				if staleSpecificString(part) {
-					add(part, StaleSourceString, "", staleTestPath(removed.path))
+					add(&texts, part, StaleSourceString, removed, prose && value.quote == '`')
 				}
 			}
 		}
 	}
+	room := staleMaxCandidates - len(fixed)
+	texts = texts[:min(len(texts), max(staleStringPlaces, room-len(lines)))]
+	lines = lines[:min(len(lines), room-len(texts))]
+	out := make([]staleCandidate, 0, len(fixed)+len(lines)+len(texts))
+	for _, list := range [][]*staleCandidate{fixed, lines, texts} {
+		for _, candidate := range list {
+			out = append(out, *candidate)
+		}
+	}
 	return out
+}
+
+// staleUnwrap joins the lines of prose with one space and drops the quote
+// marks at their start, so that a paragraph wrapped at another width compares
+// equal.
+func staleUnwrap(text string) string {
+	var words []string
+	for line := range strings.SplitSeq(text, "\n") {
+		words = append(words, strings.Fields(strings.TrimLeft(line, "> \t"))...)
+	}
+	return strings.Join(words, " ")
 }
 
 // staleForms returns the value and its spellings on the other side of a quote:
@@ -184,15 +232,21 @@ type staleStringScanner struct {
 	open bool
 }
 
-func (s *staleStringScanner) line(text string) []string {
-	var out []string
+// staleString is one quoted text and its quote.
+type staleString struct {
+	text  string
+	quote byte
+}
+
+func (s *staleStringScanner) line(text string) []staleString {
+	var out []staleString
 	i := 0
 	if s.open {
 		end := staleQuoteEnd(text, 0, '`')
 		if end < 0 {
-			return []string{strings.TrimSpace(text)}
+			return []staleString{{strings.TrimSpace(text), '`'}}
 		}
-		out = append(out, strings.TrimSpace(text[:end]))
+		out = append(out, staleString{strings.TrimSpace(text[:end]), '`'})
 		s.open = false
 		i = end + 1
 	}
@@ -230,12 +284,12 @@ func (s *staleStringScanner) line(text string) []string {
 		if end < 0 {
 			if quote == '`' {
 				s.open = true
-				return append(out, strings.TrimSpace(text[i+1:]))
+				return append(out, staleString{strings.TrimSpace(text[i+1:]), quote})
 			}
 			i++
 			continue
 		}
-		out = append(out, text[i+1:end])
+		out = append(out, staleString{text[i+1 : end], quote})
 		i = end + 1
 	}
 	return out
@@ -305,11 +359,13 @@ func staleFixedText(value string) string {
 }
 
 // common reports a derived value that says nothing about this change: it is in
-// many files, or only a test lost it while the product still has it.
+// many files, only a test lost it while the product still has it, or only the
+// prose lost a name that program code still has. hits holds only files that
+// count.
 func (c staleCandidate) common(hits []staleHit) bool {
 	files := map[string]bool{}
 	for _, hit := range hits {
-		if c.test && !staleTestPath(hit.path) {
+		if c.test && !staleTestPath(hit.path) || c.span && staleProgramExts[staleExt(hit.path)] {
 			return true
 		}
 		files[hit.path] = true
@@ -320,6 +376,12 @@ func (c staleCandidate) common(hits []staleHit) bool {
 var staleTestPathRE = regexp.MustCompile(`(?i)(?:^|/)(?:tests?|__tests__|e2e|specs?)/|[._-](?:test|spec)\.[a-z]+$|(?:^|/)test_[^/]*\.py$|Tests?\.(?:swift|java|kt|cs)$`)
 
 func staleTestPath(name string) bool { return staleTestPathRE.MatchString(name) }
+
+func staleExt(name string) string { return strings.ToLower(path.Ext(name)) }
+
+var staleProseExts = map[string]bool{
+	".md": true, ".markdown": true, ".mdx": true, ".txt": true, ".rst": true, ".adoc": true, ".asciidoc": true, ".org": true,
+}
 
 // staleProgramExts are the languages whose lines are code, not configuration
 // or prose.
@@ -338,7 +400,7 @@ var staleIgnoredDirs = map[string]bool{
 
 var staleIgnoredNames = map[string]bool{
 	"go.sum": true, "package-lock.json": true, "npm-shrinkwrap.json": true, "pnpm-lock.yaml": true, "bun.lockb": true,
-	"composer.lock": true, "gemfile.lock": true, "license": true, "notice": true, "copying": true,
+	"composer.lock": true, "gemfile.lock": true,
 }
 
 // staleIgnoredPath reports a path that does not count: a lock file, vendored
@@ -351,10 +413,13 @@ func staleIgnoredPath(name string) bool {
 		}
 	}
 	base := parts[len(parts)-1]
-	stem, _, _ := strings.Cut(base, ".")
-	switch stem {
-	case "changelog", "changes", "history", "license", "licence", "copying", "notice":
-		return true
+	// history.go is a program; history, history.md and history.txt are records.
+	if ext := path.Ext(base); ext == "" || staleProseExts[ext] {
+		stem, _, _ := strings.Cut(base, ".")
+		switch stem {
+		case "changelog", "changes", "history", "license", "licence", "copying", "notice":
+			return true
+		}
 	}
 	if staleIgnoredNames[base] || strings.Contains(base, ".gen.") || strings.Contains(base, ".generated.") || strings.Contains(base, ".min.") {
 		return true
