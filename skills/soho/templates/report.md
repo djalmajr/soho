@@ -40,6 +40,14 @@ Omit this section when the task changed no value that other files can repeat. Ot
 - Mutation reference: `relative/path:line`
 -->
 
+## Test layers
+
+Omit this section when the project has no `VALIDATION.md`. Otherwise, one top-level bullet per layer in the form `- <layer>: PASS|FAIL|NOT RUN|BLOCKED|n/a|CI-only`, with `: <reason>` after FAIL, NOT RUN, BLOCKED and CI-only. Evidence of a layer (commands, logs) goes in bullets indented under its line by two columns or more; `wait` skips them.
+
+## Obligation mutants
+
+Omit this section when your role changes no code or tests. Otherwise, one bullet per suppression mutant in the form ``- <behavior>: <mutation> → killed by `<test>` (<log path>)``. Name every killing test in backticks. One line that names the log of the whole section replaces the log of each item.
+
 ## Decisions taken
 
 - …

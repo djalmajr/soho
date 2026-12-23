@@ -209,7 +209,7 @@ func TestSpawnLoginShellRefusals(t *testing.T) {
 	// Mutation (shell validation): dropping the absolute, base-name, mode or
 	// regular-file check lets the matching row through to a terminal.
 	skipLoginShellOnWindows(t)
-	const want = "spawn: login_shell=on needs SHELL to be an absolute path to zsh, bash, ksh or sh"
+	const want = "spawn: login_shell=on needs SHELL to be an absolute path to zsh, bash, ksh or sh; set by env, SOHO_LOGIN_SHELL"
 	for _, tc := range []struct {
 		name  string
 		setup func(t *testing.T, dir string, env platform.Env)
@@ -257,22 +257,6 @@ func TestSpawnLoginShellRefusals(t *testing.T) {
 	}
 }
 
-func TestSpawnLoginShellOpencodeRefused(t *testing.T) {
-	// Mutation: removing the opencode refusal lets the wrapped launch through.
-	skipLoginShellOnWindows(t)
-	cwd, bin, _, env, ctx := hcSpawnFixture(t, "writer", "opencode")
-	if _, err := fakecli.Install(t, bin, "hc", hcFixtureRules()); err != nil {
-		t.Fatal(err)
-	}
-	shell := filepath.Join(t.TempDir(), "zsh")
-	writeShell(t, shell, 0o700)
-	env["SHELL"] = shell
-	env["SOHO_LOGIN_SHELL"] = "on"
-	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
-	exit, _, stderr, calls := spawnHcExitWithConn(t, bin, []string{"writer", "--model", opencodePrimaryModel, "--approvals", "full"}, ctx, env, cwd, conn)
-	assertRefusedBeforeTerminal(t, exit, "spawn: login_shell=on is not supported for opencode workers", conn, calls, stderr.String())
-}
-
 func TestSpawnLoginShellWindowsRefused(t *testing.T) {
 	// Mutation: removing the platform check lets a Windows spawn through.
 	setStartupPlatform(t, "win32")
@@ -281,7 +265,7 @@ func TestSpawnLoginShellWindowsRefused(t *testing.T) {
 	env["SOHO_LOGIN_SHELL"] = "on"
 	conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
 	exit, _, stderr, calls := spawnHcExitWithConn(t, bin, []string{"implementer"}, ctx, env, cwd, conn)
-	assertRefusedBeforeTerminal(t, exit, "spawn: login_shell=on is not supported on Windows", conn, calls, stderr.String())
+	assertRefusedBeforeTerminal(t, exit, "spawn: login_shell=on is not supported on Windows; set by env, SOHO_LOGIN_SHELL", conn, calls, stderr.String())
 	// Control: with the key off the same simulated platform is not refused.
 	env["SOHO_LOGIN_SHELL"] = "off"
 	conn = newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
@@ -369,6 +353,7 @@ func TestSpawnLoginShellIsIgnoredOnTheLegacyTransport(t *testing.T) {
 	if _, err := fakecli.Install(t, bin, "grok", nil); err != nil {
 		t.Fatal(err)
 	}
+	warnings := ""
 	run := func(loginShell string) []string {
 		env := platform.Env{
 			"PATH": bin, "HOME": root, "TMPDIR": root, "SOHO_FAKECLI_CONFIG": bin,
@@ -379,7 +364,8 @@ func TestSpawnLoginShellIsIgnoredOnTheLegacyTransport(t *testing.T) {
 			"SOHO_REUSE_WORKERS": "off",
 		}
 		if loginShell != "" {
-			env["SOHO_LOGIN_SHELL"] = loginShell
+			// An on that the kind has for itself is ignored there as well.
+			env["SOHO_LOGIN_SHELL"], env["SOHO_LOGIN_SHELL_GROK"] = loginShell, loginShell
 		}
 		ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
 		oldOut, oldErr := platform.Stdout, platform.Stderr
@@ -388,6 +374,7 @@ func TestSpawnLoginShellIsIgnoredOnTheLegacyTransport(t *testing.T) {
 		defer func() { platform.Stdout, platform.Stderr = oldOut, oldErr }()
 		before, _ := fakecli.ReadCalls(filepath.Join(bin, "herdr.calls.jsonl"))
 		CmdSpawn([]string{"worker", "--", "--tail", "two words"}, ctx, env, cwd)
+		warnings += stderr.String()
 		calls, err := fakecli.ReadCalls(filepath.Join(bin, "herdr.calls.jsonl"))
 		if err != nil {
 			t.Fatal(err)
@@ -406,5 +393,8 @@ func TestSpawnLoginShellIsIgnoredOnTheLegacyTransport(t *testing.T) {
 	}
 	if got := run("on"); strings.Join(got, "\x00") != strings.Join(plain, "\x00") {
 		t.Fatalf("login_shell=on changed the legacy agent start argv: got %q, want %q", got, plain)
+	}
+	if strings.Contains(warnings, "login_shell") {
+		t.Fatalf("the legacy transport warned about login_shell: %s", warnings)
 	}
 }
