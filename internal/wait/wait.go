@@ -2909,6 +2909,21 @@ func releasedChildReason(name string, ctx *core.Config, env platform.Env, cwd st
 	return ""
 }
 
+// ReleasedWorkerLine is the stderr line of a read-only command that names a
+// worker released without --close, or "" when the registry has no row for it.
+func ReleasedWorkerLine(command, name string, ctx *core.Config, env platform.Env, cwd string) string {
+	for _, row := range core.ReleasedPanes(ctx, env, cwd) {
+		if row.Name != name {
+			continue
+		}
+		if hint := releasedChildReason(name, ctx, env, cwd); hint != "" {
+			return "soho: " + command + ": " + strings.TrimPrefix(hint, "; ")
+		}
+		break
+	}
+	return ""
+}
+
 var chromiumLogLine = regexp.MustCompile(`^\[\d+:\d+:\d{4}/[\d.]+:(ERROR|WARNING):`)
 
 // commandProgramRE is the only shape of a program token the hint prints

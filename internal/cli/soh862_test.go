@@ -36,6 +36,7 @@ func adoptRules(terminals ...string) []fakecli.Rule {
 		fakecli.Rule{Argv: []string{"get", "worker", "--json"}, Stdout: hcWorkerGet(5, "idle")},
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcWorkerGet(5, "idle")},
 		fakecli.Rule{Argv: []string{"get", "other", "--json"}, Stdout: `{"address":"t8","name":"other","state":"live","turn":1,"reported":true,"status":{"state":"idle"}}`},
+		fakecli.Rule{Argv: []string{"get", "t8", "--json"}, Stdout: `{"address":"t8","name":"other","state":"live","turn":1,"reported":true,"status":{"state":"idle"}}`},
 		fakecli.Rule{Argv: []string{"get", "t9", "--json"}, Code: 3, Stderr: `{"error":{"kind":"not_found","message":"no such terminal"}}`},
 		fakecli.Rule{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: listing},
 		fakecli.Rule{Argv: []string{"send"}, ArgvPrefix: true, Stdout: `{"turn":6,"started":true}`},
@@ -177,6 +178,10 @@ func TestDispatchReleasedWorkerComesBack(t *testing.T) {
 		if code != 3 || !strings.Contains(stderr, "or use it again with: soho dispatch worker <brief>") || len(core.RosterRows(sd)) != 0 {
 			t.Fatalf("wait: code=%d stderr=%q rows=%q", code, stderr, core.RosterRows(sd))
 		}
+		code, _, stderr = runCommandOutput(t, []string{"collect", "worker"}, f.env)
+		if code != 6 || !strings.Contains(stderr, "soho: collect: terminal w0test:p0a named 'worker' is still open") || !strings.Contains(stderr, "or use it again with: soho dispatch worker <brief>\n") || len(core.RosterRows(sd)) != 0 {
+			t.Fatalf("collect: code=%d stderr=%q rows=%q", code, stderr, core.RosterRows(sd))
+		}
 		code, _, stderr = f.run(t, "worker", f.brief, "--no-wait")
 		if code != 0 || strings.Count(stderr, "its terminal w0test:p0a is still open; it is back in the team\n") != 1 {
 			t.Fatalf("dispatch: code=%d stderr=%q", code, stderr)
@@ -192,6 +197,7 @@ func TestDispatchReleasedWorkerComesBack(t *testing.T) {
 
 func TestDispatchReleasedWorkerRefusals(t *testing.T) {
 	const close = "Run: soho release worker --close, then: soho spawn implementer --name worker"
+	const busy = "Run the same command again when it is idle, or discard its running work with: soho release worker --close --force"
 	const closeNoRole = "Run: soho release worker --close, then: soho spawn <role> --name worker"
 	row := adoptRow("worker", "t7", "implementer", "/tmp/work")
 	fields := strings.Split(row, "\t")
@@ -199,8 +205,8 @@ func TestDispatchReleasedWorkerRefusals(t *testing.T) {
 		name, terminal, kind, stored, want string
 		retired                            bool
 	}{
-		{name: "busy", terminal: adoptTerminal("t7", "worker", "t1", "working", "codex"), stored: row, want: "it is not idle (working); %s. " + close},
-		{name: "blocked", terminal: adoptTerminal("t7", "worker", "t1", "blocked", "codex"), stored: row, want: "it is not idle (blocked); %s. " + close},
+		{name: "busy", terminal: adoptTerminal("t7", "worker", "t1", "working", "codex"), stored: row, want: "it is not idle (working); %s. " + busy},
+		{name: "blocked", terminal: adoptTerminal("t7", "worker", "t1", "blocked", "codex"), stored: row, want: "it is not idle (blocked); %s. " + busy},
 		{name: "other_parent", terminal: adoptTerminal("t7", "worker", "t2", "idle", "codex"), stored: row, want: "not a child of this terminal; %s. " + close},
 		{name: "no_stored_row", terminal: adoptIdleWorker, want: "it was released before its settings were kept; %s. " + closeNoRole},
 		{name: "other_kind", terminal: adoptTerminal("t7", "worker", "t1", "idle", "claude-code"), stored: row, want: "kind differs (claude vs codex); %s. " + close},
@@ -272,8 +278,14 @@ func TestDispatchReleasedWorkerRespectsCapacity(t *testing.T) {
 			if rows := core.RosterRows(f.sd); len(rows) != 1 || rows[0] != other || f.file(t, "released-panes.tsv") != registry || len(hcSends(f.hcCalls(t))) != 0 {
 				t.Fatalf("the refusal changed something: rows=%q calls=%#v", rows, f.hcCalls(t))
 			}
-			// Control: the same team with one more slot takes it back.
-			f.env[tc.key] = allowed
+			// Either way out frees a slot, and the same command works.
+			if tc.name == "lane" {
+				if code, out, stderr := runCommandOutput(t, []string{"release", "other", "--close"}, f.env); code != 0 {
+					t.Fatalf("release other: code=%d out=%q stderr=%q", code, out, stderr)
+				}
+			} else {
+				f.env[tc.key] = allowed
+			}
 			code, _, stderr = runCommandOutput(t, []string{"dispatch", "worker", f.brief, "--no-wait"}, f.env)
 			if code != 0 || !strings.Contains(stderr, adoptedLine) || core.RosterLine(f.sd, "worker") != f.row {
 				t.Fatalf("control: code=%d stderr=%q row=%q", code, stderr, core.RosterLine(f.sd, "worker"))
@@ -346,6 +358,7 @@ func TestDispatchReleasedWorkerFormsThatDoNotAdopt(t *testing.T) {
 		{name: "nowrite_reopen", argv: []string{"reopen", "worker"}, nowrite: true, code: 2, noHint: true},
 		{name: "missing_brief", argv: []string{"dispatch", "worker", f.brief + ".none"}, code: 2, noHint: true},
 		{name: "wait", argv: []string{"wait", "worker"}, code: 3},
+		{name: "collect", argv: []string{"collect", "worker"}, code: 6},
 		{name: "status", argv: []string{"status", "worker"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -437,5 +450,267 @@ func TestReopenReleasedWorkerKeepsItsSettings(t *testing.T) {
 	}
 	if registry, err := os.ReadFile(filepath.Join(f.sd, "released-panes.tsv")); err != nil || strings.Contains(string(registry), "worker") {
 		t.Fatalf("registry=%q err=%v", registry, err)
+	}
+}
+
+// The fake Core refuses to list: the worker may be alive, so its row stays.
+// The same command works again once the list does.
+func TestDispatchReleasedWorkerListFails(t *testing.T) {
+	for _, tc := range []struct{ name, untouched string }{{"dispatch", "nothing was sent"}, {"reopen", "nothing was closed"}} {
+		t.Run(tc.name, func(t *testing.T) {
+			f, idle := newReleasedJailFixture(t)
+			f.runOK(t, "release", "worker")
+			registry, err := os.ReadFile(filepath.Join(f.sd, "released-panes.tsv"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeLifecycleRules(t, f.bin, append([]fakecli.Rule{{Argv: []string{"ls", "--json"}, Code: 1, Stderr: "core down"}}, idle...))
+			argv := []string{"reopen", "worker"}
+			if tc.name == "dispatch" {
+				argv = []string{"dispatch", "worker", f.brief(t), "--no-wait"}
+			}
+			code, _, stderr := f.run(t, argv...)
+			if code != 3 || !strings.HasPrefix(stderr, "soho: "+tc.name+": released worker 'worker' (t7) was not taken back: the terminal list failed (") || !strings.HasSuffix(stderr, "); "+tc.untouched+". Run the same command again when the list works\n") {
+				t.Fatalf("code=%d stderr=%q", code, stderr)
+			}
+			after, err := os.ReadFile(filepath.Join(f.sd, "released-panes.tsv"))
+			if err != nil || string(after) != string(registry) || len(core.RosterRows(f.sd)) != 0 {
+				t.Fatalf("registry=%q before=%q rows=%q err=%v", after, registry, core.RosterRows(f.sd), err)
+			}
+			for _, call := range f.calls(t) {
+				if isRealSend(call.Argv) || call.Argv[0] == "kill" || call.Argv[0] == "rm" {
+					t.Fatalf("the refusal called hc %q", call.Argv)
+				}
+			}
+			writeLifecycleRules(t, f.bin, idle)
+			f.runOK(t, argv...)
+		})
+	}
+}
+
+type releasedJailFixture struct {
+	*reopenHcFixture
+	sidecar, gate, body string
+}
+
+// newReleasedJailFixture is a jailed worker with a recorded read-only path,
+// and the hc rules that list it idle under the caller.
+func newReleasedJailFixture(t *testing.T) (*releasedJailFixture, []fakecli.Rule) {
+	t.Helper()
+	f := &releasedJailFixture{reopenHcFixture: newReopenHcFixture(t)}
+	session := filepath.Join(f.root, "session")
+	jailRow(t, f.reopenHcFixture, session, "ai-jail:v1:"+session)
+	installReopenJailTool(t, f.reopenHcFixture, reopenJailCapabilitiesOK)
+	gate, _ := soh623WriteGateFiles(t, f.reopenHcFixture)
+	f.gate, f.body = gate, gate+"\n"
+	f.sidecar = soh623SeedSidecar(t, f.reopenHcFixture, f.body)
+	rules := append(f.rules(t), fakecli.Rule{Argv: []string{"ls", "--json"}, Stdout: `{"terminals":[` + adoptTerminal("t7", "worker", "t1", "idle", "claude-code") + `]}`})
+	writeLifecycleRules(t, f.bin, rules)
+	// The spawn of a jailed worker stages its private report directory.
+	if err := os.MkdirAll(filepath.Join(f.sd, "reports", "worker"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	return f, rules
+}
+
+// listInSession puts the worker in the session list too, which release --close
+// reads for a worker outside the roster. The fake keeps no state, so a case
+// that spawns the name again leaves that list empty.
+func listInSession(rules []fakecli.Rule) []fakecli.Rule {
+	return append([]fakecli.Rule{{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: rules[len(rules)-1].Stdout}}, rules...)
+}
+
+func (f *reopenHcFixture) rules(t *testing.T) []fakecli.Rule {
+	t.Helper()
+	raw, err := os.ReadFile(filepath.Join(f.bin, "hc.json"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var script struct {
+		Rules []fakecli.Rule `json:"rules"`
+	}
+	if err := json.Unmarshal(raw, &script); err != nil {
+		t.Fatal(err)
+	}
+	return script.Rules
+}
+
+func (f *reopenHcFixture) calls(t *testing.T) []fakecli.Call {
+	t.Helper()
+	calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "hc.calls.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	return calls
+}
+
+func (f *reopenHcFixture) brief(t *testing.T) string {
+	t.Helper()
+	path := filepath.Join(f.root, "brief.md")
+	if err := os.WriteFile(path, []byte("# Goal\n\nDispatch.\n# Expected result\n\nSent.\n# Owned files\n\n- None.\n# Forbidden\n\nNo commit.\n# Report\n\ndone\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	return path
+}
+
+func (f *reopenHcFixture) runOK(t *testing.T, args ...string) {
+	t.Helper()
+	if code, out, stderr := f.run(t, args...); code != 0 {
+		t.Fatalf("%q: code=%d out=%q stderr=%q", args, code, out, stderr)
+	}
+}
+
+func (f *releasedJailFixture) assertSidecar(t *testing.T, step string, want bool) {
+	t.Helper()
+	raw, err := os.ReadFile(f.sidecar)
+	if want && (err != nil || string(raw) != f.body) || !want && !os.IsNotExist(err) {
+		t.Fatalf("%s: read-only file=%q err=%v, want it kept: %v", step, raw, err, want)
+	}
+}
+
+// The read-only file of a jailed worker lives as long as its terminal.
+func TestReleasedWorkerJailReadOnlyPaths(t *testing.T) {
+	failClose := func(rules []fakecli.Rule) []fakecli.Rule {
+		return append([]fakecli.Rule{{Argv: []string{"kill"}, ArgvPrefix: true, Code: 1, Stderr: "core busy"}}, rules...)
+	}
+	for _, viaDispatch := range []bool{false, true} {
+		name := "released_reopened"
+		if viaDispatch {
+			name = "released_dispatched_reopened"
+		}
+		t.Run(name, func(t *testing.T) {
+			f, _ := newReleasedJailFixture(t)
+			f.runOK(t, "release", "worker")
+			f.assertSidecar(t, "release", true)
+			if viaDispatch {
+				f.runOK(t, "dispatch", "worker", f.brief(t), "--no-wait")
+				f.assertSidecar(t, "dispatch", true)
+			}
+			// The dispatch left an open task; only then does the close need --force.
+			argv := []string{"reopen", "worker"}
+			if viaDispatch {
+				argv = append(argv, "--force")
+			}
+			f.runOK(t, argv...)
+			request, err := os.ReadFile(f.rpcRequest)
+			if err != nil || !strings.Contains(string(request), soh623Canonical(t, f.reopenHcFixture, f.gate)) {
+				t.Fatalf("the replacement does not map %s: %s err=%v", f.gate, request, err)
+			}
+			f.assertSidecar(t, "reopen", true)
+		})
+	}
+	t.Run("rostered_close_removes", func(t *testing.T) {
+		f, _ := newReleasedJailFixture(t)
+		f.runOK(t, "release", "worker", "--close")
+		f.assertSidecar(t, "release --close", false)
+	})
+	t.Run("released_close_removes", func(t *testing.T) {
+		f, idle := newReleasedJailFixture(t)
+		f.runOK(t, "release", "worker")
+		writeLifecycleRules(t, f.bin, listInSession(idle))
+		f.runOK(t, "release", "worker", "--close")
+		f.assertSidecar(t, "second release", false)
+	})
+	t.Run("rostered_failed_close_keeps", func(t *testing.T) {
+		f, idle := newReleasedJailFixture(t)
+		writeLifecycleRules(t, f.bin, failClose(idle))
+		if code, out, stderr := f.run(t, "release", "worker", "--close"); code != 4 || core.RosterLine(f.sd, "worker") == "" {
+			t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+		}
+		f.assertSidecar(t, "failed close", true)
+	})
+	t.Run("released_failed_close_keeps", func(t *testing.T) {
+		f, idle := newReleasedJailFixture(t)
+		f.runOK(t, "release", "worker")
+		writeLifecycleRules(t, f.bin, failClose(listInSession(idle)))
+		if code, out, stderr := f.run(t, "release", "worker", "--close"); code != 4 {
+			t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
+		}
+		f.assertSidecar(t, "failed close", true)
+	})
+	t.Run("temporary_failed_close_keeps", func(t *testing.T) {
+		f, idle := newReleasedJailFixture(t)
+		fields := strings.Split(core.RosterLine(f.sd, "worker"), "\t")
+		fields[12] = "burst"
+		if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte(strings.Join(fields, "\t")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		writeLifecycleRules(t, f.bin, failClose(idle))
+		f.runOK(t, "release", "worker")
+		f.assertSidecar(t, "release of a temporary worker", true)
+	})
+}
+
+// Every command a refusal prints is run as printed, in order.
+func TestDispatchReleasedWorkerRemediesWork(t *testing.T) {
+	listing := func(state, name, parent, app string) string {
+		return adoptTerminal("t7", name, parent, state, app)
+	}
+	const row = "the whole row"
+	for _, tc := range []struct{ name, terminal, stored string }{
+		{"busy", listing("working", "worker", "t1", "codex"), row},
+		{"blocked", listing("blocked", "worker", "t1", "codex"), row},
+		{"other_parent", listing("idle", "worker", "t2", "codex"), row},
+		{"other_kind", listing("idle", "worker", "t1", "claude-code"), row},
+		{"no_stored_row", listing("idle", "worker", "t1", "codex"), ""},
+		{"malformed_row", listing("idle", "worker", "t1", "codex"), "worker\tt7"},
+		{"renamed", listing("idle", "someone", "t1", "codex"), row},
+		{"gone", adoptTerminal("t8", "other", "t1", "idle", "codex"), row},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newReopenHcFixture(t)
+			if tc.stored == row {
+				tc.stored = adoptRow("worker", "t7", "implementer", f.cwd)
+			}
+			if err := os.WriteFile(filepath.Join(f.root, "roles", "implementer.md"), []byte("---\nkind: claude\n---\nRole body.\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(f.sd, "agents.tsv"), []byte("# header\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(filepath.Join(f.sd, "released-panes.tsv"), []byte(adoptRegistryRow("worker", "t7", "codex", tc.stored)+"\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			base := f.rules(t)
+			script := func(terminals string) {
+				state := "idle"
+				for _, word := range []string{"working", "blocked"} {
+					if strings.Contains(terminals, `"state":"`+word+`"`) {
+						state = word
+					}
+				}
+				writeLifecycleRules(t, f.bin, append([]fakecli.Rule{
+					{Argv: []string{"get", "worker", "--json"}, Stdout: hcWorkerGet(5, state)},
+					{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[` + terminals + `]}`},
+				}, base...))
+			}
+			script(tc.terminal)
+			code, _, stderr := f.run(t, "dispatch", "worker", f.brief(t), "--no-wait")
+			if code != 3 {
+				t.Fatalf("dispatch: code=%d stderr=%q", code, stderr)
+			}
+			commands := strings.Split(strings.TrimSuffix(stderr, "\n"), "soho ")[1:]
+			if len(commands) == 0 {
+				t.Fatalf("no command in %q", stderr)
+			}
+			for _, command := range commands {
+				command = strings.TrimSuffix(strings.TrimSpace(command), ", then:")
+				f.runOK(t, strings.Fields(strings.Replace(command, "<role>", "implementer", 1))...)
+				if strings.HasPrefix(command, "release") {
+					script("")
+				}
+			}
+			spawned := strings.HasPrefix(core.RosterLine(f.sd, "worker"), "worker\tt7\tclaude\timplementer\t")
+			if waits := strings.Contains(stderr, "Run the same command again when it is idle"); waits == spawned {
+				t.Fatalf("stderr=%q roster=%q", stderr, core.RosterLine(f.sd, "worker"))
+			} else if waits {
+				// The first way out: the same dispatch, now that it is idle.
+				if err := os.WriteFile(filepath.Join(f.sd, "released-panes.tsv"), []byte(adoptRegistryRow("worker", "t7", "codex", tc.stored)+"\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				script(listing("idle", "worker", "t1", "codex"))
+				f.runOK(t, "dispatch", "worker", f.brief(t), "--no-wait")
+			}
+		})
 	}
 }

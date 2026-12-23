@@ -231,7 +231,7 @@ func AdoptReleasedWorker(command, untouched string, svc transport.Services, sd, 
 		if reply.Err != nil {
 			cause = text.SanitizeCause(reply.Err.Message)
 		}
-		refuse(candidates[0], "the terminal list failed ("+cause+")", "Retry when it answers")
+		refuse(candidates[0], "the terminal list failed ("+cause+")", "Run the same command again when the list works")
 	}
 	var failedRow core.ReleasedPane
 	failedCause, failedRemedy := "", ""
@@ -255,10 +255,13 @@ func AdoptReleasedWorker(command, untouched string, svc transport.Services, sd, 
 		}
 		liveKind := readoptLiveKind(live, row)
 		if failure := readoptLiveFailure(svc, env, live, liveKind, row.Kind, nil); failure != "" {
+			remedy := reopen
 			if failure == readoptBusy {
+				// A release without --force refuses such a terminal too.
 				failure = "it is not idle (" + text.SanitizeCause(live.State) + ")"
+				remedy = fmt.Sprintf("Run the same command again when it is idle, or discard its running work with: soho release %s --close --force", name)
 			}
-			fail(row, failure, reopen)
+			fail(row, failure, remedy)
 			continue
 		}
 		if row.Row == "" {
