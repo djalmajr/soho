@@ -104,14 +104,17 @@ func markerInPosition(before, after string) bool {
 
 // TestLayerEntries returns the exact-result lines of the ## Test layers
 // section, outside fences, in report order. It uses the same section and line
-// grammar as TestLayers; lines without a valid result are omitted.
+// grammar as TestLayers, nested evidence skipped included; lines without a
+// valid result are omitted.
 func TestLayerEntries(text string) []LayerEntry {
 	entries := []LayerEntry{}
 	inFence, fenceChar, fenceLen := false, byte(0), 0
 	inSection := false
+	level := layerLevel{}
 	for _, raw := range strings.Split(text, "\n") {
 		if open := fenceOpen.FindStringSubmatch(raw); !inFence && open != nil {
 			inFence, fenceChar, fenceLen = true, open[1][0], len(open[1])
+			level.skips(raw, strings.TrimSpace(raw))
 			continue
 		}
 		if inFence {
@@ -122,10 +125,11 @@ func TestLayerEntries(text string) []LayerEntry {
 		}
 		trim := strings.TrimSpace(raw)
 		if m := layerHeadingRE.FindStringIndex(trim); m != nil {
+			level = layerLevel{}
 			inSection = strings.TrimSpace(trim[m[0]:]) == "## Test layers"
 			continue
 		}
-		if !inSection || layerIsStructuralRow(trim) || !layerIsListLine(trim) {
+		if !inSection || level.skips(raw, trim) {
 			continue
 		}
 		var probe TestLayersResult

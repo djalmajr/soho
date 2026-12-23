@@ -579,16 +579,20 @@ type TestLayersResult struct {
 // FAIL, NOT RUN, BLOCKED and CI-only need a reason with at least one letter or digit
 // after ": ", ". ", " — ", " – " or " (", and PASS and n/a accept an ignored note
 // after the same separators. A parenthesized text closes with ")". Any
-// other list line in the section is unmarked, and the section ends at the
+// other list line in the section is unmarked, except one indented by two
+// columns or more than the last layer line, which is evidence of that layer and is skipped
+// (layerLevel); the section ends at the
 // next # or ## title. The form is exact on purpose: the report is not prose,
 // so a formatted or free-text line is never a result.
 func TestLayers(text string) TestLayersResult {
 	out := TestLayersResult{}
 	inFence, fenceChar, fenceLen := false, byte(0), 0
 	inSection := false
+	level := layerLevel{}
 	for _, raw := range strings.Split(text, "\n") {
 		if open := fenceOpen.FindStringSubmatch(raw); !inFence && open != nil {
 			inFence, fenceChar, fenceLen = true, open[1][0], len(open[1])
+			level.skips(raw, strings.TrimSpace(raw))
 			continue
 		}
 		if inFence {
@@ -599,6 +603,7 @@ func TestLayers(text string) TestLayersResult {
 		}
 		trim := strings.TrimSpace(raw)
 		if m := layerHeadingRE.FindStringIndex(trim); m != nil {
+			level = layerLevel{}
 			inSection = strings.TrimSpace(trim[m[0]:]) == "## Test layers"
 			if inSection {
 				out.Found = true
@@ -608,7 +613,7 @@ func TestLayers(text string) TestLayersResult {
 		if !inSection {
 			continue
 		}
-		if layerIsStructuralRow(trim) || !layerIsListLine(trim) {
+		if level.skips(raw, trim) {
 			continue
 		}
 		if !parseLayerLine(trim, &out) {
@@ -620,6 +625,55 @@ func TestLayers(text string) TestLayersResult {
 		}
 	}
 	return out
+}
+
+// layerLevel is the indentation of the last layer line of a ## Test layers
+// section, the one state TestLayers and TestLayerEntries share so both skip
+// the same evidence (SOH-962). Its zero value has seen no layer line.
+type layerLevel struct {
+	seen   bool
+	indent int
+	blank  bool // the line before was blank
+}
+
+// skips reports whether a line of the section is no layer line: prose, a
+// table separator, or a list line nested under the last layer line, which is
+// its evidence. Nested means indented by two columns or more than it; one
+// column more is a sibling, as Markdown shows it. Any other list line, with a
+// result or not, is the new last layer line, so a list indented as a whole
+// still counts whole. An unindented line that is no list line ends the list
+// when a blank line comes before it, and the next list line sets the level
+// again; right under a list line it is a wrapped part of that item, as
+// Markdown reads it. A tab advances to the next
+// multiple of four columns.
+func (l *layerLevel) skips(raw, trim string) bool {
+	afterBlank := l.blank
+	l.blank = trim == ""
+	if trim == "" || layerIsStructuralRow(trim) {
+		return true
+	}
+	indent := 0
+	for _, r := range raw {
+		if !unicode.IsSpace(r) {
+			break
+		}
+		if r == '\t' {
+			indent += 4 - indent%4
+		} else {
+			indent++
+		}
+	}
+	if !layerIsListLine(trim) {
+		if indent == 0 && afterBlank {
+			*l = layerLevel{}
+		}
+		return true
+	}
+	if l.seen && indent >= l.indent+2 {
+		return true
+	}
+	l.seen, l.indent = true, indent
+	return false
 }
 
 func layerIsListLine(trim string) bool {
