@@ -1285,7 +1285,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	prompt := composition.Prompt
 	prompt = dispatchReferencePrompt(prompt, briefRaw, role, sd, report, env)
-	prompt = dispatchPreviousPrompt(prompt, briefRaw)
+	prompt = dispatch.OwnedReadingPrompt(dispatchPreviousPrompt(prompt, briefRaw), briefRaw, sd, agent, workerCwd, cwd, amend, priorPointer, ctx, env)
 	if port := core.RosterE2EPort(cols); port != "" {
 		prompt += "\nUse E2E_PORT=" + port + " (already exported in your shell) for any local server or e2e run; never the project's default port.\n"
 	}

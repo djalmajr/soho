@@ -374,6 +374,21 @@ func stripUnfilledPlaceholderMarks(message string) string {
 	return message[:idx] + separator + rest
 }
 
+// stripOwnedItemFindings removes the Go-only Owned item findings (SOH-961,
+// SOH-924) from a message before the frozen JS corpus comparison: they stand
+// together, before the missing sections. TestSoh961* cover them.
+func stripOwnedItemFindings(message, brief string) string {
+	before, findings, found := strings.Cut(message, "brief "+brief+": Owned files: '")
+	if !found {
+		return message
+	}
+	sections := "brief " + brief + " is missing sections:"
+	if _, rest, ok := strings.Cut(findings, "; "+sections); ok {
+		return before + sections + rest
+	}
+	return strings.TrimSuffix(before, "; ")
+}
+
 func TestLintCorpusMatchesJavaScript(t *testing.T) {
 	t.Run("// JS: \"gen_lint.mjs generated brief corpus parity\"", func(t *testing.T) {
 		data, err := os.ReadFile(filepath.Join("testdata", "lint_corpus.json"))
@@ -403,7 +418,7 @@ func TestLintCorpusMatchesJavaScript(t *testing.T) {
 				}
 				got.Warnings = stripOwnedNoPathWarnings(got.Warnings)
 				got.UnseenPaths = stripOwnedNoPathWarnings(got.UnseenPaths)
-				got.MissingMessage = stripUnfilledPlaceholderMarks(got.MissingMessage)
+				got.MissingMessage = stripUnfilledPlaceholderMarks(stripOwnedItemFindings(got.MissingMessage, row.Path))
 				if got.Mode != row.Mode || got.MissingMessage != row.Missing || strings.Join(got.Warnings, "\x00") != strings.Join(row.Warnings, "\x00") {
 					t.Fatalf("Go findings differ from JS: got=%#v want=%#v", got, row)
 				}

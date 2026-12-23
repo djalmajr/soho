@@ -436,3 +436,51 @@ func TestSoh539BlockedOwnedTwoPatternsOneWarning(t *testing.T) {
 		t.Fatalf("warnings = %v, want exactly one for a file matched by two patterns", got)
 	}
 }
+
+// TestSoh961OwnedFilesReader: the wait reads an Owned item as the settled
+// audit does. Each want is what the audit counts, written by hand.
+func TestSoh961OwnedFilesReader(t *testing.T) {
+	tree := filepath.ToSlash(t.TempDir())
+	for _, tc := range []struct {
+		name, section string
+		want          []string
+	}{
+		{"inherit is no pattern", "- inherit: previous brief", []string{}},
+		{"new tests is no pattern", "- new tests", []string{}},
+		{"no files", "- n/a", []string{}},
+		{"comma list", "- x/a.go, b.go", []string{"x/a.go", "b.go"}},
+		{"backticked comma", "- `a, b.go`", []string{"a, b.go"}},
+		{"backticked space", "- `my docs/a.md`", []string{"my docs/a.md"}},
+		{"two backticks and prose", "- `x/a.go` and `y/b.go`", []string{"x/a.go", "y/b.go"}},
+		{"a parenthesized reference", "- `x/a.go` (like `y/b.go`)", []string{"x/a.go"}},
+		{"a negative label", "- x/a.go\n- Forbidden:\n- y/b.go", []string{"x/a.go"}},
+		{"a deeper heading", "- x/a.go\n### More\n- y/b.go", []string{"x/a.go", "y/b.go"}},
+		{"an absolute path in the worktree", "- " + tree + "/x/a.go", []string{"x/a.go"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := OwnedFilesFromBrief("Worktree: " + tree + "\n\n## Owned files\n\n" + tc.section + "\n\n## Forbidden\n\n- z/c.go\n")
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("owned = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// TestSoh961BlockedOwnedGlobAndInherited is E5: a `**` glob and a list that
+// dispatch expanded into the prompt both count, and a neighbor does not.
+func TestSoh961BlockedOwnedGlobAndInherited(t *testing.T) {
+	text := "blocked-by-scope: internal/a/b/c_test.go:3 — edit\nblocked-by-scope: internal/a/b/c.go:3 — edit\n"
+	glob := "## Owned files\n\n- internal/**/*_test.go\n"
+	inherited := "# Brief\n\n## Owned files\n\n- inherit: previous brief\n\n# Report contract\n\nOwned files as soho reads them:\n\n```text\ninternal/a/b/c_test.go\n```\n\n- Write it.\n"
+	for name, body := range map[string]string{"glob": glob, "inherited": inherited} {
+		t.Run(name, func(t *testing.T) {
+			got := BlockedOwnedWarnings("worker", text, OwnedFilesFromBrief(body))
+			if len(got) != 1 || !strings.Contains(got[0].Message, "'internal/a/b/c_test.go'") {
+				t.Fatalf("warnings = %v, want one for the owned test file", got)
+			}
+		})
+	}
+	if paths := escapeOwnedLiteralPaths(inherited); len(paths) != 1 || paths[0] != "internal/a/b/c_test.go" {
+		t.Fatalf("escape snapshot paths = %q, want the inherited file", paths)
+	}
+}

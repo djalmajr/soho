@@ -757,21 +757,21 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// lint tree (one `git ls-files` listing, argv only). One candidate is an
 	// informative warning line, never a refusal; zero or several candidates
 	// are a fault on the MissingMessage channel (warn warns, strict
-	// refuses). Without a known tree, or when git cannot list it, the
-	// warnings stay as they were: one os.Stat per bare name at the root.
+	// refuses), and so is an item that is not one path with an optional note
+	// (SOH-961), judged even without a tree. When git cannot list the tree,
+	// the bare-name check is one os.Stat per name at the root; without a
+	// known tree there is none.
 	ownedLines := ownedBriefSectionLines(body, aliases)
-	if lintTree != "" {
-		ownedWarnings, ownedFaults := ownedItemLintWarnings(brief, lintTree, ownedLines, env)
-		result.Warnings = append(result.Warnings, ownedWarnings...)
-		for _, fault := range ownedFaults {
-			if options.ReadOnly || options.PathsOnly {
-				result.Warnings = append(result.Warnings, fault)
-			} else {
-				if result.MissingMessage != "" {
-					result.MissingMessage += "; "
-				}
-				result.MissingMessage += fault
+	ownedWarnings, ownedFaults := ownedItemLintWarnings(brief, lintTree, ownedLines, env)
+	result.Warnings = append(result.Warnings, ownedWarnings...)
+	for _, fault := range ownedFaults {
+		if options.ReadOnly || options.PathsOnly {
+			result.Warnings = append(result.Warnings, fault)
+		} else {
+			if result.MissingMessage != "" {
+				result.MissingMessage += "; "
 			}
+			result.MissingMessage += fault
 		}
 	}
 	if options.PathsOnly {
@@ -1490,7 +1490,25 @@ func ownedItemLintWarnings(brief, tree string, input []string, env platform.Env)
 	// is anchored by a path at its start; a backticked name inside a
 	// parenthesized note (or after prose) is not a path item.
 	messages := gittree.OwnedItemLintMessagesAnchored(lines, tree)
-	bareNames := gittree.OwnedBareNamesAnchored(lines, tree)
+	// SOH-961 and SOH-924: an item that is not one path with an optional
+	// note after an em dash. A name the finding already resolved against the
+	// folder of the item's first path gets no second, root-relative message.
+	var bareNames []string
+	for _, line := range lines {
+		finding, resolved := gittree.OwnedItemFinding(line, tree)
+		if finding != "" {
+			faults = append(faults, fmt.Sprintf("brief %s: Owned files: %s", brief, finding))
+		}
+		for _, name := range gittree.OwnedBareNamesAnchored([]string{line}, tree) {
+			if !containsString(resolved, name) && !containsString(bareNames, name) {
+				bareNames = append(bareNames, name)
+			}
+		}
+	}
+	if tree == "" {
+		// Without a known tree only the shape of an item can be judged.
+		return nil, faults
+	}
 	warnings = make([]string, 0, len(messages)+len(bareNames))
 	for _, message := range messages {
 		warnings = append(warnings, fmt.Sprintf("brief %s: Owned files item %s", brief, message))
@@ -1956,38 +1974,10 @@ func scopeOwnedCovers(item, found string) bool {
 	return false
 }
 
-// scopeOwnedMatch mirrors gittree's unexported diffOwnedMatch, the Owned
-// pattern matcher of the audit: the pattern covers the path segment by
-// segment, each pattern segment globs with filepath.Match, "**" spans any
-// number of segments and a trailing slash makes the pattern a directory
-// covering its children.
+// scopeOwnedMatch is the audit's own pattern matcher, so the scope check and
+// the settled audit cover the same files.
 func scopeOwnedMatch(pattern, file string) bool {
-	directory := strings.HasSuffix(pattern, "/")
-	parts, names := strings.Split(strings.TrimSuffix(pattern, "/"), "/"), strings.Split(file, "/")
-	type state struct{ part, name int }
-	memo := map[state]bool{}
-	visited := map[state]bool{}
-	var match func(int, int) bool
-	match = func(i, j int) bool {
-		key := state{i, j}
-		if visited[key] {
-			return memo[key]
-		}
-		visited[key] = true
-		result := false
-		switch {
-		case i == len(parts):
-			result = j == len(names) && !directory || j < len(names) && directory
-		case parts[i] == "**":
-			result = match(i+1, j) || j < len(names) && match(i, j+1)
-		case j < len(names):
-			matched, err := filepath.Match(parts[i], names[j])
-			result = err == nil && matched && match(i+1, j+1)
-		}
-		memo[key] = result
-		return result
-	}
-	return match(0, 0)
+	return gittree.OwnedPathCovers(pattern, file)
 }
 
 // scopeListPaths renders the outside-Owned list: up to 10 paths joined with
