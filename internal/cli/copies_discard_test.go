@@ -126,3 +126,62 @@ func TestGcUnregisteredKeepsTheCopyOfALiveTerminal(t *testing.T) {
 		})
 	}
 }
+
+// The text for a discard does not depend on how the path was typed.
+func TestCopiesAddDiscardTextIgnoresTheSpelling(t *testing.T) {
+	f := newCopiesFixture(t, nil)
+	f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
+	dir := filepath.Join(f.tmp, "soho-mutation-x.soho-gc-12-1")
+	if err := os.Mkdir(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	writeTestOriginMarker(t, dir, gitCommonDirOf(t, f.repo, f.env), f.repo)
+	for _, suffix := range []string{"", "/", "/."} {
+		code, out, errOut := f.run(t, f.env, "copies", "add", dir+filepath.FromSlash(suffix))
+		if code != 2 || !strings.Contains(errOut, "'soho gc --yes --include-unregistered' removes it") {
+			t.Errorf("suffix %q: code=%d out=%q err=%q; want the text of a discard gc lists", suffix, code, out, errOut)
+		}
+	}
+}
+
+// gc asks for the terminals once, however many copies need them.
+func TestGcUnregisteredListsTheTerminalsOnce(t *testing.T) {
+	listings := func(t *testing.T, copies int, argv ...string) int {
+		f := newCopiesFixture(t, nil)
+		f.stateDir(t)
+		rows := []core.CopyRow{}
+		for i := 0; i < copies; i++ {
+			dir := mkOldUnregCopy(t, f.tmp, fmt.Sprintf("soho-mutation-%d", i), 10)
+			body := attributionWorkspaceMarker(gitCommonDirOf(t, f.repo, f.env), f.repo, "other", "t9", "another-session")
+			if err := os.WriteFile(dir+".soho-origin", []byte(body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			registered := filepath.Join(f.tmp, fmt.Sprintf("registered-%d", i))
+			if err := os.Mkdir(registered, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			rows = append(rows, core.CopyRow{Path: registered, Owner: "-", Pane: "t9", Created: "2020-01-01T00:00:00Z", Source: "-", Origin: "add"})
+		}
+		f.writeCopies(t, rows)
+		hcHkInstall(t, f.env, f.env["SOHO_FAKECLI_CONFIG"], []fakecli.Rule{{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[{"address":"p-worker"},{"address":"t9"}]}`}})
+		code, out, errOut := f.run(t, f.env, argv...)
+		if code != 0 || strings.Count(out, "its terminal t9 is live") != copies || len(f.copiesRows(t)) != copies {
+			t.Fatalf("code=%d out=%q err=%q; want every copy kept", code, out, errOut)
+		}
+		n := 0
+		for _, call := range hcHkCalls(t, f.env["SOHO_FAKECLI_CONFIG"]) {
+			if len(call.Argv) > 0 && call.Argv[0] == "ls" {
+				n++
+			}
+		}
+		return n
+	}
+	for _, argv := range [][]string{{"gc"}, {"gc", "--yes", "--include-unregistered"}} {
+		t.Run(strings.Join(argv, " "), func(t *testing.T) {
+			none, one, four := listings(t, 0, argv...), listings(t, 1, argv...), listings(t, 4, argv...)
+			if one != none+1 || four != one {
+				t.Fatalf("listings: none=%d one=%d four=%d; want one more for any number of copies", none, one, four)
+			}
+		})
+	}
+}

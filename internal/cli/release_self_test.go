@@ -253,6 +253,18 @@ func TestReleaseRefusesAReleasedTerminalClosingItself(t *testing.T) {
 			wantOnlyReads(t, filepath.Join(f.bin, "hc.calls.jsonl"))
 		})
 	}
+	// Released as one worker, the terminal now closes another released one.
+	t.Run("another released worker", func(t *testing.T) {
+		f := newOrphanReleaseFixture(t, orphanAgents, orphanPanes, "ws:p7", []string{releasedRow("mine", "ws:p7"), releasedRow("review-3", "ws:p2")}, []fakecli.Rule{
+			{Argv: []string{"agent", "get", "review-3"}, Stdout: `{"result":{"agent":{"name":"review-3","agent_status":"idle"}}}`},
+			{Argv: []string{"pane", "close", "ws:p2"}},
+			{Argv: []string{"pane", "get"}, ArgvPrefix: true, Stdout: `{"result":{"pane":{"pane_id":"ws:p2"}}}`},
+		})
+		r := f.run(t, "review-3", "--close")
+		if r.code != 0 || len(callsTo(r.calls, "pane", "close", "ws:p2")) != 1 || len(releasedPanesRows(t, f.state, "mine")) != 1 {
+			t.Fatalf("code=%d stdout=%q stderr=%q calls=%v; want only review-3 closed", r.code, r.stdout, r.stderr, r.calls)
+		}
+	})
 	// The name was given to a new worker: the command targets that one.
 	t.Run("a new worker has the name", func(t *testing.T) {
 		f := newReleaseFixture(t, "idle", "")
