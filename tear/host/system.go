@@ -878,10 +878,13 @@ func (t *trial) systemSettle(id int, a systemAction) (*Reply, error) {
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}
-	if code != 0 {
+	if code != 0 && code != hardVerifyExit {
 		return newReply(id, nil).failDefect(fmt.Sprintf("soho wait %s exited %d: %s", a.Name, code, first4KiB(out))), nil
 	}
 	done, _, status := parseWaitLine(out, a.Name)
+	if code == hardVerifyExit && !done {
+		return newReply(id, nil).failDefect(fmt.Sprintf("soho wait %s exited %d without a done line: %s", a.Name, code, first4KiB(out))), nil
+	}
 	t.wake.settles = append(t.wake.settles, settleEvent{Name: a.Name, Done: done})
 	t.system.settles = append(t.system.settles, systemSettleEvent{Owner: a.owner(), Name: a.Name, Done: done})
 	return newReply(id, []string{nodeName}).okResult(map[string]any{"exit": code, "status": status}), nil

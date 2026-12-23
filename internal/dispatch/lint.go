@@ -669,18 +669,41 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		}
 		result.MissingMessage += finding
 	}
-	for _, v := range verifies {
-		if briefverify.IsUnfilteredSuite(v.Command) {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: Verify line %d runs a whole suite (%s); name the packages or add a -run filter", brief, v.Line, v.Command))
-		}
-		// SOH-730: Verify lines run without a shell, so a quote passes into
-		// the argument itself. Like the whole-suite warning above it only
-		// warns, never refuses, in warn and strict alike (and brief_lint=off
-		// already returned above).
-		if strings.ContainsAny(v.Command, "'\"") {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: Verify line %d quotes an argument (%s); Verify lines run without a shell, so the quotes become part of the argument: remove them", brief, v.Line, v.Command))
+	lintVerifyCommands := func(kind string, lines []briefverify.Verify) {
+		for _, v := range lines {
+			if briefverify.IsUnfilteredSuite(v.Command) {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: %s line %d runs a whole suite (%s); name the packages or add a -run filter", brief, kind, v.Line, v.Command))
+			}
+			// SOH-730: Verify lines run without a shell, so a quote passes into
+			// the argument itself. Like the whole-suite warning above it only
+			// warns, never refuses, in warn and strict alike (and brief_lint=off
+			// already returned above).
+			if strings.ContainsAny(v.Command, "'\"") {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: %s line %d quotes an argument (%s); %s lines run without a shell, so the quotes become part of the argument: remove them", brief, kind, v.Line, v.Command, kind))
+			}
 		}
 	}
+	lintVerifyCommands("Verify", verifies)
+	// SOH-944: a Hard verify: line has the same faults and warnings. A
+	// read-only role never runs it, and a hard check must not be ignored in
+	// silence, so there each line is a fault of its own.
+	hardVerifies, malformedHard := briefverify.ParseHard(body)
+	hardFaults := []string{}
+	for _, m := range malformedHard {
+		hardFaults = append(hardFaults, fmt.Sprintf("malformed Hard verify line %d: %s", m.Line, m.Reason))
+	}
+	if options.ReadOnly {
+		for _, v := range hardVerifies {
+			hardFaults = append(hardFaults, fmt.Sprintf("Hard verify line %d never runs for a read-only role; use an edit role or remove it", v.Line))
+		}
+	}
+	for _, fault := range hardFaults {
+		if result.MissingMessage != "" {
+			result.MissingMessage += "; "
+		}
+		result.MissingMessage += fault
+	}
+	lintVerifyCommands("Hard verify", hardVerifies)
 	// SOH-718: a read-only role asked to run a state-changing command is
 	// warned, never refused, in warn and strict alike; brief_lint=off
 	// silences it above like the other findings.

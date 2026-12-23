@@ -935,7 +935,7 @@ func (t *trial) wakeSettle(id int, name string) (*Reply, error) {
 	if err != nil {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}
-	if code != 0 {
+	if code != 0 && code != hardVerifyExit {
 		return newReply(id, nil).failDefect(fmt.Sprintf("soho wait %s exited %d: %s", name, code, first4KiB(out))), nil
 	}
 	done := false
@@ -953,6 +953,9 @@ func (t *trial) wakeSettle(id int, name string) (*Reply, error) {
 				done = true
 			}
 		}
+	}
+	if code == hardVerifyExit && !done {
+		return newReply(id, nil).failDefect(fmt.Sprintf("soho wait %s exited %d without a done line: %s", name, code, first4KiB(out))), nil
 	}
 	t.wake.settles = append(t.wake.settles, settleEvent{Name: name, Done: done})
 	return newReply(id, []string{nodeName}).okResult(actResult(code, out)), nil

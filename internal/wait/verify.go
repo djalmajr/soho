@@ -111,6 +111,9 @@ type verifySummary struct {
 	Failed   int
 	NotRun   int
 	LogDir   string
+	// HardFailed counts the Hard verify: lines that did not pass (SOH-944).
+	// They stay out of the counts above and out of Ran.
+	HardFailed int
 }
 
 // checkVerify is the wait's done-case call (decision 9): for an implementer
@@ -162,7 +165,7 @@ func checkVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *core.
 		line.Set("verify", items)
 		return summarizeVerify(items, "")
 	}
-	items, logDir := runVerifyItems(sd, agent, body, verifies, child, ctx, env)
+	items, logDir := runVerifyItems(sd, agent, body, verifies, 1, child, ctx, env)
 	line.Set("verify", items)
 	if logDir != "" {
 		line.Set("verify_log", logDir)
@@ -248,8 +251,10 @@ func verifyClaimFile(sd, agent, report string) string {
 // to another directory. A directory that does not exist refuses every item;
 // otherwise each command runs — as a visible child terminal when the Core
 // path resolves (SOH-587 stage b2), else through the gate — and the evidence
-// of item n lands in logDir under the name n (decision 5).
-func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, child *verifyCore, ctx *core.Config, env platform.Env) ([]any, string) {
+// of item n lands in logDir under the name n (decision 5). Items are numbered
+// from first, so the Hard verify: run never reuses a child name of the
+// Verify: run before it.
+func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, first int, child *verifyCore, ctx *core.Config, env platform.Env) ([]any, string) {
 	logDir, err := makeVerifyLogDir(sd, agent)
 	if err != nil {
 		return allVerifyItems(verifies, fmt.Sprintf("verify log could not be created: %v", err)), ""
@@ -264,7 +269,7 @@ func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, child
 	timeout := verifyBound(verifyTimeoutSeconds(ctx, env))
 	items := make([]any, 0, len(verifies))
 	for n, v := range verifies {
-		items = append(items, runVerifyItem(dir, logDir, agent, n+1, v, timeout, child))
+		items = append(items, runVerifyItem(dir, logDir, agent, first+n, v, timeout, child))
 	}
 	return items, logDir
 }

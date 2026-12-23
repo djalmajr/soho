@@ -295,6 +295,10 @@ func dispatchWireResult(code int, out string) map[string]any {
 	return res
 }
 
+// hardVerifyExit is soho's exit code for a done report whose Hard verify:
+// check did not pass (SOH-944): settled, never accepted.
+const hardVerifyExit = 16
+
 // settleBrief is the minimal task brief: every section the dispatch lint
 // names, so a clean trial's stderr stays clean and deterministic.
 func settleBrief(n int) string {
@@ -348,8 +352,8 @@ func (t *trial) settleSettle(id int, name string) (*Reply, error) {
 		return newReply(id, nil).failDefect(err.Error()), nil
 	}
 	done, doneReport, status := parseWaitLine(out, name)
-	if code == 0 && !done {
-		return newReply(id, nil).failDefect("soho wait " + name + " exited 0 without a done line: " + first4KiB(out)), nil
+	if (code == 0 || code == hardVerifyExit) && !done {
+		return newReply(id, nil).failDefect("soho wait " + name + " exited " + strconv.Itoa(code) + " without a done line: " + first4KiB(out)), nil
 	}
 	if done && idx >= 0 {
 		m.tasks[idx].State = taskSettled
@@ -396,6 +400,10 @@ func (t *trial) settleAccept(id int, name string) (*Reply, error) {
 		}
 		t.live = slices.DeleteFunc(t.live, func(n string) bool { return n == name })
 		t.released = append(t.released, name)
+	}
+	if code == hardVerifyExit && done && idx >= 0 {
+		m.tasks[idx].State = taskSettled
+		m.tasks[idx].WasSettled = true
 	}
 	m.events = append(m.events, settleActEvent{
 		Op: "accept", Agent: name, Exit: code, StateBefore: stateBefore,
@@ -846,7 +854,9 @@ func checkAcceptRecord(f settleFacts) (name, message string, expected, observed 
 		if ev.Op != "accept" {
 			continue
 		}
-		if (ev.Exit == 0) != ev.ExpectDone {
+		// A failed hard check settles a complete report without accepting it.
+		notAccepted := ev.Exit == hardVerifyExit && ev.Done
+		if (ev.Exit == 0 || notAccepted) != ev.ExpectDone {
 			return "accept-record", "the accept of " + ev.Agent + " exited " + strconv.Itoa(ev.Exit) + " although its report-complete expectation was " + boolWord(ev.ExpectDone), "accept matches the report on disk", ev
 		}
 		if ev.Exit != 0 {

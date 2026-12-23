@@ -29,7 +29,8 @@ func cmdReleaseOrAccept(command string, argv []string, ctx *core.Config, env pla
 // does, writes the acceptance record, then closes the worker through the
 // release --close path (or keeps it open with --keep <reason>). It never
 // waits: a report that is not complete yet exits 9 before anything is
-// written or closed.
+// written or closed, and one whose Hard verify: check did not pass exits 16
+// the same way (SOH-944).
 func cmdAccept(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	agent, keep, keepSet := "", "", false
 	for i := 0; i < len(argv); i++ {
@@ -70,6 +71,9 @@ func cmdAccept(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	platform.Stdout = io.MultiWriter(previous, &captured)
 	defer func() { platform.Stdout = previous }()
 	code := waitpkg.CmdWaitWithGuardOrigin([]string{agent}, ctx, env, cwd, snapshotOriginMatchesContext)
+	if code == waitpkg.HardVerifyExit {
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: accept: '%s' is not accepted: a Hard verify line did not pass; %s\n", agent, waitpkg.HardVerifyNext(agent))
+	}
 	if code != 0 {
 		return code
 	}

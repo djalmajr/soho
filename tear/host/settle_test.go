@@ -1170,3 +1170,63 @@ func TestSettleReleaseFailureContract(t *testing.T) {
 		h.closeTrial()
 	}
 }
+
+// TestSettleHardVerifyExitIsNotAccepted holds SOH-944: exit 16 with a done
+// line is a settled report that was not accepted. The settles of the three
+// models take it, the accept keeps the worker and no record, and the accept
+// check holds; the same code without a done line is a defect.
+func TestSettleHardVerifyExitIsNotAccepted(t *testing.T) {
+	const name = "soh823-s0"
+	doneLine := `{"agent":"` + name + `","status":"done","report":"r.md","hard_failed":[{"command":"false"}]}` + "\n"
+	for _, tc := range []struct {
+		out string
+		ok  bool
+	}{{doneLine, true}, {"fake-soho-refusing\n", false}} {
+		h := fakeSohoHostOut(t, 16, tc.out)
+		if _, err := h.handle(Request{ID: 1, Op: "open", Raw: map[string]json.RawMessage{"test": json.RawMessage(`"settle"`)}}); err != nil {
+			t.Fatal(err)
+		}
+		tr := h.trial
+		if err := os.MkdirAll(filepath.Join(tr.stateDir, "sess"), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(tr.stateDir, "sess", "agents.tsv"), []byte(name+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		report := filepath.Join(tr.stateDir, "r.md")
+		if err := os.WriteFile(report, []byte("done\n\n<!-- soho:report-complete -->\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		tr.live = []string{name}
+		tr.settle.tasks = []settleTask{{Agent: name, Report: report, State: taskReported}}
+		if reply, _ := tr.settleSettle(2, name); reply.OK != tc.ok {
+			t.Fatalf("settle = %+v, want ok %v", reply, tc.ok)
+		}
+		if tr.wake == nil {
+			tr.wake = &wakeModel{}
+		}
+		if reply, _ := tr.wakeSettle(3, name); reply.OK != tc.ok {
+			t.Fatalf("wake settle = %+v, want ok %v", reply, tc.ok)
+		}
+		if tr.system == nil {
+			tr.system = &systemModel{callers: [2]*systemCaller{{terminal: callerTerminal, stateDir: tr.stateDir, live: tr.live}, {terminal: wakeOtherCaller, stateDir: tr.stateDir}}}
+		}
+		if reply, _ := tr.systemSettle(4, systemAction{Op: "settle", Name: name}); reply.OK != tc.ok {
+			t.Fatalf("system settle = %+v, want ok %v", reply, tc.ok)
+		}
+		if !tc.ok {
+			h.closeTrial()
+			continue
+		}
+		if reply, _ := tr.settleAccept(5, name); !reply.OK {
+			t.Fatalf("accept = %+v", reply)
+		}
+		if !slices.Contains(tr.live, name) || tr.settle.tasks[0].State != taskSettled {
+			t.Fatalf("the refused accept left live=%v task=%+v", tr.live, tr.settle.tasks[0])
+		}
+		if n, msg, _, _ := checkAcceptRecord(settleFacts{Tasks: tr.settle.tasks, Events: tr.settle.events}); n != "" {
+			t.Fatalf("the accept check failed: %s: %s", n, msg)
+		}
+		h.closeTrial()
+	}
+}
