@@ -74,7 +74,7 @@ func TestRolesThatRunCommandsStopOnAChangedOutsideFile(t *testing.T) {
 func TestEditRolesListChangedValues(t *testing.T) {
 	files := map[string][]string{
 		"soho/templates/report.md": {"## Changed values", "- `116` → `117`", "- removed `old-id`"},
-		"soho/SKILL.md":            {"**Stale values advisory.**", "`stale_values`", "a number is searched only when it is declared"},
+		"soho/SKILL.md":            {"**Stale values advisory.**", "`stale_values`", "a number is searched only when it is declared", "No output carries the old value", "`from`", "import line"},
 		"../docs/guide.md":         {"`## Changed values`", "`stale_values`"},
 	}
 	for _, role := range []string{"implementer", "critical-implementer", "tasker", "designer", "tester", "documenter"} {

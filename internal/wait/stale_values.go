@@ -13,11 +13,9 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 )
 
-// The bounds of the one stale-values warning: the hits it names and the runes
-// of each value it shows.
 const (
-	staleWarningHits  = 5
-	staleWarningRunes = 80
+	// staleWarningHits is how many hits the one warning names.
+	staleWarningHits = 5
 	// staleTimedOut is the Total of an audit that its time limit ended. It has
 	// no hits; only the metrics line says so.
 	staleTimedOut = -1
@@ -60,7 +58,7 @@ func settledStaleValues(sd, report, text string, readOK bool, deadline time.Time
 	}
 	entries := make([]any, len(stale.Hits))
 	for i, hit := range stale.Hits {
-		entries[i] = jsonjs.O("value", hit.Value, "path", stalePath(hit.Path), "line", hit.Line, "source", hit.Source)
+		entries[i] = jsonjs.O("path", stalePath(hit.Path), "line", hit.Line, "source", hit.Source, "from", stalePath(hit.From))
 	}
 	line.Set("stale_values", entries)
 	return stale
@@ -78,30 +76,22 @@ func warnStaleValues(sd, agent, report string, stale gittree.StaleValues) {
 	shown := stale.Hits[:min(len(stale.Hits), staleWarningHits)]
 	parts := make([]string, len(shown))
 	for i, hit := range shown {
-		path := hit.Path
-		if quoted := strconv.Quote(path); quoted != `"`+path+`"` {
-			path = quoted
+		why := "that this change replaced at " + stalePath(hit.From)
+		if hit.From == gittree.StaleFromReport {
+			why = "that the report declares as changed"
 		}
-		parts[i] = fmt.Sprintf("%s:%d %s", path, hit.Line, staleWarningValue(hit.Value))
+		parts[i] = fmt.Sprintf("%s:%d still has a text %s", stalePath(hit.Path), hit.Line, why)
 	}
 	more := ""
 	if rest := stale.Total - len(shown); rest > 0 {
 		more = fmt.Sprintf(" and %d more", rest)
 	}
-	sendWarning(fmt.Sprintf("report of '%s' leaves %d use(s) of an old value in files the change did not touch: %s%s; update each one, or answer it in the report under ## Changed values or ## Sweep with a reason", agent, stale.Total, strings.Join(parts, ", "), more))
+	sendWarning(fmt.Sprintf("report of '%s' leaves %d use(s) of an old value in files the change did not touch: %s%s. Update each one, or answer it in the report under ## Changed values or ## Sweep with a reason", agent, stale.Total, strings.Join(parts, "; "), more))
 	writeWaitFile(sd, agent, marker, report+"\n")
 }
 
-// staleWarningValue bounds the value and escapes every control character.
-func staleWarningValue(value string) string {
-	if runes := []rune(value); len(runes) > staleWarningRunes {
-		value = string(runes[:staleWarningRunes]) + "…"
-	}
-	return strconv.Quote(value)
-}
-
-// stalePath writes the unsafe characters of a path as Go escapes, for the JSON
-// line; every other path stays as it is.
+// stalePath writes the unsafe characters of a path as Go escapes; every other
+// path stays as it is.
 func stalePath(path string) string {
 	if !strings.ContainsFunc(path, gittree.UnsafeStaleRune) {
 		return path

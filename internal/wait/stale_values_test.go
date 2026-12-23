@@ -14,9 +14,9 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 )
 
-// The values and paths of a warning are repository data: bounded, on one line
-// and without a live control character.
-func TestStaleWarningEscapesAndBounds(t *testing.T) {
+// The paths of a warning are repository data: on one line and without a live
+// control character. It names five hits, each with the place of the old text.
+func TestStaleWarningText(t *testing.T) {
 	sd := t.TempDir()
 	if err := os.MkdirAll(filepath.Join(sd, "wait"), 0o700); err != nil {
 		t.Fatal(err)
@@ -25,16 +25,21 @@ func TestStaleWarningEscapesAndBounds(t *testing.T) {
 	old := platform.Stderr
 	platform.Stderr = &stderr
 	defer func() { platform.Stderr = old }()
-	warnStaleValues(sd, "worker", "r.md", gittree.StaleValues{Total: 2, Hits: []gittree.StaleValue{
-		{Value: "red \x1b[31m \u202e text", Path: "a\nb.md", Line: 3},
-		{Value: strings.Repeat("é", 300), Path: "c.md", Line: 4},
-	}})
+	hits := []gittree.StaleValue{
+		{Path: "docs/old.md", Line: 2, Source: "line", From: "ci.yml:14"},
+		{Path: "a\nb.md", Line: 3, Source: "string", From: "c\u202ed.yml:4"},
+		{Path: "docs/pin.md", Line: 5, Source: "declared", From: "report"},
+	}
+	warnStaleValues(sd, "worker", "r.md", gittree.StaleValues{Total: 3, Hits: hits})
 	out := stderr.String()
-	if strings.Count(out, "\n") != 1 || strings.ContainsAny(out, "\x1b\u202e") {
+	if strings.Count(out, "\n") != 1 || strings.Contains(out, "\u202e") {
 		t.Fatalf("warning is not one clean line: %q", out)
 	}
-	if !strings.Contains(out, `"a\nb.md":3 "red \x1b[31m \u202e text"`) || strings.Count(out, "é") != 80 {
-		t.Fatalf("warning = %q", out)
+	want := `docs/old.md:2 still has a text that this change replaced at ci.yml:14; ` +
+		`a\nb.md:3 still has a text that this change replaced at c\u202ed.yml:4; ` +
+		`docs/pin.md:5 still has a text that the report declares as changed. Update`
+	if !strings.Contains(out, want) {
+		t.Fatalf("warning = %q, want it to hold %q", out, want)
 	}
 	stderr.Reset()
 	warnStaleValues(sd, "worker", "next.md", gittree.StaleValues{})

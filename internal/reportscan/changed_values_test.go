@@ -75,3 +75,42 @@ func TestChangedValuesExplainsWindowsPath(t *testing.T) {
 		t.Error("an answer for another root holds")
 	}
 }
+
+// Bare spans after removed or renamed are old values only when their list ends
+// the bullet or an answer follows it.
+func TestChangedValuesBareSpans(t *testing.T) {
+	for _, tc := range []struct {
+		bullet string
+		want   []string
+	}{
+		{"- removed `oldName`; `newName` replaces it", []string{"oldName"}},
+		{"- removed `oldName`, `make all` still passes", []string{"oldName"}},
+		{"- removed `oldName`: `newName` replaces it", []string{"oldName"}},
+		{"- renamed `oldName` to `newName`", []string{"oldName"}},
+		{"- renamed `oldName` → `newName`, `other` stays", []string{"oldName"}},
+		{"- renamed `a-id`, `b-id`", []string{"a-id", "b-id"}},
+		{"- removed `a-id`, `b-id` and `c-id`.", []string{"a-id", "b-id", "c-id"}},
+		{"- removed `a-id` and `b-id`: `docs/x.md:3` is a record", []string{"a-id", "b-id"}},
+		{"- removed `a-id`, `b-id`, `docs/x.md:3` keeps them", []string{"a-id", "b-id"}},
+		{"- removed `a-id`, `b-id` (docs/x.md:3 is a record)", []string{"a-id", "b-id"}},
+		{"- removed `a-id`, removed `b-id` in this change", []string{"a-id", "b-id"}},
+		{"- removed `a-id`, `b-id`\n  replaces it", []string{"a-id"}},
+		{"- removed `a-id`, `b-id`\n- `1` → `2`", []string{"a-id", "b-id", "1"}},
+		{"- `d` → `e`, `f` stays", []string{"d"}},
+		{"- `d` → `e`, `f`", []string{"d"}},
+	} {
+		if got := ChangedValues("## Changed values\n\n" + tc.bullet + "\n").Old; !reflect.DeepEqual(got, tc.want) {
+			t.Errorf("%q: Old = %q, want %q", tc.bullet, got, tc.want)
+		}
+	}
+}
+
+// The answer after two bare values holds for both.
+func TestChangedValuesAnswerAfterTwoValues(t *testing.T) {
+	r := ChangedValues("## Changed values\n\n- removed `a-id`, `b-id`: `docs/a.md:9` is a record\n")
+	for value, want := range map[string]bool{"a-id": true, "b-id": true, "c-id": false} {
+		if got := r.Explains("/work/tree", "docs/a.md", 9, value); got != want {
+			t.Errorf("Explains(%s) = %v, want %v", value, got, want)
+		}
+	}
+}

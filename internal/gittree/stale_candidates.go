@@ -40,8 +40,10 @@ type staleCandidate struct {
 	test bool
 	// span is true when only code spans of prose lost the value.
 	span bool
-	// from lists the removed lines that held the value.
-	from []stalePlace
+	// from is the first removed line that held the value, in the order of the
+	// diff; at is its position there. A declared value has none.
+	from stalePlace
+	at   int
 }
 
 // stalePlace is one line of a file.
@@ -127,63 +129,60 @@ func staleCandidates(change staleChange, declared []string) []staleCandidate {
 		addedLines[strings.TrimSpace(line)] = true
 	}
 	unwrapped := staleUnwrap(change.added)
-	add := func(list *[]*staleCandidate, value, source string, removed staleRemoved, span bool) {
+	add := func(list *[]*staleCandidate, value, source string, at int, span bool) {
+		removed := change.removed[at]
 		test := staleTestPath(removed.path)
 		if candidate := known[value]; candidate != nil {
-			if source != StaleSourceDeclared && candidate.source != StaleSourceDeclared {
+			if candidate.source != StaleSourceDeclared {
 				candidate.test = candidate.test && test
 				candidate.span = candidate.span && span
-				candidate.from = append(candidate.from, removed.place())
+				if at < candidate.at {
+					candidate.from, candidate.at = removed.place(), at
+				}
 			}
 			return
 		}
 		if len(*list) >= staleMaxCandidates || len(value) > staleMaxValueBytes || !staleText(value) {
 			return
 		}
-		candidate := &staleCandidate{value: value, source: source, forms: staleForms(value), test: test, span: span}
-		if source == StaleSourceDeclared {
-			for _, removed := range change.removed {
-				if candidate.in(removed.text) {
-					candidate.from = append(candidate.from, removed.place())
-				}
-			}
-		} else {
-			if addedLines[value] || candidate.in(change.added) {
-				return
-			}
-			if staleProseExts[staleExt(removed.path)] && (staleCandidate{forms: []string{staleUnwrap(value)}}).in(unwrapped) {
-				return
-			}
-			candidate.from = []stalePlace{removed.place()}
-			if ext := staleExt(removed.path); source == StaleSourceLine && staleProgramExts[ext] {
-				candidate.code = ext
-			}
+		candidate := &staleCandidate{value: value, source: source, forms: staleForms(value), test: test, span: span, from: removed.place(), at: at}
+		if addedLines[value] || candidate.in(change.added) {
+			return
+		}
+		if staleProseExts[staleExt(removed.path)] && (staleCandidate{forms: []string{staleUnwrap(value)}}).in(unwrapped) {
+			return
+		}
+		if ext := staleExt(removed.path); source == StaleSourceLine && staleProgramExts[ext] {
+			candidate.code = ext
 		}
 		known[value] = candidate
 		*list = append(*list, candidate)
 	}
 	for _, value := range declared {
-		add(&fixed, value, StaleSourceDeclared, staleRemoved{}, false)
+		if known[value] == nil && len(value) <= staleMaxValueBytes && staleText(value) {
+			known[value] = &staleCandidate{value: value, source: StaleSourceDeclared, forms: staleForms(value)}
+			fixed = append(fixed, known[value])
+		}
 	}
-	for _, removed := range change.removed {
-		if line := strings.TrimSpace(removed.text); !staleIgnoredPath(removed.path) && staleSpecificLine(line) {
-			add(&lines, line, StaleSourceLine, removed, false)
+	for at, removed := range change.removed {
+		if line := strings.TrimSpace(removed.text); !staleIgnoredPath(removed.path) && !staleImportLine(removed.path, line) && staleSpecificLine(line) {
+			add(&lines, line, StaleSourceLine, at, false)
 		}
 	}
 	var scan staleStringScanner
-	for _, removed := range change.removed {
+	for at, removed := range change.removed {
 		if !removed.joined {
 			scan = staleStringScanner{}
 		}
 		values := scan.line(removed.text)
-		if staleIgnoredPath(removed.path) || staleImportLine(removed.text) {
+		if staleIgnoredPath(removed.path) || staleImportLine(removed.path, removed.text) {
 			continue
 		}
 		prose := staleProseExts[staleExt(removed.path)]
 		for _, value := range values {
-			for _, part := range staleStringParts(value.text) {
+			for _, part := range staleStringParts(value.text, staleExt(removed.path)) {
 				if staleSpecificString(part) {
-					add(&texts, part, StaleSourceString, removed, prose && value.quote == '`')
+					add(&texts, part, StaleSourceString, at, prose && value.quote == '`')
 				}
 			}
 		}
@@ -307,12 +306,18 @@ func staleQuoteEnd(text string, from int, quote byte) int {
 	return -1
 }
 
+var stalePowerShellBreakRE = regexp.MustCompile("`([nrt])")
+
 var stalePlaceholderRE = regexp.MustCompile(`\$\{[^}]*\}|%[-+# 0-9.*]*[a-zA-Z]|\\[nrt]`)
 
 // staleStringParts returns the string and, when it has placeholders or line
 // escapes, the fixed texts between them: a test pins the rendered message.
-func staleStringParts(value string) []string {
+func staleStringParts(value, ext string) []string {
 	value = strings.TrimSpace(value)
+	if ext == ".ps1" {
+		// PowerShell escapes with a back quote.
+		value = stalePowerShellBreakRE.ReplaceAllString(value, `\$1`)
+	}
 	parts := []string{value}
 	if stalePlaceholderRE.MatchString(value) {
 		for _, part := range stalePlaceholderRE.Split(value, -1) {
@@ -322,12 +327,42 @@ func staleStringParts(value string) []string {
 	return parts
 }
 
+var staleLicenseRE = regexp.MustCompile(`(?i)\b(?:copyright|licen[sc]ed?|spdx-)`)
+
+// The import lines of each language, by its own keyword. A grouped Go import
+// has no keyword: it is a path, alone or after a name.
 var (
-	staleImportRE  = regexp.MustCompile(`^\s*(?:import\b|from\s+\S+\s+import\b|export\b.*\bfrom\s|\}\s*from\s|(?:[\w.]+\s+)?"[^"\s]+/[^"\s]+"\s*$|#include\b|use\s+[\w:]+|.*\brequire\()`)
-	staleLicenseRE = regexp.MustCompile(`(?i)\b(?:copyright|licen[sc]ed?|spdx-)`)
+	staleGoImportRE = regexp.MustCompile(`^\s*(?:import\b.*|(?:([\w.]+)\s+)?"[^"\s]+/[^"\s]+")\s*(?://.*)?$`)
+	staleGoWordRE   = regexp.MustCompile(`^(?:return|case|default|goto|go|defer|else|range|const|var|type)$`)
+	staleScriptRE   = regexp.MustCompile(`^\s*(?:import(?:\s|["'{*(])|export\b.*\bfrom\s*["']|\}\s*from\s*["']|(?:export\s+)?(?:const|let|var)\s[^=]*=\s*require\(|require\()`)
+	stalePythonRE   = regexp.MustCompile(`^\s*(?:import\s+[\w.]|from\s+\S+\s+import\b)`)
+	staleRustRE     = regexp.MustCompile(`^\s*(?:pub(?:\([^)]*\))?\s+)?(?:use\s+[\w:{]|extern\s+crate\s)`)
+	staleJavaRE     = regexp.MustCompile(`^\s*(?:@\w+\s+)?import\s+[\w.*{` + "`" + `]`)
+	staleSharpRE    = regexp.MustCompile(`^\s*(?:global\s+)?using\s+(?:static\s+)?[\w.]+(?:\s*=\s*[\w.<>]+)?\s*;`)
+	staleIncludeRE  = regexp.MustCompile(`^\s*(?:#\s*(?:include|import)\b|@import\b)`)
+	stalePHPRE      = regexp.MustCompile(`^\s*(?:use\s+[\w\\{]|(?:require|include)(?:_once)?\b)`)
+	staleRubyRE     = regexp.MustCompile(`^\s*require(?:_relative)?[\s(]\s*["']`)
+	staleLuaRE      = regexp.MustCompile(`^\s*(?:local\s+\w+\s*=\s*)?require\b`)
+	staleDartRE     = regexp.MustCompile(`^\s*(?:import|export|part)\s+["']`)
+	staleImportREs  = map[string]*regexp.Regexp{
+		".js": staleScriptRE, ".jsx": staleScriptRE, ".mjs": staleScriptRE, ".cjs": staleScriptRE, ".ts": staleScriptRE,
+		".tsx": staleScriptRE, ".mts": staleScriptRE, ".cts": staleScriptRE, ".vue": staleScriptRE, ".svelte": staleScriptRE,
+		".py": stalePythonRE, ".rs": staleRustRE, ".java": staleJavaRE, ".kt": staleJavaRE, ".kts": staleJavaRE,
+		".scala": staleJavaRE, ".swift": staleJavaRE, ".cs": staleSharpRE, ".php": stalePHPRE, ".rb": staleRubyRE,
+		".lua": staleLuaRE, ".dart": staleDartRE, ".c": staleIncludeRE, ".h": staleIncludeRE, ".cc": staleIncludeRE,
+		".cpp": staleIncludeRE, ".hpp": staleIncludeRE, ".m": staleIncludeRE, ".mm": staleIncludeRE,
+	}
 )
 
-func staleImportLine(line string) bool { return staleImportRE.MatchString(line) }
+func staleImportLine(name, line string) bool {
+	ext := staleExt(name)
+	if ext == ".go" {
+		match := staleGoImportRE.FindStringSubmatch(line)
+		return match != nil && !staleGoWordRE.MatchString(match[1])
+	}
+	re := staleImportREs[ext]
+	return re != nil && re.MatchString(line)
+}
 
 func staleLetters(value string) int {
 	count := 0
@@ -342,7 +377,7 @@ func staleLetters(value string) int {
 func staleSpecificLine(line string) bool {
 	return utf8.RuneCountInString(line) >= staleLineMinRunes && staleLetters(line) >= staleMinLetters &&
 		staleLetters(line)*3 >= utf8.RuneCountInString(line) &&
-		!staleImportLine(line) && !staleLicenseRE.MatchString(line)
+		!staleLicenseRE.MatchString(line)
 }
 
 func staleSpecificString(value string) bool {

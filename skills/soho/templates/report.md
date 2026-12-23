@@ -23,7 +23,7 @@ Omit this section when the task removed no condition, behavior guard or assertio
 
 ## Changed values
 
-Omit this section when the task changed no value that other files can repeat. Otherwise, one bullet per old value, numbers included. After the old value, or on a line of `## Sweep`, name each use that stays with its reason:
+Omit this section when the task changed no value that other files can repeat. Otherwise, one bullet per old value, numbers included. `wait` never prints these values, but this report does: name a secret by its place, not by its text. After the old value, or on a line of `## Sweep`, name each use that stays with its reason:
 
 - `116` → `117`
 - removed `old-id`: `docs/history.md:12` describes the old release

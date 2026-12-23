@@ -22,10 +22,10 @@ const (
 )
 
 type staleCLIHit struct {
-	Value  string `json:"value"`
 	Path   string `json:"path"`
 	Line   int    `json:"line"`
 	Source string `json:"source"`
+	From   string `json:"from"`
 }
 
 type staleCLILine struct {
@@ -117,9 +117,9 @@ func TestStaleValuesWaitReportsLeftovers(t *testing.T) {
 	var want []staleCLIHit
 	var named []string
 	for i := 1; i <= 7; i++ {
-		want = append(want, staleCLIHit{Value: staleCLIOld, Path: staleCLIDoc, Line: i, Source: "string"})
+		want = append(want, staleCLIHit{Path: staleCLIDoc, Line: i, Source: "string", From: "src/msg.go:3"})
 		if i <= 5 {
-			named = append(named, fmt.Sprintf("%s:%d %q", staleCLIDoc, i, staleCLIOld))
+			named = append(named, fmt.Sprintf("%s:%d still has a text that this change replaced at src/msg.go:3", staleCLIDoc, i))
 		}
 	}
 	if !reflect.DeepEqual(line.Stale, want) {
@@ -129,7 +129,7 @@ func TestStaleValuesWaitReportsLeftovers(t *testing.T) {
 		t.Fatalf("the advisory changed the result: %+v", line)
 	}
 	warnings := staleCLIWarnings(stderr)
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "leaves 7 use(s)") || !strings.Contains(warnings[0], strings.Join(named, ", ")+" and 2 more;") {
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "leaves 7 use(s)") || !strings.Contains(warnings[0], strings.Join(named, "; ")+" and 2 more.") {
 		t.Fatalf("warnings = %q, want one with five hits and 2 more", warnings)
 	}
 	if got := staleCLIMetrics(t, g)["stale_values"]; got != float64(7) {
@@ -226,7 +226,7 @@ func TestStaleValuesBlockingDispatch(t *testing.T) {
 		t.Fatalf("stdout has %d lines, want the one dispatch result: %s", len(lines), result.out)
 	}
 	warnings := staleCLIWarnings(result.stderr)
-	if len(warnings) != 1 || !strings.Contains(warnings[0], `guide.md:1 "runs-on: ubuntu-latest"`) {
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "guide.md:1 still has a text that this change replaced at "+guardWorkflowPath+":6") {
 		t.Fatalf("warnings = %q, want one for guide.md:1", warnings)
 	}
 	if !strings.Contains(result.out, `"stale_values":[{`) || !strings.Contains(result.out, `"guide.md"`) {
@@ -237,57 +237,212 @@ func TestStaleValuesBlockingDispatch(t *testing.T) {
 // The result of a duplicate dispatch keeps the field of the wait it ran.
 func TestStaleValuesDuplicateDispatch(t *testing.T) {
 	root := t.TempDir()
-	last := jsonjs.O("status", "done", "stale_values", []any{jsonjs.O("value", "old", "path", "guide.md", "line", 1, "source", "line")})
+	last := jsonjs.O("status", "done", "stale_values", []any{jsonjs.O("path", "guide.md", "line", 1, "source", "line", "from", "a.yml:2")})
 	dup := &dispatchDuplicate{composed: filepath.Join(root, "brief.md"), report: filepath.Join(root, "report.md"), taskReport: filepath.Join(root, "task.md"), duplicateOf: "prior-brief"}
 	var out bytes.Buffer
 	saved := platform.Stdout
 	platform.Stdout = &out
 	t.Cleanup(func() { platform.Stdout = saved })
 	code := emitDuplicateDispatchResult("worker", "implementer", "codex", dup, last, 0, root, dispatchWriter{})
-	if code != 0 || !strings.Contains(out.String(), `"stale_values":[{"value":"old","path":"guide.md","line":1,"source":"line"}]`) {
+	if code != 0 || !strings.Contains(out.String(), `"stale_values":[{"path":"guide.md","line":1,"source":"line","from":"a.yml:2"}]`) {
 		t.Fatalf("exit=%d stdout=%s", code, out.String())
 	}
 }
 
-// A password whose key is only on the removed line reaches no output.
-func TestStaleValuesSecretReachesNoOutput(t *testing.T) {
-	const secret = "correct-horse-battery-staple"
-	g := newGuardRepo(t)
-	g.env["SOHO_METRICS"] = "on"
-	conf := filepath.Join(g.root, "conf.yml")
-	for file, body := range map[string]string{conf: "db_password: '" + secret + "'\n", filepath.Join(g.root, "run.sh"): "login " + secret + "\n"} {
+// staleSecretForms are the ways to write a secret of the two reviews of
+// SOH-893. "@" is the place of the value.
+var staleSecretForms = []struct{ name, text string }{
+	{"kubernetes.yml", "- name: DB_PASSWORD\n  value: '@'\n"},
+	{"terraform.tf", "variable \"db_password\" {\n  default = \"@\"\n}\n"},
+	{"table.toml", "[password]\nvalue = \"@\"\n"},
+	{"create.sql", "CREATE USER app WITH PASSWORD '@';\n"},
+	{"identified.sql", "CREATE USER app IDENTIFIED BY '@';\n"},
+	{"Dockerfile", "ENV DB_PASSWORD \"@\"\n"},
+	{"netrc.conf", "machine db login app password \"@\"\n"},
+	{"property.xml", "<property name=\"password\">@</property>\n"},
+	{"key.xml", "<add key=\"DbPassword\" value=\"@\" />\n"},
+	{"short.env", "DB_PASS='@'\n"},
+	{"mysql.env", "MYSQL_PWD='@'\n"},
+	{"long.env", "DB_PASSWORD=\"@\"\n"},
+	{"camel.yml", "dbPass: '@'\n"},
+	{"pass.yml", "pass: '@'\n"},
+	{"pwd.yml", "pwd: '@'\n"},
+	{"plain.yml", "db_password: '@'\n"},
+	{"object.json", "{\"name\": \"DB_PASSWORD\", \"value\": \"@\"}\n"},
+	{"code.go", "package conf\n\nconst dbPassword = \"@\"\n"},
+	{"connection.ini", "db = \"Server=db;Pwd=@;Database=app\"\n"},
+	{"connection2.ini", "db = \"Server=db;Password=@;Database=app\"\n"},
+	{"url.ini", "db = \"postgres://app:@/app\"\n"},
+	{"header.sh", "curl -H 'X-Auth: @'\n"},
+	{"cookie.sh", "curl -H 'Cookie: session=@'\n"},
+	{"user.sh", "curl -u admin:'@'\n"},
+	{"authorization.sh", "curl -H 'Authorization: Basic @'\n"},
+	{"open.ts", "const password = `first\nsecond\n@`\n"},
+	{"next.ts", "const password =\n  `@`\n"},
+	{"key.pem", "-----BEGIN PRIVATE " + "KEY-----\nMIIE@\n-----END PRIVATE " + "KEY-----\n"},
+}
+
+func staleSecretOf(form int) string { return fmt.Sprintf("correct-horse-%c-battery-staple", 'a'+form) }
+
+// writeStaleSecrets commits every form with its secret and, for each one, an
+// unchanged file that keeps the text and the bare secret. The name of the
+// first of these files holds its secret (F1.3). It returns the brief's report
+// and what the task does: every form loses its text.
+func writeStaleSecrets(t *testing.T, g *guardWaitFixture) (report string, change func(t *testing.T)) {
+	t.Helper()
+	write := func(t *testing.T, name, body string) {
+		t.Helper()
+		file := filepath.Join(g.root, filepath.FromSlash(name))
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
 		if err := os.WriteFile(file, []byte(body), 0o600); err != nil {
 			t.Fatal(err)
 		}
 	}
-	headGit(t, g.env, g.root, "add", "conf.yml", "run.sh")
-	headGit(t, g.env, g.root, "commit", "-m", "conf")
-	_, g.report = firstDispatch(t, g.dispatchArrivalFixture)
-	if err := os.WriteFile(conf, []byte("db_password: ''\n"), 0o600); err != nil {
+	for i, form := range staleSecretForms {
+		secret := staleSecretOf(i)
+		text := strings.ReplaceAll(form.text, "@", secret)
+		write(t, "settings/"+form.name, "keep\n"+text)
+		name := fmt.Sprintf("kept/%d.txt", i)
+		if i == 0 {
+			name = "kept/0-" + secret + ".txt"
+		}
+		write(t, name, text+"run "+secret+"\n")
+	}
+	headGit(t, g.env, g.root, "add", "settings", "kept")
+	headGit(t, g.env, g.root, "commit", "-m", "secrets")
+	if err := os.WriteFile(g.brief, []byte("# Goal\n\nRotate.\n\n# Owned files\n\n- `settings/`\n\n# Report\n\ndone\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	g.writeReport(t, "# Report\n\n- [done] rotated\n")
-	line, out, stderr := staleCLIWait(t, g)
-	if want := []staleCLIHit{{Value: "[redacted]", Path: "run.sh", Line: 1, Source: "string"}}; !reflect.DeepEqual(line.Stale, want) {
-		t.Fatalf("stale_values = %+v, want %+v", line.Stale, want)
+	// F1.1: the report declares one of the secrets.
+	report = "# Report\n\n- [done] rotated\n\n## Changed values\n\n- removed `" + staleSecretOf(1) + "`\n"
+	return report, func(t *testing.T) {
+		for _, form := range staleSecretForms {
+			write(t, "settings/"+form.name, "keep\n")
+		}
 	}
-	if warnings := staleCLIWarnings(stderr); len(warnings) != 1 || !strings.Contains(warnings[0], `run.sh:1 "[redacted]"`) {
-		t.Fatalf("warnings = %q", warnings)
-	}
-	if got := staleCLIMetrics(t, g)["stale_values"]; got != float64(1) {
-		t.Fatalf("metrics stale_values = %v, want 1", got)
-	}
-	written := out + stderr
+}
+
+// assertNoStaleSecret looks for every secret in the outputs and in every file
+// of the state directory. Only the report itself may hold the one it declares.
+func assertNoStaleSecret(t *testing.T, g *guardWaitFixture, report string, outputs ...string) {
+	t.Helper()
+	files := 0
 	err := filepath.WalkDir(g.state, func(path string, entry os.DirEntry, err error) error {
 		if err != nil || !entry.Type().IsRegular() {
 			return err
 		}
 		raw, err := os.ReadFile(path)
-		written += string(raw)
+		if string(raw) != report {
+			outputs = append(outputs, path+"\n"+string(raw))
+		}
+		files++
 		return err
 	})
-	if err != nil || strings.Contains(written, secret) {
-		t.Fatalf("the secret is in an output or a state file (walk: %v)", err)
+	if err != nil || files < 3 {
+		t.Fatalf("read %d state files: %v", files, err)
+	}
+	for _, text := range outputs {
+		if strings.Contains(text, "correct-horse") || strings.Contains(text, "battery-staple") {
+			t.Fatalf("a secret is in an output or a state file:\n%s", text)
+		}
+	}
+}
+
+// assertStaleForms proves that every form gave a hit, so that a silent audit
+// cannot pass for a clean one.
+func assertStaleForms(t *testing.T, hits []staleCLIHit) {
+	t.Helper()
+	found := map[string]string{}
+	for _, hit := range hits {
+		if found[hit.Path] == "" {
+			found[hit.Path] = hit.From
+		}
+	}
+	for i, form := range staleSecretForms {
+		path, from := fmt.Sprintf("kept/%d.txt", i), "settings/"+form.name+":"
+		switch i {
+		case 0:
+			path = "kept/0-*.txt"
+		case 1:
+			from = "report"
+		}
+		if !strings.HasPrefix(found[path], from) {
+			t.Errorf("%s: from = %q, want %s…", path, found[path], from)
+		}
+	}
+}
+
+func TestStaleValuesSecretReachesNoOutput(t *testing.T) {
+	g := newGuardRepo(t)
+	g.env["SOHO_METRICS"] = "on"
+	report, change := writeStaleSecrets(t, g)
+	_, g.report = firstDispatch(t, g.dispatchArrivalFixture)
+	change(t)
+	g.writeReport(t, report)
+	line, out, stderr := staleCLIWait(t, g)
+	assertStaleForms(t, line.Stale)
+	if len(staleCLIWarnings(stderr)) != 1 {
+		t.Fatalf("stderr = %s, want one warning", stderr)
+	}
+	staleCLIMetrics(t, g)
+	assertNoStaleSecret(t, g, report, out, stderr)
+}
+
+func TestStaleValuesSecretReachesNoDispatchOutput(t *testing.T) {
+	g := newGuardRepo(t)
+	report, change := writeStaleSecrets(t, g)
+	result := runBlockingGuardDispatch(t, g, func(t *testing.T, path string) {
+		change(t)
+		if err := os.WriteFile(path, []byte(report), 0o600); err != nil {
+			t.Fatal(err)
+		}
+	})
+	var line staleCLILine
+	if err := json.Unmarshal([]byte(strings.TrimSpace(result.out)), &line); err != nil || result.code != 0 {
+		t.Fatalf("dispatch = %d %v; out=%s stderr=%s", result.code, err, result.out, result.stderr)
+	}
+	assertStaleForms(t, line.Stale)
+	if len(staleCLIWarnings(result.stderr)) != 1 {
+		t.Fatalf("stderr = %s, want one warning", result.stderr)
+	}
+	assertNoStaleSecret(t, g, report, result.out, result.stderr)
+}
+
+// F1.2: an audit that fails or runs out of time after it found the hits says
+// nothing about them. The origin check after the search is where it ends.
+func TestStaleValuesSecretWhenTheAuditEnds(t *testing.T) {
+	for name, late := range map[string]bool{"error": false, "time limit": true} {
+		t.Run(name, func(t *testing.T) {
+			g := newGuardRepo(t)
+			g.env["SOHO_METRICS"] = "on"
+			report, change := writeStaleSecrets(t, g)
+			_, g.report = firstDispatch(t, g.dispatchArrivalFixture)
+			change(t)
+			g.writeReport(t, report)
+			// The behavior audit asks twice, this one before and after.
+			calls := 0
+			matches := func(ctx context.Context, _ platform.Env, _, _, _ string) bool {
+				calls++
+				if calls == 4 && late {
+					<-ctx.Done()
+				}
+				return calls < 4
+			}
+			var out, stderr bytes.Buffer
+			oldOut, oldErr := platform.Stdout, platform.Stderr
+			platform.Stdout, platform.Stderr = &out, &stderr
+			code := waitpkg.WaitForWithGuardOrigin([]string{"worker"}, filepath.Join(g.state, "ws"), g.config, g.env, 60000, false, g.root, matches)
+			platform.Stdout, platform.Stderr = oldOut, oldErr
+			if code != 0 || calls != 4 || strings.Contains(out.String(), "stale") || len(staleCLIWarnings(stderr.String())) != 0 {
+				t.Fatalf("wait = %d after %d checks; out=%s stderr=%s", code, calls, out.String(), stderr.String())
+			}
+			if got := staleCLIMetrics(t, g)["stale_skipped"]; (got == "timeout") != late {
+				t.Fatalf("stale_skipped = %v, want timeout: %v", got, late)
+			}
+			assertNoStaleSecret(t, g, report, out.String(), stderr.String())
+		})
 	}
 }
 

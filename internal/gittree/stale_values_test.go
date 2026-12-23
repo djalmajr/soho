@@ -49,11 +49,11 @@ func (f *staleFixture) audit(t *testing.T, report string) StaleValues {
 	return got
 }
 
-// staleKeys renders hits as "source path:line value".
+// staleKeys renders hits as "source path:line".
 func staleKeys(got StaleValues) []string {
 	out := []string{}
 	for _, hit := range got.Hits {
-		out = append(out, fmt.Sprintf("%s %s:%d %s", hit.Source, hit.Path, hit.Line, hit.Value))
+		out = append(out, fmt.Sprintf("%s %s:%d", hit.Source, hit.Path, hit.Line))
 	}
 	return out
 }
@@ -102,7 +102,7 @@ func TestStaleValuesLine(t *testing.T) {
 				"cmd/contract_test.go": "package cmd\n\nvar native = \"          " + staleOldLimit + "\\n\"\n",
 			},
 			change: map[string]string{staleFlow: "jobs:\n          " + staleNewLimit + "\n"},
-			want:   []string{"line cmd/contract_test.go:3 " + staleOldLimit},
+			want:   []string{"line cmd/contract_test.go:3"},
 		},
 		{
 			name: "double quotes of the line are escaped in the Go string",
@@ -111,7 +111,7 @@ func TestStaleValuesLine(t *testing.T) {
 				"cmd/contract_test.go": "package cmd\n\nvar want = \"    if: github.event_name == \\\"pull_request\\\"\"\n",
 			},
 			change: map[string]string{staleFlow: "    if: github.event_name == \"push\"\n"},
-			want:   []string{`line cmd/contract_test.go:3 if: github.event_name == "pull_request"`},
+			want:   []string{"line cmd/contract_test.go:3"},
 		},
 		{
 			name:   "the same code line in another file is an idiom",
@@ -122,19 +122,19 @@ func TestStaleValuesLine(t *testing.T) {
 			name:   "code line quoted in the same language counts",
 			base:   map[string]string{"a.go": "package a\n\nfor _, row := range readAllTheRows() {\n", "b_test.go": "package a\n\nvar w = \"for _, row := range readAllTheRows() {\"\n"},
 			change: map[string]string{"a.go": "package a\n"},
-			want:   []string{"line b_test.go:3 for _, row := range readAllTheRows() {"},
+			want:   []string{"line b_test.go:3"},
 		},
 		{
 			name:   "CRLF",
 			base:   map[string]string{"conf.yml": "limit_for_the_build: sixty\r\nkeep: 1\r\n", "docs.yml": "  limit_for_the_build: sixty\r\n"},
 			change: map[string]string{"conf.yml": "limit_for_the_build: ninety\r\nkeep: 1\r\n"},
-			want:   []string{"line docs.yml:1 limit_for_the_build: sixty"},
+			want:   []string{"line docs.yml:1"},
 		},
 		{
 			name:   "a value that starts with a dash and has pattern characters",
 			base:   map[string]string{"conf.yml": "- --run=^Test(A|B).*$ --verbose [x]\n", "docs.md": "Use `- --run=^Test(A|B).*$ --verbose [x]` here\n", "near.md": "- --run=^TestAB --verbose x\n"},
 			change: map[string]string{"conf.yml": "- none\n"},
-			want:   []string{"line docs.md:1 - --run=^Test(A|B).*$ --verbose [x]"},
+			want:   []string{"line docs.md:1"},
 		},
 		{
 			name:   "a very long line is not searched",
@@ -159,7 +159,7 @@ func TestStaleValuesString(t *testing.T) {
 				"b_test.go":     "package a\n\nvar want = \"soho: " + staleOldText + "\"\n",
 			},
 			change: map[string]string{"a.go": staleGoNew},
-			want:   []string{"string b_test.go:3 " + staleOldText, "string docs/guide.md:3 " + staleOldText},
+			want:   []string{"string b_test.go:3", "string docs/guide.md:3"},
 		},
 		{
 			name: "absence assertions keep the old label",
@@ -171,9 +171,9 @@ func TestStaleValuesString(t *testing.T) {
 			},
 			change: map[string]string{"ui/view.tsx": "export const v = <Button label=\"Cancel visit\" />\n"},
 			want: []string{
-				"string ui/a.spec.ts:1 Cancel appointment",
-				"string ui/b.spec.ts:1 Cancel appointment",
-				"string ui/c.spec.ts:1 Cancel appointment",
+				"string ui/a.spec.ts:1",
+				"string ui/b.spec.ts:1",
+				"string ui/c.spec.ts:1",
 			},
 		},
 		{
@@ -184,34 +184,34 @@ func TestStaleValuesString(t *testing.T) {
 			},
 			change: map[string]string{"a.ts": "none()\n"},
 			want: []string{
-				"string docs.md:1 first removed message here",
-				"string docs.md:2 second removed message here",
-				"string docs.md:3 third removed message here",
+				"string docs.md:1",
+				"string docs.md:2",
+				"string docs.md:3",
 			},
 		},
 		{
 			name:   "escaped quotes",
 			base:   map[string]string{"a.ts": "say(\"the file \\\"main\\\" is not there\")\n", "docs.md": "It says: the file \"main\" is not there\n"},
 			change: map[string]string{"a.ts": "say()\n"},
-			want:   []string{`string docs.md:1 the file \"main\" is not there`},
+			want:   []string{"string docs.md:1"},
 		},
 		{
 			name:   "template string: the text around the placeholder",
 			base:   map[string]string{"a.ts": "say(`${n} appointments were cancelled by ${who}`)\n", "a.spec.ts": "see('3 appointments were cancelled by Ana')\n"},
 			change: map[string]string{"a.ts": "say()\n"},
-			want:   []string{"string a.spec.ts:1 appointments were cancelled by"},
+			want:   []string{"string a.spec.ts:1"},
 		},
 		{
 			name:   "a string over two lines",
 			base:   map[string]string{"a.ts": "say(`the first half of the text\n  the second half of the text`)\n", "docs.md": "x the first half of the text\nx the second half of the text y\n"},
 			change: map[string]string{"a.ts": "say()\n"},
-			want:   []string{"string docs.md:1 the first half of the text", "string docs.md:2 the second half of the text"},
+			want:   []string{"string docs.md:1", "string docs.md:2"},
 		},
 		{
 			name:   "non-ASCII text",
 			base:   map[string]string{"a.ts": "say('Não foi possível concluir a ação')\n", "docs.md": "Aviso: Não foi possível concluir a ação.\n"},
 			change: map[string]string{"a.ts": "say('Falhou')\n"},
-			want:   []string{"string docs.md:1 Não foi possível concluir a ação"},
+			want:   []string{"string docs.md:1"},
 		},
 		{
 			name:   "a short phrase inside other code text is a coincidence",
@@ -233,7 +233,7 @@ func TestStaleValuesDeclared(t *testing.T) {
 	}
 	change := map[string]string{"store/schema.go": "package store\n\nconst schema = 117\n"}
 	runStaleCases(t, []staleCase{
-		{name: "declared number finds the second pin", base: base, change: change, report: "## Changed values\n\n- `116` → `117`\n", want: []string{"declared store/schema_test.go:3 116"}},
+		{name: "declared number finds the second pin", base: base, change: change, report: "## Changed values\n\n- `116` → `117`\n", want: []string{"declared store/schema_test.go:3"}},
 		{name: "undeclared number gives nothing", base: map[string]string{
 			"store/schema.go": base["store/schema.go"], "store/schema_test.go": base["store/schema_test.go"], "docs.md": "The schema is 116.\n",
 		}, change: change, report: "# Report\n\nThe schema went from 116 to 117.\n"},
@@ -242,7 +242,7 @@ func TestStaleValuesDeclared(t *testing.T) {
 			base:   map[string]string{"a.txt": "old-id\n", "b.txt": "old-id\n", "c.txt": "old-id\n", "d.txt": "old-id\n", "e.txt": "old-id\n"},
 			change: map[string]string{"a.txt": "x\n"},
 			report: "## Changed values\n\n- removed `old-id`\n",
-			want:   []string{"declared b.txt:1 old-id", "declared c.txt:1 old-id", "declared d.txt:1 old-id", "declared e.txt:1 old-id"},
+			want:   []string{"declared b.txt:1", "declared c.txt:1", "declared d.txt:1", "declared e.txt:1"},
 		},
 	})
 }
@@ -274,7 +274,7 @@ func TestStaleValuesQuiet(t *testing.T) {
 			name:   "in three files, control",
 			base:   map[string]string{"a.go": staleGoOld, "1.md": text, "2.md": text, "3.md": text},
 			change: map[string]string{"a.go": staleGoNew},
-			want:   []string{"string 1.md:1 " + staleOldText, "string 2.md:1 " + staleOldText, "string 3.md:1 " + staleOldText},
+			want:   []string{"string 1.md:1", "string 2.md:1", "string 3.md:1"},
 		},
 		{
 			name:   "the changed file itself",
@@ -290,7 +290,7 @@ func TestStaleValuesQuiet(t *testing.T) {
 			name:   "a second copy in another test, control",
 			base:   map[string]string{"a_test.go": staleGoOld, "b_test.go": "package a\n\nvar w = f(\"" + staleOldText + "\")\n"},
 			change: map[string]string{"a_test.go": staleGoNew},
-			want:   []string{"string b_test.go:3 " + staleOldText},
+			want:   []string{"string b_test.go:3"},
 		},
 	})
 }
@@ -302,12 +302,12 @@ func TestStaleValuesAnswered(t *testing.T) {
 		"2.md": staleOldText + "\n",
 	}
 	change := map[string]string{"a.go": staleGoNew}
-	first, third, second := "string 1.md:1 "+staleOldText, "string 1.md:3 "+staleOldText, "string 2.md:1 "+staleOldText
+	first, third, second := "string 1.md:1", "string 1.md:3", "string 2.md:1"
 	runStaleCases(t, []staleCase{
 		{name: "blocked by scope answers its file", base: base, change: change, report: "- [partial] docs blocked-by-scope: 1.md:1 — update the text\n", want: []string{second}},
 		{name: "a line in Sweep answers only that line", base: base, change: change, report: "## Sweep\n\n- `1.md:1`: quotes the old release\n", want: []string{third, second}},
 		{name: "a file in Changed values with a reason", base: base, change: change, report: "## Changed values\n\n- `" + staleOldText + "` → `x`: `2.md` is a record of the past\n",
-			want: []string{"declared 1.md:1 " + staleOldText, "declared 1.md:3 " + staleOldText}},
+			want: []string{"declared 1.md:1", "declared 1.md:3"}},
 		{name: "a mention without a reason", base: base, change: change, report: "## Sweep\n\n- `1.md`\n- `2.md:1`\n", want: []string{first, third, second}},
 		{name: "a mention in another section", base: base, change: change, report: "## Files changed\n\n- `1.md` keeps the old text\n- `2.md` keeps the old text\n", want: []string{first, third, second}},
 		{name: "another file with a longer name", base: base, change: change, report: "## Sweep\n\n- `docs/2.md` keeps the old text\n", want: []string{first, third, second}},
@@ -320,7 +320,7 @@ func TestStaleValuesRemovedFile(t *testing.T) {
 	if err := os.Remove(filepath.Join(f.tree, "dir", "a b.ts")); err != nil {
 		t.Fatal(err)
 	}
-	want := []string{"string docs.md:1 " + staleOldText}
+	want := []string{"string docs.md:1"}
 	if got := staleKeys(f.audit(t, "")); !reflect.DeepEqual(got, want) {
 		t.Fatalf("hits = %q, want %q", got, want)
 	}
@@ -350,7 +350,7 @@ func TestStaleValuesFileKinds(t *testing.T) {
 	f.repo.write(t, "before.txt", staleOldText+"\n")
 	f.auditBound(t, auditMarker)
 	f.change(t, map[string]string{"a.go": staleGoNew})
-	want := []string{"string docs.md:1 " + staleOldText}
+	want := []string{"string docs.md:1"}
 	if got := staleKeys(f.audit(t, "")); !reflect.DeepEqual(got, want) {
 		t.Fatalf("hits = %q, want %q", got, want)
 	}
@@ -365,26 +365,6 @@ func TestStaleValuesStateDirInsideTheTree(t *testing.T) {
 	f.change(t, map[string]string{"a.go": staleGoNew, "state/reports/worker.md": "the old text was `" + staleOldText + "`\n"})
 	if got := staleKeys(f.audit(t, "")); len(got) != 1 {
 		t.Fatalf("hits = %q, want the one in docs.md", got)
-	}
-}
-
-func TestStaleValuesSecretIsHidden(t *testing.T) {
-	// Built at run time so that no scanner reads a credential here.
-	for name, secret := range map[string]string{
-		"known prefix":  "ghp" + "_" + strings.Repeat("a1B2", 9),
-		"key and value": "client_secret: " + strings.Repeat("hunter", 3),
-		"mixed word":    strings.Repeat("Zx9Kq", 6),
-		"URL":           "postgres://app:" + "abcdefgh" + "@db",
-	} {
-		t.Run(name, func(t *testing.T) {
-			f := newStaleFixture(t, map[string]string{"a.yml": "value: '" + secret + "'\n", "docs.md": "x " + secret + " y\n"})
-			f.auditBound(t, auditMarker)
-			f.change(t, map[string]string{"a.yml": "value: ''\n"})
-			got := f.audit(t, "## Changed values\n\n- removed `"+secret+"`\n")
-			if want := []string{"declared docs.md:1 [redacted]"}; !reflect.DeepEqual(staleKeys(got), want) {
-				t.Fatalf("hits = %q, want %q", staleKeys(got), want)
-			}
-		})
 	}
 }
 
@@ -407,7 +387,7 @@ func TestStaleValuesHugeOutput(t *testing.T) {
 	})
 	f.auditBound(t, auditMarker)
 	f.change(t, map[string]string{"a.ts": "none()\n"})
-	want := []string{"string docs.md:1 " + staleOldText}
+	want := []string{"string docs.md:1"}
 	if got := staleKeys(f.audit(t, "")); !reflect.DeepEqual(got, want) {
 		t.Fatalf("hits = %q, want %q", got, want)
 	}
@@ -536,13 +516,13 @@ func TestStaleValuesSkippedBeforeCommon(t *testing.T) {
 	with := func(extra string, body string) map[string]string {
 		return map[string]string{"a_test.go": test["a_test.go"], "b_test.go": test["b_test.go"], extra: body}
 	}
-	want := []string{"string b_test.go:3 " + staleOldText}
+	want := []string{"string b_test.go:3"}
 	runStaleCases(t, []staleCase{
 		{
 			name:   "skipped files do not make a value common",
 			base:   map[string]string{"a.go": staleGoOld, "docs.md": text, "CHANGELOG.md": text, "x/testdata/1.txt": text, "x/testdata/2.txt": text, "g.txt": gen},
 			change: map[string]string{"a.go": staleGoNew},
-			want:   []string{"string docs.md:1 " + staleOldText},
+			want:   []string{"string docs.md:1"},
 		},
 		{name: "a changelog is not the product", base: with("CHANGELOG.md", text), change: map[string]string{"a_test.go": staleGoNew}, want: want},
 		{name: "a generated file is not the product", base: with("gen.go", gen), change: map[string]string{"a_test.go": staleGoNew}, want: want},
@@ -550,76 +530,22 @@ func TestStaleValuesSkippedBeforeCommon(t *testing.T) {
 			name:   "a test and the product both lose the value",
 			base:   map[string]string{"a_test.go": staleGoOld, "b.go": staleGoOld, "docs.md": text},
 			change: map[string]string{"a_test.go": staleGoNew, "b.go": staleGoNew},
-			want:   []string{"string docs.md:1 " + staleOldText},
+			want:   []string{"string docs.md:1"},
 		},
 	})
-}
-
-const stalePass = "correct-horse-battery-staple"
-
-func staleTokenText() string { return strings.Repeat("ab3de", 5) + "x" }
-
-// A value is hidden when its text, its removed line or the line of the hit
-// looks like a secret, alone or with the lines above it.
-func TestStaleValuesSecretContext(t *testing.T) {
-	for _, tc := range []struct {
-		name, file, old, hit, report string
-		shown                        bool
-	}{
-		{name: "control", file: "a.yml", old: "greeting: '" + stalePass + "'\n", hit: "run " + stalePass + "\n", shown: true},
-		{name: "key on the removed line", file: "a.yml", old: "db_password: '" + stalePass + "'\n", hit: "run " + stalePass + "\n"},
-		{name: "token of lower case letters and digits", file: "a.yml", old: "api_token: '" + staleTokenText() + "'\n", hit: "run " + staleTokenText() + "\n"},
-		{name: "the same key in both files", file: "a.yml", old: "api_token: '" + staleTokenText() + "'\n", hit: "api_token: '" + staleTokenText() + "'\n"},
-		{name: "code assignment", file: "a.go", old: "package a\n\nconst password string = \"" + stalePass + "\"\n", hit: "run " + stalePass + "\n"},
-		{name: "quoted name and argument", file: "a.go", old: "package a\n\nvar _ = set(\"DB_PASSWORD\", \"" + stalePass + "\")\n", hit: "run " + stalePass + "\n"},
-		{name: "call", file: "a.ts", old: "setPassword('" + stalePass + "')\n", hit: "run " + stalePass + "\n"},
-		{name: "URL", file: "a.yml", old: "url: 'postgres://app:" + stalePass + "@db.example.org/app'\n", hit: "run postgres://app:" + stalePass + "@db.example.org/app\n"},
-		{name: "F1.1 key on the unchanged line above", file: "a.yml", old: "db_password:\n  \"" + stalePass + "\"\n", hit: "run " + stalePass + "\n"},
-		{name: "F1.1 third line of a block", file: "a.yml", old: "db_password: |\n  first\n\n  " + stalePass + " and more\n", hit: "run " + stalePass + " and more\n"},
-		{name: "F1.1 a block that ended", file: "a.yml", old: "db_password:\n  x\ngreeting: '" + stalePass + "'\n", hit: "run " + stalePass + "\n", shown: true},
-		{name: "F1.2 key only at the hit", file: "a.yml", old: "greeting: '" + stalePass + "'\n", hit: "DB_PASSWORD=" + stalePass + "\n"},
-		{name: "F1.2 key above the hit", file: "a.yml", old: "greeting: '" + stalePass + "'\n", hit: "db_password:\n  " + stalePass + "\n"},
-		{name: "F1.3 declared value", file: "a.yml", old: "db_password: '" + stalePass + "'\n", hit: "run " + stalePass + "\n", report: "## Changed values\n\n- `" + stalePass + "` → `x`\n"},
-		{name: "F1.3 part of a declared value", file: "a.yml", old: "db_password: '" + stalePass + "'\n", hit: "run battery\n", report: "## Changed values\n\n- `battery` → `x`\n"},
-		{name: "key block", file: "a.pem", old: "-----BEGIN " + "PRIVATE KEY-----\nfirst line of the key body\n" + "second line of the key body\n-----END " + "PRIVATE KEY-----\n", hit: "x second line of the key body\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			t.Parallel()
-			f := newStaleFixture(t, map[string]string{tc.file: tc.old, "docs.md": tc.hit})
-			f.auditBound(t, auditMarker)
-			// The key line stays; only the value changes.
-			kept := ""
-			if i := strings.LastIndex(strings.TrimSuffix(tc.old, "\n"), "\n"); i >= 0 && !strings.HasSuffix(tc.file, ".pem") {
-				kept = tc.old[:i+1]
-			}
-			if strings.HasSuffix(tc.file, ".pem") {
-				kept = strings.Replace(tc.old, "second line of the key body", "another line", 1)
-			} else {
-				kept += "  other: 1\n"
-			}
-			f.change(t, map[string]string{tc.file: kept})
-			got := f.audit(t, tc.report)
-			if got.Total != 1 || got.Hits[0].Path != "docs.md" || got.Hits[0].Line != strings.Count(tc.hit, "\n") {
-				t.Fatalf("hits = %q, want one in the last line of docs.md", staleKeys(got))
-			}
-			if shown := got.Hits[0].Value != "[redacted]"; shown != tc.shown {
-				t.Fatalf("value = %q, want it shown: %v", got.Hits[0].Value, tc.shown)
-			}
-		})
-	}
 }
 
 // An answer on a declared line holds for every form of the hit it names.
 func TestStaleValuesDeclaredAnswer(t *testing.T) {
 	base := map[string]string{staleFlow: staleOldLimit + "\n", "docs/old.md": "The release ran:\n" + staleOldLimit + "\n"}
 	change := map[string]string{staleFlow: staleNewLimit + "\n"}
-	line := "line docs/old.md:2 " + staleOldLimit
+	line := "line docs/old.md:2"
 	runStaleCases(t, []staleCase{
 		{name: "the declared value is inside the derived one", base: base, change: change, report: "## Changed values\n\n- `60m` → `90m`: `docs/old.md:2` describes the old release\n"},
 		{name: "F2.1 the second value of the line", base: base, change: change, report: "## Changed values\n\n- `17` → `18`, `60m` → `90m`: `docs/old.md:2` describes the old release\n"},
 		{name: "a part of a word", base: base, change: change, report: "## Changed values\n\n- `60` → `90`: `docs/old.md:2` describes the old release\n", want: []string{line}},
 		{name: "an unrelated value", base: base, change: change, report: "## Changed values\n\n- `17` → `18`: `docs/old.md:2` describes the old release\n", want: []string{line}},
-		{name: "another line", base: base, change: change, report: "## Changed values\n\n- `60m` → `90m`: `docs/old.md:1` describes the old release\n", want: []string{"declared docs/old.md:2 60m"}},
+		{name: "another line", base: base, change: change, report: "## Changed values\n\n- `60m` → `90m`: `docs/old.md:1` describes the old release\n", want: []string{"declared docs/old.md:2"}},
 	})
 }
 
@@ -649,7 +575,7 @@ func TestStaleValuesCandidateCap(t *testing.T) {
 		name:   "many removed lines leave room for a string",
 		base:   map[string]string{"a.yml": lines.String(), "z.go": staleGoOld, "docs.md": staleOldText + "\nremoved_setting_number_7: enabled\n"},
 		change: map[string]string{"a.yml": "x: 1\n", "z.go": staleGoNew},
-		want:   []string{"line docs.md:2 removed_setting_number_7: enabled", "string docs.md:1 " + staleOldText},
+		want:   []string{"line docs.md:2", "string docs.md:1"},
 	}})
 }
 
@@ -679,13 +605,13 @@ func TestStaleValuesProse(t *testing.T) {
 			name:   "the same span in another document",
 			base:   map[string]string{"a.md": "Call `AuditRemovedBehaviorNow` first.\n", "b.md": "See AuditRemovedBehaviorNow.\n"},
 			change: map[string]string{"a.md": "Call it first.\n"},
-			want:   []string{"string b.md:1 AuditRemovedBehaviorNow"},
+			want:   []string{"string b.md:1"},
 		},
 		{
 			name:   "a name that the code lost too",
 			base:   map[string]string{"a.md": "Call `AuditRemovedBehaviorNow` first.\n", "a.go": "package a\n\nvar n = \"AuditRemovedBehaviorNow\"\n", "b.go": "package a\n\nvar m = \"AuditRemovedBehaviorNow\"\n"},
 			change: map[string]string{"a.md": "Call it first.\n", "a.go": "package a\n"},
-			want:   []string{"string b.go:3 AuditRemovedBehaviorNow"},
+			want:   []string{"string b.go:3"},
 		},
 		{
 			name:   "a paragraph wrapped again",
@@ -701,7 +627,7 @@ func TestStaleValuesProse(t *testing.T) {
 			name:   "a paragraph with another text",
 			base:   map[string]string{"a.md": "The worker writes its report and\nthen ends its turn at once.\n", "b.md": "The worker writes its report and\n"},
 			change: map[string]string{"a.md": "The worker sends\nits report and then ends its\nturn at once.\n"},
-			want:   []string{"line b.md:1 The worker writes its report and"},
+			want:   []string{"line b.md:1"},
 		},
 	})
 }
@@ -711,7 +637,7 @@ func TestStaleValuesAddedWords(t *testing.T) {
 		name:   "a longer word is not the old value",
 		base:   map[string]string{"a.ts": "id('appointment-cancel')\n", "a.spec.ts": "see('appointment-cancel')\n"},
 		change: map[string]string{"a.ts": "id('appointment-cancels')\n"},
-		want:   []string{"string a.spec.ts:1 appointment-cancel"},
+		want:   []string{"string a.spec.ts:1"},
 	}, {
 		name:   "after an escaped line break in the added line",
 		base:   map[string]string{"a.go": "package a\n\nvar b = \"# Head\\nthe text of the fixture\\nend\"\n", "docs.md": "the text of the fixture\n"},
@@ -720,7 +646,7 @@ func TestStaleValuesAddedWords(t *testing.T) {
 		name:   "after an escaped line break in the unchanged file",
 		base:   map[string]string{"a.go": staleGoOld, "b.go": "package a\n\nvar b = \"Head\\n" + staleOldText + "\\n\"\n"},
 		change: map[string]string{"a.go": staleGoNew},
-		want:   []string{"string b.go:3 " + staleOldText},
+		want:   []string{"string b.go:3"},
 	}})
 }
 
@@ -736,10 +662,173 @@ func TestStaleValuesSkipsOneNewFile(t *testing.T) {
 			f := newStaleFixture(t, map[string]string{"a.ts": "say('" + staleOldText + "')\nsay('" + second + "')\n", "docs.md": staleOldText + "\n" + second + "\n"})
 			f.auditBound(t, auditMarker)
 			f.change(t, map[string]string{"a.ts": "none()\n", "0-first": body, "1-next.txt": second + "\n"})
-			want := []string{"string docs.md:1 " + staleOldText}
+			want := []string{"string docs.md:1"}
 			if got := staleKeys(f.audit(t, "")); !reflect.DeepEqual(got, want) {
 				t.Fatalf("hits = %q, want %q", got, want)
 			}
 		})
 	}
+}
+
+// From is the first removed line that held the text, with its number before
+// the change, or the report for a declared value.
+func TestStaleValuesFrom(t *testing.T) {
+	filler := strings.Repeat("x: 1\n", 9)
+	for _, tc := range []struct {
+		name   string
+		base   map[string]string
+		change map[string]string
+		remove string
+		report string
+		want   []string
+	}{
+		{
+			name:   "a whole line",
+			base:   map[string]string{staleFlow: "a: 1\nb: 2\n" + staleOldLimit + "\n", "docs.md": staleOldLimit + "\n"},
+			change: map[string]string{staleFlow: "new: 0\nnew: 1\na: 1\nb: 2\n" + staleNewLimit + "\n"},
+			want:   []string{"docs.md:1 <- " + staleFlow + ":3"},
+		},
+		{
+			name:   "a string inside a line",
+			base:   map[string]string{"a.go": staleGoOld, "docs.md": staleOldText + "\n"},
+			change: map[string]string{"a.go": "package a\n\n// one\n// two\nconst msg = \"\"\n"},
+			want:   []string{"docs.md:1 <- a.go:3"},
+		},
+		{
+			name:   "a removed file",
+			base:   map[string]string{"dir/a b.ts": "one()\nsay('" + staleOldText + "')\n", "docs.md": staleOldText + "\n"},
+			remove: "dir/a b.ts",
+			want:   []string{"docs.md:1 <- dir/a b.ts:2"},
+		},
+		{
+			name:   "the third hunk",
+			base:   map[string]string{"a.yml": "k: 'an ordinary first text'\n" + filler + "k: 'an ordinary second text'\n" + filler + "k: '" + staleOldText + "'\n", "docs.md": staleOldText + "\n"},
+			change: map[string]string{"a.yml": "k: 1\nn: 1\nn: 2\n" + filler + "k: 2\n" + filler + "k: 3\n"},
+			want:   []string{"docs.md:1 <- a.yml:21"},
+		},
+		{
+			name:   "removed in two places of a file and in another file",
+			base:   map[string]string{"a.yml": "x: 1\nk: '" + staleOldText + "'\n" + filler + "k: '" + staleOldText + "'\n", "b.yml": "k: '" + staleOldText + "'\n", "docs.md": staleOldText + "\n"},
+			change: map[string]string{"a.yml": "x: 1\n" + filler, "b.yml": "k: 1\n"},
+			want:   []string{"docs.md:1 <- a.yml:2"},
+		},
+		{
+			name:   "first as a string, then as a whole line",
+			base:   map[string]string{"a.yml": "k: '" + staleOldText + "'\n" + filler + staleOldText + "\n", "docs.md": staleOldText + "\n"},
+			change: map[string]string{"a.yml": filler},
+			want:   []string{"docs.md:1 <- a.yml:1"},
+		},
+		{
+			name:   "a declared value",
+			base:   map[string]string{"a.go": staleGoOld, "docs.md": staleOldText + "\n"},
+			change: map[string]string{"a.go": staleGoNew},
+			report: "## Changed values\n\n- removed `" + staleOldText + "`\n",
+			want:   []string{"docs.md:1 <- report"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newStaleFixture(t, tc.base)
+			f.auditBound(t, auditMarker)
+			f.change(t, tc.change)
+			if tc.remove != "" {
+				if err := os.Remove(filepath.Join(f.tree, filepath.FromSlash(tc.remove))); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var got []string
+			for _, hit := range f.audit(t, tc.report).Hits {
+				got = append(got, fmt.Sprintf("%s:%d <- %s", hit.Path, hit.Line, hit.From))
+			}
+			if !reflect.DeepEqual(got, tc.want) {
+				t.Fatalf("hits = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// A path that holds a reported value shows "*" in its place, in the hit and in
+// its origin, also when the value is the one of another hit.
+func TestStaleValuesPathHoldsTheValue(t *testing.T) {
+	const value, short = "correct-horse-battery", "v7"
+	f := newStaleFixture(t, map[string]string{
+		"conf/" + value + ".yml":    "k: '" + value + "'\n",
+		"docs/a-" + value + "-b.md": value + "\n",
+		"docs/v7/v70.md":            short + "\n",
+	})
+	f.auditBound(t, auditMarker)
+	f.change(t, map[string]string{"conf/" + value + ".yml": "k: 1\n"})
+	got := f.audit(t, "## Changed values\n\n- `"+short+"` → `v8`\n").Hits
+	want := []StaleValue{
+		{Path: "docs/*/v70.md", Line: 1, Source: "declared", From: "report"},
+		{Path: "docs/a-*-b.md", Line: 1, Source: "string", From: "conf/*.yml:1"},
+	}
+	if !reflect.DeepEqual(got, want) {
+		t.Fatalf("hits = %+v, want %+v", got, want)
+	}
+}
+
+// Every import line stays silent; the same path in an ordinary line does not.
+func TestStaleValuesImports(t *testing.T) {
+	const path = "example.org/some/long/package"
+	for _, tc := range []struct {
+		name, file, line string
+		hit              bool
+	}{
+		{"Go", "a.go", "import \"" + path + "\"", false},
+		{"Go name", "a.go", "import pkg \"" + path + "\"", false},
+		{"Go group", "a.go", "\t\"" + path + "\"", false},
+		{"Go group name", "a.go", "\tpkg \"" + path + "\"", false},
+		{"Go return", "a.go", "\treturn \"" + path + "\"", true},
+		{"Go case", "a.go", "\tcase \"" + path + "\":", true},
+		{"Go assignment", "a.go", "const p = \"" + path + "\"", true},
+		{"JavaScript", "a.ts", "import { long } from '" + path + "'", false},
+		{"JavaScript end", "a.ts", "} from '" + path + "'", false},
+		{"JavaScript require", "a.js", "const long = require('" + path + "')", false},
+		{"JavaScript return", "a.ts", "  return '" + path + "'", true},
+		{"JavaScript throw", "a.ts", "  throw '" + path + "'", true},
+		{"JavaScript case", "a.ts", "  case '" + path + "':", true},
+		{"JavaScript assignment", "a.ts", "const p = '" + path + "'", true},
+		{"Python", "a.py", "from some.long.package import example_name  # '" + path + "'", false},
+		{"Python return", "a.py", "    return '" + path + "'", true},
+		{"Rust", "a.rs", "use some::long::package::example; // \"" + path + "\"", false},
+		{"Rust return", "a.rs", "    return \"" + path + "\";", true},
+		{"Java", "A.java", "import org.example.some.long.Package; // \"" + path + "\"", false},
+		{"Java return", "A.java", "    return \"" + path + "\";", true},
+		{"another language", "a.yml", "import '" + path + "'", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			f := newStaleFixture(t, map[string]string{tc.file: "x\n" + tc.line + "\n", "docs.md": "See " + strings.TrimSpace(tc.line) + "\nand " + path + "\n"})
+			f.auditBound(t, auditMarker)
+			f.change(t, map[string]string{tc.file: "x\n"})
+			if got := f.audit(t, ""); (got.Total > 0) != tc.hit {
+				t.Fatalf("hits = %q, want a hit: %v", staleKeys(got), tc.hit)
+			}
+		})
+	}
+}
+
+func TestStaleValuesEscapes(t *testing.T) {
+	old := map[string]string{"a.go": staleGoOld}
+	change := map[string]string{"a.go": staleGoNew}
+	in := func(name, line string) map[string]string {
+		return map[string]string{"a.go": old["a.go"], name: line + "\n"}
+	}
+	runStaleCases(t, []staleCase{
+		{name: "tab", base: in("b.ts", `say("x\t`+staleOldText+`")`), change: change, want: []string{"string b.ts:1"}},
+		{name: "carriage return", base: in("b.ts", `say("x\r`+staleOldText+`")`), change: change, want: []string{"string b.ts:1"}},
+		{name: "an escaped backslash before the letter", base: in("b.ts", `say("x\\n`+staleOldText+`")`), change: change},
+		{name: "three backslashes", base: in("b.ts", `say("x\\\n`+staleOldText+`")`), change: change, want: []string{"string b.ts:1"}},
+		{name: "another letter", base: in("b.ts", `say("x\d`+staleOldText+`")`), change: change},
+		{name: "PowerShell", base: in("b.ps1", "Write-Host \"x`n"+staleOldText+"\""), change: change, want: []string{"string b.ps1:1"}},
+		{name: "PowerShell escaped back quote", base: in("b.ps1", "Write-Host \"x``n"+staleOldText+"\""), change: change},
+		{name: "a code span is not an escape", base: in("b.md", "The `n"+staleOldText+"` text"), change: change},
+		{
+			name:   "a removed PowerShell string",
+			base:   map[string]string{"a.ps1": "Write-Host \"x`n" + staleOldText + "`n\"\n", "docs.md": staleOldText + "\n"},
+			change: map[string]string{"a.ps1": "exit\n"},
+			want:   []string{"string docs.md:1"},
+		},
+	})
 }
