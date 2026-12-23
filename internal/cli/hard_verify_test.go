@@ -456,3 +456,38 @@ func TestHardVerifyAmendToAReadOnlyRoleIsRefused(t *testing.T) {
 		t.Fatalf("a task without hard lines: exit=%d %s", code, stderr)
 	}
 }
+
+// An amendment with a passing line of its own does not hide the malformed line
+// of the brief that it amends.
+func TestHardVerifyAmendmentCarriesAMalformedLine(t *testing.T) {
+	f := newHardTaskFixture(t, "idle")
+	f.send(t, "Hard verify: go test ./internal/x")
+	reopenDispatchWrite(t, f.brief, "Hard verify: true → ok\n")
+	if code, _, stderr := f.run(t, "worker", f.brief, "--amend", "--no-wait"); code != 0 {
+		t.Fatalf("amend exit=%d stderr=%s", code, stderr)
+	}
+	f.report(t)
+	code, out, stderr := f.command(t, "accept", "worker", "--keep", "next round")
+	if code != 16 || !strings.Contains(out, "go test ./internal/x") {
+		t.Fatalf("accept exit=%d stdout=%s stderr=%s; want 16 and the malformed line", code, out, stderr)
+	}
+}
+
+// Kept lines that are gone cannot be carried over, so the amendment is refused
+// and the task stays as it was.
+func TestHardVerifyAmendmentOfLostLinesIsRefused(t *testing.T) {
+	f := newHardTaskFixture(t, "idle")
+	f.send(t, "Hard verify: false → ok")
+	last := core.LastReport(f.sd, "worker")
+	if err := os.Remove(f.keptLines(t)[0]); err != nil {
+		t.Fatal(err)
+	}
+	reopenDispatchWrite(t, f.brief, "Hard verify: true → ok\n")
+	code, _, stderr := f.run(t, "worker", f.brief, "--amend", "--no-wait")
+	if code != 2 || !strings.Contains(stderr, "dispatch a new brief, not an amendment") {
+		t.Fatalf("amend exit=%d stderr=%s; want 2 and the way out", code, stderr)
+	}
+	if now := core.LastReport(f.sd, "worker"); now != last {
+		t.Fatalf("task report=%q; want %q", now, last)
+	}
+}
