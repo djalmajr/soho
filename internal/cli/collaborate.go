@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/backend"
+	"github.com/djalmajr/soho/internal/briefverify"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/communication"
 	"github.com/djalmajr/soho/internal/core"
@@ -94,6 +95,11 @@ func cmdCollaborate(argv []string, cfg *core.Config, env platform.Env, cwd strin
 		}
 		if missing := dispatch.BriefMissingSections(string(raw), false, aliases); missing != "" {
 			return fail(fmt.Errorf("incomplete collaboration brief:%s", missing))
+		}
+		// SOH-944: no wait settles an assignment, so a hard check would be
+		// ignored in silence.
+		if hard, malformed := briefverify.ParseHard(string(raw)); len(hard)+len(malformed) > 0 {
+			return fail(errors.New("a collaboration never runs Hard verify lines; remove them from the brief, or dispatch it to an edit worker"))
 		}
 		paths := concreteOwnedPaths(string(raw), aliases)
 		if len(paths) == 0 {

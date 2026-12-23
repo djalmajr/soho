@@ -104,6 +104,7 @@ func TestSoh776LintReadonlyProofSuggestion(t *testing.T) {
 		{"--planned is not the flag", "Do the slice.", "The --planned flag is renamed.", nil, BriefLintOptions{}, false},
 		{"planned is not the flag", "Do the slice.", "The planned change is listed.", nil, BriefLintOptions{}, false},
 		{"Verify line silences", "Do the slice.", "The checker runs --check on the tree.", []string{"Verify: sha256sum a.txt → ok"}, BriefLintOptions{}, false},
+		{"Hard verify line silences", "Do the slice.", "The checker runs --check on the tree.", []string{"Hard verify: sha256sum a.txt → ok"}, BriefLintOptions{}, false},
 		{"Read-only proof line silences", "Do the slice.", "The checker runs --check on the tree.", []string{"Read-only proof: sha256 and mtime equal before and after"}, BriefLintOptions{}, false},
 		{"Read-only proof n/a reason silences", "Do the slice.", "The checker runs --check on the tree.", []string{"Read-only proof: n/a: the mode writes nothing to measure"}, BriefLintOptions{}, false},
 		{"Read-only proof n/a without reason warns", "Do the slice.", "The checker runs --check on the tree.", []string{"Read-only proof: n/a:"}, BriefLintOptions{}, true},

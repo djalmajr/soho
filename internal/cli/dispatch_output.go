@@ -56,7 +56,7 @@ func conciseDispatchObject(out *jsonjs.Object) *jsonjs.Object {
 			concise.Set(key, v)
 		}
 	}
-	for _, key := range []string{"verdict", "verdict_effective", "partial", "findings", "warnings"} {
+	for _, key := range []string{"hard_failed", "verdict", "verdict_effective", "partial", "findings", "warnings"} {
 		v, ok := out.Get(key)
 		if !ok || dispatchJSONEmpty(v) {
 			continue

@@ -189,3 +189,33 @@ func TestVerifyCountSidecarRecordsOffModeReadOnlyAndMalformedOnly(t *testing.T) 
 		t.Error("a brief with only malformed Verify lines records no verify_count")
 	}
 }
+
+// SOH-944: a Hard verify: line has the faults and warnings of Verify:, and a
+// read-only role never runs it, so there the well-formed line is a fault too.
+func TestVerifyHardLint(t *testing.T) {
+	root := t.TempDir()
+	brief := writeVerifyBrief(t, root, "Hard verify: echo ok", "Hard verify: go test ./... → ok", "Hard verify: echo 'a' → ok")
+	malformed := "malformed Hard verify line 12: missing the → <expected> part"
+	for _, mode := range []string{"warn", "strict"} {
+		edit := verifyTestLint(brief, mode, BriefLintOptions{})
+		if edit.MissingMessage != malformed {
+			t.Errorf("%s: edit role faults = %q, want %q", mode, edit.MissingMessage, malformed)
+		}
+		warnings := strings.Join(edit.Warnings, "\n")
+		for _, want := range []string{"Hard verify line 13 runs a whole suite", "Hard verify line 14 quotes an argument"} {
+			if !strings.Contains(warnings, want) {
+				t.Errorf("%s: warnings %q lack %q", mode, warnings, want)
+			}
+		}
+		readOnly := verifyTestLint(brief, mode, BriefLintOptions{ReadOnly: true}).MissingMessage
+		for _, want := range []string{malformed, "Hard verify line 13 never runs for a read-only role", "Hard verify line 14 never runs for a read-only role"} {
+			if !strings.Contains(readOnly, want) {
+				t.Errorf("%s: read-only faults %q lack %q", mode, readOnly, want)
+			}
+		}
+	}
+	control := verifyTestLint(writeVerifyBrief(t, root, "Verify: true → ok"), "strict", BriefLintOptions{ReadOnly: true})
+	if control.MissingMessage != "" {
+		t.Errorf("a Verify: line faults a read-only role: %q", control.MissingMessage)
+	}
+}

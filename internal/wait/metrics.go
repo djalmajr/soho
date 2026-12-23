@@ -155,6 +155,10 @@ func metricsLine(sd, agent, report, text string, header *reportscan.ReviewHeader
 		line.Set("verify_failed", summary.Failed)
 		line.Set("verify_not_run", summary.NotRun)
 	}
+	// SOH-944: the Hard verify: lines that did not pass, only when one did.
+	if summary.HardFailed > 0 {
+		line.Set("hard_failed", summary.HardFailed)
+	}
 	// The review roles take the review fields with exactly the values the
 	// wait line prints (verdict/findings/severity from the header, the
 	// effective verdict from the header or a partial item). The "for" field

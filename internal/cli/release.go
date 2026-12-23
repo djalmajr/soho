@@ -358,6 +358,11 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	// SOH-434: capture the open task before RetireTaskReportPointer below
 	// clears it, so a forced release can name what may still be held.
 	openTask := releaseOpenTask(sd, agent)
+	hardGap := ""
+	// The report may have settled under another name, as the wait reads it.
+	if named := waitpkg.ResolveRenamedReport(sd, agent, report, env); closes && named != "" && !reportEmpty(sd, agent, named) {
+		hardGap = waitpkg.HardVerifyGap(sd, agent, named, env, cwd)
+	}
 	// A participant of an active collaboration is never released — not with
 	// --force: the cycle only ends through an explicit stop and finalize
 	// verdict, and a release must not pretend that outcome. Agents outside
@@ -606,6 +611,9 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	releaseLeftoverWorktrees(wdir, env)
 	if forcedForeign {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: release: '%s' was forced out of the roster; its terminal %s was not created by soho and stays open\n", agent, pane)
+	}
+	if hardGap != "" {
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: release: the Hard verify check of '%s' %s; the worker was closed without acceptance\n", agent, hardGap)
 	}
 	if force && openTask {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: release: '%s' had an open task; anything it took outside soho (a lock, a lease, a queue ticket) is still held — check the project's holders\n", agent)

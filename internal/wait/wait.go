@@ -258,20 +258,24 @@ func NormalizeApproveScreen(value string) string { return NormalizeScreen(value)
 func WaitRank(code int) int {
 	switch code {
 	case 10:
-		return 8
+		return 9
 	case 2:
 		// A refused dispatch (SOH-703): just below the actionable
 		// collaboration code 10, above every other settled code, so a
 		// multi-agent wait exits 2 when one agent is refused and none
 		// is actionable.
-		return 7
+		return 8
 	case 4:
-		return 6
+		return 7
 	case 11:
-		return 5
+		return 6
 	case 14:
-		return 4
+		return 5
 	case 15:
+		return 4
+	case HardVerifyExit:
+		// A done report whose Hard verify: check did not pass (SOH-944):
+		// just above a blocked worker.
 		return 3
 	case 7:
 		return 2
@@ -1763,6 +1767,13 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				checkSliceTime(sd, agent, report, line, ctx, env)
 				// SOH-587 stage b3: the verify result feeds the warnings and the metrics below.
 				verifyRes := checkVerify(sd, agent, report, role, line, ctx, env)
+				// SOH-944: the Hard verify: lines run right after them, whatever
+				// the verify key says; anything but verified ends the wait with 16.
+				hard := checkHardVerify(sd, agent, report, role, line, ctx, env, cwd)
+				verifyRes.HardFailed = len(hard.Failed)
+				if len(hard.Failed) > 0 && WaitRank(HardVerifyExit) > WaitRank(rc) {
+					rc = HardVerifyExit
+				}
 				// SOH-537: a read-only advisory over this settlement's accepted
 				// dispatch evidence. It adds one field and one warning only when
 				// removed guards, or disabled or removed tests (SOH-945), are
@@ -1814,6 +1825,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 						writeWaitFile(sd, agent, marker, report+"\n")
 					}
 				}
+				warnHardVerify(sd, agent, hard)
 				// SOH-541: the evidence-reference warnings, nonfatal like the
 				// other report warnings: they never change the status, the exit
 				// code or the verdict.

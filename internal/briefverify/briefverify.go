@@ -1,4 +1,4 @@
-// Package briefverify reads the Verify: acceptance lines of a dispatch brief
+// Package briefverify reads the Verify: and Hard verify: lines of a brief
 // (SOH-587 stage a): the parser the brief lint counts and the stage-b runner
 // will import. It is a leaf package — it imports no other soho package — and
 // it never runs a command: reading the lines is all this stage does.
@@ -37,13 +37,25 @@ type Malformed struct {
 // expected result or an exit with an invalid number is malformed; the rest of
 // the body still parses.
 func Parse(body string) (verifies []Verify, malformed []Malformed) {
+	return parseLines(body, "Verify:")
+}
+
+// ParseHard reads every Hard verify: line (SOH-944) with the exact grammar
+// of the Verify: ones: column 0, outside fenced code, the same separators,
+// expectations and malformed reasons. The two kinds never read each other's
+// lines, so an old binary ignores a Hard verify: line.
+func ParseHard(body string) (verifies []Verify, malformed []Malformed) {
+	return parseLines(body, "Hard verify:")
+}
+
+func parseLines(body, prefix string) (verifies []Verify, malformed []Malformed) {
 	lines := strings.Split(body, "\n")
 	fenced := briefFenceMask(lines)
 	for i, line := range lines {
-		if fenced[i] || !strings.HasPrefix(line, "Verify:") {
+		if fenced[i] || !strings.HasPrefix(line, prefix) {
 			continue
 		}
-		value := strings.TrimPrefix(line, "Verify:")
+		value := strings.TrimPrefix(line, prefix)
 		command, expected, found := splitVerifyValue(value)
 		if !found {
 			malformed = append(malformed, Malformed{Line: i + 1, Reason: "missing the → <expected> part"})
