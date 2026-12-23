@@ -3,7 +3,6 @@ package wait
 import (
 	"context"
 	"fmt"
-	"strconv"
 	"strings"
 	"time"
 
@@ -58,7 +57,7 @@ func settledStaleValues(sd, report, text string, readOK bool, deadline time.Time
 	}
 	entries := make([]any, len(stale.Hits))
 	for i, hit := range stale.Hits {
-		entries[i] = jsonjs.O("path", stalePath(hit.Path), "line", hit.Line, "source", hit.Source, "from", stalePath(hit.From))
+		entries[i] = jsonjs.O("path", gittree.EscapeStalePath(hit.Path), "line", hit.Line, "source", hit.Source, "from", gittree.EscapeStalePath(hit.From))
 	}
 	line.Set("stale_values", entries)
 	return stale
@@ -76,11 +75,11 @@ func warnStaleValues(sd, agent, report string, stale gittree.StaleValues) {
 	shown := stale.Hits[:min(len(stale.Hits), staleWarningHits)]
 	parts := make([]string, len(shown))
 	for i, hit := range shown {
-		why := "that this change replaced at " + stalePath(hit.From)
+		why := "that this change replaced at " + gittree.EscapeStalePath(hit.From) + " before the change"
 		if hit.From == gittree.StaleFromReport {
 			why = "that the report declares as changed"
 		}
-		parts[i] = fmt.Sprintf("%s:%d still has a text %s", stalePath(hit.Path), hit.Line, why)
+		parts[i] = fmt.Sprintf("%s:%d still has a text %s", gittree.EscapeStalePath(hit.Path), hit.Line, why)
 	}
 	more := ""
 	if rest := stale.Total - len(shown); rest > 0 {
@@ -88,21 +87,4 @@ func warnStaleValues(sd, agent, report string, stale gittree.StaleValues) {
 	}
 	sendWarning(fmt.Sprintf("report of '%s' leaves %d use(s) of an old value in files the change did not touch: %s%s. Update each one, or answer it in the report under ## Changed values or ## Sweep with a reason", agent, stale.Total, strings.Join(parts, "; "), more))
 	writeWaitFile(sd, agent, marker, report+"\n")
-}
-
-// stalePath writes the unsafe characters of a path as Go escapes; every other
-// path stays as it is.
-func stalePath(path string) string {
-	if !strings.ContainsFunc(path, gittree.UnsafeStaleRune) {
-		return path
-	}
-	var out strings.Builder
-	for _, r := range path {
-		if gittree.UnsafeStaleRune(r) {
-			out.WriteString(strings.Trim(strconv.QuoteRuneToASCII(r), "'"))
-		} else {
-			out.WriteRune(r)
-		}
-	}
-	return out.String()
 }

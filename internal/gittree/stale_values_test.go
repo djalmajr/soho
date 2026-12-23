@@ -747,24 +747,64 @@ func TestStaleValuesFrom(t *testing.T) {
 	}
 }
 
-// A path that holds a reported value shows "*" in its place, in the hit and in
-// its origin, also when the value is the one of another hit.
-func TestStaleValuesPathHoldsTheValue(t *testing.T) {
-	const value, short = "correct-horse-battery", "v7"
-	f := newStaleFixture(t, map[string]string{
-		"conf/" + value + ".yml":    "k: '" + value + "'\n",
-		"docs/a-" + value + "-b.md": value + "\n",
-		"docs/v7/v70.md":            short + "\n",
-	})
-	f.auditBound(t, auditMarker)
-	f.change(t, map[string]string{"conf/" + value + ".yml": "k: 1\n"})
-	got := f.audit(t, "## Changed values\n\n- `"+short+"` → `v8`\n").Hits
-	want := []StaleValue{
-		{Path: "docs/*/v70.md", Line: 1, Source: "declared", From: "report"},
-		{Path: "docs/a-*-b.md", Line: 1, Source: "string", From: "conf/*.yml:1"},
+// A path is shown as it is, also when it holds the old value: it is the place
+// to fix. An answer that copies it silences the hit.
+func TestStaleValuesPathIsReal(t *testing.T) {
+	const label = "login-form-of-the-app"
+	for _, tc := range []struct {
+		name, value, path string
+		line              int
+		derived           bool
+	}{
+		{name: "declared name of a folder and a file", value: "wait", path: "internal/wait/wait.go", line: 3},
+		{name: "declared name inside a word", value: "wait", path: "docs/waiting.md", line: 1},
+		{name: "declared test id", value: "login-form", path: "e2e/login-form.spec.ts", line: 1},
+		{name: "declared folder", value: "docs", path: "docs/guide.md", line: 1},
+		{name: "derived string", value: label, path: "e2e/" + label + ".spec.ts", line: 1, derived: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			t.Parallel()
+			source := "parts/" + tc.value + ".yml"
+			f := newStaleFixture(t, map[string]string{
+				source:  "x: 1\nk: '" + tc.value + "'\n",
+				tc.path: strings.Repeat("\n", tc.line-1) + "see('" + tc.value + "')\n",
+			})
+			f.auditBound(t, auditMarker)
+			// F1.1: the origin is a deleted file named after the value.
+			if err := os.Remove(filepath.Join(f.tree, filepath.FromSlash(source))); err != nil {
+				t.Fatal(err)
+			}
+			report, want := "## Changed values\n\n- removed `"+tc.value+"`\n", StaleValue{Path: tc.path, Line: tc.line, Source: "declared", From: "report"}
+			if tc.derived {
+				report, want = "", StaleValue{Path: tc.path, Line: tc.line, Source: "string", From: source + ":2"}
+			}
+			got := f.audit(t, report)
+			if !reflect.DeepEqual(got.Hits, []StaleValue{want}) {
+				t.Fatalf("hits = %+v, want %+v", got.Hits, want)
+			}
+			answer := fmt.Sprintf("\n## Sweep\n\n- `%s:%d` describes the old release\n", got.Hits[0].Path, got.Hits[0].Line)
+			if got := f.audit(t, report+answer); got.Total != 0 {
+				t.Fatalf("the answer that copies the path left %+v", got.Hits)
+			}
+		})
 	}
-	if !reflect.DeepEqual(got, want) {
-		t.Fatalf("hits = %+v, want %+v", got, want)
+}
+
+// The outputs show a control character of a path as an escape; an answer or a
+// blocked-by-scope marker that copies that form holds too.
+func TestStaleValuesAnswerCopiesTheEscapedPath(t *testing.T) {
+	f := newStaleFixture(t, map[string]string{"a.go": staleGoOld, "docs/a\u009bb.md": staleOldText + "\n"})
+	f.auditBound(t, auditMarker)
+	f.change(t, map[string]string{"a.go": staleGoNew})
+	for report, want := range map[string]int{
+		"": 1,
+		"## Sweep\n\n- `docs/a\\u009bb.md:1` describes the old release\n":       0,
+		"## Sweep\n\n- `docs/a\\u009bb.md:2` describes the old release\n":       1,
+		"- [partial] blocked-by-scope: docs/a\\u009bb.md:1 — update the text\n": 0,
+	} {
+		if got := f.audit(t, report); got.Total != want {
+			t.Errorf("report %q: %d hits, want %d", report, got.Total, want)
+		}
 	}
 }
 
@@ -795,6 +835,19 @@ func TestStaleValuesImports(t *testing.T) {
 		{"Rust return", "a.rs", "    return \"" + path + "\";", true},
 		{"Java", "A.java", "import org.example.some.long.Package; // \"" + path + "\"", false},
 		{"Java return", "A.java", "    return \"" + path + "\";", true},
+		{"C#", "A.cs", "using Example.Some.LongPackage; // \"" + path + "\"", false},
+		{"C# return", "A.cs", "    return \"" + path + "\";", true},
+		{"PHP", "a.php", "require_once '" + path + "';", false},
+		{"PHP use", "a.php", "use Example\\Some\\LongPackage; // '" + path + "'", false},
+		{"PHP return", "a.php", "    return '" + path + "';", true},
+		{"Ruby", "a.rb", "require_relative '" + path + "'", false},
+		{"Ruby return", "a.rb", "  return '" + path + "'", true},
+		{"Lua", "a.lua", "local long = require('" + path + "')", false},
+		{"Lua return", "a.lua", "  return '" + path + "'", true},
+		{"Dart", "a.dart", "import '" + path + "';", false},
+		{"Dart return", "a.dart", "  return '" + path + "';", true},
+		{"C", "a.c", "#include \"" + path + "\"", false},
+		{"C return", "a.c", "    return \"" + path + "\";", true},
 		{"another language", "a.yml", "import '" + path + "'", true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -823,6 +876,9 @@ func TestStaleValuesEscapes(t *testing.T) {
 		{name: "another letter", base: in("b.ts", `say("x\d`+staleOldText+`")`), change: change},
 		{name: "PowerShell", base: in("b.ps1", "Write-Host \"x`n"+staleOldText+"\""), change: change, want: []string{"string b.ps1:1"}},
 		{name: "PowerShell escaped back quote", base: in("b.ps1", "Write-Host \"x``n"+staleOldText+"\""), change: change},
+		{name: "PowerShell tab", base: in("b.ps1", "Write-Host \"x`t"+staleOldText+"\""), change: change, want: []string{"string b.ps1:1"}},
+		{name: "PowerShell escape character", base: in("b.ps1", "Write-Host \"x`e"+staleOldText+"\""), change: change, want: []string{"string b.ps1:1"}},
+		{name: "a code span after a closed string", base: in("b.md", "The \"x\" and `n"+staleOldText+"` text"), change: change},
 		{name: "a code span is not an escape", base: in("b.md", "The `n"+staleOldText+"` text"), change: change},
 		{
 			name:   "a removed PowerShell string",

@@ -53,7 +53,8 @@ func ChangedValues(text string) ChangedValuesResult {
 	seen := map[string]bool{}
 	section := ""
 	visible := VisibleLines(text)
-	for i, line := range visible {
+	for i := 0; i < len(visible); i++ {
+		line := visible[i]
 		if heading := limitHeadingRE.FindStringSubmatch(line); heading != nil {
 			section = ""
 			if len(heading[1]) == 2 {
@@ -66,7 +67,10 @@ func ChangedValues(text string) ChangedValuesResult {
 		}
 		answer := StaleAnswer{text: line}
 		if section == "changed values" {
-			if old, rest := declaredOldValues(wholeBullet(visible[i:])); len(old) > 0 {
+			bullet, lines := wholeBullet(visible[i:])
+			if old, rest := declaredOldValues(bullet); len(old) > 0 {
+				// The lines that continue the bullet belong to this answer only.
+				i += lines - 1
 				answer = StaleAnswer{text: rest, old: old}
 				for _, value := range old {
 					if !seen[value] && len(out.Old) < maxChangedValues {
@@ -81,17 +85,19 @@ func ChangedValues(text string) ChangedValuesResult {
 	return out
 }
 
-// wholeBullet joins the first line with the indented lines that continue it.
-func wholeBullet(lines []string) string {
-	bullet := lines[0]
-	for _, line := range lines[1:] {
-		trim := strings.TrimSpace(line)
-		if trim == "" || trim == strings.TrimRight(line, " \t\r") || listItemRE.MatchString(trim) {
+// wholeBullet joins the first line with the lines that continue it, indented or
+// not, up to a blank line, a heading or another list item, and returns how many
+// lines it took.
+func wholeBullet(lines []string) (bullet string, taken int) {
+	bullet = lines[0]
+	for taken = 1; taken < len(lines); taken++ {
+		line := strings.TrimSpace(lines[taken])
+		if line == "" || layerHeadingRE.MatchString(line) || listItemRE.MatchString(line) {
 			break
 		}
-		bullet += " " + trim
+		bullet += " " + line
 	}
-	return bullet
+	return bullet, taken
 }
 
 // declaredOldValues reads the declarations that start a bullet and returns the

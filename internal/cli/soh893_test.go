@@ -119,7 +119,7 @@ func TestStaleValuesWaitReportsLeftovers(t *testing.T) {
 	for i := 1; i <= 7; i++ {
 		want = append(want, staleCLIHit{Path: staleCLIDoc, Line: i, Source: "string", From: "src/msg.go:3"})
 		if i <= 5 {
-			named = append(named, fmt.Sprintf("%s:%d still has a text that this change replaced at src/msg.go:3", staleCLIDoc, i))
+			named = append(named, fmt.Sprintf("%s:%d still has a text that this change replaced at src/msg.go:3 before the change", staleCLIDoc, i))
 		}
 	}
 	if !reflect.DeepEqual(line.Stale, want) {
@@ -226,7 +226,7 @@ func TestStaleValuesBlockingDispatch(t *testing.T) {
 		t.Fatalf("stdout has %d lines, want the one dispatch result: %s", len(lines), result.out)
 	}
 	warnings := staleCLIWarnings(result.stderr)
-	if len(warnings) != 1 || !strings.Contains(warnings[0], "guide.md:1 still has a text that this change replaced at "+guardWorkflowPath+":6") {
+	if len(warnings) != 1 || !strings.Contains(warnings[0], "guide.md:1 still has a text that this change replaced at "+guardWorkflowPath+":6 before the change") {
 		t.Fatalf("warnings = %q, want one for guide.md:1", warnings)
 	}
 	if !strings.Contains(result.out, `"stale_values":[{`) || !strings.Contains(result.out, `"guide.md"`) {
@@ -285,8 +285,8 @@ var staleSecretForms = []struct{ name, text string }{
 func staleSecretOf(form int) string { return fmt.Sprintf("correct-horse-%c-battery-staple", 'a'+form) }
 
 // writeStaleSecrets commits every form with its secret and, for each one, an
-// unchanged file that keeps the text and the bare secret. The name of the
-// first of these files holds its secret (F1.3). It returns the brief's report
+// unchanged file that keeps the text and the bare secret. No file name holds a
+// secret: a path is always shown as it is. It returns the report
 // and what the task does: every form loses its text.
 func writeStaleSecrets(t *testing.T, g *guardWaitFixture) (report string, change func(t *testing.T)) {
 	t.Helper()
@@ -304,11 +304,7 @@ func writeStaleSecrets(t *testing.T, g *guardWaitFixture) (report string, change
 		secret := staleSecretOf(i)
 		text := strings.ReplaceAll(form.text, "@", secret)
 		write(t, "settings/"+form.name, "keep\n"+text)
-		name := fmt.Sprintf("kept/%d.txt", i)
-		if i == 0 {
-			name = "kept/0-" + secret + ".txt"
-		}
-		write(t, name, text+"run "+secret+"\n")
+		write(t, fmt.Sprintf("kept/%d.txt", i), text+"run "+secret+"\n")
 	}
 	headGit(t, g.env, g.root, "add", "settings", "kept")
 	headGit(t, g.env, g.root, "commit", "-m", "secrets")
@@ -362,10 +358,7 @@ func assertStaleForms(t *testing.T, hits []staleCLIHit) {
 	}
 	for i, form := range staleSecretForms {
 		path, from := fmt.Sprintf("kept/%d.txt", i), "settings/"+form.name+":"
-		switch i {
-		case 0:
-			path = "kept/0-*.txt"
-		case 1:
+		if i == 1 {
 			from = "report"
 		}
 		if !strings.HasPrefix(found[path], from) {

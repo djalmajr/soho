@@ -114,3 +114,32 @@ func TestChangedValuesAnswerAfterTwoValues(t *testing.T) {
 		}
 	}
 }
+
+// The lines that continue a declared bullet answer for its value only, like the
+// same words on one line. Another bullet after it is an answer of its own.
+func TestChangedValuesContinuedBullet(t *testing.T) {
+	const head = "## Changed values\n\n"
+	for name, bullet := range map[string]string{
+		"one line":     "- removed `old-id`: `docs/a.md` describes the old release\n",
+		"two lines":    "- removed `old-id`:\n  `docs/a.md` describes the old release\n",
+		"not indented": "- removed `old-id`:\n`docs/a.md` describes the old release\n",
+		"three lines":  "- removed `old-id`:\n  `docs/a.md` describes\n  the old release\n",
+		"last line":    "- removed `old-id`,\n  which has one more use:\n  `docs/a.md` describes the old release\n",
+	} {
+		r := ChangedValues(head + bullet)
+		if !r.Explains("/work/tree", "docs/a.md", 3, "old-id") {
+			t.Errorf("%s: the answer does not hold for the declared value", name)
+		}
+		if r.Explains("/work/tree", "docs/a.md", 3, "another text") {
+			t.Errorf("%s: the answer holds for another value", name)
+		}
+	}
+	for name, next := range map[string]string{
+		"bullet": "- `docs/a.md` describes the old release\n", "paragraph": "\n`docs/a.md` describes the old release\n",
+		"heading": "### Kept\n`docs/a.md` describes the old release\n",
+	} {
+		if !ChangedValues(head+"- removed `old-id`\n"+next).Explains("/work/tree", "docs/a.md", 3, "another text") {
+			t.Errorf("a %s after the declared bullet is not an answer of its own", name)
+		}
+	}
+}

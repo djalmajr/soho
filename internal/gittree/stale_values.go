@@ -9,7 +9,6 @@ import (
 	"os/exec"
 	"path/filepath"
 	"regexp"
-	"slices"
 	"sort"
 	"strconv"
 	"strings"
@@ -47,8 +46,8 @@ const StaleFromReport = "report"
 // StaleValue is one line of a tracked file outside the task's change that
 // still holds a value the change removed. It never carries the value, which
 // can be a secret: From is the first removed line that held it, as path:line
-// before the change, or StaleFromReport. A path that itself holds a reported
-// value has "*" in its place.
+// before the change, or StaleFromReport. Paths are the real ones: the name of a
+// tracked file is not a secret, and a leftover is fixed by its path.
 type StaleValue struct {
 	Path   string
 	Line   int
@@ -130,7 +129,6 @@ func collectStaleValues(ctx context.Context, env platform.Env, baseline guardDis
 	}
 	files := staleFiles{ctx: ctx, env: env, baseline: baseline, generated: map[string]bool{}}
 	var result StaleValues
-	var reported []string
 	seen := map[string]bool{}
 	for i, candidate := range candidates {
 		hits := files.counted(candidate, found[i])
@@ -139,13 +137,15 @@ func collectStaleValues(ctx context.Context, env platform.Env, baseline guardDis
 		}
 		for _, hit := range hits {
 			key := hit.path + "\x00" + strconv.Itoa(hit.line)
-			if seen[key] || blocked[hit.path] || !candidate.means(hit.path, hit.text) ||
-				declared.Explains(baseline.worktree, hit.path, hit.line, candidate.value) {
+			// An answer names the path as it is or as the outputs show it.
+			shown := EscapeStalePath(hit.path)
+			if seen[key] || blocked[hit.path] || blocked[shown] || !candidate.means(hit.path, hit.text) ||
+				declared.Explains(baseline.worktree, hit.path, hit.line, candidate.value) ||
+				declared.Explains(baseline.worktree, shown, hit.line, candidate.value) {
 				continue
 			}
 			seen[key] = true
 			result.Total++
-			reported = append(reported, candidate.forms...)
 			if len(result.Hits) < staleMaxHits {
 				from := StaleFromReport
 				if candidate.source != StaleSourceDeclared {
@@ -158,51 +158,7 @@ func collectStaleValues(ctx context.Context, env platform.Env, baseline guardDis
 			return StaleValues{}, false
 		}
 	}
-	hideStaleValues(result.Hits, reported)
 	return result, ctx.Err() == nil
-}
-
-// hideStaleValues puts "*" in place of every reported value in the paths of
-// the hits, the longest value first. A value of one to three characters is
-// hidden only as a whole word: inside a longer one it says nothing.
-func hideStaleValues(hits []StaleValue, values []string) {
-	slices.SortFunc(values, func(a, b string) int {
-		if len(a) != len(b) {
-			return len(b) - len(a)
-		}
-		return strings.Compare(a, b)
-	})
-	values = slices.Compact(values)
-	for i := range hits {
-		for _, value := range values {
-			hits[i].Path = hideStaleValue(hits[i].Path, value)
-			if hits[i].Source != StaleSourceDeclared {
-				at := strings.LastIndexByte(hits[i].From, ':')
-				hits[i].From = hideStaleValue(hits[i].From[:at], value) + hits[i].From[at:]
-			}
-		}
-	}
-}
-
-func hideStaleValue(path, value string) string {
-	var out strings.Builder
-	for from := 0; from < len(path); {
-		at := strings.Index(path[from:], value)
-		if at < 0 || value == "" {
-			out.WriteString(path[from:])
-			break
-		}
-		at += from
-		end := at + len(value)
-		out.WriteString(path[from:at])
-		if utf8.RuneCountInString(value) > 3 || reportscan.WholeWordAt(path, at, end) {
-			out.WriteByte('*')
-		} else {
-			out.WriteString(value)
-		}
-		from = end
-	}
-	return out.String()
 }
 
 // staleFiles remembers which hit files are generated.
@@ -581,4 +537,21 @@ func staleText(value string) bool {
 // or a direction mark.
 func UnsafeStaleRune(r rune) bool {
 	return unicode.IsControl(r) || unicode.In(r, unicode.Zl, unicode.Zp, unicode.Bidi_Control)
+}
+
+// EscapeStalePath writes the unsafe characters of a path as Go escapes; every
+// other path stays as it is.
+func EscapeStalePath(path string) string {
+	if !strings.ContainsFunc(path, UnsafeStaleRune) {
+		return path
+	}
+	var out strings.Builder
+	for _, r := range path {
+		if UnsafeStaleRune(r) {
+			out.WriteString(strings.Trim(strconv.QuoteRuneToASCII(r), "'"))
+		} else {
+			out.WriteRune(r)
+		}
+	}
+	return out.String()
 }

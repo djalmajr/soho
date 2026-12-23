@@ -35,8 +35,8 @@ func TestStaleWarningText(t *testing.T) {
 	if strings.Count(out, "\n") != 1 || strings.Contains(out, "\u202e") {
 		t.Fatalf("warning is not one clean line: %q", out)
 	}
-	want := `docs/old.md:2 still has a text that this change replaced at ci.yml:14; ` +
-		`a\nb.md:3 still has a text that this change replaced at c\u202ed.yml:4; ` +
+	want := `docs/old.md:2 still has a text that this change replaced at ci.yml:14 before the change; ` +
+		`a\nb.md:3 still has a text that this change replaced at c\u202ed.yml:4 before the change; ` +
 		`docs/pin.md:5 still has a text that the report declares as changed. Update`
 	if !strings.Contains(out, want) {
 		t.Fatalf("warning = %q, want it to hold %q", out, want)
@@ -93,8 +93,8 @@ func TestStalePathEscapes(t *testing.T) {
 		"docs/ação \"a\"\\b.md": "docs/ação \"a\"\\b.md",
 		"a\u009bb\u202ec\nd.md": `a\u009bb\u202ec\nd.md`,
 	} {
-		if got := stalePath(path); got != want {
-			t.Errorf("stalePath(%q) = %q, want %q", path, got, want)
+		if got := gittree.EscapeStalePath(path); got != want {
+			t.Errorf("EscapeStalePath(%q) = %q, want %q", path, got, want)
 		}
 	}
 }
