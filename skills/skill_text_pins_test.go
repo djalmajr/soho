@@ -81,7 +81,7 @@ func TestTestDisclosureTexts(t *testing.T) {
 		"skills/soho/roles/designer.md":             {rule},
 		"skills/soho/roles/tasker.md":               {rule},
 		"skills/soho/templates/report.md":           {"disabled or removed no test", "for a removed test, the line of its name; for a disabled test, the line of the skip itself after the change"},
-		"skills/soho/SKILL.md":                      {"`test skipped`: ", "`test removed`: ", "`new_line` instead of `old_line`", "the line of the skip itself after the change", "the line of its name before the change", "A skip on a test that is new in the change is silent", "It does not see subtests", "a build tag, `runIf`, `@EnabledIf…`"},
+		"skills/soho/SKILL.md":                      {"`test skipped`: ", "`test removed`: ", "`new_line` instead of `old_line`", "the line of the skip itself after the change", "the line of its name before the change", "A skip on a test that is new in the change is silent", "A skip that now runs always, or covers the whole test, where it was conditional or partial before, is reported", "It does not see subtests", "a build tag, `runIf`, `@EnabledIf…`"},
 		"docs/guide.md":                             {"disabled (path and the line of the skip itself after the change) or removed (path and the line of its name before the change)"},
 	} {
 		data, err := os.ReadFile(filepath.Join("..", filepath.FromSlash(rel)))

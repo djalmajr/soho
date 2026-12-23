@@ -1,6 +1,7 @@
 package gittree
 
 import (
+	"hash/fnv"
 	"path"
 	"regexp"
 	"sort"
@@ -11,94 +12,119 @@ import (
 // entry for each language. It is a scan of names, not a language parser: the
 // contents are data and nothing is executed.
 //
-// Known limits. Comments and strings that open and close on one line are
-// hidden. A string that spans lines is not tracked, so a test form alone on a
-// line inside it (a Go raw string, a template literal, a docstring) counts as
-// code. A test whose name is not a literal at the call is not seen. Subtests
-// (t.Run) are not declarations. A build tag, runIf and @EnabledIf... are not
-// read as a skip. The context of a JavaScript test is known only by the names
-// t, ctx and this.
+// Known limits. Strings are followed over their lines, and a closing bracket
+// recovers from an opening one that was misread. A test whose end still cannot
+// be told gives no entry for its skips. A test whose name is not a literal at
+// the call is not seen. Subtests (t.Run) are not declarations. A build tag,
+// runIf and @EnabledIf... are not read as a skip. The context of a JavaScript
+// test is known only by the names t, ctx and this.
 
-// testDecl is one declared test: its name, the line of the declaration and the
-// range of lines that decides whether the patch touched it (from the
-// annotation, when there is one, to the name). from is the offset where the
-// declaration opens, at the offset of the name and end the offset after the body, zero when the body was not found. skips are the
-// forms that disable this test, on the declaration or in its body.
+// testDecl is one declared test: its name and the lines of the declaration and
+// of the name. from is the offset where the declaration opens (its annotations,
+// when they come first), at the offset of the name, block the offset of the
+// bracket that opens the body or the call, and end the offset after it. unsure
+// marks a test whose end cannot be told. skips are the forms that disable this
+// test, on the declaration or in its body, and its focus.
 type testDecl struct {
-	name  string
-	line  int
-	first int
-	last  int
-	from  int
-	at    int
-	end   int
-	skips []testSkip
+	name   string
+	line   int
+	last   int
+	from   int
+	at     int
+	block  int
+	end    int
+	unsure bool
+	skips  []testSkip
 }
 
+// skipKind tells what a form disables: its test always, its test under a
+// condition or only a part of it, or the other tests (.only).
+type skipKind int
+
+const (
+	skipAlways skipKind = iota
+	skipSometimes
+	skipFocus
+	skipKinds
+)
+
 // testSkip is one form that disables a test: its line, the trimmed text of the
-// line and, when the form is part of a declaration, the name of the test.
-// focus marks .only, which disables the other tests of the file instead of its
-// own. offset is where the form is, and anchor where the list of annotations
-// that holds it can be read from. scope is the offset after the suite or class
-// that the form disables, zero when it is not one.
+// line and its kind. offset is where the form is, and anchor where the list of
+// annotations that holds it can be read from. inBody marks a call whose kind
+// also depends on the block around it. suite is the offset of the suite that
+// the form disables, one more than it, or zero.
+//
+// key, title and the scope belong to a skip that no test holds. key is the
+// identity of its suite or class, zero for the others, and title its own name.
+// place names where it stands when its suite was renamed. The scope is the range that the form disables: the suite, or the whole file
+// for a form at the top level. It is empty for a helper.
 type testSkip struct {
 	line   int
 	text   string
-	name   string
-	focus  bool
+	kind   skipKind
 	offset int
 	anchor int
-	scope  int
+	inBody bool
+	suite  int
+
+	key       uint64
+	title     string
+	place     int
+	scopeFrom int
+	scopeEnd  int
 }
 
-// key pairs a skip that belongs to no test: a suite by its title, everything
-// else by the text of the line.
-func (s testSkip) key() string {
-	kind := "off\x00"
-	if s.focus {
-		kind = "only\x00"
-	}
-	if s.name != "" {
-		return kind + "name\x00" + s.name
-	}
-	return kind + "text\x00" + s.text
+// testSuite is a named group of tests, a describe or a class. key identifies it
+// by its name and the names of the suites around it.
+type testSuite struct {
+	name string
+	at   int
+	end  int
+	key  uint64
 }
 
 // testScan is the content of one side of a file. loose are the skips that no
-// declaration holds and every focus, which disables the other tests.
+// declaration holds. doubt are the ones that come after a test without an end,
+// which may be its own.
 type testScan struct {
-	decls []testDecl
-	loose []testSkip
-	skips []testSkip
+	decls  []testDecl
+	suites []testSuite
+	loose  []testSkip
+	doubt  []testSkip
+	skips  []testSkip
 }
 
-// testLanguage is one row of the table. quotes are the string delimiters, and
-// lineComment and blockComment the comment forms. scan reads the masked text.
-// body returns the end of the test whose name ends at an offset; it is nil when
-// scan already sets it. annotated returns the offset after a list of annotations
-// and the offset of the function name under it, or -1. classBody returns the end
-// of the class that starts there, or zero.
+// testLanguage is one row of the table. quotes are the string delimiters that
+// end on their line, multiline the ones that do not, triple the ones that also
+// have a triple form, and lineComment and blockComment the comment forms. regex
+// marks a language with regular expression literals, and rust the raw strings
+// and character literals of Rust. scan reads the masked text. annotated returns
+// the offset after a list of annotations and the offset of the function name
+// under it, or -1. classes finds the name of each class, and indent marks a
+// language whose blocks are indented.
 type testLanguage struct {
 	testPath     func(relPath string) bool
 	quotes       string
-	rawBacktick  bool
-	charLiteral  bool
+	multiline    string
+	triple       string
+	regex        bool
+	rust         bool
 	lineComment  string
 	blockComment bool
 	scan         func(s *testSource)
-	body         func(s *testSource, nameEnd int) int
 	annotated    func(s *testSource, i int) (read, name int)
-	classBody    func(s *testSource, i int) int
+	classes      *regexp.Regexp
+	indent       bool
 }
 
 var (
-	goTests     = &testLanguage{testPath: goTestPath, quotes: "\"'`", rawBacktick: true, lineComment: "//", blockComment: true, scan: scanGoTests, body: (*testSource).braceBody}
-	jsTests     = &testLanguage{testPath: jsTestPath, quotes: "\"'`", lineComment: "//", blockComment: true, scan: scanJSTests}
-	pythonTests = &testLanguage{testPath: pythonTestPath, quotes: "\"'", lineComment: "#", scan: scanPythonTests, body: (*testSource).indentBody, annotated: pythonAnnotated, classBody: pythonClassBody}
+	goTests     = &testLanguage{testPath: goTestPath, quotes: "\"'", multiline: "`", lineComment: "//", blockComment: true, scan: scanGoTests}
+	jsTests     = &testLanguage{testPath: jsTestPath, quotes: "\"'", multiline: "`", regex: true, lineComment: "//", blockComment: true, scan: scanJSTests}
+	pythonTests = &testLanguage{testPath: pythonTestPath, quotes: "\"'", triple: "\"'", lineComment: "#", scan: scanPythonTests, annotated: pythonAnnotated, classes: pythonClass, indent: true}
 	// Rust keeps its unit tests inside the normal source files.
-	rustTests  = &testLanguage{testPath: func(string) bool { return true }, quotes: "\"", charLiteral: true, lineComment: "//", blockComment: true, scan: scanRustTests, body: (*testSource).braceBody, annotated: rustAnnotated}
-	jvmTests   = &testLanguage{testPath: jvmTestPath, quotes: "\"'", lineComment: "//", blockComment: true, scan: scanJVMTests, body: (*testSource).braceBody, annotated: annotatedName, classBody: (*testSource).braceClass}
-	swiftTests = &testLanguage{testPath: swiftTestPath, quotes: "\"", lineComment: "//", blockComment: true, scan: scanSwiftTests, body: (*testSource).braceBody, annotated: annotatedName, classBody: (*testSource).braceClass}
+	rustTests  = &testLanguage{testPath: func(string) bool { return true }, multiline: "\"", rust: true, lineComment: "//", blockComment: true, scan: scanRustTests, annotated: rustAnnotated}
+	jvmTests   = &testLanguage{testPath: jvmTestPath, quotes: "\"'", triple: "\"", lineComment: "//", blockComment: true, scan: scanJVMTests, annotated: annotatedName, classes: braceClass}
+	swiftTests = &testLanguage{testPath: swiftTestPath, quotes: "\"", triple: "\"", lineComment: "//", blockComment: true, scan: scanSwiftTests, annotated: annotatedName, classes: braceClass}
 )
 
 // testLanguageOf returns the language of a path that holds test code by the
@@ -197,11 +223,16 @@ func testDir(relPath string, match func(dir string) bool) bool {
 // of text, with comments blanked and the content of strings replaced, so an
 // offset found in masked reads the real name from text.
 type testSource struct {
-	text   string
-	masked string
-	starts []int       // offset of each line
-	pairs  map[int]int // offset of an opening bracket to its closing one
-	out    testScan
+	text      string
+	masked    string
+	multi     [][2]int // ranges of the strings that span lines
+	broken    []int    // where a string opens that never closes
+	starts    []int    // offset of each line
+	continued []bool   // lines that start inside a string
+	pairs     map[int]int
+	opens     map[int]int
+	parents   []int
+	out       testScan
 }
 
 // scanTestSource lists the declarations and the disabling forms of one file, in
@@ -212,129 +243,291 @@ func scanTestSource(relPath string, lines []string) testScan {
 		return testScan{}
 	}
 	s := &testSource{text: strings.Join(lines, "\n")}
-	s.masked = maskTestSource(s.text, language)
+	s.mask(language)
 	offset := 0
 	for _, line := range lines {
 		s.starts = append(s.starts, offset)
 		offset += len(line) + 1
 	}
+	s.continued = make([]bool, len(lines)+1)
+	for _, span := range s.multi {
+		for line := s.line(span[0]) + 1; line <= s.line(span[1]-1); line++ {
+			s.continued[line] = true
+		}
+	}
+	s.pairBrackets()
 	language.scan(s)
+	if language.classes != nil {
+		for _, m := range language.classes.FindAllStringSubmatchIndex(s.masked, -1) {
+			if name := s.text[m[2]:m[3]]; name != "func" {
+				_, end := s.body(language, m[3], false)
+				s.out.suites = append(s.out.suites, testSuite{name: name, at: m[2], end: end})
+			}
+		}
+	}
 	sort.SliceStable(s.out.decls, func(i, j int) bool { return s.out.decls[i].at < s.out.decls[j].at })
+	sort.SliceStable(s.out.suites, func(i, j int) bool { return s.out.suites[i].at < s.out.suites[j].at })
 	sort.SliceStable(s.out.skips, func(i, j int) bool { return s.out.skips[i].offset < s.out.skips[j].offset })
+	s.measure(language)
 	s.attachSkips(language)
 	return s.out
+}
+
+// measure finds the end of each test and the identity of each suite.
+func (s *testSource) measure(language *testLanguage) {
+	for i := range s.out.decls {
+		decl := &s.out.decls[i]
+		if decl.block == 0 {
+			decl.block, decl.end = s.body(language, decl.at+len(decl.name), true)
+		}
+		first := sort.SearchInts(s.broken, decl.from)
+		decl.unsure = decl.end == 0 || first < len(s.broken) && s.broken[first] < decl.end
+	}
+	var open []int
+	for i := range s.out.suites {
+		suite := &s.out.suites[i]
+		for len(open) > 0 && s.out.suites[open[len(open)-1]].end <= suite.at {
+			open = open[:len(open)-1]
+		}
+		hash := fnv.New64a()
+		if n := len(open); n > 0 {
+			parent := s.out.suites[open[n-1]].key
+			for shift := 0; shift < 64; shift += 8 {
+				hash.Write([]byte{byte(parent >> shift)})
+			}
+		}
+		hash.Write([]byte(suite.name))
+		suite.key = hash.Sum64() | 1
+		open = append(open, i)
+	}
 }
 
 // attachSkips gives each skip to the test it disables: the innermost test whose
 // body or call holds it, or the function under its list of annotations. The
 // others are loose: a skip of a whole suite, class or file, or one in a helper.
-// One pass over both sorted lists keeps it linear.
+// One pass over the sorted lists and the brackets keeps it linear.
 func (s *testSource) attachSkips(language *testLanguage) {
 	decls := s.out.decls
-	byName := make(map[int]int, len(decls))
+	declAt := make(map[int]int, len(decls))
 	for i := range decls {
-		byName[decls[i].at] = i
-		if language.body != nil {
-			decls[i].end = language.body(s, decls[i].at+len(decls[i].name))
-		}
+		declAt[decls[i].at] = i
 	}
-	var open []int
-	next, read, under, scope := 0, 0, -1, 0
+	suiteAt := make(map[int]int, len(s.out.suites))
+	for i := range s.out.suites {
+		suiteAt[s.out.suites[i].at] = i
+	}
+	var open, brackets []int
+	next, bracket, read, under := 0, 0, 0, -1
 	for _, skip := range s.out.skips {
-		if skip.focus {
-			s.out.loose = append(s.out.loose, skip)
-			continue
-		}
 		for ; next < len(decls) && decls[next].from <= skip.offset; next++ {
 			open = append(open, next)
 		}
 		for len(open) > 0 && decls[open[len(open)-1]].end <= skip.offset {
 			open = open[:len(open)-1]
 		}
+		for ; bracket < skip.offset; bracket++ {
+			if _, ok := s.pairs[bracket]; ok {
+				brackets = append(brackets, bracket)
+			} else if _, ok := s.opens[bracket]; ok {
+				brackets = brackets[:len(brackets)-1]
+			}
+		}
 		owner := -1
 		if n := len(open); n > 0 {
 			owner = open[n-1]
 		}
-		if language.annotated != nil && s.at(skip.anchor) != 0 && strings.IndexByte("@#", s.at(skip.anchor)) >= 0 {
+		annotated := language.annotated != nil && s.at(skip.anchor) != 0 && strings.IndexByte("@#", s.at(skip.anchor)) >= 0
+		if annotated {
 			if skip.anchor >= read {
 				read, under = language.annotated(s, skip.anchor)
-				scope = 0
-				if language.classBody != nil && under < 0 {
-					scope = language.classBody(s, read)
-				}
 			}
-			if i, ok := byName[under]; ok && under >= 0 {
+			if i, ok := declAt[under]; ok && under >= 0 {
 				owner = i
-			} else {
-				skip.scope = scope
+			} else if m := s.classUnder(read); m >= 0 {
+				owner, skip.suite = -1, m+1
 			}
 		}
-		if owner >= 0 {
+		if skip.suite > 0 {
+			owner = -1
+			if i, ok := suiteAt[skip.suite-1]; ok {
+				suite := s.out.suites[i]
+				skip.key, skip.title, skip.scopeFrom, skip.scopeEnd = suite.key, suite.name, suite.at, suite.end
+			}
+		}
+		if skip.inBody && !s.direct(language, skip, owner, brackets) {
+			skip.kind = skipSometimes
+		}
+		switch {
+		case owner >= 0:
 			decls[owner].skips = append(decls[owner].skips, skip)
-		} else {
-			s.out.loose = append(s.out.loose, skip)
+			continue
+		case skip.suite > 0 || annotated:
+		case next > 0 && decls[next-1].end == 0:
+			s.out.doubt = append(s.out.doubt, skip)
+			continue
+		case language.indent && s.parent(s.line(skip.offset)) == 0, !language.indent && len(brackets) == 0:
+			skip.scopeEnd = len(s.text)
+		}
+		s.out.loose = append(s.out.loose, skip)
+	}
+}
+
+// direct reports a call that runs whenever its test or helper runs: it stands
+// in the first block of the function, under no condition. The brackets are the
+// ones open around it.
+func (s *testSource) direct(language *testLanguage, skip testSkip, owner int, brackets []int) bool {
+	if language.indent {
+		return s.directLine(skip.offset)
+	}
+	if language == jsTests && s.jsGuarded(skip.offset) {
+		return false
+	}
+	if len(brackets) == 0 {
+		return true
+	}
+	inner := brackets[len(brackets)-1]
+	if owner >= 0 {
+		block := s.out.decls[owner].block
+		// The body of a JavaScript test is the block, or the expression, of a
+		// function inside its call.
+		return inner == block || language == jsTests && s.at(inner) == '{' && len(brackets) > 1 && brackets[len(brackets)-2] == block
+	}
+	if s.at(inner) != '{' {
+		return false
+	}
+	// A semicolon inside the line is part of the header: if err := f(); err != nil.
+	header := s.masked[max(0, inner-256):inner]
+	start := max(strings.LastIndexAny(header, "{}"), strings.LastIndex(header, ";\n"))
+	return !blockCondition.MatchString(header[start+1:])
+}
+
+// blockCondition is a word that makes the block after it conditional.
+var blockCondition = regexp.MustCompile(`\b(?:if|else|for|while|switch|case|guard|catch|select)\b`)
+
+// directLine is direct for an indented language: no condition before the call on
+// its line, and only functions, classes, with and try around it.
+func (s *testSource) directLine(offset int) bool {
+	line := s.line(offset)
+	switch strings.TrimSpace(s.masked[s.starts[line-1]:offset]) {
+	case "", "raise", "return", "await":
+	default:
+		return false
+	}
+	for range 64 {
+		if line = s.parent(line); line == 0 {
+			return true
+		}
+		header := s.starts[line-1]
+		if first := s.space(header); s.at(first) == ')' {
+			// The last line of a signature that spans lines.
+			if open, ok := s.opens[first]; ok {
+				header = s.starts[s.line(open)-1]
+			}
+		}
+		switch identPrefix(strings.TrimLeft(s.window(header), " \t")) {
+		case "def", "class":
+			return true
+		case "async", "with", "try":
+			// async def, async with: the block itself runs always.
+		default:
+			return false
 		}
 	}
+	return false
 }
 
-// braceBody is the end of the first block after the parameters of a function.
-func (s *testSource) braceBody(nameEnd int) int {
-	i := strings.IndexByte(s.window(nameEnd), '(')
-	if i < 0 {
-		return 0
+// indentOf is the indentation of a line, or -1 for one that opens no statement:
+// blank, or inside a string that spans lines.
+func (s *testSource) indentOf(line int) int {
+	i := s.starts[line-1]
+	for s.at(i) == ' ' || s.at(i) == '\t' {
+		i++
 	}
-	i, ok := s.closing(nameEnd + i)
-	if !ok {
-		return 0
+	if c := s.at(i); s.continued[line] || c == '\n' || c == '\r' || c == 0 {
+		return -1
 	}
-	block := strings.IndexAny(s.window(i), "{};@#")
-	if block < 0 || s.at(i+block) != '{' {
-		return 0
-	}
-	end, ok := s.closing(i + block)
-	if !ok {
-		return 0
-	}
-	return end
+	return i - s.starts[line-1]
 }
 
-// braceClass is the end of the block of the class declared at i.
-func (s *testSource) braceClass(i int) int {
-	block := strings.IndexAny(s.window(i), "{;}@")
-	if block < 0 || s.at(i+block) != '{' {
-		return 0
+// parent is the closest line above with a smaller indentation, or zero.
+func (s *testSource) parent(line int) int {
+	if s.parents == nil {
+		s.parents = make([]int, len(s.starts)+1)
+		var open []int
+		for n := 1; n <= len(s.starts); n++ {
+			width := s.indentOf(n)
+			if width < 0 {
+				continue
+			}
+			for len(open) > 0 && s.indentOf(open[len(open)-1]) >= width {
+				open = open[:len(open)-1]
+			}
+			if len(open) > 0 {
+				s.parents[n] = open[len(open)-1]
+			}
+			open = append(open, n)
+		}
 	}
-	end, ok := s.closing(i + block)
-	if !ok {
-		return 0
-	}
-	return end
+	return s.parents[line]
 }
 
-// indentBody is the end of the lines after a Python def or class that are indented more
-// than it.
+// body returns the bracket that opens the block of a function or class whose
+// name ends at i, and the offset after the block. A function without a block
+// ends where the next statement starts. The end is zero when it cannot be told.
+func (s *testSource) body(language *testLanguage, i int, function bool) (block, end int) {
+	if language.indent {
+		return -1, s.indentBody(i)
+	}
+	if function {
+		open := strings.IndexByte(s.window(i), '(')
+		if open < 0 {
+			return -1, 0
+		}
+		i += open
+	}
+	limit := min(len(s.masked), i+testWindow)
+	for i < limit {
+		switch s.masked[i] {
+		case '(', '[':
+			after, ok := s.closing(i)
+			if !ok {
+				return -1, 0
+			}
+			i = after
+			continue
+		case '{':
+			after, ok := s.closing(i)
+			if !ok {
+				return -1, 0
+			}
+			return i, after
+		case ';', '}', '@', '#':
+			return -1, i
+		}
+		i++
+	}
+	if i >= len(s.masked) {
+		return -1, len(s.masked)
+	}
+	return -1, 0
+}
+
+// indentBody is the end of the lines after a Python def or class that are
+// indented more than it.
 func (s *testSource) indentBody(nameEnd int) int {
-	indent := func(line int) int {
-		text := s.masked[s.starts[line-1]:]
-		width := len(text) - len(strings.TrimLeft(text, " \t"))
-		if c := s.at(s.starts[line-1] + width); c == '\n' || c == '\r' || c == 0 {
-			return -1
-		}
-		return width
-	}
 	line := s.line(nameEnd)
-	own := indent(line)
+	own := s.indentOf(line)
 	if i := s.space(nameEnd); s.at(i) == '(' {
 		if end, ok := s.closing(i); ok {
 			line = s.line(end - 1)
 		}
 	}
 	for line++; line <= len(s.starts); line++ {
-		if width := indent(line); width >= 0 && width <= own {
+		if width := s.indentOf(line); width >= 0 && width <= own {
 			return s.starts[line-1]
 		}
 	}
-	return len(s.text)
+	return len(s.text) + 1
 }
 
 // line is the 1-based line of an offset.
@@ -345,86 +538,276 @@ func (s *testSource) line(offset int) int {
 // declare records a test named by text[start:end], with its form opening at
 // first.
 func (s *testSource) declare(first, start, end, line int) {
-	s.out.decls = append(s.out.decls, testDecl{name: s.text[start:end], line: s.line(line), first: s.line(first), last: s.line(start), from: first, at: start})
+	s.out.decls = append(s.out.decls, testDecl{name: s.text[start:end], line: s.line(line), last: s.line(start), from: first, at: start})
 }
 
 // skip records a disabling form at an offset.
-func (s *testSource) skip(offset int, name string, focus bool) {
+func (s *testSource) skip(offset int, kind skipKind) *testSkip {
 	line := s.line(offset)
 	end := len(s.text)
 	if line < len(s.starts) {
 		end = s.starts[line]
 	}
-	s.out.skips = append(s.out.skips, testSkip{line: line, text: strings.TrimSpace(s.text[s.starts[line-1]:end]), name: name, focus: focus, offset: offset, anchor: offset})
+	s.out.skips = append(s.out.skips, testSkip{line: line, text: strings.TrimSpace(s.text[s.starts[line-1]:end]), kind: kind, offset: offset, anchor: offset})
+	return &s.out.skips[len(s.out.skips)-1]
 }
 
-// skipAll records every match of a form that carries no test name.
-func (s *testSource) skipAll(form *regexp.Regexp) {
-	for _, m := range form.FindAllStringIndex(s.masked, -1) {
-		s.skip(m[0], "", false)
+// kindOf is the kind of a form that takes a condition as its first argument:
+// always when the condition is written as true. i is before the arguments.
+func (s *testSource) kindOf(i int) skipKind {
+	if alwaysTrue.MatchString(s.window(i)) {
+		return skipAlways
 	}
+	return skipSometimes
 }
+
+var alwaysTrue = regexp.MustCompile(`^\s*\(\s*(?:condition\s*=\s*)?[Tt]rue\s*[,)]`)
 
 // testStringByte replaces every byte inside a masked string.
 const testStringByte = '\x01'
 
-// maskTestSource blanks the comments and hides the content of the strings that
-// close on their own line. A quote that never closes hides the rest of its line
-// only.
-//
-// A block comment must open where a token can start and must close somewhere:
-// the /* of a glob inside a multi-line string would otherwise hide the rest of
-// the file.
-func maskTestSource(text string, language *testLanguage) string {
+// maskMaxOpen bounds the searches for the end of a string that never closes, so
+// hostile input cannot make the mask quadratic.
+const maskMaxOpen = 8
+
+// mask blanks the comments and hides the content of the strings. A string of one
+// line that never closes hides the rest of its line. One that can span lines and
+// never closes is handled in the same way, and its place is kept, because
+// nothing after it is certain.
+func (s *testSource) mask(language *testLanguage) {
+	text := s.text
 	out := []byte(text)
+	hide := func(from, to int, with byte) {
+		for ; from < to; from++ {
+			if text[from] != '\n' {
+				out[from] = with
+			}
+		}
+	}
 	blockCloses := language.blockComment
+	last := -1 // the last byte of code, for the start of a regular expression
 	for i := 0; i < len(text); {
 		c := text[i]
-		switch {
-		case blockCloses && strings.HasPrefix(text[i:], "/*") && commentStart(text, i):
-			end := strings.Index(text[i+2:], "*/")
-			if end < 0 {
-				blockCloses = false
-				i += 2
+		if blockCloses && strings.HasPrefix(text[i:], "/*") {
+			if end := strings.Index(text[i+2:], "*/"); end >= 0 {
+				hide(i, i+end+4, ' ')
+				i += end + 4
 				continue
 			}
-			end += i + 4
-			for ; i < end; i++ {
-				if text[i] != '\n' {
-					out[i] = ' '
-				}
+			blockCloses = false
+		}
+		if strings.HasPrefix(text[i:], language.lineComment) {
+			end := lineEnd(text, i)
+			hide(i, end, ' ')
+			i = end
+			continue
+		}
+		if language.regex && c == '/' && regexCanStart(out, last) {
+			if end := regexEnd(text, i); end > 0 {
+				hide(i+1, end-1, testStringByte)
+				last, i = end-1, end
+				continue
 			}
-		case strings.HasPrefix(text[i:], language.lineComment):
-			for ; i < len(text) && text[i] != '\n'; i++ {
-				out[i] = ' '
+		}
+		open, long := stringAt(text, i, language)
+		if open == 0 {
+			if c != ' ' && c != '\t' && c != '\r' && c != '\n' {
+				last = i
 			}
-		case strings.IndexByte(language.quotes, c) >= 0, language.charLiteral && charLiteralAt(text, i):
-			escapes := c != '`' || !language.rawBacktick
-			for i++; i < len(text) && text[i] != '\n' && text[i] != c; i++ {
-				out[i] = testStringByte
-				if escapes && text[i] == '\\' && i+1 < len(text) && text[i+1] != '\n' {
-					i++
-					out[i] = testStringByte
-				}
+			i++
+			continue
+		}
+		start, end, close := i+open, -1, 0
+		if long {
+			if len(s.broken) < maskMaxOpen {
+				end, close = longStringEnd(text, i, open, language)
 			}
-			if i < len(text) && text[i] == c {
-				i++
+			if end < 0 {
+				s.broken = append(s.broken, i)
 			}
-		default:
+		}
+		if end < 0 {
+			end, close = shortStringEnd(text, start, text[start-1])
+		}
+		hide(start, end, testStringByte)
+		if strings.IndexByte(text[start:end], '\n') >= 0 {
+			s.multi = append(s.multi, [2]int{i, end + close})
+		}
+		i = end + close
+		last = i - 1
+	}
+	s.masked = string(out)
+}
+
+// lineEnd is the offset of the line break after i, or the end of the text.
+func lineEnd(text string, i int) int {
+	if end := strings.IndexByte(text[i:], '\n'); end >= 0 {
+		return i + end
+	}
+	return len(text)
+}
+
+// stringAt returns the length of the delimiter that opens a string at i, zero
+// when none does, and whether the string can span lines.
+func stringAt(text string, i int, language *testLanguage) (open int, long bool) {
+	c := text[i]
+	if language.rust {
+		if c == '\'' && i+2 < len(text) && (text[i+1] == '\\' || text[i+2] == '\'') {
+			// A character, not a lifetime.
+			return 1, false
+		}
+		if c == 'r' && (i == 0 || !identByte(text[i-1]) || text[i-1] == 'b' && (i == 1 || !identByte(text[i-2]))) {
+			j := i + 1
+			for j < len(text) && text[j] == '#' {
+				j++
+			}
+			if j < len(text) && text[j] == '"' {
+				return j + 1 - i, true
+			}
+		}
+	}
+	switch {
+	case strings.IndexByte(language.triple, c) >= 0 && i+2 < len(text) && text[i+1] == c && text[i+2] == c:
+		return 3, true
+	case strings.IndexByte(language.multiline, c) >= 0:
+		return 1, true
+	case strings.IndexByte(language.quotes, c) >= 0:
+		return 1, false
+	}
+	return 0, false
+}
+
+// shortStringEnd is the end of the content of a string of one line and the
+// length of its closing quote, zero when the line ends first.
+func shortStringEnd(text string, i int, quote byte) (end, close int) {
+	for ; i < len(text) && text[i] != '\n'; i++ {
+		if text[i] == quote {
+			return i, 1
+		}
+		if text[i] == '\\' && i+1 < len(text) && text[i+1] != '\n' {
 			i++
 		}
 	}
-	return string(out)
+	return i, 0
 }
 
-// commentStart reports that a token can start at i.
-func commentStart(text string, i int) bool {
-	return i == 0 || strings.IndexByte(" \t\r\n;,(){}[]", text[i-1]) >= 0
+// longStringEnd is shortStringEnd for a string that can span lines, with -1
+// when it never closes.
+func longStringEnd(text string, at, open int, language *testLanguage) (end, close int) {
+	start := at + open
+	switch {
+	case language.regex:
+		return templateEnd(text, start), 1
+	case language == goTests:
+		if end := strings.IndexByte(text[start:], '`'); end >= 0 {
+			return start + end, 1
+		}
+		return -1, 0
+	case text[at] == 'r':
+		// The raw string of Rust: the same number of # closes it.
+		mark := `"` + text[at+1:start-1]
+		if end := strings.Index(text[start:], mark); end >= 0 {
+			return start + end, len(mark)
+		}
+		return -1, 0
+	}
+	mark := text[at:start]
+	for i := start; i < len(text); i++ {
+		if text[i] == '\\' {
+			i++
+		} else if strings.HasPrefix(text[i:], mark) {
+			return i, open
+		}
+	}
+	return -1, 0
 }
 
-// charLiteralAt tells a Rust character literal from a lifetime.
-func charLiteralAt(text string, i int) bool {
-	return text[i] == '\'' && i+2 < len(text) && (text[i+1] == '\\' || text[i+2] == '\'')
+// templateEnd is the closing backtick of a template literal, with the
+// expressions, strings and templates inside it, or -1.
+func templateEnd(text string, i int) int {
+	const inTemplate = -1
+	state := []int{inTemplate}
+	for ; i < len(text); i++ {
+		top := len(state) - 1
+		c := text[i]
+		if state[top] == inTemplate {
+			switch {
+			case c == '\\':
+				i++
+			case c == '`':
+				if top == 0 {
+					return i
+				}
+				state = state[:top]
+			case c == '$' && i+1 < len(text) && text[i+1] == '{':
+				i++
+				state = append(state, 0)
+			}
+			continue
+		}
+		switch c {
+		case '`':
+			state = append(state, inTemplate)
+		case '{':
+			state[top]++
+		case '}':
+			if state[top] == 0 {
+				state = state[:top]
+			} else {
+				state[top]--
+			}
+		case '\'', '"':
+			end, close := shortStringEnd(text, i+1, c)
+			if close > 0 {
+				i = end
+			}
+		}
+	}
+	return -1
+}
+
+// regexCanStart tells a regular expression from a division by the code before
+// the slash.
+func regexCanStart(out []byte, last int) bool {
+	if last < 0 {
+		return true
+	}
+	if strings.IndexByte("(,=:[!&|?{;", out[last]) >= 0 || out[last] == '>' && last > 0 && out[last-1] == '=' {
+		return true
+	}
+	start := last + 1
+	for start > 0 && last-start < 8 && identByte(out[start-1]) {
+		start--
+	}
+	switch string(out[start : last+1]) {
+	case "return", "typeof", "case", "in", "of", "do", "else", "void", "throw", "await", "yield":
+		return true
+	}
+	return false
+}
+
+// regexWindow bounds a regular expression, for the same reason as testWindow.
+const regexWindow = 512
+
+// regexEnd is the offset after the slash that closes the regular expression at
+// i, on its line, or zero.
+func regexEnd(text string, i int) int {
+	class := false
+	for j := i + 1; j < min(len(text), i+regexWindow) && text[j] != '\n'; j++ {
+		switch text[j] {
+		case '\\':
+			j++
+		case '[':
+			class = true
+		case ']':
+			class = false
+		case '/':
+			if !class {
+				return j + 1
+			}
+		}
+	}
+	return 0
 }
 
 // space skips white space in the masked text.
@@ -443,24 +826,38 @@ func (s *testSource) at(i int) byte {
 	return s.masked[i]
 }
 
-// closing returns the offset after the bracket that closes the one at i. The
-// pairs of the whole file are found once, so the scan stays linear.
-func (s *testSource) closing(i int) (int, bool) {
-	if s.pairs == nil {
-		s.pairs = map[int]int{}
-		var open []int
-		for j := 0; j < len(s.masked); j++ {
-			switch c := s.masked[j]; c {
-			case '(', '[', '{':
-				open = append(open, j)
-			case ')', ']', '}':
-				if n := len(open); n > 0 && strings.IndexByte("([{", s.masked[open[n-1]]) == strings.IndexByte(")]}", c) {
-					s.pairs[open[n-1]] = j
-					open = open[:n-1]
-				}
+// pairBrackets pairs the brackets of the whole file once, so the scan stays
+// linear. A closing bracket recovers: when it matches a deeper opening one, the
+// unclosed ones above it are dropped. One that matches none is ignored.
+func (s *testSource) pairBrackets() {
+	s.pairs, s.opens = map[int]int{}, map[int]int{}
+	var open []int
+	count := map[byte]int{}
+	for i := 0; i < len(s.masked); i++ {
+		c := s.masked[i]
+		if strings.IndexByte("([{", c) >= 0 {
+			open = append(open, i)
+			count[c]++
+			continue
+		}
+		kind := strings.IndexByte(")]}", c)
+		if kind < 0 || count["([{"[kind]] == 0 {
+			continue
+		}
+		for {
+			top := open[len(open)-1]
+			open = open[:len(open)-1]
+			count[s.masked[top]]--
+			if s.masked[top] == "([{"[kind] {
+				s.pairs[top], s.opens[i] = i, top
+				break
 			}
 		}
 	}
+}
+
+// closing returns the offset after the bracket that closes the one at i.
+func (s *testSource) closing(i int) (int, bool) {
 	end, ok := s.pairs[i]
 	return end + 1, ok
 }
@@ -511,7 +908,7 @@ func scanGoTests(s *testSource) {
 		// Skip is a common method name; only a value declared as a test handle
 		// in the file, or the T() of a suite, disables a test.
 		if m[2] < 0 || handles[s.masked[m[2]:m[3]]] {
-			s.skip(m[4], "", false)
+			s.skip(m[4], skipAlways).inBody = true
 		}
 	}
 }
@@ -529,6 +926,7 @@ var (
 	jsTestOff    = map[string]bool{"skip": true, "todo": true, "fixme": true, "failing": true, "skipIf": true, "todoIf": true}
 	jsTestOption = regexp.MustCompile(`\b(?:skip|todo)\s*:\s*`)
 	jsTestFalse  = regexp.MustCompile(`^(?:false|undefined|null)\b`)
+	jsTestTrue   = regexp.MustCompile("^(?:true\\b|[\"'`])")
 	// The skip method of the test context: t of node:test, ctx of Vitest, this
 	// of Mocha. Any other object with a skip method is not a test.
 	jsContextSkip = regexp.MustCompile(`\b(?:t|ctx|this)\s*\.\s*skip\s*\(`)
@@ -545,9 +943,45 @@ func scanJSTests(s *testSource) {
 	}
 	for _, m := range jsContextSkip.FindAllStringIndex(s.masked, -1) {
 		if before := s.at(m[0] - 1); before != '.' && before != '$' && before < 0x80 {
-			s.skip(m[0], "", false)
+			s.skip(m[0], skipAlways).inBody = true
 		}
 	}
+}
+
+// jsGuarded reports a call behind a condition without a block: if (x) t.skip(),
+// x && t.skip().
+func (s *testSource) jsGuarded(i int) bool {
+	for range 4 {
+		for i--; i >= 0 && strings.IndexByte(" \t\r\n", s.masked[i]) >= 0; i-- {
+		}
+		if i < 0 {
+			return false
+		}
+		if c := s.masked[i]; c == ')' {
+			open, ok := s.opens[i]
+			if !ok {
+				return false
+			}
+			for open--; open >= 0 && s.masked[open] == ' '; open-- {
+			}
+			i = open
+		} else if !identByte(c) {
+			return strings.IndexByte("?:|&", c) >= 0
+		}
+		start := i + 1
+		for start > 0 && i-start < 8 && identByte(s.masked[start-1]) {
+			start--
+		}
+		switch s.masked[start : i+1] {
+		case "if", "while", "for", "else":
+			return true
+		case "return", "await":
+			i = start
+		default:
+			return false
+		}
+	}
+	return false
 }
 
 // jsTest reads one root with its chain, its argument groups and its call.
@@ -559,6 +993,7 @@ func (s *testSource) jsTest(root, end int) {
 	if s.masked[root] == 'x' {
 		off = root
 	}
+	kind, inBody := skipAlways, false
 	last := ""
 	i := s.space(end)
 	for {
@@ -589,11 +1024,16 @@ func (s *testSource) jsTest(root, end int) {
 		if jsTestWords[last] {
 			after, ok := s.closing(i)
 			if s.at(i) == '`' {
-				_, after, ok = s.literal(i)
+				for after = i + 1; s.at(after) == testStringByte || s.at(after) == '\n'; after++ {
+				}
+				ok = s.at(after) == '`'
 				after++
 			}
 			if ok {
 				called = true
+				if jsTestOff[last] {
+					kind = s.kindOf(i)
+				}
 				last = ""
 				i = s.space(after)
 				continue
@@ -601,38 +1041,53 @@ func (s *testSource) jsTest(root, end int) {
 		}
 		break
 	}
-	name := ""
+	named := false
 	if s.at(i) == '(' {
 		called = true
 		arg := s.space(i + 1)
 		if start, end, ok := s.literal(arg); ok {
-			name = unescapeTestName(s.text[start:end])
+			named = true
+			name := unescapeTestName(s.text[start:end])
+			after, ok := s.closing(i)
+			if !ok {
+				after = 0
+			}
 			if declares {
 				s.declare(root, start, end, root)
 				decl := &s.out.decls[len(s.out.decls)-1]
-				decl.name = name
-				if after, ok := s.closing(i); ok {
-					decl.end = after
-				}
+				decl.name, decl.block, decl.end = name, i, after
+			} else if suite {
+				s.out.suites = append(s.out.suites, testSuite{name: name, at: root, end: after})
 			}
 			if arg = s.space(end + 1); s.at(arg) == ',' {
 				arg = s.space(arg + 1)
 			}
 		}
 		if off < 0 && s.at(arg) == '{' {
-			off = s.jsOption(arg)
+			off, kind = s.jsOption(arg)
+		} else if off >= 0 && !named {
+			// The call form of Playwright: test.skip() or test.skip(condition).
+			if inBody = true; s.at(arg) != ')' {
+				kind = s.kindOf(i)
+			}
 		}
 	}
-	if !called && !s.jsChoice(root) {
-		return
-	}
-	if off >= 0 {
-		s.skip(off, name, false)
-		if after, ok := s.closing(i); ok && suite {
-			s.out.skips[len(s.out.skips)-1].scope = after
+	if !called {
+		if !s.jsChoice(root) {
+			return
 		}
-	} else if only >= 0 {
-		s.skip(only, name, true)
+		kind = skipSometimes
+	}
+	if off < 0 {
+		if only < 0 {
+			return
+		}
+		off, kind, inBody = only, skipFocus, false
+	}
+	skip := s.skip(off, kind)
+	skip.inBody = inBody
+	if suite && called {
+		skip.suite = root + 1
 	}
 }
 
@@ -657,21 +1112,24 @@ func unescapeTestName(name string) string {
 }
 
 // jsOption finds skip or todo in the options object at i, unless its value is
-// written as false. Any other value disables the test, always or on a
-// condition.
-func (s *testSource) jsOption(i int) int {
+// written as false. The value true or a reason disables the test always, and
+// any other value on a condition.
+func (s *testSource) jsOption(i int) (int, skipKind) {
 	end, ok := s.closing(i)
 	if !ok {
-		return -1
+		return -1, skipAlways
 	}
 	body := s.window(i)
 	body = body[:min(len(body), end-i)]
 	for _, m := range jsTestOption.FindAllStringIndex(body, -1) {
-		if !jsTestFalse.MatchString(body[m[1]:]) {
-			return i + m[0]
+		if value := body[m[1]:]; !jsTestFalse.MatchString(value) {
+			if jsTestTrue.MatchString(value) {
+				return i + m[0], skipAlways
+			}
+			return i + m[0], skipSometimes
 		}
 	}
-	return -1
+	return -1, skipAlways
 }
 
 // jsChoice reports a modifier that is a value instead of a call, the operand of
@@ -711,23 +1169,45 @@ func scanPythonTests(s *testSource) {
 			s.out.decls[i].from = m[2]
 		}
 	}
-	s.skipAll(pythonTestSkip)
-	for i := range s.out.skips {
+	for _, m := range pythonTestSkip.FindAllStringIndex(s.masked, -1) {
+		form := strings.TrimRight(s.masked[m[0]:m[1]], "( \t\r\n")
+		mark := strings.Contains(form, "mark")
+		call := !mark && form != s.masked[m[0]:m[1]] || strings.HasPrefix(form, "raise")
+		skip := s.skip(m[0], skipAlways)
 		// The form starts after the @ when it is written with its module.
-		if at := s.out.skips[i].offset; s.at(at-1) == '@' {
-			s.out.skips[i].anchor = at - 1
+		if s.at(m[0]-1) == '@' {
+			skip.anchor = m[0] - 1
+		}
+		switch {
+		case call:
+			skip.inBody = true
+		case strings.HasSuffix(form, "if"), strings.HasSuffix(form, "If"), strings.HasSuffix(form, "Unless"),
+			strings.HasSuffix(form, "xfail") && s.pythonCondition(m[1]):
+			skip.kind = s.kindOf(m[1])
+		}
+		// A mark in the arguments of a decorator disables one case of its test.
+		if mark && s.at(skip.anchor) != '@' && !pythonFileMark.MatchString(s.masked[s.starts[s.line(m[0])-1]:m[0]]) {
+			skip.kind = skipSometimes
 		}
 	}
 }
 
-var pythonClass = regexp.MustCompile(`^class\s+(\w+)`)
+var (
+	pythonClass    = regexp.MustCompile(`(?m)^[ \t]*class[ \t]+(\w+)`)
+	pythonKeyword  = regexp.MustCompile(`^(\w+)\s*=[^=]`)
+	pythonFileMark = regexp.MustCompile(`^\s*pytestmark\b`)
+)
 
-func pythonClassBody(s *testSource, i int) int {
-	class := pythonClass.FindStringSubmatchIndex(s.window(i))
-	if class == nil {
-		return 0
+// pythonCondition reports a condition as the first argument at i: a value
+// without a name, or the one named condition.
+func (s *testSource) pythonCondition(i int) bool {
+	i = s.space(i)
+	if s.at(i) != '(' {
+		return false
 	}
-	return s.indentBody(i + class[3])
+	i = s.space(i + 1)
+	keyword := pythonKeyword.FindStringSubmatch(s.window(i))
+	return s.at(i) != ')' && (keyword == nil || keyword[1] == "condition")
 }
 
 func pythonAnnotated(s *testSource, i int) (read, name int) {
@@ -747,7 +1227,13 @@ var (
 )
 
 func scanRustTests(s *testSource) {
-	s.skipAll(rustTestSkip)
+	for _, m := range rustTestSkip.FindAllStringIndex(s.masked, -1) {
+		kind := skipAlways
+		if strings.Contains(s.masked[m[0]:m[1]], "cfg_attr") {
+			kind = skipSometimes
+		}
+		s.skip(m[0], kind)
+	}
 	read := 0
 	for _, m := range rustTestAttr.FindAllStringIndex(s.masked, -1) {
 		// A second test attribute of the same list names the same function.
@@ -790,10 +1276,19 @@ var (
 	jvmTestAttr = regexp.MustCompile(`@(?:\w+\.)*(?:Test|ParameterizedTest|RepeatedTest|TestFactory|TestTemplate)\b`)
 	annotatedFn = regexp.MustCompile("^[^(){};=@]*?(?:`([^`\n]+)`|([\\pL_$][\\pL\\pN_$]*))\\s*(?:<[^>(]*>\\s*)?\\(")
 	annotation  = regexp.MustCompile(`^@[\w.:]+`)
+	braceClass  = regexp.MustCompile(`\b(?:class|interface|object|struct|enum|record|actor|extension)\s+(\w+)`)
+	classHeader = regexp.MustCompile(`^[^(){};=@]*?\b(?:class|interface|object|struct|enum|record|actor|extension)\s+(\w+)`)
 )
 
 func scanJVMTests(s *testSource) {
-	s.skipAll(jvmTestSkip)
+	for _, m := range jvmTestSkip.FindAllStringIndex(s.masked, -1) {
+		// @DisabledOnOs and the like name a condition.
+		kind := skipSometimes
+		if form := s.masked[m[0]:m[1]]; strings.HasSuffix(form, "Disabled") || strings.HasSuffix(form, "Ignore") {
+			kind = skipAlways
+		}
+		s.skip(m[0], kind)
+	}
 	s.annotatedTests(jvmTestAttr, map[int]bool{})
 }
 
@@ -837,10 +1332,20 @@ func (s *testSource) annotations(i int) int {
 // functionUnder is the range of the function name after a list of annotations.
 func (s *testSource) functionUnder(i int) (start, end int, ok bool) {
 	fn := annotatedFn.FindStringSubmatchIndex(s.window(i))
-	if fn == nil {
+	// A Kotlin class with a constructor looks like a function.
+	if fn == nil || s.classUnder(i) >= 0 {
 		return 0, 0, false
 	}
 	return i + max(fn[2], fn[4]), i + max(fn[3], fn[5]), true
+}
+
+// classUnder is the offset of the class name after a list of annotations, or -1.
+func (s *testSource) classUnder(i int) int {
+	class := classHeader.FindStringSubmatchIndex(s.window(i))
+	if class == nil || s.masked[i+class[2]:i+class[3]] == "func" {
+		return -1
+	}
+	return i + class[2]
 }
 
 func annotatedName(s *testSource, i int) (read, name int) {
@@ -857,12 +1362,19 @@ var (
 	swiftTestSkip  = regexp.MustCompile(`\bXCTSkip(?:If|Unless)?\s*\(`)
 	swiftTestTrait = regexp.MustCompile(`@(?:Test|Suite)\s*\(`)
 	swiftDisabled  = regexp.MustCompile(`\.\s*disabled\s*\(`)
+	swiftCondition = regexp.MustCompile(`^\s*(?:if\s*:|\{)`)
 	swiftTestDecl  = regexp.MustCompile(`\bfunc\s+(test\w*)\s*\(\s*\)`)
 	swiftTestAttr  = regexp.MustCompile(`@Test\b`)
 )
 
 func scanSwiftTests(s *testSource) {
-	s.skipAll(swiftTestSkip)
+	for _, m := range swiftTestSkip.FindAllStringIndex(s.masked, -1) {
+		kind := skipAlways
+		if form := s.masked[m[0] : m[1]-1]; strings.Contains(form, "If") || strings.Contains(form, "Unless") {
+			kind = s.kindOf(m[1] - 1)
+		}
+		s.skip(m[0], kind).inBody = true
+	}
 	for _, m := range swiftTestTrait.FindAllStringIndex(s.masked, -1) {
 		open := m[1] - 1
 		end, ok := s.closing(open)
@@ -872,8 +1384,11 @@ func scanSwiftTests(s *testSource) {
 		traits := s.window(open)
 		traits = traits[:min(len(traits), end-open)]
 		if at := swiftDisabled.FindStringIndex(traits); at != nil {
-			s.skip(open+at[0], "", false)
-			s.out.skips[len(s.out.skips)-1].anchor = m[0]
+			kind := skipAlways
+			if swiftCondition.MatchString(traits[at[1]:]) {
+				kind = skipSometimes
+			}
+			s.skip(open+at[0], kind).anchor = m[0]
 		}
 	}
 	seen := map[int]bool{}

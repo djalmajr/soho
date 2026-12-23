@@ -74,17 +74,64 @@ func goTest(name, body string) string {
 	return "package a\n\nimport \"testing\"\n\nfunc " + name + "(t *testing.T) {\n" + body + "\tuse(t)\n}\n"
 }
 
+// formCase is one changed file with the lines that the audit must report.
+type formCase struct {
+	name, path, before, after string
+	want                      []entry
+}
+
+type entry struct {
+	old, new int
+}
+
+// runFormCases audits the cases as real changes. The test names of one case are
+// its own, so no case explains another.
+func runFormCases(t *testing.T, cases []formCase) {
+	t.Helper()
+	// A few files for each audit: every one of them costs a Git child, and a
+	// loaded machine must not reach the time budget here.
+	for group := range slices.Chunk(cases, 8) {
+		before := map[string]string{}
+		for _, tc := range group {
+			before[tc.path] = tc.before
+		}
+		f := newWeakFixture(t, before, nil)
+		for _, tc := range group {
+			f.repo.write(t, tc.path, tc.after)
+		}
+		all, ok := f.audit(t)
+		if !ok {
+			t.Fatal("audit unavailable")
+		}
+		got := map[string][]entry{}
+		for _, omission := range all {
+			if !omission.IsTest() {
+				continue
+			}
+			category := "test skipped"
+			if omission.OldLine > 0 {
+				category = "test removed"
+			}
+			if omission.Category != category || (omission.OldLine > 0) == (omission.NewLine > 0) {
+				t.Errorf("%+v: the category does not match its line", omission)
+			}
+			got[omission.Path] = append(got[omission.Path], entry{omission.OldLine, omission.NewLine})
+		}
+		for _, tc := range group {
+			t.Run(tc.name, func(t *testing.T) {
+				if !reflect.DeepEqual(got[tc.path], tc.want) {
+					t.Fatalf("%s = %+v, want %+v\n--- before\n%s--- after\n%s", tc.path, got[tc.path], tc.want, tc.before, tc.after)
+				}
+			})
+		}
+	}
+}
+
 // TestAuditTestForms runs every language form through the audit of a real
 // change: each case is one file, and its test names are its own, so no case
 // explains another. A nil want is the negative direction.
 func TestAuditTestForms(t *testing.T) {
-	type entry struct {
-		old, new int
-	}
-	cases := []struct {
-		name, path, before, after string
-		want                      []entry
-	}{
+	runFormCases(t, []formCase{
 		// Go.
 		{"go skip", "go/skip_test.go", goTest("TestGoSkip", ""), goTest("TestGoSkip", "\tt.Skip(\"flaky\")\n"), []entry{{new: 6}}},
 		{"go skipf", "go/skipf_test.go", goTest("TestGoSkipf", ""), goTest("TestGoSkipf", "\tt.Skipf(\"%d\", 1)\n"), []entry{{new: 6}}},
@@ -113,6 +160,9 @@ func TestAuditTestForms(t *testing.T) {
 		{"go two skips gain one", "go/gain_test.go", goTest("TestGoGain", "\tt.Skip(\"a\")\n\tt.Skip(\"b\")\n"), goTest("TestGoGain", "\tt.Skip(\"c\")\n\tt.Skip(\"b\")\n\tt.Skip(\"d\")\n"), []entry{{new: 8}}},
 		{"go skip pulled out to a helper", "go/pull_test.go", goTest("TestGoPull", "\tt.Skip(\"a\")\n\tone()\n\ttwo()\n\tthree()\n"), goTest("TestGoPull", "\tneed(t)\n\tone()\n\ttwo()\n\tthree()\n") + "\nfunc need(t *testing.T) {\n\tt.Skip(\"a\")\n}\n", nil},
 		{"java skip widened to the class", "src/test/java/JTest.java", "class JTest {\n  @Disabled\n  @Test void javaJ1() {}\n  @Test void javaJ2() {}\n}\n", "@Disabled\nclass JTest {\n  @Test void javaJ1() {}\n  @Test void javaJ2() {}\n}\n", []entry{{new: 1}}},
+		{"go condition with a statement pulled out", "go/pull3_test.go", goTest("TestGoPull3", "\tif err := f(); err != nil {\n\t\tt.Skip(\"a\")\n\t}\n\tone()\n\ttwo()\n\tthree()\n\tfour()\n"), goTest("TestGoPull3", "\tneed(t)\n\tone()\n\ttwo()\n\tthree()\n\tfour()\n") + "\nfunc need(t *testing.T) {\n\tif err := f(); err != nil {\n\t\tt.Skip(\"a\")\n\t}\n}\n", nil},
+		{"go skip pulled out of a renamed test", "go/pull2_test.go", goTest("TestGoPullOld", "\tt.Skip(\"a\")\n\tone()\n\ttwo()\n\tthree()\n"), goTest("TestGoPullNew", "\tneed(t)\n\tone()\n\ttwo()\n\tthree()\n") + "\nfunc need(t *testing.T) {\n\tt.Skip(\"a\")\n}\n", []entry{{old: 5}}},
+		{"go skip added above the old one", "go/above_test.go", goTest("TestGoAbove", "\tone()\n\tt.Skip(\"a\")\n"), goTest("TestGoAbove", "\tt.Skip(\"a\")\n\tone()\n\tt.Skip(\"a\")\n"), []entry{{new: 6}}},
 		{"go helper skip", "go/helper_test.go", "package a\n\nfunc need(t *testing.T) {\n\tt.Skip(\"a\")\n\tone()\n}\n", "package a\n\nfunc need(t *testing.T) {\n\tone()\n\tt.Skip(\"a\")\n\tt.Skip(\"b\")\n}\n", []entry{{new: 6}}},
 
 		// JavaScript and TypeScript.
@@ -198,44 +248,155 @@ func TestAuditTestForms(t *testing.T) {
 		{"swift view modifier", "Tests/AppTests/C.swift", "let a = 1\n", "let a = Button().disabled(true)\n", nil},
 		{"swift removed", "Tests/AppTests/D.swift", "func testSwiftD1() {}\n@Test @MainActor\nfunc swiftD2() async {}\nfunc testHelper(a: Int) {}\n", "let a = 1\n", []entry{{old: 1}, {old: 3}}},
 		{"swift production", "Sources/App/E.swift", "let a = 1\n", "func testX() { throw XCTSkip() }\n", nil},
+	})
+}
+
+// TestAuditTestStrings keeps a skip with its test when the body holds a string or
+// an expression that a scan of lines misreads. Each language has the test with a
+// new reason, which is silent only when the scan knows whose skip it is, and a
+// disabling form inside the string, which is text.
+func TestAuditTestStrings(t *testing.T) {
+	raw := "\twrite(t, \"a\", `\nfoo)\n\tt.Skip()\n`)\n"
+	skip := func(reason string) string { return "\tt.Skip(\"" + reason + "\")\n" }
+	runFormCases(t, []formCase{
+		{"go raw string", "go/a_test.go", goTest("TestSA", skip("old")), goTest("TestSA", skip("new")+raw), nil},
+		{"go raw string in a new test", "go/b_test.go", goTest("TestSB", ""), goTest("TestSB", "") + "\nfunc TestSB2(t *testing.T) {\n\tif win {\n\t\tt.Skip()\n\t}\n" + raw + "}\n", nil},
+		{"go raw strings and a swap", "go/c_test.go", goTest("TestSC", "\tt.SkipNow()\n"+raw) + "\nfunc TestSC2(t *testing.T) {\n\ttwo()\n" + raw + "}\n", goTest("TestSC", raw) + "\nfunc TestSC2(t *testing.T) {\n\tt.SkipNow()\n\ttwo()\n" + raw + "}\n", []entry{{new: 14}}},
+		{"js template literal", "js/a.test.ts", "test('sa', (t) => {\n  t.skip('old');\n});\n", "test('sa', (t) => {\n  t.skip('new');\n  run(`\n  t.skip()) ${f({ a: `}` })}\n  `);\n});\n", nil},
+		{"js stray bracket in a template", "js/b.test.ts", "test('sb', (t) => {\n  run(`\n  )\n  `);\n  t.skip('old');\n});\n", "test('sb', (t) => {\n  run(`\n  )\n  `);\n  t.skip('new');\n});\n", nil},
+		{"js new suite with a template", "js/c.test.ts", "test('sc', f);\n", "test('sc', f);\ndescribe.skip('sc suite', () => {\n  test('sc2', () => { run(`\n  x\n  `); });\n});\n", nil},
+		{"js regular expression", "js/d.test.ts", "test('sd', (t) => {\n  t.skip('old');\n});\n", "test('sd', (t) => {\n  t.skip('new');\n  expect(x).toMatch(/foo\\(['\"`[/]/);\n  const half = a / b; t.log(c / d);\n});\n", nil},
+		{"js regular expression before a real change", "js/e.test.ts", "test('se', (t) => {\n  x.match(/\\(`/);\n});\ntest('se2', (t) => {\n  t.skip();\n});\n", "test('se', (t) => {\n  x.match(/\\(`/);\n  t.skip();\n});\ntest('se2', (t) => {\n});\n", []entry{{new: 3}}},
+		{"js apostrophe in markup", "js/f.test.tsx", "test('sf', (t) => {\n  render(<p>don't</p>);\n  t.skip('old');\n});\n", "test('sf', (t) => {\n  render(<p>don't</p>);\n  t.skip('new');\n});\n", nil},
+		{"js comment with a quote", "js/g.test.ts", "test('sg', (t) => {\n  run(a/* don't */); // it's\n  t.skip('old');\n});\n", "test('sg', (t) => {\n  run(a/* don't */); // it's\n  t.skip('new');\n});\n", nil},
+		{"py triple quotes", "py/test_a.py", "def test_sa():\n    x = \"\"\"\nfoo\n\"\"\"\n    pytest.skip('old')\n", "def test_sa():\n    x = \"\"\"\nfoo it's\npytest.skip('x')\n\"\"\"\n    pytest.skip('new')\n", nil},
+		{"py docstring and a new test", "py/test_b.py", "def test_sb():\n    pass\n", "def test_sb():\n    pass\n\ndef test_sb2():\n    '''\nDoc.\n'''\n    if win:\n        pytest.skip('x')\n", nil},
+		{"java text block", "ATest.java", "class A {\n  @Test void sa() {\n    run(1);\n  }\n}\n", "class A {\n  @Test void sa() {\n    run(\"\"\"\n      @Disabled foo(\n      \"\"\");\n  }\n  @Disabled\n  @Test void sa2() {}\n}\n", nil},
+		{"kotlin raw string", "BTest.kt", "class B {\n  @Test fun sb() {\n    run(1)\n  }\n}\n", "class B {\n  @Test fun sb() {\n    run(\"\"\"\n      @Ignore }\n      \"\"\")\n  }\n}\n", nil},
+		{"rust strings", "a.rs", "#[test]\nfn sa() {\n    run(1);\n}\n", "#[test]\nfn sa() {\n    run(\"\n#[ignore]\n)\");\n    run(r#\"\n\"}\n#[ignore]\n\"#);\n    let c = '\"'; let d = b'}';\n}\n", nil},
+		{"swift multi-line string", "Tests/A.swift", "func testSA() throws {\n  throw XCTSkip(\"old\")\n}\n", "func testSA() throws {\n  throw XCTSkip(\"new\")\n  run(\"\"\"\n  XCTSkip( foo\n  \"\"\")\n}\n", nil},
+
+		// A bracket that never closes does not take the end of the test away.
+		{"go unfinished call", "rec/a_test.go", goTest("TestRA", "\tcall(\n"), goTest("TestRA", "\tcall(\n"+skip("x")), []entry{{new: 7}}},
+		{"js unfinished call", "rec/a.test.ts", "test('ra', (t) => {\n  call(;\n});\n", "test('ra', (t) => {\n  call(;\n  t.skip('x');\n});\n", []entry{{new: 3}}},
+		{"swift unfinished call", "Tests/R.swift", "func testRA() throws {\n  call(\n}\n", "func testRA() throws {\n  call(\n  throw XCTSkip(\"x\")\n}\n", []entry{{new: 3}}},
+		{"java unfinished call", "RTest.java", "class R {\n  @Disabled(\"old\")\n  @Nested\n  class In {\n    @Test void ra() { call(; }\n  }\n}\n", "class R {\n  @Disabled(\"new\")\n  @Nested\n  class In {\n    @Test void ra() { call(; }\n    @Test void ra2() {}\n  }\n}\n", nil},
+		{"java unfinished call in a new class", "R2Test.java", "class R2 {\n}\n", "class R2 {\n  @Disabled\n  class In2 {\n    @Test void rb() { call(; }\n  }\n}\n", nil},
+
+		{"kotlin unfinished call", "R3Test.kt", "class R3 {\n  @Test fun rc() { call(; }\n}\n", "class R3 {\n  @Disabled\n  @Test fun rc() { call(; }\n}\n", []entry{{new: 2}}},
+		{"rust unfinished call", "rec/a.rs", "#[test]\nfn rd() { call(; }\n", "#[test]\n#[ignore]\nfn rd() { call(; }\n", []entry{{new: 2}}},
+		{"py unfinished signature", "rec/test_a.py", "def test_re(\n    a=[1,\n):\n    pytest.skip('old')\n", "def test_re(\n    a=[1,\n):\n    pytest.skip('new')\n", nil},
+
+		// The end of the test cannot be told: a doubt is silent.
+		{"go string that never closes", "open/a_test.go", goTest("TestOA", skip("old")) + "\nfunc TestOA2(t *testing.T) {\n}\n", goTest("TestOA", "\ts := `\n") + "\nfunc TestOA2(t *testing.T) {\n\tt.Skip()\n}\n", []entry{{new: 11}}},
+		{"go string that never closes and a skip", "open/b_test.go", goTest("TestOB", ""), goTest("TestOB", "\ts := `\n"+skip("x")), nil},
+		{"go test without an end", "open/c_test.go", goTest("TestOC", ""), "package a\n\nfunc TestOC(t *testing.T) {\n\tt.Skip()\n", nil},
+		{"js test without an end", "open/a.test.ts", "test('oa', (t) => {\n});\n", "test('oa', (t) => {\n  t.skip();\n", nil},
+	})
+}
+
+// TestAuditTestKinds covers a skip that ran on a condition, or for a part of the
+// test, and now disables all of it. The other direction and a new condition are
+// silent.
+func TestAuditTestKinds(t *testing.T) {
+	guard := func(cond, reason string) string {
+		return "\tif " + cond + " {\n\t\tt.Skip(\"" + reason + "\")\n\t}\n"
 	}
-	// A few files for each audit: every one of them costs a Git child, and a
-	// loaded machine must not reach the time budget here.
-	for group := range slices.Chunk(cases, 8) {
-		before := map[string]string{}
-		for _, tc := range group {
-			before[tc.path] = tc.before
-		}
-		f := newWeakFixture(t, before, nil)
-		for _, tc := range group {
-			f.repo.write(t, tc.path, tc.after)
-		}
-		all, ok := f.audit(t)
-		if !ok {
-			t.Fatal("audit unavailable")
-		}
-		got := map[string][]entry{}
-		for _, omission := range all {
-			if !omission.IsTest() {
-				continue
-			}
-			category := "test skipped"
-			if omission.OldLine > 0 {
-				category = "test removed"
-			}
-			if omission.Category != category || (omission.OldLine > 0) == (omission.NewLine > 0) {
-				t.Errorf("%+v: the category does not match its line", omission)
-			}
-			got[omission.Path] = append(got[omission.Path], entry{omission.OldLine, omission.NewLine})
-		}
-		for _, tc := range group {
-			t.Run(tc.name, func(t *testing.T) {
-				if !reflect.DeepEqual(got[tc.path], tc.want) {
-					t.Fatalf("%s = %+v, want %+v\n--- before\n%s--- after\n%s", tc.path, got[tc.path], tc.want, tc.before, tc.after)
-				}
-			})
-		}
-	}
+	runFormCases(t, []formCase{
+		{"py skipif to skip", "k/test_a.py", "@pytest.mark.skipif(win, reason='r')\ndef test_ka():\n    pass\n", "@pytest.mark.skip(reason='flaky')\ndef test_ka():\n    pass\n", []entry{{new: 1}}},
+		{"java DisabledOnOs to Disabled", "k/ATest.java", "class A {\n @Test\n @DisabledOnOs(OS.WINDOWS)\n void ka() {}\n}\n", "class A {\n @Test\n @Disabled\n void ka() {}\n}\n", []entry{{new: 3}}},
+		{"js skipIf to skip", "k/a.test.ts", "test.skipIf(win)('ka', f);\n", "test.skip('ka', f);\n", []entry{{new: 1}}},
+		{"rust cfg_attr to ignore", "k/a.rs", "#[test]\n#[cfg_attr(windows, ignore)]\nfn ka() {}\n", "#[test]\n#[ignore]\nfn ka() {}\n", []entry{{new: 2}}},
+		{"go guard to always", "k/a_test.go", goTest("TestKA", guard("win", "a")), goTest("TestKA", "\tt.Skip(\"a\")\n"), []entry{{new: 6}}},
+		{"py one case to the whole test", "k/test_b.py", "@pytest.mark.parametrize('a', [1, pytest.param(2, marks=pytest.mark.skip)])\ndef test_kb(a):\n    pass\n", "@pytest.mark.skip\n@pytest.mark.parametrize('a', [1, 2])\ndef test_kb(a):\n    pass\n", []entry{{new: 1}}},
+		{"go subtest to the whole test", "k/b_test.go", goTest("TestKB", "\tt.Run(\"w\", func(t *testing.T) {\n\t\tt.Skip(\"w\")\n\t})\n"), goTest("TestKB", "\tt.Skip(\"w\")\n\tt.Run(\"w\", func(t *testing.T) {\n\t})\n"), []entry{{new: 6}}},
+
+		{"swift XCTSkipIf to XCTSkip", "Tests/K.swift", "func testKA() throws {\n  try XCTSkipIf(old)\n}\n", "func testKA() throws {\n  throw XCTSkip(\"x\")\n}\n", []entry{{new: 2}}},
+		{"swift trait condition dropped", "Tests/K2.swift", "@Test(.disabled(if: win)) func kb() {}\n", "@Test(.disabled(\"x\")) func kb() {}\n", []entry{{new: 1}}},
+		{"py guard to always in the body", "k/test_c.py", "def test_kc():\n    if win:\n        pytest.skip('a')\n", "def test_kc():\n    with x:\n        pytest.skip('a')\n", []entry{{new: 3}}},
+		{"py condition written as true", "k/test_d.py", "@pytest.mark.skipif(win, reason='r')\ndef test_kd():\n    pass\n", "@pytest.mark.skipif(True, reason='r')\ndef test_kd():\n    pass\n", []entry{{new: 1}}},
+		{"py xfail condition dropped", "k/test_e.py", "@pytest.mark.xfail(win, reason='r')\ndef test_ke():\n    pass\n", "@pytest.mark.xfail(reason='r')\ndef test_ke():\n    pass\n", []entry{{new: 1}}},
+		{"js guard without a block", "k/b.test.ts", "test('kb', (t) => {\n  if (win) t.skip();\n});\ntest('kb2', (t) => {\n  win && t.skip();\n});\n", "test('kb', (t) => {\n  t.skip();\n});\ntest('kb2', (t) => {\n  run()\n  t.skip()\n});\n", []entry{{new: 2}, {new: 6}}},
+		{"js option condition dropped", "k/c.test.ts", "test('kc', { skip: win }, f);\n", "test('kc', { skip: true }, f);\n", []entry{{new: 1}}},
+		{"js suite condition dropped", "k/d.test.ts", "describe.skipIf(win)('kd', f);\n", "describe.skip('kd', f);\n", []entry{{new: 1}}},
+		{"java class condition dropped", "k/BTest.java", "@DisabledOnOs(OS.WINDOWS)\nclass KB {\n @Test void kb() {}\n}\n", "@Disabled\nclass KB {\n @Test void kb() {}\n}\n", []entry{{new: 1}}},
+		{"go helper condition dropped", "k/c_test.go", "package a\n\nfunc need(t *testing.T) {\n\tif win {\n\t\tt.Skip(\"a\")\n\t}\n}\n", "package a\n\nfunc need(t *testing.T) {\n\tt.Skip(\"a\")\n}\n", []entry{{new: 4}}},
+
+		{"go new condition", "k/d_test.go", goTest("TestKD", guard("win", "a")), goTest("TestKD", guard("linux || mac", "b")), nil},
+		{"java new condition", "k/CTest.java", "class C {\n @Test\n @DisabledOnOs(OS.WINDOWS)\n void kc() {}\n}\n", "class C {\n @Test\n @DisabledIf(\"x\")\n void kc() {}\n}\n", nil},
+		{"go always to a condition", "k/e_test.go", goTest("TestKE", "\tt.Skip(\"a\")\n"), goTest("TestKE", guard("win", "a")), nil},
+		{"go one of each kind, one lost", "k/f_test.go", goTest("TestKF", "\tt.Skip(\"a\")\n"+guard("win", "b")), goTest("TestKF", guard("mac", "c")), nil},
+		{"go one of each kind, one gained", "k/g_test.go", goTest("TestKG", guard("win", "a")+guard("mac", "b")), goTest("TestKG", guard("win", "a")+"\tt.Skip(\"b\")\n"), []entry{{new: 9}}},
+	})
+}
+
+// TestAuditTestSuites covers the identity of a suite and of a class.
+func TestAuditTestSuites(t *testing.T) {
+	runFormCases(t, []formCase{
+		{"java marker swapped between classes", "s/ATest.java", "@Disabled\nclass SA {\n @Test void sa() {}\n}\nclass SB {\n @Test void sb() {}\n}\n", "class SA {\n @Test void sa() {}\n}\n@Disabled\nclass SB {\n @Test void sb() {}\n}\n", []entry{{new: 4}}},
+		{"js one title in two outer suites", "s/a.test.ts", "describe('x', () => {\n  describe.skip('works', () => { test('sa1', f); });\n});\ndescribe('y', () => {\n  describe('works', () => { test('sa2', f); });\n});\n", "describe('x', () => {\n  describe('works', () => { test('sa1', f); });\n});\ndescribe('y', () => {\n  describe.skip('works', () => { test('sa2', f); });\n});\n", []entry{{new: 5}}},
+		{"kotlin class with a constructor", "s/BTest.kt", "class SC(val x: Int = f()) {\n @Disabled\n @Test fun sc1() {}\n @Test fun sc2() {}\n}\n", "@Disabled\nclass SC(val x: Int = f()) {\n @Test fun sc1() {}\n @Test fun sc2() {}\n}\n", []entry{{new: 1}}},
+		{"js new title in the same place", "s/b.test.ts", "run();\ndescribe.skip('old', () => {\n  test('sb1', f);\n});\n", "run();\ndescribe.skip('new', () => {\n  test('sb1', f);\n});\n", nil},
+		{"js other title in another place", "s/c.test.ts", "describe.skip('gone', () => {\n  test('sc1', f);\n});\nrun();\nmore();\ntest('sc2', f);\n", "test('sc1', f);\nrun();\nmore();\ndescribe.skip('wrap', () => {\n  test('sc2', f);\n});\n", []entry{{new: 4}}},
+		{"js suite moved into another suite", "s/d.test.ts", "describe.skip('in', () => {\n  test('sd1', f);\n});\n", "describe('out', () => {\n  run();\n  more();\n  describe.skip('in', () => {\n    test('sd1', f);\n  });\n});\n", nil},
+		{"js suite moved down into another suite", "s/f.test.ts", "describe.skip('in', () => {\n  test('sf1', f);\n});\nrun();\nmore();\nlast();\nkeep();\n", "run();\nmore();\nlast();\nkeep();\ndescribe('out', () => {\n  describe.skip('in', () => {\n    test('sf1', f);\n  });\n});\n", nil},
+		{"kotlin annotated class is not a test", "s/ETest.kt", "@Test\nclass SF(val x: Int) {\n fun sf() {}\n}\n", "class SF(val x: Int) {\n fun sf() {}\n}\n", nil},
+		{"java class renamed under its marker", "s/CTest.java", "@Disabled\nclass SD {\n @Test void sd() {}\n}\n", "@Disabled\nclass SD2 {\n @Test void sd() {}\n}\n", nil},
+		{"java new reason on a class", "s/DTest.java", "@Disabled(\"a\")\nclass SE {\n @Test void se() {}\n}\n", "@Disabled(\"b\")\nclass SE {\n @Test void se() {}\n}\n", nil},
+		{"py marker swapped between classes", "s/test_a.py", "@unittest.skip('x')\nclass TestSA(T):\n    def test_sa1(self):\n        pass\nclass TestSB(T):\n    def test_sb1(self):\n        pass\n", "class TestSA(T):\n    def test_sa1(self):\n        pass\n@unittest.skip('x')\nclass TestSB(T):\n    def test_sb1(self):\n        pass\n", []entry{{new: 4}}},
+		{"js focus swapped between tests of one title", "s/e.test.ts", "describe('x', () => {\n  test.only('se', f);\n});\ndescribe('y', () => {\n  test('se', g);\n});\n", "describe('x', () => {\n  test('se', f);\n});\ndescribe('y', () => {\n  test.only('se', g);\n});\n", []entry{{new: 5}}},
+		{"py file mark moved out of a test", "s/test_b.py", "@pytest.mark.skip\ndef test_sb2():\n    pass\ndef test_sb3():\n    pass\n", "pytestmark = pytest.mark.skip\ndef test_sb2():\n    pass\ndef test_sb3():\n    pass\n", []entry{{new: 1}}},
+	})
+	t.Run("one class name in two files", func(t *testing.T) {
+		on := "class A {\n @Test void %s() {}\n}\n"
+		one, two := fmt.Sprintf(on, "a"), fmt.Sprintf(on, "b")
+		f := newWeakFixture(t, map[string]string{"a/ATest.java": "@Disabled\n" + one, "b/ATest.java": two}, nil)
+		f.repo.write(t, "a/ATest.java", one)
+		f.repo.write(t, "b/ATest.java", "@Disabled\n"+two)
+		f.want(t, []RemovedBehaviorOmission{skippedAt("b/ATest.java", 1)})
+	})
+	t.Run("disabled class is gone and its namesake is disabled", func(t *testing.T) {
+		class := "class A {\n @Test void %s() {}\n}\n"
+		f := newWeakFixture(t, map[string]string{"a/ATest.java": "@Disabled\n" + fmt.Sprintf(class, "a"), "b/ATest.java": fmt.Sprintf(class, "b")}, nil)
+		f.remove(t, "a/ATest.java")
+		f.repo.write(t, "b/ATest.java", "@Disabled\n"+fmt.Sprintf(class, "b"))
+		f.want(t, []RemovedBehaviorOmission{removedAt("a/ATest.java", 3), skippedAt("b/ATest.java", 1)})
+	})
+	t.Run("class enabled and one test moved to a disabled namesake", func(t *testing.T) {
+		f := newWeakFixture(t, map[string]string{"a/ATest.java": "@Disabled\nclass A {\n @Test void a() {}\n @Test void m() {}\n}\n", "b/ATest.java": "class B {}\n"}, nil)
+		f.repo.write(t, "a/ATest.java", "class A {\n @Test void a() {}\n}\n")
+		f.repo.write(t, "b/ATest.java", "class B {}\n@Disabled\nclass A {\n @Test void m() {}\n}\n")
+		f.want(t, []RemovedBehaviorOmission{skippedAt("b/ATest.java", 2)})
+	})
+	t.Run("class moved to a tracked file and disabled", func(t *testing.T) {
+		class := "class M {\n @Test void m() {}\n}\n"
+		f := newWeakFixture(t, map[string]string{"ATest.java": "class A {}\n" + class, "BTest.java": "class B {\n}\n"}, nil)
+		f.repo.write(t, "ATest.java", "class A {}\n")
+		f.repo.write(t, "BTest.java", "class B {\n}\n@Disabled\n"+class)
+		f.want(t, []RemovedBehaviorOmission{skippedAt("BTest.java", 3)})
+	})
+	t.Run("test moved from a dirty file into a skipped suite", func(t *testing.T) {
+		f := newWeakFixture(t, map[string]string{"a.test.ts": "test('x', f);\nrun();\n", "b.test.ts": "run();\n"}, map[string]string{"a.test.ts": "test('x', f);\nrun(1);\n"})
+		f.repo.write(t, "a.test.ts", "run(1);\n")
+		f.repo.write(t, "b.test.ts", "run();\ndescribe.skip('s', () => {\n  test('x', f);\n});\n")
+		f.want(t, []RemovedBehaviorOmission{skippedAt("b.test.ts", 2)})
+	})
+	t.Run("new helper in a new file", func(t *testing.T) {
+		helper := "\nfunc need(t *testing.T) {\n\tt.Skip()\n}\n"
+		f := newWeakFixture(t, map[string]string{"old_test.go": "package a\n"}, nil)
+		f.repo.write(t, "new_test.go", goTest("TestNew", "\tneed(t)\n")+helper)
+		f.repo.run(t, "add", "new_test.go")
+		f.want(t, nil)
+		f.repo.write(t, "old_test.go", "package a\n"+helper)
+		f.want(t, []RemovedBehaviorOmission{skippedAt("old_test.go", 4)})
+	})
+	t.Run("file mark over a moved test in a new file", func(t *testing.T) {
+		f := newWeakFixture(t, map[string]string{"test_a.py": "a = 1\ndef test_x():\n    pass\n"}, nil)
+		f.repo.write(t, "test_a.py", "a = 1\n")
+		f.repo.write(t, "test_b.py", "pytestmark = pytest.mark.skip\ndef test_x():\n    pass\n")
+		f.repo.run(t, "add", "test_b.py")
+		f.want(t, []RemovedBehaviorOmission{skippedAt("test_b.py", 1)})
+	})
 }
 
 // TestAuditTestOmissions covers the files, the moves, the disclosures and the
@@ -565,13 +726,19 @@ func TestAuditTestRace(t *testing.T) {
 	two := "package a\n\nfunc TestOne(t *testing.T) {\n}\n\nfunc TestTwo(t *testing.T) {\n}\n"
 	one := "package a\n\nfunc TestOne(t *testing.T) {\n}\n"
 	moved := "package a\n\nfunc TestTwo(t *testing.T) {\n}\n"
-	for _, tc := range []struct{ name, after, dest string }{
+	for _, tc := range []struct {
+		name, after, dest string
+		moved             bool
+	}{
 		// The first whole-file read of a_test.go follows the inventory.
-		{"tracked destination", "-U1048576", "z_test.go"},
-		{"untracked destination", "ls-files", "new_test.go"},
+		{"tracked destination", "-U1048576", "z_test.go", true},
+		{"untracked destination", "ls-files", "new_test.go", true},
+		// Workers can share a tree: a write to another file proves nothing.
+		{"other tracked file", "-U1048576", "notes.txt", false},
+		{"other untracked file", "ls-files", "more.txt", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			f := newWeakFixture(t, map[string]string{"a_test.go": two, "z_test.go": "package a\n", "src/g.go": auditGuarded}, nil)
+			f := newWeakFixture(t, map[string]string{"a_test.go": two, "z_test.go": "package a\n", "notes.txt": "a\n", "src/g.go": auditGuarded}, nil)
 			f.repo.write(t, "a_test.go", one)
 			f.repo.write(t, "src/g.go", auditUnguarded)
 			guard := RemovedBehaviorOmission{Path: "src/g.go", OldLine: 4, Category: "if"}
@@ -589,8 +756,12 @@ func TestAuditTestRace(t *testing.T) {
 			env := f.repo.env.Clone()
 			env["PATH"] = bin
 			got, _, ok := AuditRemovedBehavior(context.Background(), env, f.sidecar, f.repo.tree, auditReport(), (&auditMatcher{}).match)
-			auditWantAvailable(t, got, ok, []RemovedBehaviorOmission{guard})
-			f.want(t, []RemovedBehaviorOmission{guard})
+			want := []RemovedBehaviorOmission{guard}
+			if !tc.moved {
+				want = append(want, removedAt("a_test.go", 6))
+			}
+			auditWantAvailable(t, got, ok, want)
+			f.want(t, want)
 		})
 	}
 }
@@ -612,6 +783,12 @@ func TestAuditTestHostileSource(t *testing.T) {
 		"src/test/java/BTest.java": "@Disabled ",
 		"test_e.py":                "@skip\n",
 		"test_f.py":                "def test_a():\n self.skipTest(\n",
+		"e.test.ts":                "describe('a',()=>{",
+		"f.test.ts":                "describe.skip('a',`${",
+		"g.test.ts":                "=/[",
+		"h_test.go":                "`",
+		"test_g.py":                "\"\"\" ",
+		"i.test.ts":                "if(a)t.skip();(",
 	} {
 		t.Run(path, func(t *testing.T) {
 			const small, factor, bound = 4 << 10, 16, 5

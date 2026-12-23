@@ -88,17 +88,20 @@ func undisclosedGuardTests(changes []guardTestChange, citations []reportscan.Beh
 // tells which of them moved.
 //
 // A skip is paired by the test that holds it: with the skips the same test had
-// before, in this file or in the one it came from. Only their number counts, not
-// their text or condition, so a new reason or a formatter is silent, and so is a
-// condition made wider. A skip on a test that is new in the change is silent: no
+// before, in this file or in the one it came from. Their number and their kind
+// count, not their text, so a new reason, a formatter or another condition is
+// silent. A skip that now runs always, or covers the whole test, and pairs only
+// with a conditional or partial one is reported. When the end of the test cannot
+// be told on one of the sides, nothing is reported about its skips. A skip on a test that is new in the change is silent: no
 // file loses a test of that name, so nothing got weaker. A suite or class with
-// only new tests is the same. The other skips that belong to no test pair by
-// title or text, also with a test that lost the same line to a helper. .only is
-// always reported.
+// only new tests is the same, and so is a helper in a file that is new. A skipped
+// suite or class pairs by its name and the names around it; a renamed one keeps
+// its skip. The other skips that belong to no test pair by text, also with a
+// test that lost the same line to a helper. .only is always reported.
 //
 // The reads are not one snapshot. When there is something to report, the
 // inventory and, when it was used, the list of untracked files are taken again,
-// and a difference makes the audit unavailable. A rewrite between the two that
+// and a difference in the test files makes the audit unavailable. A rewrite between the two that
 // keeps the line counts of every file is not seen.
 func collectGuardTests(ctx context.Context, env platform.Env, baseline guardDispatchBaseline) ([]guardTestChange, bool) {
 	inventory, ok := guardTestInventory(ctx, env, baseline)
@@ -146,15 +149,31 @@ func collectGuardTests(ctx context.Context, env platform.Env, baseline guardDisp
 	if len(changes) == 0 {
 		return changes, true
 	}
-	if again, ok := guardTestInventory(ctx, env, baseline); !ok || again != inventory {
+	if again, ok := guardTestInventory(ctx, env, baseline); !ok || !sameTestFiles(again, inventory) {
 		return nil, false
 	}
 	if listed {
-		if again, ok := guardUntracked(ctx, env, baseline.worktree); !ok || again != untracked {
+		if again, ok := guardUntracked(ctx, env, baseline.worktree); !ok || !sameTestFiles(again, untracked) {
 			return nil, false
 		}
 	}
 	return changes, true
+}
+
+// sameTestFiles compares the entries of two raw lists that name test files. Any
+// other file of a shared worktree may change during the audit. An entry of the
+// inventory has its path after the last of its two counts.
+func sameTestFiles(a, b string) bool {
+	tests := func(list string) []string {
+		return slices.DeleteFunc(strings.Split(list, "\x00"), func(entry string) bool {
+			relPath := entry
+			if fields := strings.SplitN(entry, "\t", 3); len(fields) == 3 {
+				relPath = fields[2]
+			}
+			return testLanguageOf(relPath) == nil
+		})
+	}
+	return slices.Equal(tests(a), tests(b))
 }
 
 // guardTestInventory is the raw numstat of the change, read whole.
@@ -211,8 +230,10 @@ func guardTestPaths(entries []guardNumstatEntry, dirty []string) (paths, others 
 // guardTestFile is the comparison of one file with itself. removed and added
 // are the declarations that found no partner in the file. skips are the lines
 // that disable a test that stayed. loose and lostLoose are the skips of no test
-// that only one side has. decls are the declarations of the new side in source
-// order, and stayed tells which of them found a partner.
+// that only one side has, and settled the ones of a suite that was in the file
+// before without its skip, so they came from nowhere else. decls are the declarations of the new side in source
+// order, and stayed tells which of them found a partner. fresh marks a file that
+// did not exist before.
 type guardTestFile struct {
 	path      string
 	removed   []testDecl
@@ -222,6 +243,8 @@ type guardTestFile struct {
 	lostLoose []testSkip
 	decls     []testDecl
 	stayed    []bool
+	settled   []testSkip
+	fresh     bool
 }
 
 // guardTestReaders is how many Git children read test files at the same time.
@@ -318,7 +341,7 @@ func guardTestSides(relPath, patch string) (before, after testSide, ok bool) {
 func compareTestSides(relPath string, before, after testSide) guardTestFile {
 	oldScan := scanTestSource(relPath, before.lines)
 	newScan := scanTestSource(relPath, after.lines)
-	file := guardTestFile{path: relPath, decls: newScan.decls, stayed: make([]bool, len(newScan.decls))}
+	file := guardTestFile{path: relPath, decls: newScan.decls, stayed: make([]bool, len(newScan.decls)), fresh: len(before.lines) == 0}
 
 	type place struct {
 		name string
@@ -353,8 +376,12 @@ func compareTestSides(relPath string, before, after testSide) guardTestFile {
 			freed = append(freed, decl.skips...)
 			continue
 		}
-		freed = append(freed, gainedSkips(decl.skips, newScan.decls[partner[i]].skips, after.peers)...)
-		for _, skip := range gainedSkips(newScan.decls[partner[i]].skips, decl.skips, before.peers) {
+		now := newScan.decls[partner[i]]
+		freed = append(freed, goneTexts(decl.skips, now.skips)...)
+		if decl.unsure || now.unsure {
+			continue
+		}
+		for _, skip := range gainedSkips(now.skips, decl.skips, before.peers) {
 			file.skips = append(file.skips, skip.line)
 		}
 	}
@@ -363,99 +390,235 @@ func compareTestSides(relPath string, before, after testSide) guardTestFile {
 			file.added = append(file.added, decl)
 		}
 	}
-	changed := func(skips []testSkip, side testSide) []testSkip {
-		return slices.DeleteFunc(slices.Clone(skips), func(skip testSkip) bool { return side.peers[skip.line-1] != 0 })
-	}
-	file.loose, file.lostLoose = unpairedSkips(changed(newScan.loose, after), changed(oldScan.loose, before))
-	file.loose = pulledOutSkips(file.loose, freed)
+	file.loose, file.settled, file.lostLoose = compareLooseSkips(oldScan, newScan, before, after)
+	file.loose = pulledOutSkips(file.loose, append(freed, oldScan.doubt...))
 	return file
 }
 
 // gainedSkips lists the skips by which now exceeds before, two states of one
-// test. The ones on a shared line pair first, then the same text, then the rest
-// in order. peers maps the lines of before, and is nil when the test came from
-// another file.
+// test. They pair inside their kind: first the ones on a shared line, then the
+// same text, then the rest in order. A conditional skip that is left may take
+// the place of one that ran always, because the test got no weaker; the other
+// way round is a gain. peers maps the lines of before, and is nil when the test
+// came from another file.
 func gainedSkips(now, before []testSkip, peers []int) []testSkip {
-	if len(now) <= len(before) {
+	if len(now) == 0 {
 		return nil
 	}
-	lines, texts := map[int]int{}, map[string]int{}
-	spare := len(before)
+	type line struct {
+		kind skipKind
+		n    int
+	}
+	type text struct {
+		kind skipKind
+		s    string
+	}
+	lines, texts := map[line]int{}, map[text]int{}
+	for _, skip := range now {
+		lines[line{skip.kind, skip.line}]++
+	}
+	shared := map[line]int{}
+	var spare [skipKinds]int
 	for _, old := range before {
 		if peers != nil && peers[old.line-1] != 0 {
-			lines[peers[old.line-1]]++
-		} else {
-			texts[old.text]++
+			if at := (line{old.kind, peers[old.line-1]}); lines[at] > 0 {
+				lines[at]--
+				shared[at]++
+				continue
+			}
 		}
+		texts[text{old.kind, old.text}]++
+		spare[old.kind]++
 	}
-	var left []testSkip
-	for _, skip := range now {
-		if lines[skip.line] > 0 {
-			lines[skip.line]--
-			spare--
-		} else {
-			left = append(left, skip)
-		}
-	}
-	left = slices.DeleteFunc(left, func(skip testSkip) bool {
-		if texts[skip.text] == 0 {
+	left := slices.DeleteFunc(slices.Clone(now), func(skip testSkip) bool {
+		at := line{skip.kind, skip.line}
+		if shared[at] == 0 {
 			return false
 		}
-		texts[skip.text]--
-		spare--
+		shared[at]--
 		return true
 	})
-	return left[spare:]
+	left = slices.DeleteFunc(left, func(skip testSkip) bool {
+		same := text{skip.kind, skip.text}
+		if texts[same] == 0 {
+			return false
+		}
+		texts[same]--
+		spare[skip.kind]--
+		return true
+	})
+	pair := func(from, to skipKind) {
+		left = slices.DeleteFunc(left, func(skip testSkip) bool {
+			if skip.kind != from || spare[to] == 0 {
+				return false
+			}
+			spare[to]--
+			return true
+		})
+	}
+	for kind := range skipKinds {
+		pair(kind, kind)
+	}
+	pair(skipSometimes, skipAlways)
+	return left
 }
 
-// unpairedSkips drops from both lists the skips that share a key, one for one.
-func unpairedSkips(now, before []testSkip) (gained, lost []testSkip) {
+// goneTexts lists the skips of before whose text is not in now, one for one.
+func goneTexts(before, now []testSkip) []testSkip {
 	count := map[string]int{}
-	for _, skip := range before {
-		count[skip.key()]++
-	}
 	for _, skip := range now {
-		if count[skip.key()] > 0 {
-			count[skip.key()]--
-		} else {
-			gained = append(gained, skip)
+		count[skip.text]++
+	}
+	return slices.DeleteFunc(slices.Clone(before), func(skip testSkip) bool {
+		if count[skip.text] == 0 {
+			return false
+		}
+		count[skip.text]--
+		return true
+	})
+}
+
+// compareLooseSkips compares the skips that no test holds. A suite or class
+// pairs by its key. What is left pairs again when it was only renamed: the old
+// key is gone, the new one was not there, and the name is the same (it moved
+// into another suite) or the place is. The other skips pair by their text, on
+// the lines that the patch changed.
+//
+// Only a suite that left the file can carry its skip to another file, and only
+// a suite that is new in the file can receive it; settled are the gains of the
+// suites that were there.
+func compareLooseSkips(oldScan, newScan testScan, before, after testSide) (gained, settled, lost []testSkip) {
+	split := func(skips []testSkip, side testSide) (suites, others []testSkip) {
+		for _, skip := range skips {
+			if skip.key != 0 {
+				suites = append(suites, skip)
+			} else if side.peers[skip.line-1] == 0 {
+				others = append(others, skip)
+			}
+		}
+		return suites, others
+	}
+	oldSuites, oldOthers := split(oldScan.loose, before)
+	newSuites, newOthers := split(newScan.loose, after)
+	gained, lost = pairSkips(newOthers, oldOthers, looseKey)
+	newSuites, oldSuites = pairSkips(newSuites, oldSuites, looseKey)
+
+	known := func(suites []testSuite) map[uint64]bool {
+		keys := map[uint64]bool{}
+		for _, suite := range suites {
+			keys[suite.key] = true
+		}
+		return keys
+	}
+	wasThere, isThere := known(oldScan.suites), known(newScan.suites)
+	oldSuites = slices.DeleteFunc(oldSuites, func(skip testSkip) bool { return isThere[skip.key] })
+	newSuites = slices.DeleteFunc(newSuites, func(skip testSkip) bool {
+		if wasThere[skip.key] {
+			settled = append(settled, skip)
+		}
+		return wasThere[skip.key]
+	})
+	newSuites, oldSuites = pairSkips(newSuites, oldSuites, func(skip testSkip) string { return skip.title })
+	oldPlaces, newPlaces := sharedAbove(before, false), sharedAbove(after, true)
+	for i := range oldSuites {
+		oldSuites[i].place = oldPlaces[oldSuites[i].line]
+	}
+	for i := range newSuites {
+		newSuites[i].place = newPlaces[newSuites[i].line]
+	}
+	newSuites, oldSuites = pairSkips(newSuites, oldSuites, func(skip testSkip) string { return strconv.Itoa(skip.place) })
+	return append(gained, newSuites...), settled, append(lost, oldSuites...)
+}
+
+// sharedAbove gives, for each 1-based line, the new-side number of the closest
+// line at or above it that both sides share. It names the place of a change.
+func sharedAbove(side testSide, isNew bool) []int {
+	places := make([]int, len(side.peers)+1)
+	for i, peer := range side.peers {
+		places[i+1] = places[i]
+		if peer != 0 {
+			if places[i+1] = peer; isNew {
+				places[i+1] = i + 1
+			}
 		}
 	}
-	for _, skip := range before {
-		if count[skip.key()] > 0 {
-			count[skip.key()]--
-			lost = append(lost, skip)
+	return places
+}
+
+// looseKey pairs a skip that no test holds: a suite by its identity, everything
+// else by the text of the line.
+func looseKey(skip testSkip) string {
+	if skip.key != 0 {
+		return "suite\x00" + strconv.FormatUint(skip.key, 16)
+	}
+	return "text\x00" + skip.text
+}
+
+// pairSkips compares two lists of loose skips key by key, as gainedSkips does
+// for one test, and returns what only one of them has.
+func pairSkips(now, before []testSkip, key func(testSkip) string) (gained, lost []testSkip) {
+	group := func(skips []testSkip) map[string][]testSkip {
+		groups := map[string][]testSkip{}
+		for _, skip := range skips {
+			groups[key(skip)] = append(groups[key(skip)], skip)
+		}
+		return groups
+	}
+	newGroups, oldGroups := group(now), group(before)
+	for name, skips := range newGroups {
+		gained = append(gained, gainedSkips(skips, oldGroups[name], nil)...)
+	}
+	for name, skips := range oldGroups {
+		if extra := len(skips) - len(newGroups[name]); extra > 0 {
+			lost = append(lost, skips[len(skips)-extra:]...)
 		}
 	}
+	byOffset := func(a, b testSkip) int { return a.offset - b.offset }
+	slices.SortStableFunc(gained, byOffset)
+	slices.SortStableFunc(lost, byOffset)
 	return gained, lost
 }
 
 // pulledOutSkips drops the skips of a helper that a test of the file had with
-// the same text and no longer has: the condition moved out of the test. A skip of
-// a suite or class is never one of them, because it reaches more tests.
+// the same text and no longer has: the condition moved out of the test. A skip
+// of a suite, a class or the file is never one of them, because it reaches more
+// tests, nor is one that lost its condition on the way.
 func pulledOutSkips(loose, freed []testSkip) []testSkip {
-	texts := map[string]int{}
+	type form struct {
+		kind skipKind
+		text string
+	}
+	forms := map[form]int{}
 	for _, skip := range freed {
-		texts[skip.text]++
+		forms[form{skip.kind, skip.text}]++
 	}
 	return slices.DeleteFunc(loose, func(skip testSkip) bool {
-		if skip.focus || skip.name != "" || skip.scope > 0 || texts[skip.text] == 0 {
+		if skip.kind == skipFocus || skip.scopeEnd > 0 {
 			return false
 		}
-		texts[skip.text]--
+		same := form{skip.kind, skip.text}
+		if forms[same] == 0 && skip.kind == skipSometimes {
+			same.kind = skipAlways
+		}
+		if forms[same] == 0 {
+			return false
+		}
+		forms[same]--
 		return true
 	})
 }
 
 // changedTests is what the whole change did to the test names: the names that a
-// file gained, and the skips that the tests a file lost had there.
+// file gained, and the skips that the tests a file lost had there. unsure are
+// the lost names whose skips are not all known.
 type changedTests struct {
-	added map[string]bool
-	lost  map[string][]testSkip
+	added  map[string]bool
+	lost   map[string][]testSkip
+	unsure map[string]bool
 }
 
 func newChangedTests(files []guardTestFile) *changedTests {
-	tests := &changedTests{added: map[string]bool{}, lost: map[string][]testSkip{}}
+	tests := &changedTests{added: map[string]bool{}, lost: map[string][]testSkip{}, unsure: map[string]bool{}}
 	tests.add(files)
 	return tests
 }
@@ -467,6 +630,7 @@ func (t *changedTests) add(files []guardTestFile) {
 		}
 		for _, decl := range file.removed {
 			t.lost[decl.name] = append(t.lost[decl.name], decl.skips...)
+			t.unsure[decl.name] = t.unsure[decl.name] || decl.unsure
 		}
 	}
 }
@@ -475,6 +639,19 @@ func (t *changedTests) add(files []guardTestFile) {
 func (t *changedTests) isNew(name string) bool {
 	_, lost := t.lost[name]
 	return !lost
+}
+
+// gained lists the skips that a test new in its file did not have where it came
+// from: its focus only, when it is new in the change.
+func (t *changedTests) gained(decl testDecl) []testSkip {
+	if decl.unsure || t.unsure[decl.name] {
+		return nil
+	}
+	skips := gainedSkips(decl.skips, t.lost[decl.name], nil)
+	if t.isNew(decl.name) {
+		skips = slices.DeleteFunc(skips, func(skip testSkip) bool { return skip.kind != skipFocus })
+	}
+	return skips
 }
 
 // unexplainedRemoval reports whether a removed name is still in no other file
@@ -500,7 +677,7 @@ func (t *changedTests) skippedNewTest(files []guardTestFile) bool {
 			}
 		}
 		for _, skip := range file.loose {
-			if skip.scope > 0 {
+			if skip.scopeEnd > 0 {
 				return true
 			}
 		}
@@ -546,7 +723,7 @@ func (t *changedTests) addUntracked(ctx context.Context, baseline guardDispatchB
 			if !moved[decl.name] {
 				continue
 			}
-			gained := gainedSkips(decl.skips, t.lost[decl.name], nil)
+			gained := slices.DeleteFunc(t.gained(decl), func(skip testSkip) bool { return skip.kind == skipFocus })
 			if len(gained) == 0 || atDispatch {
 				enabled[decl.name] = true
 			} else if _, found := disabled[decl.name]; !found {
@@ -593,18 +770,15 @@ func (t *changedTests) changes(files []guardTestFile, proven bool) []guardTestCh
 		}
 		lines := slices.Clone(file.skips)
 		for _, decl := range file.added {
-			if t.isNew(decl.name) {
-				continue
-			}
-			for _, skip := range gainedSkips(decl.skips, t.lost[decl.name], nil) {
+			for _, skip := range t.gained(decl) {
 				lines = append(lines, skip.line)
 			}
 		}
 		var loose []testSkip
-		loose, lost = unpairedSkips(file.loose, lost)
+		loose, lost = pairSkips(file.loose, lost, looseKey)
 		weakened := t.weakenedBefore(file)
-		for _, skip := range loose {
-			if !newSuite(file, skip, weakened) {
+		for _, skip := range append(loose, file.settled...) {
+			if !newScope(file, skip, weakened) {
 				lines = append(lines, skip.line)
 			}
 		}
@@ -629,17 +803,21 @@ func (t *changedTests) weakenedBefore(file guardTestFile) []int {
 	return counts
 }
 
-// newSuite reports a skipped suite or class that holds tests, all of them new
-// in the change.
-func newSuite(file guardTestFile, skip testSkip, weakened []int) bool {
-	if skip.focus || skip.scope == 0 {
+// newScope reports a skip outside the tests that weakens nothing: every test in
+// its suite, class or file is new in the change. A file that did not exist needs
+// no test there, so a new helper is silent with it.
+func newScope(file guardTestFile, skip testSkip, weakened []int) bool {
+	if skip.kind == skipFocus {
 		return false
 	}
 	offset := func(end int) int {
 		return sort.Search(len(file.decls), func(i int) bool { return file.decls[i].at >= end })
 	}
-	first, last := offset(skip.offset), offset(skip.scope)
-	return last > first && weakened[last] == weakened[first]
+	first, last := offset(skip.scopeFrom), offset(skip.scopeEnd)
+	if last < first {
+		last = first
+	}
+	return weakened[last] == weakened[first] && (last > first || file.fresh)
 }
 
 // readGuardUntracked reads one regular file of at most limit bytes, refusing a
