@@ -1,6 +1,8 @@
 package cli
 
 import (
+	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 )
@@ -55,4 +57,41 @@ func makeCopyFoldersWritable(dir *os.Root, name string) (changed bool) {
 		}
 	}
 	return changed
+}
+
+// renameCopyEntry is the rename of a copy's top folder; tests replace it to
+// refuse what macOS 15 refuses.
+var renameCopyEntry = (*os.Root).Rename
+
+// renameCopyFolder renames the folder from to to inside dir. macOS up to 15
+// refuses to rename a folder that the user cannot write, even beside itself:
+// the folder then gets u+rwx for the rename and its own mode back right after.
+// The mode goes back because the removal that follows has to fail first on a
+// closed folder: only then it runs the second decision, which sees what the
+// folder hid (removeVerifiedCopy). When it cannot go back, the rename is undone.
+func renameCopyFolder(dir *os.Root, from, to string) error {
+	err := renameCopyEntry(dir, from, to)
+	if !errors.Is(err, fs.ErrPermission) {
+		return err
+	}
+	info, statErr := dir.Lstat(from)
+	if statErr != nil || !info.IsDir() || info.Mode().Perm()&0o700 == 0o700 || !copyFolderOwned(info) {
+		return err
+	}
+	keep := info.Mode() & (fs.ModePerm | fs.ModeSetuid | fs.ModeSetgid | fs.ModeSticky)
+	if !openCopyFolder(dir, from, info, keep|0o700) {
+		return err
+	}
+	if err = renameCopyEntry(dir, from, to); err != nil {
+		openCopyFolder(dir, from, info, keep)
+		return err
+	}
+	if openCopyFolder(dir, to, info, keep) {
+		return nil
+	}
+	err = errors.New("the mode of its folder cannot be restored")
+	if back := renameCopyEntry(dir, to, from); back != nil {
+		return fmt.Errorf("%w, and it stays as %s: %v", err, to, back)
+	}
+	return err
 }

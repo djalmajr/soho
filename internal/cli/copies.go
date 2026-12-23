@@ -486,7 +486,7 @@ func renameToDiscard(resolved string, parentInfo fs.FileInfo) (string, error) {
 		if _, err := root.Lstat(originMarkerPath(name)); !errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		if err := root.Rename(base, name); err != nil {
+		if err := renameCopyFolder(root, base, name); err != nil {
 			return "", err
 		}
 		if info, err := root.Lstat(originMarkerPath(base)); err == nil && info.Mode().IsRegular() {

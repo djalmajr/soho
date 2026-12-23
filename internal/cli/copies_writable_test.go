@@ -4,6 +4,7 @@ package cli
 
 import (
 	"errors"
+	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
@@ -775,5 +776,81 @@ func TestCopiesHiddenByAReadOnlyEmptyGit(t *testing.T) {
 				t.Fatalf("code=%d retried=%v out=%q err=%q lstat=%v; want removed=%v", code, retried, out, errOut, err, empty)
 			}
 		})
+	}
+}
+
+// refuseClosedRename makes a rename refuse what macOS 15 refuses: a folder
+// that the user cannot write. Later versions and Linux allow it.
+func refuseClosedRename(t *testing.T) *int {
+	t.Helper()
+	refused := 0
+	old := renameCopyEntry
+	t.Cleanup(func() { renameCopyEntry = old })
+	renameCopyEntry = func(dir *os.Root, from, to string) error {
+		if info, err := dir.Lstat(from); err == nil && info.Mode().Perm()&0o200 == 0 {
+			refused++
+			return &os.LinkError{Op: "renameat", Old: from, New: to, Err: fs.ErrPermission}
+		}
+		return old(dir, from, to)
+	}
+	return &refused
+}
+
+// Where a closed folder cannot be renamed, copies release still removes the
+// copy, and still keeps the one whose closed top folder hid a .git: the
+// second decision runs because the mode went back after the rename.
+func TestCopiesReleaseWhereAClosedFolderCannotBeRenamed(t *testing.T) {
+	needModeBits(t)
+	for _, mode := range []fs.FileMode{0o500, 0} {
+		t.Run(fmt.Sprintf("removed %o", mode), func(t *testing.T) {
+			f, copy := newWritableFixture(t)
+			argv := removalPaths["copies release"](t, f, copy)
+			lockFolders(t, mode, copy)
+			refused := refuseClosedRename(t)
+			code, out, errOut := f.run(t, f.env, argv...)
+			left, _ := filepath.Glob(copy + "*")
+			if code != 0 || !strings.Contains(out, "removed ") || len(left) != 0 || *refused != 1 {
+				t.Fatalf("code=%d out=%q err=%q left=%v refused=%d; want the copy removed after one refused rename", code, out, errOut, left, *refused)
+			}
+		})
+		t.Run(fmt.Sprintf("kept %o", mode), func(t *testing.T) {
+			f, copy := newWritableFixture(t)
+			argv := removalPaths["copies release"](t, f, copy)
+			writeFileAt(t, filepath.Join(copy, ".git"), "gitdir: /elsewhere\n", time.Now())
+			lockFolders(t, mode, copy)
+			refuseClosedRename(t)
+			code, out, errOut := f.run(t, f.env, argv...)
+			left := findCopy(t, copy)
+			if left != "" {
+				_ = os.Chmod(left, 0o700)
+			}
+			if _, err := os.Stat(filepath.Join(left, ".git")); code == 0 || left == "" || err != nil || !strings.Contains(out+errOut, "contains a .git") {
+				t.Fatalf("code=%d out=%q err=%q left=%q stat=%v; want the copy kept for its .git", code, out, errOut, left, err)
+			}
+		})
+	}
+}
+
+// The mode goes back after the rename, in both directions.
+func TestRenameCopyFolderGivesTheModeBack(t *testing.T) {
+	needModeBits(t)
+	parent := t.TempDir()
+	if err := os.Mkdir(filepath.Join(parent, "copy"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockFolders(t, 0o500, filepath.Join(parent, "copy"))
+	refuseClosedRename(t)
+	dir, err := os.OpenRoot(parent)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer dir.Close()
+	for _, step := range [][2]string{{"copy", "discard"}, {"discard", "copy"}} {
+		if err := renameCopyFolder(dir, step[0], step[1]); err != nil {
+			t.Fatal(err)
+		}
+		if info, err := dir.Lstat(step[1]); err != nil || info.Mode().Perm() != 0o500 {
+			t.Fatalf("%s: mode=%v err=%v; want 0500", step[1], info, err)
+		}
 	}
 }
