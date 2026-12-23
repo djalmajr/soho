@@ -12,6 +12,7 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"slices"
 	"strings"
 	"syscall"
 	"testing"
@@ -307,6 +308,8 @@ func TestLifecycleWindowsCancelKillsOwnedJob(t *testing.T) {
 // quotes, a trailing quote, a lone backslash, and the empty argument. The
 // environment block is explicit (CREATE_UNICODE_ENVIRONMENT), so the child
 // sees exactly the requested entries — nothing inherited, nothing dropped.
+// The one exception is PROCESSOR_ARCHITECTURE: Windows on ARM adds it to
+// every new process, also with an explicit block (SOH-990).
 func TestLifecycleWindowsStartupEnvAndArgs(t *testing.T) {
 	scratch := lifecycleScratch(t)
 	echoBin := lifecycleEchoBinary(t, scratch)
@@ -376,6 +379,10 @@ func TestLifecycleWindowsStartupEnvAndArgs(t *testing.T) {
 		k, v, _ := strings.Cut(e, "=")
 		wantEnv[k] = v
 	}
+	gotEnv = slices.DeleteFunc(gotEnv, func(e string) bool {
+		k, v, _ := strings.Cut(e, "=")
+		return k == "PROCESSOR_ARCHITECTURE" && (v == "ARM64" || v == "AMD64")
+	})
 	if len(gotEnv) != len(wantEnv) {
 		t.Fatalf("env length = %d (%v), want %d (%v)", len(gotEnv), gotEnv, len(wantEnv), wantEnv)
 	}
