@@ -159,7 +159,7 @@ func TestTestLayerEntries(t *testing.T) {
 	}
 }
 
-// TestLayerNestedEvidence covers SOH-962: a list line indented deeper than the
+// TestLayerNestedEvidence covers SOH-962: a list line indented under the
 // last layer line is evidence of that layer, for the counts and the entries.
 func TestLayerNestedEvidence(t *testing.T) {
 	unit, lint := LayerEntry{Name: "unit", Result: "PASS"}, LayerEntry{Name: "lint", Result: "PASS"}
@@ -175,13 +175,20 @@ func TestLayerNestedEvidence(t *testing.T) {
 		{name: "a nested bullet that looks like a layer", body: "- unit: PASS\n  - unit: FAIL: on the first run\n  - race: PASS\n- lint: PASS\n", entries: []LayerEntry{unit, lint}},
 		{name: "every item indented the same", body: "  - unit: PASS\n  - lint: PASS\n  - race\n", entries: []LayerEntry{unit, lint}, unmarked: 1, firstUnmarked: "- race"},
 		{name: "two levels of evidence", body: "- unit: PASS\n    - a\n  - b\n      - c\n- lint: PASS\n", entries: []LayerEntry{unit, lint}},
-		{name: "tabs and spaces mixed", body: "- unit: PASS\n\t- a\n  \t- b\n - c\n- lint: PASS\n", entries: []LayerEntry{unit, lint}},
+		{name: "tabs and spaces mixed", body: "- unit: PASS\n\t- a\n  \t- b\n- lint: PASS\n", entries: []LayerEntry{unit, lint}},
 		{name: "a tab equals four columns", body: "\t- unit: PASS\n    - lint: PASS\n  \t- race\n", entries: []LayerEntry{unit, lint}, unmarked: 1, firstUnmarked: "- race"},
 		{name: "other markers and a table as evidence", body: "* unit: PASS\n  1. first\n  2) second\n  + third\n  | a | b |\n  | - | - |\n+ lint: PASS\n", entries: []LayerEntry{unit, lint}},
 		{name: "top-level numbered and table rows still warn", body: "- unit: PASS\n  - a\n1. race\n| x | y |\n- lint: PASS\n", entries: []LayerEntry{unit, lint}, unmarked: 2, firstUnmarked: "1. race"},
 		{name: "CRLF", body: "- unit: PASS\r\n  - log: a.log\r\n- lint: PASS\r\n", entries: []LayerEntry{unit, lint}},
 		{name: "evidence after a blank line", body: "- unit: PASS\n\n  - log: a.log\n\n- lint: PASS\n", entries: []LayerEntry{unit, lint}},
 		{name: "a paragraph between two layers", body: "- unit: PASS\n  - log: a.log\n\nThe second one:\n\n- lint: PASS\n  - log: b.log\n", entries: []LayerEntry{unit, lint}},
+		{name: "a paragraph starts a new list", body: "- unit: PASS\n\nFrontend:\n\n  - lint: PASS\n    - log: b.log\n  - race\n", entries: []LayerEntry{unit, lint}, unmarked: 1, firstUnmarked: "- race"},
+		{name: "a paragraph without blank lines starts one too", body: "- unit: PASS\nFrontend:\r\n  - lint: PASS\n", entries: []LayerEntry{unit, lint}},
+		{name: "an unindented fence starts a new list", body: "- unit: PASS\n```\nout\n```\n  - lint: PASS\n", entries: []LayerEntry{unit, lint}},
+		{name: "an indented paragraph keeps the list", body: "- unit: PASS\n\n  Runs:\n\n  - log: a.log\n- lint: PASS\n", entries: []LayerEntry{unit, lint}},
+		{name: "a list that starts indented and moves left", body: "  - unit: PASS\n- lint: PASS\n  - log: a.log\n", entries: []LayerEntry{unit, lint}},
+		{name: "one column more is a sibling", body: "- unit: PASS\n - lint: PASS\n - race\n", entries: []LayerEntry{unit, lint}, unmarked: 1, firstUnmarked: "- race"},
+		{name: "two columns more is evidence", body: " - unit: PASS\n   - race\n - lint: PASS\n", entries: []LayerEntry{unit, lint}},
 		{name: "a fence in the evidence", body: "- unit: PASS\n  ```\n- race\n  ```\n  - log: a.log\n- lint: PASS\n", entries: []LayerEntry{unit, lint}},
 		{name: "a second section starts its own level", body: "- unit: PASS\n\n## Test layers\n\n  - lint: PASS\n", entries: []LayerEntry{unit, lint}},
 	} {
@@ -193,6 +200,24 @@ func TestLayerNestedEvidence(t *testing.T) {
 			}
 			if entries := TestLayerEntries(text); !reflect.DeepEqual(entries, tc.entries) {
 				t.Errorf("entries: %+v, want %+v", entries, tc.entries)
+			}
+		})
+	}
+}
+
+// TestLayerFailureStaysVisible settles the two shapes that hid a failing layer
+// in the first version of SOH-962: a stray column and a list after a paragraph.
+func TestLayerFailureStaysVisible(t *testing.T) {
+	for name, body := range map[string]string{
+		"one column":         "- unit: PASS\n - e2e: FAIL: x\n",
+		"after a paragraph":  "- unit: PASS\n\nFrontend:\n\n  - e2e: FAIL: x\n",
+		"after a table":      "| layer | result |\n| --- | --- |\n- unit: PASS\n- e2e: FAIL: x\n",
+		"in a list set left": "    - unit: PASS\n  - e2e: FAIL: x\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := TestLayers("## Test layers\n\n" + body)
+			if got.Pass != 1 || got.Fail != 1 || !reflect.DeepEqual(got.NonPass, []LayerResult{{Name: "e2e", Result: "FAIL"}}) {
+				t.Fatalf("%+v", got)
 			}
 		})
 	}

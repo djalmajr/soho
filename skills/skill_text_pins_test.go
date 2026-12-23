@@ -84,7 +84,7 @@ func TestReportFormsWaitAccepts(t *testing.T) {
 				mutant,
 				"one line that names the log of the whole section",
 				"- <layer>: PASS|FAIL|NOT RUN|BLOCKED|n/a|CI-only",
-				"goes in bullets indented under its line",
+				"goes in bullets indented under its line by two columns or more",
 			} {
 				if !strings.Contains(strings.ToLower(string(data)), strings.ToLower(want)) {
 					t.Errorf("%s misses %q", rel, want)

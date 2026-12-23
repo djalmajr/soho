@@ -35,7 +35,7 @@ Omit this section when the task removed no condition, behavior guard or assertio
 
 ## Test layers
 
-Omit this section when the project has no `VALIDATION.md`. Otherwise, one top-level bullet per layer in the form `- <layer>: PASS|FAIL|NOT RUN|BLOCKED|n/a|CI-only`, with `: <reason>` after FAIL, NOT RUN, BLOCKED and CI-only. Evidence of a layer (commands, logs) goes in bullets indented under its line; `wait` skips them.
+Omit this section when the project has no `VALIDATION.md`. Otherwise, one top-level bullet per layer in the form `- <layer>: PASS|FAIL|NOT RUN|BLOCKED|n/a|CI-only`, with `: <reason>` after FAIL, NOT RUN, BLOCKED and CI-only. Evidence of a layer (commands, logs) goes in bullets indented under its line by two columns or more; `wait` skips them.
 
 ## Obligation mutants
 

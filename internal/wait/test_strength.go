@@ -31,6 +31,7 @@ import (
 	"slices"
 	"strconv"
 	"strings"
+	"unicode"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
@@ -182,27 +183,42 @@ var (
 	// testStrengthResultRE matches a result word right after an arrow, past
 	// spaces, emphasis and other marks (few, so a run of arrows stays cheap).
 	testStrengthResultRE = regexp.MustCompile(`(?i)^[^\pL\pN→]{0,16}(killed|survived|not[ \t]+killed|not[ \t-]+run)\b`)
-	// testStrengthKilledByRE matches the text after the word killed when it
-	// names a test: `by`, then the name in backticks, at once or after words
-	// that end in one that introduces a name ("both", "the regression test",
-	// "two subtests of").
-	// A backtick span after a parenthesis or a sentence end is something else.
-	testStrengthKilledByRE = regexp.MustCompile("(?i)^[ \t]+by[ \t]+(?:(?:[^`().;:]*[ \t,])?(?:both|and|or|of|all|each|the|new|named|(?:sub)?tests?|cases?)[,:]?[ \t]+)?`+([^`]*[\\pL\\pN][^`]*)`")
+	testStrengthByRE     = regexp.MustCompile(`(?i)\bby\b`)
+	testStrengthSpanRE   = regexp.MustCompile("`+([^`]+)`+")
+	// testStrengthSentenceEndRE matches the end of the statement that names the
+	// killing test; a code span after it is about something else.
+	testStrengthSentenceEndRE = regexp.MustCompile(`[.;!?][ \t]`)
+	// testStrengthDenialRE matches a denial right before a span: "not by the",
+	// "none of", "no test named", "not a test".
+	testStrengthDenialRE = regexp.MustCompile(`(?i)\b(?:(?:not|nor|never)[ \t]+by\b[^,;:()]*|(?:not|no|none|neither|nor|without|instead|rather|não|nem|nenhum|nenhuma)(?:[ \t]+(?:than|of|by|in|the|an?|any|one|single|new|named|both|either|(?:sub)?tests?|cases?|por|pel[oa]s?|d[eoa]s?|os?|as|testes?))*[ \t]*[(\[]?)$`)
+	testStrengthButRE    = regexp.MustCompile(`(?i)\bbut\b`)
+	// testStrengthJoinerRE matches the text between two spans of one list, where
+	// a denial of the first covers the second.
+	testStrengthJoinerRE = regexp.MustCompile(`(?i)^[ \t]*(?:,|and|or|nor)*[ \t]*(?:and|or|nor)?[ \t]*$`)
+	// testStrengthCommandRE matches a span that is a command, not a name: an
+	// option, or a program with arguments, after any VAR=value. The programs
+	// that are also English words need an argument of a command, so a test
+	// title such as "make sure it closes" stays a name.
+	testStrengthCommandRE     = regexp.MustCompile(`^(?:-|(?:[A-Z_][A-Z0-9_]*=\S*[ \t]+)+\S|(?:go|gofmt|npm|npx|pnpm|yarn|bun|bunx|deno|tsc|cargo|rustc|python3?|pytest|uv|pip|git|gh|docker|kubectl|bash|zsh|sh|soho|hc|gradle|\./gradlew|mvn|dotnet|swift|xcodebuild|vitest|jest|playwright|biome|eslint|golangci-lint|staticcheck|grep|rg|sed|curl)[ \t]+\S|make[ \t]+(?:-\S.*|[\w./-]+)$|node[ \t]+(?:-|\S+\.[cm]?[jt]s\b))`)
+	testStrengthTestFuncRE    = regexp.MustCompile(`^Test[\p{Lu}\d_]`)
+	testStrengthLogWordOnlyRE = regexp.MustCompile(`(?i)^(?:logs?|<[^<>]*\blog\b[^<>]*>)$`)
 	// testStrengthFormNoteRE matches prose that describes the columns of the
 	// items ("behavior → mutation → killed by → log").
 	testStrengthFormNoteRE = regexp.MustCompile(`(?i)^[ \t]+by[ \t]*(?:→|->)`)
-	// testStrengthLogFileRE matches a *.log file name, never a call such as
-	// console.log(x).
-	testStrengthLogFileRE = regexp.MustCompile(`(?i)[^\s.]\.log(?:$|[^\pL\pN_(])`)
-	testStrengthLogWordRE = regexp.MustCompile(`(?i)(?:^|[^\pL\pN_.])logs?\b`)
-	testStrengthNoLogRE   = regexp.MustCompile(`(?i)\b(?:no|not|without|missing)\b`)
-	// testStrengthPathRE matches a path beside the word log: a backtick span
-	// with a separator or a dot, a rooted or ./ path, a folder with its
-	// trailing slash, or a text file.
-	testStrengthPathRE = regexp.MustCompile("(?i)`[^`]*[/\\\\.][^`]*`|(?:^|[\\s(])(?:[.~]{0,2}/\\S+|\\S+/(?:$|[\\s.,;)]))|\\S\\.(?:txt|out|jsonl?)\\b")
-	// testStrengthLogNoteRE matches a parenthesized single token that stands
-	// for a log: (`log`), (<log path>), (out/e1).
-	testStrengthLogNoteRE = regexp.MustCompile("(?i)\\([ \t]*`?(?:<[^<>()]*log[^<>()]*>|[^\\s()`]*(?:log|[/\\\\])[^\\s()`]*)`?[ \t]*\\)")
+	// testStrengthLogFileRE matches a path that ends like a log, never a call
+	// such as console.log(x) nor a folder.
+	testStrengthLogFileRE = regexp.MustCompile(`(?i)[^\s.]\.(?:log|txt|out)(?:$|[^\pL\pN_(/\\])`)
+	// testStrengthReportDirRE matches a path in the report folder of a soho
+	// state directory.
+	testStrengthReportDirRE = regexp.MustCompile("(?:^|[^\\pL\\pN_])\\.soho[/\\\\](?:[^\\s`]*[/\\\\])?reports[/\\\\][^\\s`]")
+	// testStrengthLogIntroRE matches the word log that introduces a path: "Logs:
+	// `out/`", "the logs are in ./mut/". The word inside a path introduces none.
+	testStrengthLogIntroRE = regexp.MustCompile("(?i)(?:^|[\\s(\\[_])logs?(?:[^`/\\\\.;]{0,80}?(?:[:=]|\\b(?:in|at|is|are|to|under|files?|paths?|folder|dir|directory|em)[ \t])|[ \t])[ \t]*[(\\[]?(?:`([^`]*[/\\\\.][^`]*)`|((?:[.~]{0,2}/|[^\\s`/]+/)[^\\s`]*|[^\\s`]+\\.jsonl?\\b))")
+	testStrengthNoLogRE    = regexp.MustCompile(`(?i)\b(?:no|not|without|missing)\b`)
+	testStrengthSourceRE   = regexp.MustCompile(`(?i)\.(?:go|[cm]?[jt]sx?|py|rs|rb|sh|java|kt|swift|c|h|cc|cpp|cs|md|ya?ml|toml|css|html?)(?:$|[^\pL\pN_])`)
+	// testStrengthLogNoteRE matches a parenthesized word that stands for a log:
+	// (`log`), (<log path>).
+	testStrengthLogNoteRE = regexp.MustCompile("(?i)\\([ \t]*`?(?:logs?|<[^<>()]*\\blog\\b[^<>()]*>)`?[ \t]*\\)")
 )
 
 // testStrengthSection returns the content lines of the level-2 ATX section
@@ -379,7 +395,7 @@ type testStrengthItem struct {
 	mutated  bool // the mutation is not empty
 	result   bool // an arrow is followed by a result word
 	killed   bool // that word is killed
-	named    bool // `by` and a test in backticks follow it
+	named    bool // `by` and a test in backticks follow it (testStrengthNamesTest)
 	logged   bool // a log follows it
 }
 
@@ -408,11 +424,49 @@ func testStrengthParseItem(line string) (item testStrengthItem, ok bool) {
 	item.killed = strings.EqualFold(word.text, "killed")
 	if item.killed {
 		tail := strings.TrimLeft(strings.ReplaceAll(remainder[word.end:], "*", ""), "`_")
-		by := testStrengthKilledByRE.FindStringSubmatch(tail)
-		item.named = by != nil && !testStrengthLogFileRE.MatchString(by[1])
+		item.named = testStrengthNamesTest(tail)
 		item.logged = testStrengthNamesLog(tail) || testStrengthLogNoteRE.MatchString(tail)
 	}
 	return item, true
+}
+
+// testStrengthNamesTest reports whether the text after the word killed names
+// the killing test: after `by`, a span in backticks that is a name, with any
+// words, brackets or parentheses around them. A command, a log and a span
+// denied right before it name no test, and the search goes on to the next
+// span until the sentence ends.
+func testStrengthNamesTest(tail string) bool {
+	by, denied, end := false, false, 0
+	for _, span := range testStrengthSpanRE.FindAllStringSubmatchIndex(tail, -1) {
+		gap := tail[end:span[0]]
+		if testStrengthSentenceEndRE.MatchString(gap) {
+			return false
+		}
+		by = by || testStrengthByRE.MatchString(gap)
+		// "not by hand but by `T`" denies only what comes before the but.
+		near := gap
+		if but := testStrengthButRE.FindAllStringIndex(gap, -1); but != nil {
+			near = gap[but[len(but)-1][1]:]
+		}
+		denied = testStrengthDenialRE.MatchString(near) || denied && testStrengthJoinerRE.MatchString(gap)
+		if by && !denied && testStrengthIsName(tail[span[2]:span[3]]) {
+			return true
+		}
+		end = span[1]
+	}
+	return false
+}
+
+// testStrengthIsName reports whether a code span can be the name of a test:
+// it has a letter or a digit and is neither a command nor a log.
+func testStrengthIsName(span string) bool {
+	span = strings.TrimSpace(span)
+	if testStrengthTestFuncRE.MatchString(span) {
+		return true
+	}
+	return strings.IndexFunc(span, func(r rune) bool { return unicode.IsLetter(r) || unicode.IsDigit(r) }) >= 0 &&
+		!testStrengthCommandRE.MatchString(span) && !testStrengthLogWordOnlyRE.MatchString(span) &&
+		!testStrengthLogFileRE.MatchString(span) && !testStrengthReportDirRE.MatchString(span)
 }
 
 // testStrengthResultWindow bounds the bytes read after one arrow, so a line
@@ -470,11 +524,22 @@ func testStrengthCodeSpans(line string) [][2]int {
 	return spans
 }
 
-// testStrengthNamesLog reports whether a text names a log: a *.log file, or
-// the word log beside a path and without a negation.
+// testStrengthNamesLog reports whether a text names a log: a path that ends
+// like a log or is in the report folder, or the word log introducing a path
+// that is not a source file, without a negation.
 func testStrengthNamesLog(line string) bool {
-	return testStrengthLogFileRE.MatchString(line) ||
-		testStrengthLogWordRE.MatchString(line) && testStrengthPathRE.MatchString(line) && !testStrengthNoLogRE.MatchString(line)
+	if testStrengthLogFileRE.MatchString(line) || testStrengthReportDirRE.MatchString(line) {
+		return true
+	}
+	if testStrengthNoLogRE.MatchString(line) {
+		return false
+	}
+	for _, m := range testStrengthLogIntroRE.FindAllStringSubmatch(line, -1) {
+		if !testStrengthSourceRE.MatchString(m[1] + m[2]) {
+			return true
+		}
+	}
+	return false
 }
 
 // testStrengthBehaviorBound is the excerpt bound one named behavior keeps:

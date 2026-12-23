@@ -114,6 +114,7 @@ func TestLayerEntries(text string) []LayerEntry {
 	for _, raw := range strings.Split(text, "\n") {
 		if open := fenceOpen.FindStringSubmatch(raw); !inFence && open != nil {
 			inFence, fenceChar, fenceLen = true, open[1][0], len(open[1])
+			level.skips(raw, strings.TrimSpace(raw))
 			continue
 		}
 		if inFence {
@@ -128,7 +129,7 @@ func TestLayerEntries(text string) []LayerEntry {
 			inSection = strings.TrimSpace(trim[m[0]:]) == "## Test layers"
 			continue
 		}
-		if !inSection || layerIsStructuralRow(trim) || !layerIsListLine(trim) || level.nested(raw) {
+		if !inSection || level.skips(raw, trim) {
 			continue
 		}
 		var probe TestLayersResult

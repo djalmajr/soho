@@ -579,8 +579,8 @@ type TestLayersResult struct {
 // FAIL, NOT RUN, BLOCKED and CI-only need a reason with at least one letter or digit
 // after ": ", ". ", " — ", " – " or " (", and PASS and n/a accept an ignored note
 // after the same separators. A parenthesized text closes with ")". Any
-// other list line in the section is unmarked, except one indented deeper than
-// the last layer line, which is evidence of that layer and is skipped
+// other list line in the section is unmarked, except one indented by two
+// columns or more than the last layer line, which is evidence of that layer and is skipped
 // (layerLevel); the section ends at the
 // next # or ## title. The form is exact on purpose: the report is not prose,
 // so a formatted or free-text line is never a result.
@@ -592,6 +592,7 @@ func TestLayers(text string) TestLayersResult {
 	for _, raw := range strings.Split(text, "\n") {
 		if open := fenceOpen.FindStringSubmatch(raw); !inFence && open != nil {
 			inFence, fenceChar, fenceLen = true, open[1][0], len(open[1])
+			level.skips(raw, strings.TrimSpace(raw))
 			continue
 		}
 		if inFence {
@@ -612,7 +613,7 @@ func TestLayers(text string) TestLayersResult {
 		if !inSection {
 			continue
 		}
-		if layerIsStructuralRow(trim) || !layerIsListLine(trim) || level.nested(raw) {
+		if level.skips(raw, trim) {
 			continue
 		}
 		if !parseLayerLine(trim, &out) {
@@ -634,11 +635,18 @@ type layerLevel struct {
 	indent int
 }
 
-// nested reports whether a list line is evidence of the last layer line:
-// indented deeper than it. Any other list line, with a result or not, is the
-// new last layer line, so a list indented as a whole still counts whole. A tab
-// advances to the next multiple of four columns.
-func (l *layerLevel) nested(raw string) bool {
+// skips reports whether a line of the section is no layer line: prose, a
+// table separator, or a list line nested under the last layer line, which is
+// its evidence. Nested means indented by two columns or more than it; one
+// column more is a sibling, as Markdown shows it. Any other list line, with a
+// result or not, is the new last layer line, so a list indented as a whole
+// still counts whole. An unindented line that is no list line ends the list,
+// and the next list line sets the level again. A tab advances to the next
+// multiple of four columns.
+func (l *layerLevel) skips(raw, trim string) bool {
+	if trim == "" || layerIsStructuralRow(trim) {
+		return true
+	}
 	indent := 0
 	for _, r := range raw {
 		if !unicode.IsSpace(r) {
@@ -650,7 +658,13 @@ func (l *layerLevel) nested(raw string) bool {
 			indent++
 		}
 	}
-	if l.seen && indent > l.indent {
+	if !layerIsListLine(trim) {
+		if indent == 0 {
+			*l = layerLevel{}
+		}
+		return true
+	}
+	if l.seen && indent >= l.indent+2 {
 		return true
 	}
 	l.seen, l.indent = true, indent
