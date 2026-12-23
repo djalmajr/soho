@@ -704,3 +704,76 @@ func TestCopiesHiddenContentNamedThroughALink(t *testing.T) {
 		t.Fatalf("code=%d out=%q err=%q stat=%v; want the snapshot kept", code, out, errOut, err)
 	}
 }
+
+// The registry line of another worker's hidden copy leaves the registry
+// between the two tries; the copy is still there, so it is still kept.
+func TestCopiesHiddenCopyWhoseLineLeavesMidway(t *testing.T) {
+	needModeBits(t)
+	c := newHiddenCase(t, "release")
+	own := c.f.copiesRows(t)
+	keep := hideOthersCopy(t, c.f, c.copy, c.copy, 0)
+	onRemoveRetry(t, func(_ string, repaired bool) {
+		if !repaired {
+			c.f.writeCopies(t, own)
+		}
+	})
+	code, out, errOut := c.f.run(t, c.f.env, c.argv...)
+	if _, err := os.Stat(filepath.Join(c.copy, keep)); code != 0 || err != nil || !strings.Contains(errOut, "registered by other") {
+		t.Fatalf("code=%d out=%q err=%q stat=%v; want the copy of the other worker kept", code, out, errOut, err)
+	}
+}
+
+// The folder that holds the copy is replaced between the two tries. The
+// checks read by path and would judge the clean copy in the new folder,
+// while the removal still points at the old one.
+func TestCopiesHiddenCopyInAFolderThatMoved(t *testing.T) {
+	needModeBits(t)
+	f, made := newWritableFixture(t)
+	f.writeRoster(t, copiesRosterRow("worker", "p-worker"), copiesRosterRow("other", "p-other"))
+	shared, moved := filepath.Join(f.tmp, "shared"), filepath.Join(f.tmp, "moved")
+	copy := filepath.Join(shared, "copy")
+	if err := errors.Join(os.Mkdir(shared, 0o700), os.Rename(made, copy)); err != nil {
+		t.Fatal(err)
+	}
+	argv := removalPaths["release"](t, f, copy)
+	keep := hideOthersCopy(t, f, copy, copy, 0)
+	onRemoveRetry(t, func(_ string, repaired bool) {
+		if repaired {
+			if err := errors.Join(os.Rename(shared, moved), os.MkdirAll(copy, 0o700)); err != nil {
+				t.Fatal(err)
+			}
+		}
+	})
+	code, out, errOut := f.run(t, f.env, argv...)
+	_, err := os.Stat(filepath.Join(moved, "copy", keep))
+	_, newErr := os.Stat(copy)
+	if code != 0 || err != nil || newErr != nil || !strings.Contains(errOut, "changed after the check") {
+		t.Fatalf("code=%d out=%q err=%q old=%v new=%v; want both copies kept", code, out, errOut, err, newErr)
+	}
+}
+
+// gc removes a mutation copy with an empty git layout; a read-only .git
+// only makes it take the second try, which decides with the same exception.
+// A layout with an object in it is a repository and stays.
+func TestCopiesHiddenByAReadOnlyEmptyGit(t *testing.T) {
+	needModeBits(t)
+	for _, empty := range []bool{true, false} {
+		t.Run(map[bool]string{true: "empty", false: "with an object"}[empty], func(t *testing.T) {
+			f, copy := gcEmptyGitFixture(t, "mutation-copy", func(t *testing.T, _ *copiesFixture, copy string) {
+				gitDir := filepath.Join(copy, ".git")
+				writeGitInitLayout(t, gitDir)
+				if !empty {
+					writeFileAt(t, filepath.Join(gitDir, "objects", "ab", "cdef"), "object", time.Now())
+				}
+				lockFolders(t, 0o500, gitDir)
+			})
+			retried := false
+			onRemoveRetry(t, func(string, bool) { retried = true })
+			code, out, errOut := f.run(t, f.env, "gc", "--yes")
+			_, err := os.Lstat(copy)
+			if code != 0 || retried != empty || os.IsNotExist(err) != empty || strings.Contains(out, "contains a .git") == empty {
+				t.Fatalf("code=%d retried=%v out=%q err=%q lstat=%v; want removed=%v", code, retried, out, errOut, err, empty)
+			}
+		})
+	}
+}

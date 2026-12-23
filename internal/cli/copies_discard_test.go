@@ -8,6 +8,7 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
@@ -183,5 +184,53 @@ func TestGcUnregisteredListsTheTerminalsOnce(t *testing.T) {
 				t.Fatalf("listings: none=%d one=%d four=%d; want one more for any number of copies", none, one, four)
 			}
 		})
+	}
+}
+
+// A process registered while gc runs, from a terminal that opened after gc
+// listed the terminals for the copies, belongs to a live terminal: gc lists
+// again before it stops processes. One whose terminal is gone is stopped.
+func TestGcUnregisteredListingIsNotReusedForProcesses(t *testing.T) {
+	f := newProcsFixture(t)
+	hcHkInstall(t, f.env, f.fakeDir, nil)
+	rules := func(terminals string) []fakecli.Rule {
+		return []fakecli.Rule{
+			{Argv: []string{"get", "p-worker", "--json"}, ArgvPrefix: true, Stdout: hcHkCaller},
+			{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[` + terminals + `]}`},
+		}
+	}
+	setHcRules(t, f.fakeDir, rules(`{"address":"p-worker"}`))
+	copy := filepath.Join(f.env["TMPDIR"], "orphan")
+	if err := os.Mkdir(copy, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// Owner "-" makes gc look its terminal up: the first listing runs here.
+	if err := core.WriteCopies(f.state, []core.CopyRow{{Path: copy, Owner: "-", Pane: "t8", Created: "2020-01-01T00:00:00Z", Source: "-", Origin: "add"}}); err != nil {
+		t.Fatal(err)
+	}
+	fresh, orphan := f.sleeper(t), f.sleeper(t)
+	row := func(pid int, terminal string) core.ProcRow {
+		started, name, running := platform.ProcInfo(pid, f.env)
+		if !running {
+			t.Fatalf("process %d is not running", pid)
+		}
+		return core.ProcRow{Pid: pid, Started: started, Name: name, Owner: "-", Pane: terminal, Created: core.FrictionISO(platform.Now())}
+	}
+	f.writeProcs(t, row(orphan, "t8"))
+	old := removeCopyHook
+	t.Cleanup(func() { removeCopyHook = old })
+	removeCopyHook = func(string) {
+		f.writeProcs(t, row(orphan, "t8"), row(fresh, "t9"))
+		setHcRules(t, f.fakeDir, rules(`{"address":"p-worker"},{"address":"t9"}`))
+	}
+	code, out, errOut := f.run(t, "gc", "--yes")
+	if _, err := os.Lstat(copy); code != 0 || !os.IsNotExist(err) {
+		t.Fatalf("code=%d out=%q err=%q lstat=%v; want the orphan copy removed", code, out, errOut, err)
+	}
+	if _, _, live := platform.ProcStartIdentity(fresh, f.env); live != platform.ProcRunning {
+		t.Fatalf("out=%q err=%q; gc stopped the process of a live terminal", out, errOut)
+	}
+	if rows := f.procsRows(t); len(rows) != 1 || rows[0].Pid != fresh || !strings.Contains(out, fmt.Sprintf("stopped process %d ", orphan)) {
+		t.Fatalf("rows=%v out=%q err=%q; want only the orphan stopped", rows, out, errOut)
 	}
 }
