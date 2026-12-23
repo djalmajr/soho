@@ -47,7 +47,7 @@ func OwnedReadingPrompt(prompt, body, sd, agent, workerCwd, cwd string, amend bo
 		}
 	}
 	aliases, _ := ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
-	paths, needed := gittree.OwnedReading(body, tree, ownedBriefSectionLines(body, aliases), previous, env)
+	paths, needed := gittree.OwnedReading(body, tree, aliases["Owned files"], previous, env)
 	if !needed {
 		return prompt
 	}

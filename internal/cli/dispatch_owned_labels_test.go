@@ -110,7 +110,7 @@ func TestOwnedPathsSharedTokenDecision(t *testing.T) {
 	// F1: '?' is a glob character, so a root-level wildcard crosses the file
 	// it matches even beside another path.
 	glob := dja661OverlapFixture(t,
-		func(string) string { return "`tool?` and `go.mod`" },
+		func(string) string { return "- `tool?` and `go.mod`" },
 		func(string) string { return "- `tool1`" })
 	if !strings.Contains(glob, "owns files that 'peer' is still editing: tool?") {
 		t.Fatalf("question glob did not cross tool1: %s", glob)
@@ -130,14 +130,14 @@ func TestOwnedPathsSharedTokenDecision(t *testing.T) {
 			if err := os.WriteFile(filepath.Join(root, "Dockerfile"), []byte("fixture\n"), 0o600); err != nil {
 				t.Fatal(err)
 			}
-			return "`Dockerfile` and `go.mod`"
+			return "- `Dockerfile` and `go.mod`"
 		},
 		func(string) string { return "- `Dockerfile`" })
 	if !strings.Contains(withEntry, "owns files that 'peer' is still editing: Dockerfile") {
 		t.Fatalf("a real root entry did not cross: %s", withEntry)
 	}
 	without := dja661OverlapFixture(t,
-		func(string) string { return "`ai.openChat` and `go.mod`" },
+		func(string) string { return "- `ai.openChat` and `go.mod`" },
 		func(string) string { return "- ai.openChat" })
 	if strings.Contains(without, "owns files") {
 		t.Fatalf("an identifier without a root entry crossed: %s", without)

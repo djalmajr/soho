@@ -15,7 +15,7 @@ func TestSoh961OwnedLintModes(t *testing.T) {
 	for _, tc := range []struct{ name, item, want string }{
 		{"qualifier", "dir/ (test files)", "Owned files: 'dir/ (test files)' is not one path alone; soho reads: dir/ (the whole folder)"},
 		{"prose", "dir/ only the tests", "'dir/ only the tests' is not one path alone"},
-		{"comma list", "dir/a.go, b.go, c.go", "'- dir/a.go' '- dir/b.go' '- dir/c.go'"},
+		{"comma list", "dir/a.go, b.go, c.go", "'- `dir/a.go`' '- `dir/b.go`' '- `dir/c.go`'"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			file, _ := scopeFixtureBrief(t, repo, []string{tc.item}, nil)
@@ -59,7 +59,58 @@ func TestSoh961OwnedLintWithoutTree(t *testing.T) {
 	}
 	_, env := ownedLintTree(t)
 	got := BriefLintFindings(brief, scopeLintCtx(), env, BriefLintOptions{})
-	if !strings.Contains(got.MissingMessage, "'dir/ (test files)' is not one path alone") || !strings.Contains(got.MissingMessage, "'- dir/*test*'") {
+	if !strings.Contains(got.MissingMessage, "'dir/ (test files)' is not one path alone") || !strings.Contains(got.MissingMessage, "'- `dir/*test*`'") {
 		t.Fatalf("MissingMessage = %q", got.MissingMessage)
+	}
+}
+
+// Lines outside a list: the lint asks for a list and never refuses, and a
+// sentence that names a file is silent and adds no path to any reader.
+func TestSoh961OwnedLinesOutsideAList(t *testing.T) {
+	repo, env := scopeFixtureRepo(t, map[string]string{"dir/a.go": "x", "dir/b.go": "x", "dir/main_test.go": "x"})
+	lint := func(section string) BriefLintResult {
+		t.Helper()
+		file, _ := scopeFixtureBrief(t, repo, []string{"dir/a.go"}, nil)
+		raw, err := os.ReadFile(file)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if strings.Count(string(raw), "- dir/a.go\n") != 1 {
+			t.Fatalf("fixture changed: %s", raw)
+		}
+		if err := os.WriteFile(file, []byte(strings.Replace(string(raw), "- dir/a.go\n", section+"\n", 1)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return BriefLintFindings(file, scopeLintCtx(), env, BriefLintOptions{})
+	}
+	env["SOHO_BRIEF_LINT"] = "strict"
+	got := lint("dir/a.go\n`dir/b.go`")
+	if all := strings.Join(got.Warnings, "\n"); !strings.Contains(all, "the section has no list") || !strings.Contains(all, "'- `dir/a.go`' '- `dir/b.go`'") {
+		t.Fatalf("warnings = %q, want the request for a list", got.Warnings)
+	}
+	if got.MissingMessage != "" || len(got.UnseenPaths) != 0 {
+		t.Fatalf("strict refuses: %q %q", got.MissingMessage, got.UnseenPaths)
+	}
+	got = lint("- dir/a.go\n\nDo not edit `dir/main_test.go`: another worker owns it.")
+	if all := got.MissingMessage + strings.Join(got.Warnings, "\n"); strings.Contains(all, "Owned files:") || strings.Contains(all, "main_test") {
+		t.Fatalf("the sentence was read: %q", all)
+	}
+	body := "Read-only: dir/main_test.go\n\n## Owned files\n- dir/a.go\n\nDo not edit `dir/main_test.go`.\n"
+	if facts := briefSliceSizeFacts(body, nil, repo); facts.Paths != 1 {
+		t.Errorf("slice size counts %d paths, want 1", facts.Paths)
+	}
+	if owned := scopeOwnedItems(body, nil, repo); strings.Join(owned, "|") != "dir/a.go" {
+		t.Errorf("scope check reads %q", owned)
+	}
+	if faults := readOnlyLintFindings("b.md", body, nil, repo); len(faults) != 0 {
+		t.Errorf("read-only overlap: %q", faults)
+	}
+}
+
+// An inherited section passes on its items, not its sentences.
+func TestSoh961OwnedInheritDropsProse(t *testing.T) {
+	entries, _ := inheritOwnedEntries("## Owned files\n- `dir/a.go`,\n  `dir/b.go`\n\nOnly `dir/c.go` has another owner.\ndir/d.go\n", nil)
+	if got := strings.Join(entries, "|"); got != "- `dir/a.go`, `dir/b.go`" {
+		t.Fatalf("entries = %q", got)
 	}
 }

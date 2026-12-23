@@ -22,25 +22,25 @@ func TestDispatchBaseDefinitionOwnedAssignment(t *testing.T) {
 		// The verified historical pattern: "B =" at the end of a prose line
 		// and the parent on the next line is the assignment's value, not an
 		// owned path; the real path on the assignment line stays owned.
-		body := "## Owned files\nSomente `B/verifier/checks.go`, tests in that folder\ne new proofs. B =\n`/work/base`.\nPreserve baseline before editing.\n"
+		body := "## Owned files\n- `B/verifier/checks.go`, tests in that folder\ne new proofs. B =\n`/work/base`.\nPreserve baseline before editing.\n"
 		if got, want := ownedPaths(body, nil), []string{"B/verifier/checks.go"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("owned paths=%v, want %v", got, want)
 		}
 	})
 	t.Run("ownedPaths: a same-line assignment keeps the other real paths on the line owned", func(t *testing.T) {
-		body := "## Owned files\n- `internal/a.go` B = `/work/base`\n- `internal/b.go`\nB = `/work/base`, keep `internal/n.go`\n- `internal/o.go`\n"
+		body := "## Owned files\n- `internal/a.go` B = `/work/base`\n- `internal/b.go`\n- `internal/n.go`, B = `/work/base`\n- `internal/o.go`\n"
 		if got, want := ownedPaths(body, nil), []string{"internal/a.go", "internal/b.go", "internal/n.go", "internal/o.go"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("owned paths=%v, want %v", got, want)
 		}
 	})
 	t.Run("ownedPaths: a next-line assignment consumes only the value span", func(t *testing.T) {
-		body := "## Owned files\n- `internal/a.go`\ne new proofs. B =\n`/work/base` and `internal/c.go`\n- `internal/d.go`\n"
+		body := "## Owned files\n- `internal/a.go`, new proofs. B =\n  `/work/base` and `internal/c.go`\n- `internal/d.go`\n"
 		if got, want := ownedPaths(body, nil), []string{"internal/a.go", "internal/c.go", "internal/d.go"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("owned paths=%v, want %v", got, want)
 		}
 	})
 	t.Run("ownedPaths: CRLF around the assignment and its value", func(t *testing.T) {
-		body := "## Owned files\r\nSomente `B/verifier/checks.go`, tests in that folder\r\ne new proofs. B =\r\n`/work/base`.\r\nPreserve baseline before editing.\r\n"
+		body := "## Owned files\r\n- `B/verifier/checks.go`, tests in that folder\r\ne new proofs. B =\r\n`/work/base`.\r\nPreserve baseline before editing.\r\n"
 		if got, want := ownedPaths(body, nil), []string{"B/verifier/checks.go"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("owned paths=%v, want %v", got, want)
 		}
@@ -53,8 +53,8 @@ func TestDispatchBaseDefinitionOwnedAssignment(t *testing.T) {
 	})
 	t.Run("ownedPaths: a digit-leading token is not a bare ASCII identifier", func(t *testing.T) {
 		for _, token := range []string{"1B", "99BASE", "2_base"} {
-			body := "## Owned files\n" + token + " = `/work/base`\n"
-			if got, want := ownedPaths(body, nil), []string{"/work/base"}; !reflect.DeepEqual(got, want) {
+			body := "## Owned files\n- `internal/z.go` " + token + " = `/work/base`\n"
+			if got, want := ownedPaths(body, nil), []string{"internal/z.go", "/work/base"}; !reflect.DeepEqual(got, want) {
 				t.Fatalf("invalid identifier %q suppressed real ownership: %v", token, got)
 			}
 		}
@@ -62,10 +62,10 @@ func TestDispatchBaseDefinitionOwnedAssignment(t *testing.T) {
 	t.Run("ownedPaths: the ASCII tail of a non-ASCII token is not an identifier", func(t *testing.T) {
 		for _, token := range []string{"ÁB", "BÁC", "ñ_base", "B٣C"} {
 			for _, body := range []string{
-				"## Owned files\n" + token + " = `/work/base`\n",
-				"## Owned files\n" + token + " =\n`/work/base`\n",
+				"## Owned files\n- `internal/z.go` " + token + " = `/work/base`\n",
+				"## Owned files\n- `internal/z.go` " + token + " =\n  `/work/base`\n",
 			} {
-				if got, want := ownedPaths(body, nil), []string{"/work/base"}; !reflect.DeepEqual(got, want) {
+				if got, want := ownedPaths(body, nil), []string{"internal/z.go", "/work/base"}; !reflect.DeepEqual(got, want) {
 					t.Fatalf("token %q suppressed real ownership in %q: %v", token, body, got)
 				}
 			}
@@ -96,7 +96,7 @@ func TestDispatchBaseDefinitionOwnedAssignment(t *testing.T) {
 		}
 	})
 	t.Run("ownedPaths: the pending assignment stops at a deeper heading and does not reach past it", func(t *testing.T) {
-		body := "## Owned files\ne new proofs. B =\n### detail\n`/work/base`\n- `internal/i.go`\n"
+		body := "## Owned files\ne new proofs. B =\n### detail\n- `/work/base`\n- `internal/i.go`\n"
 		if got, want := ownedPaths(body, nil), []string{"/work/base", "internal/i.go"}; !reflect.DeepEqual(got, want) {
 			t.Fatalf("owned paths=%v, want %v", got, want)
 		}
@@ -107,9 +107,9 @@ func TestDispatchBaseDefinitionOwnedAssignment(t *testing.T) {
 			body string
 			want []string
 		}{
-			{"a == comparison keeps the following span owned", "## Owned files\nif x == 1 then `internal/j.go`\n", []string{"internal/j.go"}},
+			{"a == comparison keeps the following span owned", "## Owned files\n- `internal/i.go` if x == `internal/j.go`\n", []string{"internal/i.go", "internal/j.go"}},
 			{"unquoted text after = does not pend for the next line", "## Owned files\nnote B = /work/base\n`internal/k.go`\n", []string{"internal/k.go"}},
-			{"an excluded line with an assignment does not pend", "## Owned files\nexceto B =\n`internal/l.go`\n", []string{"internal/l.go"}},
+			{"an excluded line with an assignment does not pend", "## Owned files\nexceto B =\n- `internal/l.go`\n", []string{"internal/l.go"}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

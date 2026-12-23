@@ -51,10 +51,14 @@ func TestSoh961OwnedItemsThatPassStaySilent(t *testing.T) {
 		"a backticked path with a space": "- `my docs/a.md`",
 		"an em dash in the name":         "- `a — b.go`",
 		"a label":                        "- Owned: `dir/a.go`",
+		"a new file":                     "- `dir/a.go` (new)",
+		"a new file, in words":           "- dir/a.go (new file) — the parser",
+		"a new file in Portuguese":       "- dir/a.go (Novo).",
+		"a path in the note":             "- dir/a.go — like `dir/b.go` and dir/c.go",
+		"only the note names a path":     "- helpers — `x.go`",
 		"a windows path":                 `- C:\repo\dir\a.go`,
 		"an absolute path in the tree":   "- " + filepath.ToSlash(root) + "/dir/a.go",
 		"prose has its own message":      "- the tests of the parser",
-		"a plain line is not an item":    "dir/a.go and dir/b.go",
 	} {
 		t.Run(name, func(t *testing.T) {
 			if got, _ := OwnedItemFinding(line, root); got != "" {
@@ -71,23 +75,31 @@ func TestSoh961OwnedItemFindings(t *testing.T) {
 		want       []string // pieces of the message
 		not        []string
 	}{
-		{"test files", "- dir/ (test files)", []string{"'dir/ (test files)'", "soho reads: dir/ (the whole folder)", "'- dir/*_test.go'", "'- dir/ — test files'"}, nil},
-		{"tests of two kinds, one nested", "- web/ (tests)", []string{"'- web/*.test.ts'", "'- web/**/*.spec.ts'"}, nil},
-		{"tests in a folder without any", "- plain/ (tests)", []string{"'- plain/*test*'"}, []string{"_test.go"}},
+		{"test files", "- dir/ (test files)", []string{"'dir/ (test files)'", "soho reads: dir/ (the whole folder)", "'- `dir/*_test.go`'", "'- `dir/` — test files'"}, nil},
+		{"tests of two kinds, one nested", "- web/ (tests)", []string{"'- `web/*.test.ts`'", "'- `web/**/*.spec.ts`'"}, nil},
+		{"tests in a folder without any", "- plain/ (tests)", []string{"'- `plain/*test*`'"}, []string{"_test.go"}},
 		{"a folder without its slash", "- dir (tests)", nil, nil},
-		{"prose after a folder", "- dir/ only the tests", []string{"'dir/ only the tests'", "soho reads: dir/ (the whole folder)", "'- dir/ — only the tests'"}, []string{"*_test.go"}},
-		{"a parenthesis after a file", "- a.go (new)", []string{"'a.go (new)'", "soho reads: a.go;", "'- a.go — new'"}, []string{"whole folder"}},
-		{"a hyphen in place of the em dash", "- dir/a.go - the fix", []string{"soho reads: dir/a.go;", "'- dir/a.go — the fix'"}, nil},
-		{"an en dash in place of the em dash", "- dir/a.go – the fix", []string{"'- dir/a.go — the fix'"}, nil},
-		{"a parenthesis before the em dash", "- `dir/a.go` (new) — the fix", []string{"'- dir/a.go — new; the fix'"}, nil},
-		{"a note after a route group", "- app/(group)/page.tsx (new)", []string{"soho reads: app/(group)/page.tsx;", "'- app/(group)/page.tsx — new'"}, nil},
-		{"three bare names in one folder", "- dir/a.go, b.go, c.go", []string{"names more than one path", "'- dir/a.go' '- dir/b.go' '- dir/c.go'"}, nil},
-		{"three full paths", "- dir/a.go, dir/b.go, dir/c.go", []string{"'- dir/a.go' '- dir/b.go' '- dir/c.go'"}, nil},
-		{"commas without spaces", "- dir/a.go,b.go,c.go", []string{"soho reads: dir/a.go,b.go,c.go;", "'- dir/a.go' '- dir/b.go' '- dir/c.go'"}, nil},
-		{"separate backticks", "- `dir/a.go`, `b.go`", []string{"'- dir/a.go' '- dir/b.go'"}, nil},
-		{"a bare name that is not in the folder", "- dir/a.go, gone.go", []string{"'- dir/a.go' '- gone.go'"}, []string{"dir/gone.go"}},
-		{"a file without an extension", "- dir/a.go, Makefile", []string{"soho reads: dir/a.go;", "'- dir/a.go' '- dir/Makefile'"}, nil},
-		{"a folder and a file", "- dir/ and plain/a.go", []string{"'- dir/' '- plain/a.go'"}, nil},
+		{"prose after a folder", "- dir/ only the tests", []string{"'dir/ only the tests'", "soho reads: dir/ (the whole folder)", "'- `dir/` — only the tests'"}, []string{"*_test.go"}},
+		{"a parenthesis after a file", "- a.go (one call site)", []string{"'a.go (one call site)'", "soho reads: a.go;", "'- `a.go` — one call site'"}, []string{"whole folder"}},
+		{"a hyphen in place of the em dash", "- dir/a.go - the fix", []string{"soho reads: dir/a.go;", "'- `dir/a.go` — the fix'"}, nil},
+		{"an en dash in place of the em dash", "- dir/a.go – the fix", []string{"'- `dir/a.go` — the fix'"}, nil},
+		{"a parenthesis before the em dash", "- `dir/a.go` (parser) — the fix", []string{"'- `dir/a.go` — parser; the fix'"}, nil},
+		{"a note after a route group", "- app/(group)/page.tsx (route)", []string{"soho reads: app/(group)/page.tsx;", "'- `app/(group)/page.tsx` — route'"}, nil},
+		{"three bare names in one folder", "- dir/a.go, b.go, c.go", []string{"names more than one path", "'- `dir/a.go`' '- `dir/b.go`' '- `dir/c.go`'"}, nil},
+		{"three full paths", "- dir/a.go, dir/b.go, dir/c.go", []string{"'- `dir/a.go`' '- `dir/b.go`' '- `dir/c.go`'"}, nil},
+		{"commas without spaces", "- dir/a.go,b.go,c.go", []string{"soho reads: dir/a.go,b.go,c.go;", "'- `dir/a.go`' '- `dir/b.go`' '- `dir/c.go`'"}, nil},
+		{"separate backticks", "- `dir/a.go`, `b.go`", []string{"'- `dir/a.go`' '- `dir/b.go`'"}, nil},
+		{"a bare name that is not in the folder", "- dir/a.go, gone.go", []string{"'- `dir/a.go`' '- `gone.go`'"}, []string{"dir/gone.go"}},
+		{"a file without an extension", "- dir/a.go, Makefile", []string{"soho reads: dir/a.go;", "'- `dir/a.go`' '- `dir/Makefile`'"}, nil},
+		{"a folder and a file", "- dir/ and plain/a.go", []string{"'- `dir/`' '- `plain/a.go`'"}, nil},
+		{"a parenthesis with a plain path", "- dir/a.go (see plain/a.go)", []string{"soho reads: dir/a.go, plain/a.go;", "write one path per item"}, []string{"'- "}},
+		{"a plain path before a backticked one", "- dir/a.go and `dir/b.go`", []string{"soho reads: dir/b.go;"}, []string{"'- "}},
+		{"a link", "- [dir/a.go](dir/a.go)", []string{"with the Markdown around the path", "'- `dir/a.go`'"}, nil},
+		{"a bold path", "- **dir/a.go**", []string{"soho reads: **dir/a.go**, with the Markdown", "'- `dir/a.go`'"}, []string{"'- `**"}},
+		{"a bold span", "- **`dir/a.go`**", []string{"soho reads: dir/a.go;", "'- `dir/a.go`'"}, nil},
+		{"an italic span", "- *`dir/a.go`* the fix", []string{"'- `dir/a.go` — the fix'"}, nil},
+		{"a checkbox", "- [ ] dir/a.go", []string{"soho reads: dir/a.go;", "'- `dir/a.go`'"}, nil},
+		{"words before a colon", "- Everything else is forbidden: `dir/a.go`", []string{"soho reads: dir/a.go; the other words do not limit it"}, nil},
 		{"a path with a space outside backticks", "- docs only/a.md", []string{"soho reads: only/a.md;", "'- `docs only/a.md`'"}, nil},
 	}
 	for _, tc := range cases {
@@ -116,11 +128,11 @@ func TestSoh961OwnedItemFindings(t *testing.T) {
 // The line a finding offers must itself pass: pasted back, it is one path.
 func TestSoh961OwnedSuggestedLinesPass(t *testing.T) {
 	root := soh961Tree(t, "dir/a.go", "dir/a_test.go", "dir/b.go", "docs only/a.md")
-	for _, line := range []string{"- dir/ (test files)", "- dir/a.go (new) — x", "- dir/a.go, b.go", "- docs only/a.md", "- `my docs/b.md` (new)", "- `a, b.go` (new)"} {
+	for _, line := range []string{"- dir/ (test files)", "- dir/a.go (x) — y", "- dir/a.go, b.go", "- docs only/a.md", "- `my docs/b.md` (x)", "- `a, b.go` (x)"} {
 		got, _ := OwnedItemFinding(line, root)
 		offered := 0
 		for _, piece := range strings.Split(got, "'") {
-			if strings.HasPrefix(piece, "- ") {
+			if strings.HasPrefix(piece, "- `") {
 				offered++
 				if again, _ := OwnedItemFinding(piece, root); again != "" {
 					t.Errorf("%q offers %q, which is itself refused: %q", line, piece, again)
@@ -138,12 +150,12 @@ func TestSoh961OwnedSuggestedLinesPass(t *testing.T) {
 func TestSoh961OwnedFindingIsBoundedAndEscaped(t *testing.T) {
 	root := soh961Tree(t, "tree/a.go", "outside_test.go")
 	tree := filepath.Join(root, "tree")
-	got, _ := OwnedItemFinding("- a.go (\x1b[31m\x07 "+strings.Repeat("y", 5000)+")", tree)
+	got, _ := OwnedItemFinding("- a.go (\x1b[31m\x07 "+strings.Repeat("y", 60)+strings.Repeat(" y", 5000)+")", tree)
 	if got == "" || strings.ContainsAny(got, "\x1b\x07\n") || len([]rune(got)) > 600 {
 		t.Fatalf("finding = %d runes, %q", len([]rune(got)), got)
 	}
 	many := "- a.go" + strings.Repeat(", src/b.go", 500)
-	if got, _ = OwnedItemFinding(many, tree); strings.Count(got, "'- ") > 20 || !strings.Contains(got, "and 481 more") {
+	if got, _ = OwnedItemFinding(many, tree); strings.Contains(got, "'- ") || !strings.Contains(got, "and 481 more") {
 		t.Fatalf("finding lists too much: %q", got)
 	}
 	if got, _ = OwnedItemFinding("- ../ (tests)", tree); strings.Contains(got, "_test.go") {
@@ -164,12 +176,16 @@ func TestSoh961OwnedReading(t *testing.T) {
 		{"template comments", "<!-- One path: `src/lib/{a,b}.ts` is two. -->\n- dir/a.go", nil, nil},
 		{"a qualifier", "- dir/ (test files)\n- x/y.go", nil, []string{"dir/", "x/y.go"}},
 		{"a comma list", "- dir/a.go, x/b.go", nil, []string{"dir/a.go", "x/b.go"}},
-		{"a path in a note", "- dir/a.go — like dir/b.go", nil, []string{"dir/a.go", "dir/b.go"}},
+		{"a path in a note", "- dir/a.go — like dir/b.go", nil, nil},
+		{"a new file", "- dir/a.go (new)", nil, nil},
+		{"a sentence that forbids a file", "- dir/a.go\n\nDo not edit `dir/main_test.go`: another worker owns it.", nil, nil},
+		{"a wrapped note", "- dir/a.go — the fix,\n  like `dir/b.go`", nil, nil},
+		{"a wrapped second path", "- `dir/a.go`,\n  `dir/b.go`", nil, []string{"dir/a.go", "dir/b.go"}},
 		{"an item without a path", "- the parser tests\n- dir/a.go", nil, []string{"dir/a.go"}},
 		{"a nested bullet", "- dir/\n  - only the tests", nil, []string{"dir/"}},
 		{"an inherited list", "- inherit: previous brief\n- dir/a.go", []string{"old/x.go", "dir/a.go"}, []string{"dir/a.go", "old/x.go"}},
 		{"inherit with nothing before", "- inherit: previous brief", nil, nil},
-		{"an absolute path beside a note", "- " + filepath.ToSlash(root) + "/dir/a.go (new)", nil, []string{"dir/a.go"}},
+		{"an absolute path beside a note", "- " + filepath.ToSlash(root) + "/dir/a.go (parser)", nil, []string{"dir/a.go"}},
 		{"nothing readable", "- (see the card)", nil, nil},
 	}
 	for _, tc := range cases {
@@ -225,12 +241,173 @@ func TestSoh961OwnedPathCovers(t *testing.T) {
 // An empty-scope word that starts a path is a path in the lint and the audit.
 func TestSoh961OwnedEmptyScopeWords(t *testing.T) {
 	for item, want := range map[string][]string{
-		"- n/a": {}, "- None.": {}, "- nada": {}, "- nada/x.go": {"nada/x.go"}, "- none.go": {"none.go"},
+		"- n/a": {}, "- None.": {}, "- nada": {}, "- n/a: see x/y.go": {}, "- None — see x/y.go": {}, "- none-of-these": {},
+		"- nada/x.go": {"nada/x.go"}, "- none.go": {"none.go"}, "- none_test.go": {"none_test.go"}, "- nothing-to-do.md": {"nothing-to-do.md"},
+		"- `none_test.go`": {"none_test.go"}, "- `nothing-to-do.md` — x": {"nothing-to-do.md"}, "- n/a-notes.md": {"n/a-notes.md"},
 	} {
 		tokens, _ := OwnedItemLintTokensAnchored(item, "")
 		audit := OwnedSectionPaths([]string{item}, "")
 		if !reflect.DeepEqual(append([]string{}, tokens...), want) || !reflect.DeepEqual(audit, want) {
 			t.Errorf("%q: lint %q, audit %q, want %q", item, tokens, audit, want)
 		}
+	}
+}
+
+// Rule 1: only list items own files. Each want is written by hand.
+func TestSoh961OwnedProseOwnsNothing(t *testing.T) {
+	for _, tc := range []struct {
+		name, section string
+		want          []string
+	}{
+		{"before the list", "The parser lives in `dir/p.go`.\n\n- dir/a.go", []string{"dir/a.go"}},
+		{"between two items", "- dir/a.go\nDo not edit `dir/main_test.go`.\n- dir/b.go", []string{"dir/a.go", "dir/b.go"}},
+		{"after the list", "- dir/a.go\n\nDo not edit `dir/main_test.go`: another worker owns it.", []string{"dir/a.go"}},
+		{"everything else is forbidden", "- dir/a.go\nEverything else is forbidden: `x.go`", []string{"dir/a.go"}},
+		{"a prose section", "Everything else is forbidden: `x.go`", nil},
+		{"a path line beside a list", "- dir/a.go\n\ndir/b.go", []string{"dir/a.go"}},
+		{"a path line before a list under a deeper heading", "dir/b.go\n### More\n- dir/a.go", []string{"dir/a.go"}},
+		{"a wrapped note", "- `dir/a.go` — long,\n  see `dir/b.go`\n- dir/c.go", []string{"dir/a.go", "dir/c.go"}},
+		{"a wrapped aside", "- `dir/a.go` (only the part\n  that `dir/b.go` calls)", []string{"dir/a.go"}},
+		{"a wrapped second path", "- `dir/a.go`,\n  `dir/b.go`", []string{"dir/a.go", "dir/b.go"}},
+		{"an indented line after a blank one", "- dir/a.go\n\n  See `dir/b.go`.", []string{"dir/a.go"}},
+		{"a wrapped directive", "- new tests\n  for `dir/b.go`", []string{"\x00new tests"}},
+		{"only plain path lines", "dir/a.go\n`dir/b.go`\ndir/*_test.go — the tests\nThe rest is of `x.go`.", []string{"dir/a.go", "dir/b.go", "dir/*_test.go"}},
+		{"two paths in a plain line", "`dir/a.go` and `dir/b.go`\ndir/c.go", []string{"dir/c.go"}},
+		{"a path under an introduction", "Files:\ndir/a.go", []string{"dir/a.go"}},
+		{"the value of an assignment", "The new proofs. B =\n`work/base.go`.\ndir/a.go", []string{"dir/a.go"}},
+		{"a comment with a path", "<!-- like `src/lib/{a,b}.ts` -->\ndir/a.go", []string{"dir/a.go"}},
+		{"a label is no prose", "Owned: `dir/a.go`\nForbidden: `dir/b.go`\n- dir/c.go", []string{"dir/a.go"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got, _ := diffSection("# Goal\nx\n## Owned files\n"+tc.section+"\n## Report\n- z/z.go\n", "", platform.Current(), "owned files")
+			if strings.Join(got, "|") != strings.Join(tc.want, "|") {
+				t.Fatalf("audit = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+// Rule 2: the note owns nothing, with backticks or without.
+func TestSoh961OwnedNoteOwnsNothing(t *testing.T) {
+	for line, want := range map[string][]string{
+		"- a/x.go — like `b/y.go`":               {"a/x.go"},
+		"- `a/x.go` — like b/y.go":               {"a/x.go"},
+		"- a/x.go — like b/y.go":                 {"a/x.go"},
+		"- `a/x.go`— like `b/y.go`":              {"a/x.go"},
+		"- a/x.go, a/z.go — run `go test ./a`":   {"a/x.go", "a/z.go"},
+		"- helpers — `x.go`":                     {},
+		"- `Makefile` — the build of `cmd/a.go`": {"Makefile"},
+		"- `a — b.go` — like `c.go`":             {"a — b.go"},
+		"- a/x.go - like b/y.go":                 {"a/x.go", "b/y.go"},
+		"- `a/x.go` – like `b/y.go`":             {"a/x.go", "b/y.go"},
+	} {
+		lint, _ := OwnedItemLintTokensAnchored(line, "")
+		audit := OwnedSectionPaths([]string{line}, "")
+		if strings.Join(lint, "|") != strings.Join(want, "|") || strings.Join(audit, "|") != strings.Join(want, "|") {
+			t.Errorf("%q: lint %q, audit %q, want %q", line, lint, audit, want)
+		}
+	}
+	if got := OwnedItemLintMessagesAnchored([]string{"- helpers — `x.go`"}, ""); len(got) != 1 || !strings.Contains(got[0], "names no path") {
+		t.Fatalf("messages = %q, want one that names no path", got)
+	}
+	for _, dash := range []string{"-", "–"} {
+		got, _ := OwnedItemFinding("- a/x.go "+dash+" like b/y.go", "")
+		if !strings.Contains(got, "soho reads: a/x.go, b/y.go") || !strings.Contains(got, "a hyphen opens no note, an em dash does") {
+			t.Errorf("%q: finding = %q", dash, got)
+		}
+	}
+}
+
+// Every row of the review's table: the scope is the same after pasting.
+func TestSoh961OwnedOfferedLineKeepsTheScope(t *testing.T) {
+	root := soh961Tree(t, "cli/a.go", "dir/a.go", "dir/b.go")
+	for _, tc := range []struct{ line, owned, offer string }{
+		{"- cli/ (any other `_test.go` the C1 sweep finds broken; one line)", "cli/", "- `cli/` — any other _test.go the C1 sweep finds broken; one line"},
+		{"- `dir/a.go` (like `dir/b.go`)", "dir/a.go", "- `dir/a.go` — like dir/b.go"},
+		{"- `dir/a.go` (mirrors dir/b.go)", "dir/a.go", "- `dir/a.go` — mirrors dir/b.go"},
+		{"- `dir/a.go`: same rule as dir/b.go", "dir/a.go", "- `dir/a.go` — same rule as dir/b.go"},
+		{"- **`dir/a.go`**", "dir/a.go", "- `dir/a.go`"},
+		{"- `dir/a.go` (run `go test ./dir`)", "dir/a.go", "- `dir/a.go` — run go test ./dir"},
+		{"- `dir/` except `dir/b.go`", "dir/|dir/b.go", ""},
+	} {
+		t.Run(tc.line, func(t *testing.T) {
+			if got := strings.Join(OwnedSectionPaths([]string{tc.line}, root), "|"); got != tc.owned {
+				t.Fatalf("owned = %q, want %q", got, tc.owned)
+			}
+			got, _ := OwnedItemFinding(tc.line, root)
+			_, offer, _ := strings.Cut(got, "'- ")
+			if tc.offer == "" {
+				if !strings.Contains(got, "'- `dir/`' '- `dir/b.go`'") {
+					t.Fatalf("finding = %q, want both paths, one per line", got)
+				}
+				return
+			}
+			offer = "- " + strings.TrimSuffix(offer, "'")
+			if offer != tc.offer {
+				t.Fatalf("offer = %q, want %q", offer, tc.offer)
+			}
+			if after := strings.Join(OwnedSectionPaths([]string{offer}, root), "|"); after != tc.owned {
+				t.Fatalf("owned after pasting = %q, want %q", after, tc.owned)
+			}
+		})
+	}
+}
+
+// A path that cannot be written back as itself gets no line at all.
+func TestSoh961OwnedNoOfferWhenTheScopeWouldChange(t *testing.T) {
+	long := strings.Repeat("d/", 40) + "end.go"
+	for _, line := range []string{"- dir/a\x01b.go (x)", "- dir/a.go and `dir/b.go`"} {
+		if got, _ := OwnedItemFinding(line, ""); got == "" || strings.Contains(got, "'- ") {
+			t.Errorf("finding for %q = %q, want one without a line", line, got)
+		}
+	}
+	got, _ := OwnedItemFinding("- dir/a.go: the same guard as "+strings.Repeat("w ", 20)+long, "")
+	if strings.Contains(got, " — ") {
+		t.Fatalf("a second read path became a note: %q", got)
+	}
+	got, _ = OwnedItemFinding("- `dir/a.go` the same guard as "+long, "")
+	if !strings.Contains(got, "'- `dir/a.go` — the same guard as …'") {
+		t.Fatalf("the cut note ends inside a path: %q", got)
+	}
+}
+
+func TestSoh961OwnedLooseLineFindings(t *testing.T) {
+	for _, tc := range []struct {
+		name, section string
+		want          []string
+	}{
+		{"a list", "- dir/a.go\n\nDo not edit `x.go`.", nil},
+		{"no files", "None.", nil},
+		{"plain path lines", "dir/a.go\ndir/b.go", []string{"has no list", "'- `dir/a.go`' '- `dir/b.go`'"}},
+		{"a path line beside a list", "- dir/a.go\n\ndir/b.go", []string{"own nothing", "'- `dir/b.go`'"}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			got := strings.Join(OwnedLooseLineFindings("## Owned files\n"+tc.section+"\n", nil), "\n")
+			if tc.want == nil && got != "" {
+				t.Fatalf("finding = %q, want none", got)
+			}
+			for _, want := range tc.want {
+				if !strings.Contains(got, want) {
+					t.Fatalf("finding = %q, want %q", got, want)
+				}
+			}
+		})
+	}
+}
+
+func TestSoh961OwnedHeadings(t *testing.T) {
+	for _, tc := range []struct{ name, brief, want string }{
+		{"the short heading", "## Owned\n- a.go\n", "a.go"},
+		{"the Portuguese heading", "## Arquivos\n- a.go\n", "a.go"},
+		{"a longer word", "## Arquivoteca\n- a.go\n", ""},
+		{"a configured heading", "## My paths\n- a.go\n", "a.go"},
+		{"the exact title wins", "## Arquivos (lidos)\n- b.go\n## Owned files\n- a.go\n", "a.go"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			lines, _ := OwnedLines(tc.brief, OwnedHeadingAliases("Goal=X,Owned files=My paths| Other"))
+			if got := strings.Join(OwnedSectionPaths(lines, ""), "|"); got != tc.want {
+				t.Fatalf("owned = %q, want %q", got, tc.want)
+			}
+		})
 	}
 }

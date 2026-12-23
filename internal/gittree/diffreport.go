@@ -436,53 +436,13 @@ func PreviousOwnedWithPointer(sidecar, agent, tree string, prior *jsonjs.Object)
 	return filtered, ok
 }
 
-// normalizedOwnedSection copies lines and replaces one section body with the
-// shared Owned normalizer. diffMarkdown has already blanked fenced lines.
-func normalizedOwnedSection(lines []string, start, end int) []string {
-	out := append([]string(nil), lines...)
-	filtered, _ := OwnedSectionLines(lines[start:end])
-	copy(out[start:end], filtered)
-	return out
-}
-
-// nextSectionHeading is the end of the section body that starts at from.
-func nextSectionHeading(lines []string, from int) int {
-	for i := from; i < len(lines); i++ {
-		if _, n := diffHeading(lines[i]); n != 0 {
-			return i
-		}
-	}
-	return len(lines)
-}
-
 // InheritsPrevious recognizes the explicit bullet only inside an Owned files
 // section, after the same label and emphasis normalization the lint and the
 // overlap reader apply. An inherit under a negative label is not a directive.
 func InheritsPrevious(text string) bool {
-	level := 0
-	lines := diffMarkdown(text)
-	for i, line := range lines {
-		if title, n := diffHeading(line); title == "brief" && n == 1 {
-			lines = lines[i+1:]
-			break
-		}
-	}
-	normalized := lines
-	for i := 0; i < len(lines); i++ {
-		if title, n := diffHeading(lines[i]); n != 0 {
-			if title == "report contract" && n == 1 {
-				break
-			}
-			if level != 0 && n <= level {
-				level = 0
-			}
-			if title == "owned files" {
-				level = n
-				normalized = normalizedOwnedSection(lines, i+1, nextSectionHeading(lines, i+1))
-			}
-			continue
-		}
-		if level != 0 && strings.TrimSpace(normalized[i]) == "- inherit: previous brief" {
+	lines, _ := OwnedLines(text, nil)
+	for _, line := range lines {
+		if strings.TrimSpace(line) == "- inherit: previous brief" {
 			return true
 		}
 	}
@@ -497,7 +457,18 @@ func diffEffectiveSectionRead(sidecar, agent string, o *jsonjs.Object, seams own
 		return nil, false, false
 	}
 	recordedRoots := seams.recordedRootNames(sidecar, o, tree)
-	if owned, found := diffSectionNames(text, tree, recordedRoots, goos, section); found {
+	readSection := func(text string) ([]string, bool) {
+		owned, found := diffSectionNames(text, tree, recordedRoots, goos, section)
+		if !found && section == "owned files" && seams.headings != nil {
+			// The headings the user configured cost a configuration read, so
+			// they are tried only when no known heading is there.
+			if headings := seams.headings(seams.env); len(headings) > 0 {
+				return diffSectionNamesAlias(text, tree, recordedRoots, goos, section, headings)
+			}
+		}
+		return owned, found
+	}
+	if owned, found := readSection(text); found {
 		return owned, true, true
 	}
 	task, _ := stringField(o, "task_report")
@@ -591,7 +562,7 @@ func diffEffectiveSectionRead(sidecar, agent string, o *jsonjs.Object, seams own
 						if budgetExceeded {
 							return nil, false, false
 						}
-						if owned, found := diffSectionNames(text, tree, recordedRoots, goos, section); found {
+						if owned, found := readSection(text); found {
 							return owned, true, true
 						}
 					}
@@ -609,7 +580,7 @@ func diffEffectiveSectionRead(sidecar, agent string, o *jsonjs.Object, seams own
 			}
 			return nil, false, false
 		}
-		if owned, found := diffSectionNames(text, tree, recordedRoots, goos, section); found {
+		if owned, found := readSection(text); found {
 			return owned, true, true
 		}
 	}
@@ -663,13 +634,17 @@ type ownedReadSeams struct {
 	// dispatch overlap reader keep the live-tree lookup.
 	auditRoots bool
 	env        platform.Env
+	// headings returns the configured headings of the Owned files section
+	// (brief_lint_aliases). The read-only walks leave it nil: they read no
+	// configuration and know the built-in headings only.
+	headings func(platform.Env) []string
 }
 
 // commandOwnedSeams is the command's walk over the ordinary scratch
 // readers: unbounded, no history limits — the exact pre-inspection
 // behavior.
 func commandOwnedSeams() ownedReadSeams {
-	return ownedReadSeams{rawLocate: core.ReadScratchReport, rawEntry: core.ReadScratchReport, brief: core.ReadScratchReport, pointer: commandTaskPointer}
+	return ownedReadSeams{rawLocate: core.ReadScratchReport, rawEntry: core.ReadScratchReport, brief: core.ReadScratchReport, pointer: commandTaskPointer, headings: configuredOwnedHeadings}
 }
 
 // auditOwnedSeams is the settle/collect audit's walk: the command's ordinary
@@ -1242,13 +1217,12 @@ func ownedPlainTokenIsPath(token string) bool {
 }
 
 // OwnedPlainPaths reports the plain (unquoted) path tokens of one Owned item
-// in item order, each trimmed of prose punctuation. The audit, the lint and
-// the dispatch overlap warning all go through this rule.
+// in item order, each trimmed of prose punctuation, up to the note that an em
+// dash opens. The audit, the lint and the dispatch overlap warning all go
+// through this rule.
 func OwnedPlainPaths(item string) []string {
 	var out []string
-	if ownedCommentLine(item) {
-		return out
-	}
+	item, _ = ownedCutNote(item)
 	for _, token := range strings.Fields(item) {
 		if ownedPlainTokenIsPath(token) {
 			out = append(out, diffOwnedPlainToken(token))
@@ -1292,7 +1266,7 @@ func OwnedQuotedPaths(item string, tokens []string, root string, recordedRoots m
 // Plain (non-bullet) section lines keep this wide reader in the scope
 // and audit readers, as the historical assignment cases pin.
 func OwnedItemPaths(item string, quoted []string, root string, recordedRoots map[string]bool) []string {
-	if len(quoted) == 0 || ownedCommentLine(item) {
+	if len(quoted) == 0 {
 		return nil
 	}
 	if paths := OwnedQuotedPaths(item, quoted, root, recordedRoots); len(paths) > 0 {
@@ -1384,9 +1358,9 @@ func diffOwnedDeclaresNoFiles(item string) bool {
 		if rest == "" {
 			return true
 		}
-		if ownedPathTail(rest) {
-			// "nada/x.go" and "none.go" are paths, not the empty scope.
-			continue
+		if first := strings.Fields(item)[0]; ownedPlainTokenIsPath(first) && !strings.ContainsAny(rest[:len(first)-len(word)], "—–:,;()") {
+			// "nada/x.go" and "none_test.go" are paths, not the empty scope.
+			return false
 		}
 		if r, _ := utf8.DecodeRuneInString(rest); !unicode.IsLetter(r) {
 			return true
@@ -1408,7 +1382,8 @@ func ownedItemLintTokens(line, root string) ([]string, bool) {
 	if item == "" || diffNewTestsItemRE.MatchString(item) || diffOwnedDeclaresNoFiles(item) {
 		return nil, true
 	}
-	if matches := diffTokenRE.FindAllStringSubmatch(line, -1); len(matches) > 0 {
+	item, _ = ownedCutNote(item)
+	if matches := diffTokenRE.FindAllStringSubmatch(item, -1); len(matches) > 0 {
 		// Backticked tokens count exactly as written when they name a path.
 		tokens := make([]string, 0, len(matches))
 		for _, m := range matches {
@@ -1618,24 +1593,34 @@ func diffSection(text, tree, goos, section string) ([]string, bool) {
 // the snapshot and Git-baseline names, so a tracked root entry the task
 // deleted still counts as declared scope.
 func diffSectionNames(text, tree string, recordedRoots map[string]bool, goos, section string) ([]string, bool) {
-	lines, found := diffSectionLines(text, section)
-	items := []string{}
-	for _, line := range lines {
-		if section == "owned files" && strings.TrimSpace(line) == "- inherit: previous brief" {
-			items = append(items, diffOwnedInherit)
-			continue
-		}
-		items = append(items, diffSectionLinePaths(line, tree, recordedRoots, goos, ownedItemRules(section))...)
-	}
-	return items, found
+	return diffSectionNamesAlias(text, tree, recordedRoots, goos, section, nil)
 }
 
-// diffSectionLines returns the lines of every section with this title in the
-// brief part of text, headings and fenced lines left out. A labeled section
-// (ownedItemRules) reads the shared normalized stream: labels and their
-// emphasis are stripped and negative lines are dropped before a directive is
-// recognized or a path token is tested.
-func diffSectionLines(text, section string) ([]string, bool) {
+// diffSectionNamesAlias is diffSectionNames with the headings that the user
+// configured for the Owned files section (brief_lint_aliases).
+func diffSectionNamesAlias(text, tree string, recordedRoots map[string]bool, goos, section string, headings []string) ([]string, bool) {
+	sections := diffSectionBodies(text, section, headings)
+	items := []string{}
+	for _, lines := range sections {
+		if ownedItemRules(section) {
+			lines, _ = ownedItemLines(lines)
+		}
+		for _, line := range lines {
+			if section == "owned files" && strings.TrimSpace(line) == "- inherit: previous brief" {
+				items = append(items, diffOwnedInherit)
+				continue
+			}
+			items = append(items, diffSectionLinePaths(line, tree, recordedRoots, goos, ownedItemRules(section))...)
+		}
+	}
+	return items, len(sections) > 0
+}
+
+// diffSectionBodies returns the lines of each section with this title in the
+// brief part of text, fenced lines blanked. For the Owned files section the
+// other headings the brief lint accepts count too, but only when no section
+// has the exact title: then the first of them is the section.
+func diffSectionBodies(text, section string, headings []string) [][]string {
 	lines := diffMarkdown(text)
 	// A composed role may itself contain headings. Only its brief is scope.
 	for i, line := range lines {
@@ -1644,33 +1629,41 @@ func diffSectionLines(text, section string) ([]string, bool) {
 			break
 		}
 	}
-	out, found, ownedLevel := []string{}, false, 0
-	normalized := lines
-	for i := 0; i < len(lines); i++ {
-		if title, level := diffHeading(lines[i]); level != 0 {
-			if title == "report contract" && level == 1 {
-				break
-			}
-			if ownedLevel > 0 && level <= ownedLevel {
-				ownedLevel = 0
-			}
-			if title == section {
-				found, ownedLevel = true, level
-				if ownedItemRules(section) {
-					normalized = normalizedOwnedSection(lines, i+1, nextSectionHeading(lines, i+1))
-				}
-			}
-			continue
-		}
-		if ownedLevel != 0 {
-			out = append(out, normalized[i])
+	for i, line := range lines {
+		if title, level := diffHeading(line); title == "report contract" && level == 1 {
+			lines = lines[:i]
+			break
 		}
 	}
-	return out, found
+	body := func(from, level int) []string {
+		for i := from; i < len(lines); i++ {
+			if _, next := diffHeading(lines[i]); next != 0 && next <= level {
+				return lines[from:i]
+			}
+		}
+		return lines[from:]
+	}
+	var out [][]string
+	for i := 0; i < len(lines); i++ {
+		if title, level := diffHeading(lines[i]); level != 0 && title == section {
+			found := body(i+1, level)
+			out = append(out, found)
+			i += len(found)
+		}
+	}
+	if len(out) != 0 || section != "owned files" {
+		return out
+	}
+	for i, line := range lines {
+		if title, level := diffHeading(line); level >= 1 && level <= 3 && OwnedHeadingMatches(title, headings) {
+			return [][]string{body(i+1, level)}
+		}
+	}
+	return nil
 }
 
 // diffSectionLinePaths reads the patterns one section line declares, each
-// relative to the tree.
+// relative to the tree. Lines of a labeled section come from ownedItemLines.
 func diffSectionLinePaths(line, tree string, recordedRoots map[string]bool, goos string, labeled bool) []string {
 	var items []string
 	push := func(raw string) {
@@ -1684,23 +1677,20 @@ func diffSectionLinePaths(line, tree string, recordedRoots map[string]bool, goos
 		items = append(items, value)
 	}
 	item := strings.TrimSpace(diffBulletRE.ReplaceAllString(line, ""))
-	if labeled && diffBulletRE.MatchString(line) && diffOwnedDeclaresNoFiles(item) {
+	if _, level := diffHeading(line); item == "" || level != 0 || labeled && diffOwnedDeclaresNoFiles(item) {
 		// "- n/a" is the empty scope in every reader, never a path "n/a".
 		return nil
 	}
-	if matches := diffTokenRE.FindAllStringSubmatch(line, -1); len(matches) > 0 {
+	if labeled {
+		item, _ = ownedCutNote(item)
+	}
+	if matches := diffTokenRE.FindAllStringSubmatch(item, -1); len(matches) > 0 {
 		tokens := make([]string, 0, len(matches))
 		for _, m := range matches {
 			tokens = append(tokens, m[1])
 		}
 		if labeled {
-			// Bullet items read with the lint's anchored rule; plain
-			// section lines keep the wide reader (SOH-593/F1).
-			if diffBulletRE.MatchString(line) {
-				tokens = OwnedItemPathsAnchored(item, tokens, tree, recordedRoots)
-			} else {
-				tokens = OwnedItemPaths(item, tokens, tree, recordedRoots)
-			}
+			tokens = OwnedItemPathsAnchored(item, tokens, tree, recordedRoots)
 		}
 		for _, token := range tokens {
 			push(token)
@@ -1708,7 +1698,6 @@ func diffSectionLinePaths(line, tree string, recordedRoots map[string]bool, goos
 		return items
 	}
 	switch {
-	case item == "":
 	case diffNewTestsItemRE.MatchString(item):
 		// The prose item names a kind of file, not a path: it maps to the
 		// new-tests pattern, not the first-word pattern a path item yields.

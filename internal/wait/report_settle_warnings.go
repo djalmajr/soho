@@ -650,95 +650,18 @@ func sidecarCitationTree(sd, report string, pointer *jsonjs.Object) string {
 // in brief order, as the settled audit reads them. When dispatch recorded its
 // reading in the prompt (gittree.OwnedReadingFromPrompt), that list is the
 // answer: it holds the inherited patterns and the resolved bare names, which
-// the brief text alone does not. Otherwise the section lines go through the
-// shared item reader of gittree, an absolute path resolved against the
-// declared Worktree:. Two items are no pattern here: `inherit: previous
-// brief` (its list is only in the recorded reading) and `new tests` (it
-// covers only a new file, which this reader cannot tell). Fenced examples do
-// not count. The heading is matched by the same rule the brief lint uses for
-// that section: an ATX heading whose normalized title starts with "Owned
-// files" or "Owned", or with "Arquivos" at a strict word boundary.
+// the brief text alone does not. Otherwise the items of the section
+// (gittree.OwnedLines) go through the shared item reader, an absolute path
+// resolved against the declared Worktree:. Two items are no pattern here:
+// `inherit: previous brief` (its list is only in the recorded reading) and
+// `new tests` (it covers only a new file, which this reader cannot tell).
 func OwnedFilesFromBrief(body string) []string {
 	if paths, ok := gittree.OwnedReadingFromPrompt(body); ok {
 		return paths
 	}
 	tree, _ := verifyDeclaredWorktree(body)
-	return gittree.OwnedSectionPaths(ownedBriefLines(body), tree)
-}
-
-// ownedBriefLines returns the trimmed, unfenced lines of the brief's Owned
-// files sections, blank lines and headings left out.
-func ownedBriefLines(body string) []string {
-	lines := []string{}
-	inSection := false
-	sectionLevel := 0
-	fence := ""
-	for _, raw := range strings.Split(body, "\n") {
-		if fence != "" {
-			if close := metricsFenceClose.FindStringSubmatch(raw); close != nil && close[1][0] == fence[0] && len(close[1]) >= len(fence) {
-				fence = ""
-			}
-			continue
-		}
-		if open := metricsFenceOpen.FindStringSubmatch(raw); open != nil {
-			fence = open[1]
-			continue
-		}
-		trim := strings.TrimSpace(raw)
-		if level, owned := ownedFilesHeading(trim); owned {
-			inSection, sectionLevel = true, level
-			continue
-		} else if level > 0 {
-			// A deeper heading inside the section is structure, not a
-			// pattern; its lines still belong to the section.
-			if level <= sectionLevel {
-				inSection = false
-			}
-			continue
-		}
-		if inSection && trim != "" {
-			lines = append(lines, trim)
-		}
-	}
-	return lines
-}
-
-// ownedFilesHeading reports whether trim is an ATX heading (one to three
-// `#`, then a space) the brief lint accepts as the Owned files section,
-// and its level. The title match is the lint's: normalized (lowercased,
-// marks stripped) prefix "owned files"/"owned" without a boundary, or
-// "arquivos" with a strict boundary (the next word char must not be a
-// letter or digit).
-func ownedFilesHeading(trim string) (int, bool) {
-	level := 0
-	for level < len(trim) && level < 4 && trim[level] == '#' {
-		level++
-	}
-	if level < 1 || level > 3 || level >= len(trim) || trim[level] != ' ' {
-		return 0, false
-	}
-	title := strings.TrimSpace(strings.TrimRight(trim[level:], "# \t"))
-	normalized := text.StripMarksNFD(text.JSLower(title))
-	if strings.HasPrefix(normalized, "owned") {
-		return level, true
-	}
-	if strings.HasPrefix(normalized, "arquivos") {
-		rest := strings.TrimLeftFunc(normalized[len("arquivos"):], unicode.IsSpace)
-		if rest == "" {
-			return level, true
-		}
-		if r, _ := firstRune(rest); !unicode.IsLetter(r) && !unicode.IsDigit(r) {
-			return level, true
-		}
-	}
-	return level, false
-}
-
-func firstRune(s string) (rune, int) {
-	for _, r := range s {
-		return r, len(string(r))
-	}
-	return 0, 0
+	lines, _ := gittree.OwnedLines(body, nil)
+	return gittree.OwnedSectionPaths(lines, tree)
 }
 
 // MatchOwnedFile reports whether file (a slash-separated tree-relative

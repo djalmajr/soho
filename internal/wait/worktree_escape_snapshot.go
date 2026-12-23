@@ -321,7 +321,8 @@ func escapeMainCheckout(env platform.Env, tree string) (string, bool) {
 func escapeOwnedLiteralPaths(body string) []string {
 	tokens, recorded := gittree.OwnedReadingFromPrompt(body)
 	if !recorded {
-		for _, line := range ownedBriefLines(body) {
+		lines, _ := gittree.OwnedLines(body, nil)
+		for _, line := range lines {
 			// An exempt line (inherit, new tests, no files) has no token.
 			read, _ := gittree.OwnedItemLintTokensAnchored(line, "")
 			tokens = append(tokens, read...)

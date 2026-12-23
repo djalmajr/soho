@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"strings"
 
+	"github.com/djalmajr/soho/internal/gittree"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -106,9 +107,14 @@ func inheritPathDirectives(body string, aliases map[string][]string) []inheritDi
 func inheritOwnedEntries(text string, aliases map[string][]string) (entries []string, nested bool) {
 	lines := strings.Split(text, "\n")
 	for _, span := range ownedContentSpans(lines, aliases) {
-		filtered, _ := OwnedSectionLines(lines[span.start:span.end])
+		section := lines[span.start:span.end]
+		filtered := gittree.OwnedSectionLinesWithMask(section, briefFenceMask(section))
+		// kept is the section without comments and nested directives, one
+		// line per line, so a wrapped line keeps its indentation.
+		kept := make([]string, len(filtered))
 		inComment := false
-		for _, line := range filtered {
+		for i, line := range filtered {
+			original := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 			rest := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
 			for {
 				if inComment {
@@ -144,8 +150,18 @@ func inheritOwnedEntries(text string, aliases map[string][]string) (entries []st
 					nested = true
 					break
 				}
-				entries = append(entries, inheritEntryBullet(rest))
+				kept[i] = strings.TrimSuffix(line, "\r")
+				if rest != original {
+					// The entry stands after a comment: it is an item.
+					kept[i] = inheritEntryBullet(rest)
+				}
 				break
+			}
+		}
+		items, _ := gittree.OwnedItemLines(kept, kept, make([]bool, len(kept)), false)
+		for _, item := range items {
+			if item != "" {
+				entries = append(entries, inheritEntryBullet(strings.TrimSpace(item)))
 			}
 		}
 	}

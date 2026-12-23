@@ -12,7 +12,7 @@ import (
 
 // classVariantsBase is a full edit-role brief body with no finding of its
 // own: every required section, one owned path and a no-git line.
-const classVariantsBase = "# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\ninternal/dispatch/class_variants.go\n# Forbidden\nNo commit/push.\n# Report\nWrite the report.\n## Checklist\n- [ ] one\n"
+const classVariantsBase = "# Goal\nDo the slice.\n# Expected result\nDone.\n# Owned files\n- internal/dispatch/class_variants.go\n# Forbidden\nNo commit/push.\n# Report\nWrite the report.\n## Checklist\n- [ ] one\n"
 
 // classVariantsReviewFile writes an existing review file the Review: line can
 // name, so the Review: path warnings stay out of these tests.

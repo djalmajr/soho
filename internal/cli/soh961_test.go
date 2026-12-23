@@ -91,7 +91,7 @@ func TestSoh961OwnedStrictRefusesBeforeTheSend(t *testing.T) {
 	reopenDispatchWrite(t, f.brief, soh961Brief(f, "- dir/ (test files)"))
 	f.env["SOHO_BRIEF_LINT"] = "strict"
 	code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
-	if code != 2 || !strings.Contains(stderr, "'dir/ (test files)' is not one path alone") || !strings.Contains(stderr, "'- dir/*_test.go'") {
+	if code != 2 || !strings.Contains(stderr, "'dir/ (test files)' is not one path alone") || !strings.Contains(stderr, "'- `dir/*_test.go`'") {
 		t.Fatalf("strict = %d %s %s", code, out, stderr)
 	}
 	if found, _ := filepath.Glob(filepath.Join(f.root, "*", "*", "briefs", "worker-*")); len(found) != 0 {
@@ -108,7 +108,7 @@ func TestSoh961OwnedLintCommandShowsTheFinding(t *testing.T) {
 	f := soh961Fixture(t)
 	reopenDispatchWrite(t, f.brief, soh961Brief(f, "- dir/a.go, b.go"))
 	code, out, stderr := reopenDispatchRun(t, f.env, "lint", f.brief, "--agent", "worker")
-	if code != 1 || !strings.Contains(stderr, "'- dir/a.go' '- dir/b.go'") {
+	if code != 1 || !strings.Contains(stderr, "'- `dir/a.go`' '- `dir/b.go`'") {
 		t.Fatalf("lint = %d %s %s", code, out, stderr)
 	}
 }
@@ -122,7 +122,7 @@ func TestSoh961OwnedPromptBlock(t *testing.T) {
 		{"one path per item", "- dir/a.go — the fix\n- `dir/*_test.go`\n- new tests", nil},
 		{"qualifier", "- dir/ (test files)", []string{"dir/"}},
 		{"comma list, bare name resolved like the settle", "- dir/a.go, z.go", []string{"dir/a.go", "other/z.go"}},
-		{"three forms", "- dir/a.go (new)\n- new tests\n- `my docs/a.md`", []string{"dir/a.go", "new tests", "my docs/a.md"}},
+		{"three forms", "- dir/a.go (parser)\n- new tests\n- `my docs/a.md`", []string{"dir/a.go", "new tests", "my docs/a.md"}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := soh961Fixture(t)
@@ -204,6 +204,15 @@ func TestSoh961OwnedReadersAgreeOnEachItem(t *testing.T) {
 		{"- `a.go`, `b.go`, `c.go`", []string{"a.go", "b.go", "c.go"}},
 		{"- `a.go, b.go, c.go`", []string{"a.go, b.go, c.go"}},
 		{"- internal/x/a.go — note", []string{"internal/x/a.go"}},
+		{"- a/x.go — like `b/y.go`", []string{"a/x.go"}},
+		{"- `a/x.go` — like b/y.go", []string{"a/x.go"}},
+		{"- helpers — `x.go`", nil},
+		{"- none_test.go", []string{"none_test.go"}},
+		{"- a.go\nDo not edit `b.go`.", []string{"a.go"}},
+		{"- a.go\n\nc.go", []string{"a.go"}},
+		{"- `a.go`,\n  `b.go`", []string{"a.go", "b.go"}},
+		{"- a.go — long,\n  like `b.go`", []string{"a.go"}},
+		{"a.go\nThe rest is in `b.go`.", []string{"a.go"}},
 		{"- a.go - note", []string{"a.go"}},
 		{"- internal/**/*.go", []string{"internal/**/*.go"}},
 		{"- `my docs/a.md`", []string{"my docs/a.md"}},
@@ -221,11 +230,16 @@ func TestSoh961OwnedReadersAgreeOnEachItem(t *testing.T) {
 	} {
 		t.Run(tc.item, func(t *testing.T) {
 			body := "Worktree: " + tree + "\n\n# Owned files\n" + tc.item + "\n"
-			lint, _ := gittree.OwnedItemLintTokensAnchored(tc.item, tree)
+			var lint []string
+			lines, _ := gittree.OwnedLines(body, nil)
+			for _, line := range lines {
+				read, _ := gittree.OwnedItemLintTokensAnchored(line, tree)
+				lint = append(lint, read...)
+			}
 			readers := map[string][]string{
 				"lint":    lint,
 				"overlap": ownedPathsIn(body, nil, tree, false),
-				"audit":   gittree.OwnedSectionPaths([]string{tc.item}, tree),
+				"audit":   gittree.OwnedSectionPaths(strings.Split(tc.item, "\n"), tree),
 				"wait":    waitpkg.OwnedFilesFromBrief(body),
 			}
 			for name, got := range readers {
@@ -234,5 +248,80 @@ func TestSoh961OwnedReadersAgreeOnEachItem(t *testing.T) {
 				}
 			}
 		})
+	}
+}
+
+// The review's first case: a sentence under the list gives the worker nothing
+// and the settle does not say that it had permission.
+func TestSoh961OwnedSentenceIsNoPermission(t *testing.T) {
+	f := soh961Fixture(t)
+	prompt, report, _ := soh961Dispatch(t, f, soh961Brief(f, "- dir/a.go\n\nDo not edit `dir/a_test.go`: another worker owns it."))
+	if strings.Contains(prompt, soh961Title) {
+		t.Fatalf("block = %q, want none", soh961Block(prompt))
+	}
+	reopenDispatchWrite(t, filepath.Join(f.root, "dir/a.go"), "edited\n")
+	reopenDispatchWrite(t, filepath.Join(f.root, "dir/a_test.go"), "edited\n")
+	said := soh961Settle(t, f, report, "- [partial] x blocked-by-scope: dir/a_test.go:1 — edit\n\n## Files changed\n- `dir/a.go`\n- `dir/a_test.go`\n")
+	if strings.Contains(said, "had permission to edit it") {
+		t.Fatalf("the settle reads the sentence as permission:\n%s", said)
+	}
+	if outside := soh961Outside(said); !strings.Contains(outside, "dir/a_test.go") || strings.Contains(outside, "dir/a.go") {
+		t.Fatalf("outside warning = %q, want dir/a_test.go and not dir/a.go", outside)
+	}
+}
+
+// An alias heading, built-in or configured, is one section for the lint, the
+// block and the settle.
+func TestSoh961OwnedAliasHeading(t *testing.T) {
+	for _, heading := range []string{"# Arquivos", "# My paths"} {
+		t.Run(heading, func(t *testing.T) {
+			f := soh961Fixture(t)
+			f.env["SOHO_BRIEF_LINT_ALIASES"] = "Owned files=My paths"
+			body := strings.Replace(soh961Brief(f, "- dir/a.go, z.go"), "# Owned files", heading, 1)
+			prompt, report, stderr := soh961Dispatch(t, f, body)
+			if got := strings.Join(soh961Block(prompt), "|"); got != "dir/a.go|other/z.go" {
+				t.Fatalf("block = %q", got)
+			}
+			if !strings.Contains(stderr, "names more than one path") {
+				t.Fatalf("the lint is silent: %s", stderr)
+			}
+			for _, file := range []string{"dir/a.go", "dir/b.go", "other/z.go"} {
+				reopenDispatchWrite(t, filepath.Join(f.root, file), "edited\n")
+			}
+			said := soh961Settle(t, f, report, "## Files changed\n- `dir/a.go`\n- `dir/b.go`\n- `other/z.go`\n")
+			outside := soh961Outside(said)
+			if !strings.Contains(outside, "dir/b.go") || strings.Contains(outside, "dir/a.go") || strings.Contains(outside, "other/z.go") {
+				t.Fatalf("outside warning = %q, want dir/b.go and no listed file\n%s", outside, said)
+			}
+		})
+	}
+}
+
+// An amendment without Worktree: reads its items in the tree of the task, not
+// in the folder of the worker, which can be another checkout.
+func TestSoh961OwnedAmendmentKeepsTheTaskTree(t *testing.T) {
+	f := soh961Fixture(t)
+	other := t.TempDir()
+	roster := filepath.Join(f.root, "state", "ws", "agents.tsv")
+	raw, err := os.ReadFile(roster)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rows := strings.Split(string(raw), "\n")
+	moved := false
+	for i, row := range rows {
+		if cols := strings.Split(row, "\t"); cols[0] == "worker" && len(cols) > 6 {
+			cols[6], moved = other, true
+			rows[i] = strings.Join(cols, "\t")
+		}
+	}
+	if !moved {
+		t.Fatalf("no worker row with a folder: %q", raw)
+	}
+	reopenDispatchWrite(t, roster, strings.Join(rows, "\n"))
+	soh961Dispatch(t, f, soh961Brief(f, "- dir/a.go"))
+	prompt, _, _ := soh961Dispatch(t, f, "# Owned files\n- "+filepath.ToSlash(f.root)+"/dir/b.go (parser)\n- z.go\n", "--amend")
+	if got := strings.Join(soh961Block(prompt), "|"); got != "dir/b.go|other/z.go" {
+		t.Fatalf("block = %q, want the paths of the task's tree", got)
 	}
 }

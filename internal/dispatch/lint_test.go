@@ -13,7 +13,7 @@ import (
 )
 
 func TestBriefMissingSections(t *testing.T) {
-	const full = "# Goal\n\nDo the slice.\n# Expected result\n\nDone.\n# Owned files\n\nsrc/a.go\n# Forbidden\n\nNo commit or push.\n# Report\n\nDone.\n"
+	const full = "# Goal\n\nDo the slice.\n# Expected result\n\nDone.\n# Owned files\n\n- src/a.go\n# Forbidden\n\nNo commit or push.\n# Report\n\nDone.\n"
 	t.Run("// JS: \"lint: every missing section in order\"", func(t *testing.T) {
 		if got, want := BriefMissingSections("Just do it.\n", false, nil), " [Goal] [Expected result] [Owned files] [Forbidden] [Report] [no-git line: say 'no commit/push']"; got != want {
 			t.Fatalf("BriefMissingSections = %q, want %q", got, want)
@@ -71,7 +71,7 @@ func TestBriefMissingSections(t *testing.T) {
 		}
 	})
 	t.Run("// JS: \"lint: built-in Portuguese section headings and accentless headings pass\"", func(t *testing.T) {
-		pt := "## Objetivo\nDo it.\n## Resultado esperado\nDone.\n## Arquivos\nsrc/a.go\n## Proibido\nNo commit/push.\n## Relatório\nDone.\n"
+		pt := "## Objetivo\nDo it.\n## Resultado esperado\nDone.\n## Arquivos\n- src/a.go\n## Proibido\nNo commit/push.\n## Relatório\nDone.\n"
 		if got := BriefMissingSections(pt, false, nil); got != "" {
 			t.Fatalf("Portuguese headings missing: %s", got)
 		}
@@ -110,7 +110,7 @@ func TestBriefMissingSections(t *testing.T) {
 		}
 	})
 	t.Run("// JS: \"lint: a read-only brief needs no Owned files; the other sections still hold\"", func(t *testing.T) {
-		body := strings.Replace(full, "# Owned files\n\nsrc/a.go\n", "", 1)
+		body := strings.Replace(full, "# Owned files\n\n- src/a.go\n", "", 1)
 		if got := BriefMissingSections(body, false, nil); got != " [Owned files]" {
 			t.Fatalf("edit brief missing = %q", got)
 		}
@@ -121,7 +121,7 @@ func TestBriefMissingSections(t *testing.T) {
 }
 
 func TestBriefLintAliases(t *testing.T) {
-	const full = "# Goal\n\nDo the slice.\n# Expected result\n\nDone.\n# Owned files\n\nsrc/a.go\n# Forbidden\n\nNo commit/push.\n# Report\n\nDone.\n"
+	const full = "# Goal\n\nDo the slice.\n# Expected result\n\nDone.\n# Owned files\n\n- src/a.go\n# Forbidden\n\nNo commit/push.\n# Report\n\nDone.\n"
 	t.Run("// JS: \"aliases: the parser applies the valid items and warns once per malformed one\"", func(t *testing.T) {
 		sections, ignored := ParseBriefLintAliases("Goal=Parte A|Contexto,Expected result=Entrega")
 		if len(ignored) != 0 || strings.Join(sections["Goal"], "|") != "Parte A|Contexto" || strings.Join(sections["Expected result"], "|") != "Entrega" {
@@ -133,7 +133,7 @@ func TestBriefLintAliases(t *testing.T) {
 		}
 	})
 	t.Run("// JS: \"lint: an alias heading covering the section passes, a mid-title one does not\"", func(t *testing.T) {
-		body := "## Criterios\nDo the slice.\n# Expected result\nDone.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\n"
+		body := "## Criterios\nDo the slice.\n# Expected result\nDone.\n# Owned files\n- src/a.go\n# Forbidden\nNo commit/push.\n# Report\nDone.\n"
 		aliases := map[string][]string{"Goal": {"Critérios"}}
 		if got := BriefMissingSections(body, false, aliases); got != "" {
 			t.Fatalf("accent-insensitive alias missing: %s", got)
@@ -143,7 +143,7 @@ func TestBriefLintAliases(t *testing.T) {
 			t.Fatalf("mid-title alias matched: %q", got)
 		}
 		readOnly := strings.Replace(full, "# Goal\n\nDo the slice.\n", "## Parte A\nDo the slice.\n", 1)
-		readOnly = strings.Replace(readOnly, "# Owned files\n\nsrc/a.go\n", "", 1)
+		readOnly = strings.Replace(readOnly, "# Owned files\n\n- src/a.go\n", "", 1)
 		aliases = map[string][]string{"Goal": {"Parte A"}}
 		if got := BriefMissingSections(readOnly, false, aliases); got != " [Owned files]" {
 			t.Fatalf("edit alias result = %q", got)
@@ -260,7 +260,7 @@ func TestEmptyCodeLinesDoubleBacktickSpans(t *testing.T) {
 func TestBriefLintFindingsModesAndWarnings(t *testing.T) {
 	t.Run("// JS: \"lint: emits dispatch warnings unchanged and creates no state\"", func(t *testing.T) {
 		file := filepath.Join(t.TempDir(), "brief.md")
-		if err := os.WriteFile(file, []byte("# Goal\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\n``\n## Checklist\n- [ ] one\n"), 0o600); err != nil {
+		if err := os.WriteFile(file, []byte("# Goal\n# Owned files\n- src/a.go\n# Forbidden\nNo commit/push.\n# Report\n``\n## Checklist\n- [ ] one\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		env := platform.Env{"SOHO_BRIEF_LINT_ALIASES": "not-an-alias"}
@@ -307,6 +307,10 @@ func stripOwnedNoPathWarnings(warnings []string) []string {
 	out := make([]string, 0, len(warnings))
 	for _, warning := range warnings {
 		if strings.Contains(warning, ": Owned files names no path; list paths or globs, write '- inherit: previous brief', or write '- None.' when the slice edits no file") {
+			continue
+		}
+		// SOH-961: so is the request for a list; TestSoh961* cover it.
+		if strings.Contains(warning, ": Owned files: the section has no list;") {
 			continue
 		}
 		// SOH-597: the sweep warning is Go-only too; the frozen JS corpus

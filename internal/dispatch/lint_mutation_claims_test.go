@@ -33,7 +33,7 @@ func mutationClaimBrief(typ, expected, mutations string) string {
 	return "Type: " + typ + "\n" +
 		"# Goal\nDo the slice.\n" +
 		"# Expected result\n" + expected + "\n" +
-		"# Owned files\ninternal/dispatch/lint.go\n" +
+		"# Owned files\n- internal/dispatch/lint.go\n" +
 		"# Forbidden\nDo not commit/push.\n" +
 		"# Report\nWrite it.\n" +
 		"## Checklist\n- [ ] one\n" +
