@@ -5,12 +5,14 @@ package gittree
 // list shown to the worker and the shared matcher.
 
 import (
+	"encoding/json"
 	"os"
 	"path/filepath"
 	"reflect"
 	"strings"
 	"testing"
 
+	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -273,6 +275,8 @@ func TestSoh961OwnedProseOwnsNothing(t *testing.T) {
 		{"a wrapped directive", "- new tests\n  for `dir/b.go`", []string{"\x00new tests"}},
 		{"only plain path lines", "dir/a.go\n`dir/b.go`\ndir/*_test.go — the tests\nThe rest is of `x.go`.", []string{"dir/a.go", "dir/b.go", "dir/*_test.go"}},
 		{"two paths in a plain line", "`dir/a.go` and `dir/b.go`\ndir/c.go", []string{"dir/c.go"}},
+		{"a path line under a deeper heading after the list", "- dir/a.go\n### More\ndir/b.go", []string{"dir/a.go"}},
+		{"a wrapped line under inherit", "- inherit: previous brief\n  and `dir/b.go`\n- dir/a.go", []string{diffOwnedInherit, "dir/a.go"}},
 		{"a path under an introduction", "Files:\ndir/a.go", []string{"dir/a.go"}},
 		{"the value of an assignment", "The new proofs. B =\n`work/base.go`.\ndir/a.go", []string{"dir/a.go"}},
 		{"a comment with a path", "<!-- like `src/lib/{a,b}.ts` -->\ndir/a.go", []string{"dir/a.go"}},
@@ -380,6 +384,16 @@ func TestSoh961OwnedLooseLineFindings(t *testing.T) {
 		{"no files", "None.", nil},
 		{"plain path lines", "dir/a.go\ndir/b.go", []string{"has no list", "'- `dir/a.go`' '- `dir/b.go`'"}},
 		{"a path line beside a list", "- dir/a.go\n\ndir/b.go", []string{"own nothing", "'- `dir/b.go`'"}},
+		{"two paths beside a list", "- `dir/a.go`,\n`dir/b.go`, `other/z.go`", []string{"own nothing", "list item: '- `dir/b.go`' '- `other/z.go`'"}},
+		{"two paths after a counted line", "dir/a.go\ndir/b.go, other/z.go", []string{"has no list", "'- `dir/a.go`' '- `dir/b.go`' '- `other/z.go`'"}},
+		{"no space after the comma", "dir/a.go,dir/b.go", []string{"has no list", "'- `dir/a.go`' '- `dir/b.go`'"}},
+		{"a table row", "| `dir/a.go` | dir/b.go |\n|---|---|", []string{"has no list", "list item: '- `dir/a.go`' '- `dir/b.go`'"}},
+		{"a bullet character", "• dir/a.go", []string{"has no list", "list item: '- `dir/a.go`'"}},
+		{"two paths and a note", "dir/a.go, dir/b.go — like `x.go`", []string{"list item: '- `dir/a.go`' '- `dir/b.go`'"}},
+		{"a sentence with two paths", "- dir/a.go\n\nLeave `x.go` and `y.go` alone.", nil},
+		{"a sentence after the paths", "- dir/a.go\n\n`x.go`, `y.go` are read-only.", nil},
+		{"a table row with prose", "- dir/a.go\n\n| `x.go` | owned by another worker |", nil},
+		{"the value of an assignment", "- dir/a.go\n\nHere B =\n`x.go`, `y.go`", nil},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			got := strings.Join(OwnedLooseLineFindings("## Owned files\n"+tc.section+"\n", nil), "\n")
@@ -401,6 +415,13 @@ func TestSoh961OwnedHeadings(t *testing.T) {
 		{"the Portuguese heading", "## Arquivos\n- a.go\n", "a.go"},
 		{"a longer word", "## Arquivoteca\n- a.go\n", ""},
 		{"a configured heading", "## My paths\n- a.go\n", "a.go"},
+		{"a short title with an aside", "## Owned (backend)\n- a.go\n", "a.go"},
+		{"a title with an aside", "## Owned files — backend\n- a.go\n", "a.go"},
+		{"files of another worker", "## Owned by another worker\n- a.go\n", ""},
+		{"files of another worker under Forbidden", "## Forbidden\nNo push.\n### Owned by another worker\n- a.go\n", ""},
+		{"a title that goes on", "## Owned files added by this amendment\n- a.go\n", ""},
+		{"a composed prompt", "# Role\n## Owned files\n- r.go\n# Brief\n## Owned files\n- a.go\n# Report contract\n- c.go\n", "a.go"},
+		{"another worker before the exact title", "## Owned by another worker\n- b.go\n## Owned files\n- a.go\n", "a.go"},
 		{"the exact title wins", "## Arquivos (lidos)\n- b.go\n## Owned files\n- a.go\n", "a.go"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -409,5 +430,54 @@ func TestSoh961OwnedHeadings(t *testing.T) {
 				t.Fatalf("owned = %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// A heading that starts with "Owned files" and goes on in words is named; no
+// other heading is.
+func TestSoh961OwnedUnreadHeading(t *testing.T) {
+	for brief, want := range map[string]string{
+		"## Owned files added by this amendment\n- a.go\n## Owned files of more\n": "Owned files added by this amendment",
+		"# Role\n## Owned files x\n# Brief\n## Owned files\n- a.go\n":              "",
+		"## Owned files (backend)\n- a.go\n":                                       "",
+		"## Owned by another worker\n- a.go\n":                                     "",
+		"```\n## Owned files added\n```\n":                                         "",
+		"## Owned files mine\n- a.go\n":                                            "",
+	} {
+		if got := OwnedUnreadHeading(brief, []string{"Owned files mine"}); got != want {
+			t.Errorf("%q: heading %q, want %q", brief, got, want)
+		}
+	}
+}
+
+// Without a task pointer the audit goes back to the first brief of the task;
+// a configured heading counts there too.
+func TestSoh961OwnedConfiguredHeadingInTheFirstBrief(t *testing.T) {
+	dir := t.TempDir()
+	write := func(name, text string) string {
+		file := filepath.Join(dir, "briefs", name)
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(file, []byte(text), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		return file
+	}
+	write("w-1.md", "# Brief\n## My paths\n- dir/a.go\n")
+	write("w-1.dispatch.json", "{}")
+	write("w-2.md", "# Brief\nOne more thing.\n")
+	sidecar := write("w-2.dispatch.json", "{}")
+	raw, _ := json.Marshal(map[string]string{"task_report": filepath.Join(dir, "reports", "w-1.current.md")})
+	value, err := jsonjs.Parse(raw)
+	if err != nil {
+		t.Fatal(err)
+	}
+	o := value.(*jsonjs.Object)
+	seams := commandOwnedSeams()
+	seams.headings = func(platform.Env) []string { return []string{"My paths"} }
+	got, found, ok := diffEffectiveOwnedRead(sidecar, "w", o, seams)
+	if !ok || !found || strings.Join(got, "|") != "dir/a.go" {
+		t.Fatalf("scope = %q %t %t, want dir/a.go of the first brief", got, found, ok)
 	}
 }

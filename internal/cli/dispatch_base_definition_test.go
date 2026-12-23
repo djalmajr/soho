@@ -83,24 +83,6 @@ func TestDispatchBaseDefinitionOwnedAssignment(t *testing.T) {
 			t.Fatalf("owned paths=%v, want %v", got, want)
 		}
 	})
-	t.Run("ownedPaths: the pending assignment does not swallow a real list item", func(t *testing.T) {
-		body := "## Owned files\ne new proofs. B =\n- `internal/g.go`\n"
-		if got, want := ownedPaths(body, nil), []string{"internal/g.go"}; !reflect.DeepEqual(got, want) {
-			t.Fatalf("owned paths=%v, want %v", got, want)
-		}
-	})
-	t.Run("ownedPaths: the pending assignment does not cross a section heading", func(t *testing.T) {
-		body := "## Owned files\ne new proofs. B =\n## Next\n- `internal/h.go`\n"
-		if got, want := ownedPaths(body, nil), []string{}; !reflect.DeepEqual(got, want) {
-			t.Fatalf("owned paths=%v, want %v", got, want)
-		}
-	})
-	t.Run("ownedPaths: the pending assignment stops at a deeper heading and does not reach past it", func(t *testing.T) {
-		body := "## Owned files\ne new proofs. B =\n### detail\n- `/work/base`\n- `internal/i.go`\n"
-		if got, want := ownedPaths(body, nil), []string{"/work/base", "internal/i.go"}; !reflect.DeepEqual(got, want) {
-			t.Fatalf("owned paths=%v, want %v", got, want)
-		}
-	})
 	t.Run("ownedPaths: == and unquoted text after = are not assignments", func(t *testing.T) {
 		cases := []struct {
 			name string
@@ -109,7 +91,6 @@ func TestDispatchBaseDefinitionOwnedAssignment(t *testing.T) {
 		}{
 			{"a == comparison keeps the following span owned", "## Owned files\n- `internal/i.go` if x == `internal/j.go`\n", []string{"internal/i.go", "internal/j.go"}},
 			{"unquoted text after = does not pend for the next line", "## Owned files\nnote B = /work/base\n`internal/k.go`\n", []string{"internal/k.go"}},
-			{"an excluded line with an assignment does not pend", "## Owned files\nexceto B =\n- `internal/l.go`\n", []string{"internal/l.go"}},
 		}
 		for _, tc := range cases {
 			t.Run(tc.name, func(t *testing.T) {

@@ -17,33 +17,14 @@ func ownedLabelValue(value, labelEmphasis string) string {
 	return gittree.OwnedLabelValue(value, labelEmphasis)
 }
 
-// OwnedSectionLines reduces an Owned section to its list items, retaining the
-// line positions (gittree.OwnedItemLines). A negative label excludes itself
-// and subsequent lines until a positive label; fenced lines never contribute
-// or change the state. lines may run past the section, as the overlap reader
-// passes them, so each part up to a heading is read alone and only knows
-// about the lists before it.
+// OwnedSectionLines reduces the lines of one Owned section to its list items,
+// retaining the line positions (gittree.OwnedItemLines). A negative label
+// excludes itself and subsequent lines until a positive label; fenced lines
+// never contribute or change the state.
 func OwnedSectionLines(lines []string) ([]string, []bool) {
 	mask := briefFenceMask(lines)
-	labeled := gittree.OwnedSectionLinesWithMask(lines, mask)
-	out := make([]string, 0, len(lines))
-	list := false
-	for start := 0; start < len(lines); {
-		end := start + 1
-		for end < len(lines) {
-			if _, ok := lintHeadingPrefix(lines[end]); ok && !mask[end] {
-				break
-			}
-			end++
-		}
-		items, _ := gittree.OwnedItemLines(lines[start:end], labeled[start:end], mask[start:end], list)
-		for i := start; i < end; i++ {
-			list = list || !mask[i] && readOnlyBulletRE.MatchString(lines[i])
-		}
-		out = append(out, items...)
-		start = end
-	}
-	return out, mask
+	items, _ := gittree.OwnedItemLines(lines, gittree.OwnedSectionLinesWithMask(lines, mask), mask)
+	return items, mask
 }
 
 func hasForbiddenLabel(body string) bool {

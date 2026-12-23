@@ -281,18 +281,30 @@ func OwnedSectionPaths(lines []string, tree string) []string {
 // they find before the note; the functions below name such an item to the
 // author (OwnedItemFinding) and show the worker what was read (OwnedReading).
 
-// OwnedHeadings and OwnedHeadingsStrict are the built-in headings of the
-// Owned files section. A strict one must end the title or stand before a
-// character that is no letter and no digit.
-var (
-	OwnedHeadings       = []string{"Owned files", "Owned"}
-	OwnedHeadingsStrict = []string{"Arquivos"}
-)
+// OwnedHeadings are the built-in headings of the Owned files section. Each one
+// must end the title or stand before a character that is no letter and no
+// digit: "Owned files (backend)" is the section, "Owned by another worker" is
+// not.
+var OwnedHeadings = []string{"Owned files", "Owned", "Arquivos"}
 
 // OwnedHeadingMatches reports whether a title opens an Owned files section:
-// a built-in heading, or a configured one.
+// a built-in heading, or one that starts with a configured heading.
 func OwnedHeadingMatches(title string, configured []string) bool {
-	return HeadingHasPrefix(title, OwnedHeadings, false) || HeadingHasPrefix(title, OwnedHeadingsStrict, true) || HeadingHasPrefix(title, configured, false)
+	return HeadingHasPrefix(title, OwnedHeadings, true) || HeadingHasPrefix(title, configured, false)
+}
+
+// OwnedUnreadHeading returns the first heading of a brief that starts with
+// "Owned files" but goes on in words, so no reader takes it for the section.
+func OwnedUnreadHeading(brief string, configured []string) string {
+	lines := diffMarkdown(brief)
+	from, to := diffBriefBounds(lines)
+	for _, line := range lines[from:to] {
+		title, level := diffHeading(line)
+		if level >= 1 && level <= 3 && HeadingHasPrefix(title, OwnedHeadings[:1], false) && !OwnedHeadingMatches(title, configured) {
+			return ownedShow(strings.TrimSpace(strings.TrimLeft(strings.TrimSpace(line), "#")), ownedShownItem)
+		}
+	}
+	return ""
 }
 
 // HeadingHasPrefix compares a heading title with prefixes, without case and
@@ -359,18 +371,18 @@ func OwnedLines(brief string, headings []string) ([]string, bool) {
 
 func ownedItemLines(lines []string) (items, loose []string) {
 	mask := diffFenceMask(lines)
-	return OwnedItemLines(lines, OwnedSectionLinesWithMask(lines, mask), mask, false)
+	return OwnedItemLines(lines, OwnedSectionLinesWithMask(lines, mask), mask)
 }
 
 // OwnedItemLines reduces the lines of one Owned files section to its list
 // items and keeps the positions: every other line comes back empty. lines are
 // the section as written, labeled the same lines after
-// OwnedSectionLinesWithMask, and list tells that an earlier part of the
-// section already had an item. A wrapped line joins its item. A plain line
-// that is one path, `new tests` or an empty scope becomes an item when
-// the section has no list; with a list it owns nothing and is returned in
-// loose, for the lint.
-func OwnedItemLines(lines, labeled []string, fenced []bool, list bool) (items, loose []string) {
+// OwnedSectionLinesWithMask. A wrapped line joins its item. A plain line that
+// is one path, `new tests` or an empty scope becomes an item when the section
+// has no list; with a list it owns nothing. loose holds the plain lines that
+// name paths and nothing else, whether they count or not, for the lint.
+func OwnedItemLines(lines, labeled []string, fenced []bool) (items, loose []string) {
+	list := false
 	for i, line := range lines {
 		list = list || !fenced[i] && diffBulletRE.MatchString(line)
 	}
@@ -391,11 +403,14 @@ func OwnedItemLines(lines, labeled []string, fenced []bool, list bool) (items, l
 			items[open] += " " + content
 		default:
 			open = -1
-			if i > 0 && ownedAssignmentRE.MatchString(lines[i-1]) || !ownedPathLine(content) {
-				continue // prose, or the value of "B =" on the line before
+			if i > 0 && ownedAssignmentRE.MatchString(lines[i-1]) {
+				continue // the value of "B =" on the line before
 			}
-			loose = append(loose, content)
-			if !list {
+			one := ownedPathLine(content)
+			if one || len(ownedLoosePaths(content)) > 0 {
+				loose = append(loose, content)
+			}
+			if one && !list {
 				items[i] = "- " + content
 			}
 		}
@@ -418,28 +433,62 @@ func ownedPathLine(line string) bool {
 	return len(read) == 1 && ownedHeadIsOnePath(head, "")
 }
 
+// ownedLoosePaths lists the paths of a line that holds paths and separators
+// and nothing else: a comma list, a table row, a line that starts with "•".
+// One word of prose and the line is a sentence: nil.
+func ownedLoosePaths(line string) []string {
+	head, _ := ownedCutNote(line)
+	var out []string
+	plain := func(part string) bool {
+		for _, word := range strings.Fields(strings.ReplaceAll(part, "|", " ")) {
+			switch word = strings.Trim(word, ".,;:•-–"); word {
+			case "", "and", "e", "&", "+":
+				continue
+			}
+			for _, piece := range ownedCommaPaths(word, "") {
+				if !ownedPlainTokenIsPath(piece) {
+					return false
+				}
+				out = append(out, piece)
+			}
+		}
+		return true
+	}
+	last := 0
+	for _, m := range diffTokenRE.FindAllStringSubmatchIndex(head, -1) {
+		if token := head[m[2]:m[3]]; !plain(head[last:m[0]]) || !ownedTokenIsPath(token) {
+			return nil
+		} else {
+			out = append(out, token)
+		}
+		last = m[1]
+	}
+	if !plain(head[last:]) {
+		return nil
+	}
+	return out
+}
+
 // OwnedLooseLineFindings names the lines of the Owned files section that hold
 // a path but are not list items. In a section without a list they count and
 // the lint asks for a list; beside a list they own nothing.
 func OwnedLooseLineFindings(brief string, headings []string) []string {
 	var out []string
 	for _, lines := range diffSectionBodies(brief, "owned files", headings) {
-		items, loose := ownedItemLines(lines)
+		_, loose := ownedItemLines(lines)
 		var paths []string
 		for _, line := range loose {
-			if read, skip := OwnedItemLintTokensAnchored("- "+line, ""); !skip {
-				paths = append(paths, read...)
+			read := ownedLoosePaths(line)
+			if ownedPathLine(line) {
+				read, _ = OwnedItemLintTokensAnchored("- "+line, "")
 			}
+			paths = append(paths, read...)
 		}
 		if len(paths) == 0 {
 			continue
 		}
-		counted := false
-		for i, item := range items {
-			counted = counted || item != "" && !diffBulletRE.MatchString(lines[i])
-		}
 		why := "only list items own files, so these lines own nothing"
-		if counted {
+		if !slices.ContainsFunc(lines, diffBulletRE.MatchString) {
 			why = "the section has no list; soho reads only a line that is one path and nothing else"
 		}
 		out = append(out, why+"; write each path as a list item: "+ownedShowList(paths, " ", func(p string) string { return "'" + text.QuoteControls(ownedPasteLine(p, "")) + "'" }))

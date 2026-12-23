@@ -29,7 +29,7 @@ import (
 var briefSectionHeadings = map[string][]string{
 	"Goal":            {"Goal"},
 	"Expected result": {"Expected result", "Acceptance", "Definition of done"},
-	"Owned files":     gittree.OwnedHeadings,
+	"Owned files":     gittree.OwnedHeadings[:2],
 	"Forbidden":       {"Forbidden", "Non-goals", "Constraints"},
 	"Report":          {"Report"},
 	// SOH-568: Checklist is a recognized section for heading matching and
@@ -41,7 +41,7 @@ var briefSectionHeadings = map[string][]string{
 var briefSectionPortugueseHeadings = map[string][]string{
 	"Goal":            {"Objetivo", "Meta"},
 	"Expected result": {"Resultado esperado", "Critérios de aceitação", "Critérios de aceite", "Pronto quando"},
-	"Owned files":     gittree.OwnedHeadingsStrict,
+	"Owned files":     gittree.OwnedHeadings[2:],
 	"Forbidden":       {"Proibido", "Proibidos", "Fora do escopo", "Restrições"},
 	"Report":          {"Relatório"},
 	"Checklist":       {"Lista de tarefas"},
@@ -200,6 +200,9 @@ func briefHeadingTitle(line string) (string, bool) {
 // BriefSectionTitleMatches shares the lint and ownership heading rules,
 // including strict Portuguese boundaries and explicitly configured aliases.
 func BriefSectionTitleMatches(title, label string, aliases map[string][]string) bool {
+	if label == "Owned files" {
+		return gittree.OwnedHeadingMatches(title, aliases[label])
+	}
 	return startsWithHeadingPrefix(title, briefSectionHeadings[label], false) ||
 		startsWithHeadingPrefix(title, briefSectionPortugueseHeadings[label], true) ||
 		startsWithHeadingPrefix(title, aliases[label], false)
@@ -746,6 +749,9 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			}
 			result.MissingMessage += fault
 		}
+	}
+	if heading := gittree.OwnedUnreadHeading(body, aliases["Owned files"]); heading != "" {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: the heading '%s' is not read as the Owned files section; if it lists what this worker may edit, title it 'Owned files' (in an amendment, that section replaces the scope of the task)", brief, heading))
 	}
 	for _, finding := range gittree.OwnedLooseLineFindings(body, aliases["Owned files"]) {
 		result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: Owned files: %s", brief, finding))

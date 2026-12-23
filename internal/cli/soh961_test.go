@@ -227,6 +227,8 @@ func TestSoh961OwnedReadersAgreeOnEachItem(t *testing.T) {
 		{"- n/a", nil},
 		{"- None.", nil},
 		{"<!-- like `src/lib/a.ts` -->", nil},
+		{"- dir/a.go\n### More\ndir/b.go", []string{"dir/a.go"}},
+		{"dir/b.go\n### More\n- dir/a.go", []string{"dir/a.go"}},
 	} {
 		t.Run(tc.item, func(t *testing.T) {
 			body := "Worktree: " + tree + "\n\n# Owned files\n" + tc.item + "\n"
@@ -323,5 +325,59 @@ func TestSoh961OwnedAmendmentKeepsTheTaskTree(t *testing.T) {
 	prompt, _, _ := soh961Dispatch(t, f, "# Owned files\n- "+filepath.ToSlash(f.root)+"/dir/b.go (parser)\n- z.go\n", "--amend")
 	if got := strings.Join(soh961Block(prompt), "|"); got != "dir/b.go|other/z.go" {
 		t.Fatalf("block = %q, want the paths of the task's tree", got)
+	}
+}
+
+// Of two sections that the lint accepts, every reader takes the exact title.
+func TestSoh961OwnedReadersTakeTheExactTitle(t *testing.T) {
+	for _, tc := range []struct{ name, body, want string }{
+		{"a Portuguese title first", "## Arquivos (lidos)\n- dir/b.go\n## Owned files\n- dir/a.go\n", "dir/a.go"},
+		{"another worker first", "## Owned by another worker\n- dir/b.go\n## Owned files\n- dir/a.go\n", "dir/a.go"},
+		{"another worker alone", "## Forbidden\nNo push.\n### Owned by another worker\n- dir/b.go\n", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			dir := t.TempDir()
+			sidecar := filepath.Join(dir, "w.dispatch.json")
+			reopenDispatchWrite(t, sidecar, "{}")
+			reopenDispatchWrite(t, filepath.Join(dir, "w.brief.md"), tc.body)
+			audit, _ := gittree.EffectiveOwned(sidecar, "w")
+			lint, _ := gittree.OwnedLines(tc.body, nil)
+			for name, got := range map[string][]string{
+				"lint":    gittree.OwnedSectionPaths(lint, ""),
+				"overlap": ownedPaths(tc.body, nil),
+				"audit":   audit,
+				"wait":    waitpkg.OwnedFilesFromBrief(tc.body),
+			} {
+				if strings.Join(got, "|") != tc.want {
+					t.Errorf("%s reads %q, want %q", name, got, tc.want)
+				}
+			}
+		})
+	}
+}
+
+// An amendment that lists files of another worker, or whose title goes on in
+// words, keeps the scope of the task.
+func TestSoh961OwnedAmendmentHeadingKeepsTheScope(t *testing.T) {
+	for _, heading := range []string{"## Owned by another worker", "## Owned files added by this amendment", "## Note"} {
+		t.Run(heading, func(t *testing.T) {
+			f := soh961Fixture(t)
+			f.env["SOHO_BRIEF_LINT_ALIASES"] = "Owned files=My paths"
+			// The scope is the one of the latest brief with a section: the first
+			// amendment, under a configured heading.
+			soh961Dispatch(t, f, strings.Replace(soh961Brief(f, "- dir/b.go"), "# Owned files", "# My paths", 1))
+			soh961Dispatch(t, f, "## My paths\n- dir/a.go\n", "--amend")
+			_, report, stderr := soh961Dispatch(t, f, heading+"\n- other/z.go\n", "--amend")
+			if named := strings.Contains(stderr, "is not read as the Owned files section"); named != strings.Contains(heading, "Owned files") {
+				t.Fatalf("named = %t: %s", named, stderr)
+			}
+			for _, file := range []string{"dir/a.go", "dir/b.go", "other/z.go"} {
+				reopenDispatchWrite(t, filepath.Join(f.root, file), "edited\n")
+			}
+			outside := soh961Outside(soh961Settle(t, f, report, "## Files changed\n- `dir/a.go`\n- `dir/b.go`\n- `other/z.go`\n"))
+			if strings.Contains(outside, "dir/a.go") || !strings.Contains(outside, "dir/b.go") || !strings.Contains(outside, "other/z.go") {
+				t.Fatalf("outside warning = %q, want dir/b.go and other/z.go", outside)
+			}
+		})
 	}
 }

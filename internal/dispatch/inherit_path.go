@@ -47,47 +47,17 @@ func parseInheritLine(line string) (target string, isPath, isAny bool) {
 	return "", true, true
 }
 
-type ownedSpan struct{ start, end int }
-
-func ownedContentSpans(lines []string, aliases map[string][]string) []ownedSpan {
-	mask := briefFenceMask(lines)
-	var spans []ownedSpan
-	for i := 0; i < len(lines); i++ {
-		if mask[i] {
-			continue
-		}
-		title, ok := briefHeadingTitle(strings.TrimSuffix(lines[i], "\r"))
-		if !ok || !BriefSectionTitleMatches(title, "Owned files", aliases) {
-			continue
-		}
-		level := briefHeadingLevel(lines[i])
-		end := len(lines)
-		for j := i + 1; j < len(lines); j++ {
-			if mask[j] {
-				continue
-			}
-			if lvl, isHeading := lintHeadingPrefix(strings.TrimSuffix(lines[j], "\r")); isHeading && lvl <= level {
-				end = j
-				break
-			}
-		}
-		spans = append(spans, ownedSpan{start: i + 1, end: end})
-		i = end - 1
-	}
-	return spans
-}
-
 // inheritPathDirectives lists the "- inherit: <path>" bullets inside the
 // Owned files sections of body, after the shared Owned label filtering, so a
 // directive under a negative label or in fenced code is not one.
 func inheritPathDirectives(body string, aliases map[string][]string) []inheritDirective {
 	lines := strings.Split(body, "\n")
 	var out []inheritDirective
-	for _, span := range ownedContentSpans(lines, aliases) {
-		filtered, _ := OwnedSectionLines(lines[span.start:span.end])
+	for _, span := range gittree.OwnedSectionSpans(body, aliases["Owned files"]) {
+		filtered, _ := OwnedSectionLines(lines[span[0]:span[1]])
 		for offset, line := range filtered {
 			if target, isPath, _ := parseInheritLine(line); isPath {
-				out = append(out, inheritDirective{line: span.start + offset, target: target})
+				out = append(out, inheritDirective{line: span[0] + offset, target: target})
 			}
 		}
 	}
@@ -106,8 +76,8 @@ func inheritPathDirectives(body string, aliases map[string][]string) []inheritDi
 // The shared gittree reader is unchanged; the filter lives here.
 func inheritOwnedEntries(text string, aliases map[string][]string) (entries []string, nested bool) {
 	lines := strings.Split(text, "\n")
-	for _, span := range ownedContentSpans(lines, aliases) {
-		section := lines[span.start:span.end]
+	for _, span := range gittree.OwnedSectionSpans(text, aliases["Owned files"]) {
+		section := lines[span[0]:span[1]]
 		filtered := gittree.OwnedSectionLinesWithMask(section, briefFenceMask(section))
 		// kept is the section without comments and nested directives, one
 		// line per line, so a wrapped line keeps its indentation.
@@ -158,7 +128,7 @@ func inheritOwnedEntries(text string, aliases map[string][]string) (entries []st
 				break
 			}
 		}
-		items, _ := gittree.OwnedItemLines(kept, kept, make([]bool, len(kept)), false)
+		items, _ := gittree.OwnedItemLines(kept, kept, make([]bool, len(kept)))
 		for _, item := range items {
 			if item != "" {
 				entries = append(entries, inheritEntryBullet(strings.TrimSpace(item)))

@@ -1617,46 +1617,70 @@ func diffSectionNamesAlias(text, tree string, recordedRoots map[string]bool, goo
 }
 
 // diffSectionBodies returns the lines of each section with this title in the
-// brief part of text, fenced lines blanked. For the Owned files section the
-// other headings the brief lint accepts count too, but only when no section
-// has the exact title: then the first of them is the section.
+// brief part of text, fenced lines blanked (diffSectionSpans).
 func diffSectionBodies(text, section string, headings []string) [][]string {
 	lines := diffMarkdown(text)
-	// A composed role may itself contain headings. Only its brief is scope.
+	var out [][]string
+	for _, span := range diffSectionSpans(lines, section, headings) {
+		out = append(out, lines[span[0]:span[1]])
+	}
+	return out
+}
+
+// OwnedSectionSpans returns the first line and the line after the last one of
+// each Owned files section of a brief, for a reader that rewrites its lines.
+// It is the same choice of sections every other reader makes.
+func OwnedSectionSpans(brief string, headings []string) [][2]int {
+	return diffSectionSpans(diffMarkdown(brief), "owned files", headings)
+}
+
+// diffBriefBounds returns the first line and the line after the last one of
+// the brief inside a composed prompt; without the prompt's headings, all the
+// lines. A composed role may itself contain headings: only its brief is scope.
+func diffBriefBounds(lines []string) (from, to int) {
 	for i, line := range lines {
 		if title, level := diffHeading(line); title == "brief" && level == 1 {
-			lines = lines[i+1:]
+			from = i + 1
 			break
 		}
 	}
-	for i, line := range lines {
-		if title, level := diffHeading(line); title == "report contract" && level == 1 {
-			lines = lines[:i]
-			break
+	for i := from; i < len(lines); i++ {
+		if title, level := diffHeading(lines[i]); title == "report contract" && level == 1 {
+			return from, i
 		}
 	}
-	body := func(from, level int) []string {
-		for i := from; i < len(lines); i++ {
-			if _, next := diffHeading(lines[i]); next != 0 && next <= level {
-				return lines[from:i]
+	return from, len(lines)
+}
+
+// diffSectionSpans finds the sections with this title. For the Owned files
+// section the other headings the brief lint accepts count too, but only when
+// no section has the exact title: then the first of them is the section.
+func diffSectionSpans(lines []string, section string, headings []string) [][2]int {
+	first, end := diffBriefBounds(lines)
+	body := func(from, level int) [2]int {
+		to := from
+		for to < end {
+			if _, next := diffHeading(lines[to]); next != 0 && next <= level {
+				break
 			}
+			to++
 		}
-		return lines[from:]
+		return [2]int{from, to}
 	}
-	var out [][]string
-	for i := 0; i < len(lines); i++ {
+	var out [][2]int
+	for i := first; i < end; i++ {
 		if title, level := diffHeading(lines[i]); level != 0 && title == section {
-			found := body(i+1, level)
-			out = append(out, found)
-			i += len(found)
+			span := body(i+1, level)
+			out = append(out, span)
+			i = span[1] - 1
 		}
 	}
 	if len(out) != 0 || section != "owned files" {
 		return out
 	}
-	for i, line := range lines {
-		if title, level := diffHeading(line); level >= 1 && level <= 3 && OwnedHeadingMatches(title, headings) {
-			return [][]string{body(i+1, level)}
+	for i := first; i < end; i++ {
+		if title, level := diffHeading(lines[i]); level >= 1 && level <= 3 && OwnedHeadingMatches(title, headings) {
+			return [][2]int{body(i+1, level)}
 		}
 	}
 	return nil
