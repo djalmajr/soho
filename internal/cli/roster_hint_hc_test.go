@@ -61,8 +61,8 @@ func writeHcReleasedPanes(t *testing.T, f *dispatchHcFixture, rows ...string) {
 
 func TestDispatchWaitNameLiveChildTerminal(t *testing.T) {
 	for _, tc := range []struct {
-		caseName, name, pane, parent, record, hint string
-		registry                                   []string
+		caseName, name, pane, parent, record, hint, refusal string
+		registry                                            []string
 	}{
 		{
 			caseName: "released child keeps the hint",
@@ -70,12 +70,14 @@ func TestDispatchWaitNameLiveChildTerminal(t *testing.T) {
 			record:   `"status":{"state":"idle","app":"claude-code"}`,
 			registry: []string{"child\tt7\tcodex\tnow"},
 			hint:     "; terminal t7 named 'child' is still open outside the roster (released without --close); close it with: soho release child --close",
+			refusal:  "released worker 'child' (t7) was not taken back: kind differs (claude vs codex); nothing was sent. Run: soho release child --close, then: soho spawn <role> --name child",
 		},
 		{
 			caseName: "foreign parent keeps no hint",
 			name:     "foreign", pane: "t7", parent: "t9",
 			record:   `"status":{"state":"idle","app":"claude-code"}`,
-			registry: []string{"foreign\tt7\tcodex\tnow"},
+			registry: []string{"foreign\tt7\tclaude\tnow"},
+			refusal:  "released worker 'foreign' (t7) was not taken back: not a child of this terminal; nothing was sent. Run: soho release foreign --close, then: soho spawn <role> --name foreign",
 		},
 		{
 			caseName: "wake child keeps no hint",
@@ -92,6 +94,7 @@ func TestDispatchWaitNameLiveChildTerminal(t *testing.T) {
 			name:     "child", pane: "t7", parent: "t1",
 			record:   `"status":{"state":"idle","app":"claude-code"}`,
 			registry: []string{"child\tt8\tcodex\tnow"},
+			refusal:  "released worker 'child' (t8) was not taken back: its terminal is gone; nothing was sent. Run: soho spawn <role> --name child",
 		},
 	} {
 		t.Run(tc.caseName, func(t *testing.T) {
@@ -101,17 +104,20 @@ func TestDispatchWaitNameLiveChildTerminal(t *testing.T) {
 			}
 			addHcUnfilteredList(t, f, `{"terminals":[{"address":"`+tc.pane+`","name":"`+tc.name+`","state":"live","parent":"`+tc.parent+`",`+tc.record+`,"labels":{"soho.session":"sX"}}]}`)
 
-			code, _, stderr := runCommandOutput(t, []string{"dispatch", tc.name, f.brief}, f.env)
-			base := "soho: agent '" + tc.name + "' is not in this skill's roster (spawn it first, or pass a name you spawned)"
-			want := base + tc.hint + "; " + releaseCwdRuleWant(f.root) + "\n"
-			if code != 3 || stderr != want {
-				t.Fatalf("dispatch: code=%d stderr=%q want 3 %q", code, stderr, want)
-			}
-
-			code, _, stderr = runCommandOutput(t, []string{"wait", tc.name}, f.env)
-			base = "soho: agent '" + tc.name + "' is not in the roster (state dir: " + f.sd + ")"
+			// wait goes first: a refused dispatch retires the row of a gone terminal.
+			code, _, stderr := runCommandOutput(t, []string{"wait", tc.name}, f.env)
+			base := "soho: agent '" + tc.name + "' is not in the roster (state dir: " + f.sd + ")"
 			if code != 3 || stderr != base+tc.hint+"\n" {
 				t.Fatalf("wait: code=%d stderr=%q want 3 %q", code, stderr, base+tc.hint+"\n")
+			}
+
+			code, _, stderr = runCommandOutput(t, []string{"dispatch", tc.name, f.brief}, f.env)
+			want := "soho: agent '" + tc.name + "' is not in this skill's roster (spawn it first, or pass a name you spawned); " + releaseCwdRuleWant(f.root) + "\n"
+			if tc.refusal != "" {
+				want = "soho: dispatch: " + tc.refusal + "\n"
+			}
+			if code != 3 || stderr != want {
+				t.Fatalf("dispatch: code=%d stderr=%q want 3 %q", code, stderr, want)
 			}
 			calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "hc.calls.jsonl"))
 			if err != nil {
@@ -146,7 +152,9 @@ func TestDispatchWaitNoTerminalKeepsMessage(t *testing.T) {
 // TestDispatchHintCloseRoundTrip is the end-to-end proof of the hint: release
 // without --close writes the registry row and the stays-open line, dispatch
 // then offers a close command that works, and release --close closes the
-// terminal and removes the row. The fake hc records every effect.
+// terminal and removes the row. The roster row has fewer columns than spawn
+// writes, so the dispatch cannot take the worker back. The fake hc records
+// every effect.
 func TestDispatchHintCloseRoundTrip(t *testing.T) {
 	f := newDispatchHcFixture(t, []fakecli.Rule{
 		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcReleaseWorkerLive},
@@ -182,8 +190,7 @@ func TestDispatchHintCloseRoundTrip(t *testing.T) {
 	}
 
 	code, _, stderr = runCommandOutput(t, []string{"dispatch", "worker", f.brief}, f.env)
-	hint := "; terminal t7 named 'worker' is still open outside the roster (released without --close); close it with: soho release worker --close"
-	want := "soho: agent 'worker' is not in this skill's roster (spawn it first, or pass a name you spawned)" + hint + "; " + releaseCwdRuleWant(f.root) + "\n"
+	want := "soho: dispatch: released worker 'worker' (t7) was not taken back: its stored roster row is malformed; nothing was sent. Run: soho release worker --close, then: soho spawn <role> --name worker\n"
 	if code != 3 || stderr != want {
 		t.Fatalf("dispatch after release: code=%d stderr=%q want 3 %q", code, stderr, want)
 	}

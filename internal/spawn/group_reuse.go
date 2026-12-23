@@ -362,10 +362,7 @@ func (r laneReuseRequest) planLaneSpawn(o spawnOptions, models []string, rt tran
 		}
 	case "busy", "absent":
 		// Flex is an existing alternative creation path for these cases.
-		p.burst = core.PaneMode(r.ctx, r.env) == "flex" &&
-			has(core.SplitRoles(core.Cfg(r.ctx, "flex_roles", "reviewer,documenter", r.env)), r.role) &&
-			(d.Decision == "busy" || d.Capacity == 0) &&
-			len(core.LiveBurstWorkers(r.sd, r.ctx, r.env, r.processCwd)) < core.FlexExtra(r.ctx, r.env)
+		p.burst = (d.Decision == "busy" || d.Capacity == 0) && flexSlotFree(r.ctx, r.env, r.sd, r.processCwd, r.role)
 		if p.burst || d.Decision == "absent" && d.Capacity > 0 {
 			p.action = "open"
 			break
@@ -383,6 +380,13 @@ func (r laneReuseRequest) planLaneSpawn(o spawnOptions, models []string, rt tran
 		}
 	}
 	return p
+}
+
+// flexSlotFree reports whether pane_mode=flex has an extra slot for the role.
+func flexSlotFree(ctx *core.Config, env platform.Env, sd, cwd, role string) bool {
+	return core.PaneMode(ctx, env) == "flex" &&
+		has(core.SplitRoles(core.Cfg(ctx, "flex_roles", "reviewer,documenter", env)), role) &&
+		len(core.LiveBurstWorkers(sd, ctx, env, cwd)) < core.FlexExtra(ctx, env)
 }
 
 // resolveName applies both limits to a request for a different worker name.

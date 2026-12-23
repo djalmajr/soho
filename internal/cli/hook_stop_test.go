@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/sessionmeta"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	skillbundle "github.com/djalmajr/soho/skills"
 )
@@ -920,5 +921,58 @@ func TestHookStopTimeoutIsSilent(t *testing.T) {
 	time.Sleep(600 * time.Millisecond)
 	if _, err := os.Stat(filepath.Join(f.sd, "hook-stop-seen")); !os.IsNotExist(err) {
 		t.Fatalf("timeout created hook-stop-seen: %v", err)
+	}
+}
+
+// SOH-957: a worker released without --close keeps its terminal and its
+// session, outside the roster. Its Stop is not the orchestrator's.
+func TestHookStopReleasedWorker(t *testing.T) {
+	const block = "soho: a is working with no live wake; arm one before ending the turn: soho wait a --wake --any"
+	record := func(t *testing.T, f *stopHookFixture, terminal string) {
+		t.Helper()
+		if _, err := (sessionmeta.Store{StateBase: filepath.Dir(f.sd), SessionID: "sW"}).Register(sessionmeta.Record{Schema: sessionmeta.Schema, ProjectRoot: f.cwd, SessionID: "sW", Terminal: terminal, Name: "orchestrator", Kind: "claude"}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for _, tc := range []struct {
+		name     string
+		released string
+		prepare  func(*testing.T, *stopHookFixture)
+		silent   bool
+	}{
+		{name: "released caller", released: "b\tt1\tclaude\tnow\n", silent: true},
+		{name: "released caller, other orchestrator", released: "b\tt1\tclaude\tnow\n", silent: true, prepare: func(t *testing.T, f *stopHookFixture) { record(t, f, "t9") }},
+		{name: "released caller that is the orchestrator", released: "b\tt1\tclaude\tnow\n", prepare: func(t *testing.T, f *stopHookFixture) { record(t, f, "t1") }},
+		{name: "another terminal was released", released: "b\tt2\tclaude\tnow\n"},
+		{name: "unreadable registry", prepare: func(t *testing.T, f *stopHookFixture) {
+			if err := os.Mkdir(filepath.Join(f.sd, "released-panes.tsv"), 0o700); err != nil {
+				t.Fatal(err)
+			}
+		}},
+		{name: "unreadable orchestrator record", released: "b\tt1\tclaude\tnow\n", prepare: func(t *testing.T, f *stopHookFixture) {
+			if err := os.WriteFile(filepath.Join(f.sd, sessionmeta.RecordName), []byte("{"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newStopHookFixture(t, "a")
+			f.report(t, "a", "a.md", "working")
+			if tc.released != "" {
+				if err := os.WriteFile(filepath.Join(f.sd, "released-panes.tsv"), []byte("# name\tpane\tkind\treleased\n"+tc.released), 0o600); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.prepare != nil {
+				tc.prepare(t, f)
+			}
+			if tc.silent {
+				f.assertSilent(t, stopHookInput)
+				return
+			}
+			if code, out, stderr := f.run(t, stopHookInput); code != 0 || out != stopHookBlock(block) || stderr != "" {
+				t.Fatalf("code=%d stdout=%q stderr=%q, want the block", code, out, stderr)
+			}
+		})
 	}
 }

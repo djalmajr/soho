@@ -2913,17 +2913,26 @@ func ReleasedPaneRegistered(name, pane string, ctx *core.Config, env platform.En
 	return false
 }
 
-// releasedChildReason names a live hc terminal with this name whose Core
-// parent is the caller terminal and whose name and address are recorded in
-// the released-panes registry. A same-named terminal parented elsewhere, or
+// releasedChildReason names a live terminal with this name whose name and
+// address are recorded in the released-panes registry and, under hc, whose Core
+// parent is the caller terminal. A same-named terminal parented elsewhere, or
 // one release never registered, adds nothing; this check never closes
-// anything.
+// anything. It names the dispatch that takes the worker back only when the
+// registry holds a whole roster row, and on legacy it speaks only then.
 func releasedChildReason(name string, ctx *core.Config, env platform.Env, cwd string) string {
-	if core.TransportMode(ctx, env) != "hc" {
+	hcMode := core.TransportMode(ctx, env) == "hc"
+	caller := env.Get("HC_TERMINAL_ID")
+	if hcMode && caller == "" {
 		return ""
 	}
-	caller := env.Get("HC_TERMINAL_ID")
-	if caller == "" {
+	// Legacy lists only for a name the registry holds.
+	reusable := map[string]bool{}
+	for _, row := range core.ReleasedPanes(ctx, env, cwd) {
+		if _, whole := row.StoredFields(); row.Name == name && (whole || hcMode) {
+			reusable[row.Pane] = whole
+		}
+	}
+	if !hcMode && len(reusable) == 0 {
 		return ""
 	}
 	reply := backend.New(env).Runtime.List(context.Background(), transport.Scope{All: true}, transport.Call{Timeout: rosterNameLookupTimeout})
@@ -2931,15 +2940,35 @@ func releasedChildReason(name string, ctx *core.Config, env platform.Env, cwd st
 		return ""
 	}
 	for _, terminal := range reply.Value {
-		if terminal.Name != name || !terminal.ParentKnown || terminal.Parent != caller || terminal.NativeState != "live" {
+		if terminal.Name != name || hcMode && (!terminal.ParentKnown || terminal.Parent != caller || terminal.NativeState != "live") {
 			continue
 		}
-		if !ReleasedPaneRegistered(name, terminal.PaneID, ctx, env, cwd) {
+		whole, registered := reusable[terminal.PaneID]
+		if !registered {
 			continue
 		}
 		safe := text.SanitizeCause(name)
+		again := ""
+		if whole {
+			again = ", or use it again with: soho dispatch " + safe + " <brief>"
+		}
 		return "; terminal " + text.SanitizeCause(terminal.PaneID) + " named '" + safe +
-			"' is still open outside the roster (released without --close); close it with: soho release " + safe + " --close"
+			"' is still open outside the roster (released without --close); close it with: soho release " + safe + " --close" + again
+	}
+	return ""
+}
+
+// ReleasedWorkerLine is the stderr line of a read-only command that names a
+// worker released without --close, or "" when the registry has no row for it.
+func ReleasedWorkerLine(command, name string, ctx *core.Config, env platform.Env, cwd string) string {
+	for _, row := range core.ReleasedPanes(ctx, env, cwd) {
+		if row.Name != name {
+			continue
+		}
+		if hint := releasedChildReason(name, ctx, env, cwd); hint != "" {
+			return "soho: " + command + ": " + strings.TrimPrefix(hint, "; ")
+		}
+		break
 	}
 	return ""
 }
