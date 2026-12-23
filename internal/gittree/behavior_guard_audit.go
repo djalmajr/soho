@@ -13,14 +13,42 @@ import (
 // package never imports cli; a nil matcher is refused before any Git work.
 type GuardOriginMatcher func(ctx context.Context, env platform.Env, repository, worktree, recorded string) bool
 
-// RemovedBehaviorOmission is one removed behavior guard that a report did not
-// disclose: the repository-relative path exactly as the inventory spelled it,
-// the parser's old-side line and the guard category in the existing spelling.
-// It carries no line text and no patch.
+// RemovedBehaviorOmission is one removed behavior guard, or one disabled or
+// removed test, that a report did not disclose: the repository-relative path
+// exactly as the inventory spelled it, the line and the category in the
+// existing spelling. The line is OldLine for everything that is gone and
+// NewLine for a disabled test, whose line exists only after the change; the
+// other one is zero. It carries no line text, no test name and no patch.
 type RemovedBehaviorOmission struct {
 	Path     string
 	OldLine  int
+	NewLine  int
 	Category string
+}
+
+// IsTest reports whether the omission is a disabled or removed test instead of
+// a removed guard.
+func (o RemovedBehaviorOmission) IsTest() bool {
+	return o.Category == string(guardTestSkipped) || o.Category == string(guardTestRemoved)
+}
+
+// AuditChecks tells which parts of an audit were read whole. The omissions say
+// nothing about a part that was not.
+type AuditChecks struct {
+	Guards bool
+	Tests  bool
+}
+
+// Unchecked is the end of a warning that lists omissions: it names the part that
+// was not checked, and is empty when both were.
+func (c AuditChecks) Unchecked() string {
+	switch {
+	case !c.Guards:
+		return "; the removed behavior guards were not checked"
+	case !c.Tests:
+		return "; the tests were not checked"
+	}
+	return ""
 }
 
 // AuditRemovedBehavior composes the dispatch baseline, the bound worktree
@@ -46,63 +74,80 @@ type RemovedBehaviorOmission struct {
 // an atomic snapshot or distinguish a byte-identical substitution of the
 // marker, which the audit does not claim.
 //
+// The disabled and removed tests are a second collection inside the same
+// context (collectGuardTests). It gets half of the time left after the guards,
+// so a slow test read cannot consume the final verification and silence the
+// guards. When it is unavailable it adds nothing. The other way round, a guard
+// batch refused by a cap does not hide the tests: a deleted test file easily
+// holds more removed guards than the cap. checked says so then, so the
+// caller can say that the list is silent about guards.
+//
 // The first result is available and non-nil whenever the whole audit
-// completed: an empty slice means every removed guard was disclosed. It is nil
+// completed: an empty slice means everything was disclosed. The guards come
+// first, in their order, then the tests. It is nil
 // whenever anything was unavailable - no matcher, an already ended context, an
 // unreadable or unbound sidecar, truncated citations, a failed live check or
 // marker verification, an unavailable collection, or a context that ended
 // before admission - so no partial prefix is ever published.
-func AuditRemovedBehavior(ctx context.Context, env platform.Env, sidecar, repository, reportText string, matches GuardOriginMatcher) ([]RemovedBehaviorOmission, bool) {
+func AuditRemovedBehavior(ctx context.Context, env platform.Env, sidecar, repository, reportText string, matches GuardOriginMatcher) (omissions []RemovedBehaviorOmission, checked AuditChecks, ok bool) {
 	if matches == nil {
-		return nil, false
+		return nil, AuditChecks{}, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, guardPatchTimeout)
 	defer cancel()
 	if ctx.Err() != nil {
-		return nil, false
+		return nil, AuditChecks{}, false
 	}
 	record, ok := readGuardDispatchRecord(sidecar, env)
 	if !ok {
-		return nil, false
+		return nil, AuditChecks{}, false
 	}
 	origin, ok := guardSnapshotOrigin(record.fields, record.snapshot)
 	if !ok {
-		return nil, false
+		return nil, AuditChecks{}, false
 	}
 	marker, ok := stringField(origin, "marker")
 	if !ok {
-		return nil, false
+		return nil, AuditChecks{}, false
 	}
 	disclosures := reportscan.BehaviorChangeCitations(reportText)
 	if disclosures.Truncated {
-		return nil, false
+		return nil, AuditChecks{}, false
 	}
 	// The matcher sees the collector's isolated environment, never the
 	// caller's inherited Git selectors, on both verifications.
 	gitEnv := collectorGitEnv(env)
 	if !verifyGuardDispatchBaseline(ctx, env, record.baseline) {
-		return nil, false
+		return nil, AuditChecks{}, false
 	}
 	if !matches(ctx, gitEnv, repository, record.baseline.worktree, marker) {
-		return nil, false
+		return nil, AuditChecks{}, false
 	}
-	groups, ok := collectGuardRemovalBatch(ctx, env, record.baseline)
-	if !ok {
-		return nil, false
+	groups, guardsOK := collectGuardRemovalBatch(ctx, env, record.baseline)
+	if ctx.Err() != nil {
+		return nil, AuditChecks{}, false
+	}
+	changes, testsOK := auditGuardTests(ctx, env, record.baseline)
+	tests := undisclosedGuardTests(changes, disclosures.Citations)
+	if !guardsOK && len(tests) == 0 {
+		return nil, AuditChecks{}, false
 	}
 	if !verifyGuardDispatchBaseline(ctx, env, record.baseline) {
-		return nil, false
+		return nil, AuditChecks{}, false
 	}
 	if !matches(ctx, gitEnv, repository, record.baseline.worktree, marker) {
-		return nil, false
+		return nil, AuditChecks{}, false
 	}
-	omissions, ok := compareGuardDisclosures(groups, disclosures)
+	removed, ok := compareGuardDisclosures(groups, disclosures)
 	if !ok || ctx.Err() != nil {
-		return nil, false
+		return nil, AuditChecks{}, false
 	}
-	out := make([]RemovedBehaviorOmission, 0, len(omissions))
-	for _, omission := range omissions {
+	out := make([]RemovedBehaviorOmission, 0, len(removed)+len(tests))
+	for _, omission := range removed {
 		out = append(out, RemovedBehaviorOmission{Path: omission.path, OldLine: omission.oldLine, Category: string(omission.category)})
 	}
-	return out, true
+	for _, change := range tests {
+		out = append(out, RemovedBehaviorOmission{Path: change.path, OldLine: change.oldLine, NewLine: change.newLine, Category: string(change.category)})
+	}
+	return out, AuditChecks{Guards: guardsOK, Tests: testsOK}, true
 }
