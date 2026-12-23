@@ -26,6 +26,7 @@ import (
 const (
 	soh835bMissingNeedle  = "has no killed obligation mutant under '## Obligation mutants'"
 	soh835bNotKilledNeedl = "obligation mutant(s) not killed under '## Obligation mutants'"
+	soh984NoLogNeedle     = "killed obligation mutant(s) without a log path under '## Obligation mutants'"
 	soh835bSweepNeedle    = "answers a correction brief without '## Sweep'"
 )
 
@@ -65,10 +66,11 @@ func soh835bFixture(t *testing.T, reportBody, brief string) *metricsFixture {
 }
 
 // soh835bHasAnyTestStrengthWarning reports whether stderr carries any of
-// the three warnings of the check.
+// the warnings of the check.
 func soh835bHasAnyTestStrengthWarning(errText string) bool {
 	return strings.Contains(errText, soh835bMissingNeedle) ||
 		strings.Contains(errText, soh835bNotKilledNeedl) ||
+		strings.Contains(errText, soh984NoLogNeedle) ||
 		strings.Contains(errText, soh835bSweepNeedle)
 }
 
@@ -169,7 +171,7 @@ func TestStrengthObligationMutantsMissing(t *testing.T) {
 
 // TestStrengthObligationMutantsNotKilled covers E2 and F1.4–F1.6: the count
 // warning names the count and the behaviors of the items whose result is
-// not killed, including a killed item without the documented tail.
+// not killed, including a killed item that names no test.
 func TestStrengthObligationMutantsNotKilled(t *testing.T) {
 	t.Run("F1.4: a survived item warns with its count and behavior", func(t *testing.T) {
 		mutants := "- config guard never reads the file: disable the config read → survived the mutation, no test failed"
@@ -206,7 +208,7 @@ func TestStrengthObligationMutantsNotKilled(t *testing.T) {
 			t.Fatalf("the behaviors are not named: %q", errText)
 		}
 	})
-	t.Run("a killed item without the documented tail proves nothing", func(t *testing.T) {
+	t.Run("a killed item that names no test proves nothing", func(t *testing.T) {
 		mutants := "- config guard never reads the file: disable the config read → killed"
 		f := soh835bFixture(t, soh835bReport(mutants, ""), metricsBriefBackend)
 		_, errText, rc := f.run(t)
@@ -743,4 +745,244 @@ func TestStrengthHeadingClosingHashes(t *testing.T) {
 			t.Fatalf("the adjacent-hash Sweep heading silenced the warning: rc=%d err=%q", rc, errText)
 		}
 	})
+}
+
+// soh984Run settles a report with the mutants section and returns stderr.
+func soh984Run(t *testing.T, mutants string) string {
+	t.Helper()
+	f := soh835bFixture(t, soh835bReport(mutants, ""), metricsBriefBackend)
+	out, errText, rc := f.run(t)
+	if rc != 0 || !strings.Contains(out, `"status":"done"`) {
+		t.Fatalf("rc=%d out=%q err=%q", rc, out, errText)
+	}
+	return errText
+}
+
+const soh984Form = "expected '- <behavior>: <mutation> → killed by `<test>` (<log path>)'"
+
+// TestStrengthKilledForms covers SOH-984 E1 and its class variants: an item
+// that says `killed by` a test in backticks is killed, whatever arrows the
+// mutation holds and whatever text follows. noLog tells whether the item is
+// expected to earn the softer warning.
+func TestStrengthKilledForms(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		item  string
+		noLog bool
+	}{
+		{"card: no log", "- hard cap: `no_hard_cap` → killed by `defer_ends_a_recovered_lease_at_the_hard_cap`", true},
+		{"card: two tests, one by suffix", "- claim order: `order_old` → killed by `teste_a` and both `..._sufixo` tests", true},
+		{"card: an arrow in the mutation", "- Outage treated as terminal: `Some(retry_at)` → `None` → killed by `teste` (`log`).", false},
+		{"card: prose after the log", "- retry_at equal to the pause: `x = y` → killed by `teste` (`log`). The first version survived; the test was strengthened.", false},
+		{"arrow inside backticks", "- transition: accept `open → closed` → killed by `T` (a.log)", false},
+		{"ASCII arrows in the mutation", "- return: `fn a() -> bool` -> `fn a() -> u8` → killed by `T` (a.log)", false},
+		{"ASCII result arrow", "- return: always true -> killed by `T` (a.log)", false},
+		{"a result word quoted in the mutation", "- state: drop `running → survived` → killed by `T` (a.log)", false},
+		{"an arrow and a result word in the test name", "- state: drop the check → killed by `T/running → survived` (a.log)", false},
+		{"both", "- cap: drop it → killed by both `A` and `B` (a.log)", false},
+		{"words before the name", "- cap: drop it → killed by the two hard-cap tests: `A`, `B` (a.log)", false},
+		{"F1: checks in two tests", "- cap: drop it → killed by the byte-identical marker + prompt-count checks in `TestDispatchQueuePendingRefusesSecondQueue` and `TestDispatchQueuePendingLegacyRefusesBeforeTyping` (`x.mutant-m3.log`)", false},
+		{"F1: Portuguese words", "- cap: drop it → killed by subtestes de `T` (a.log)", false},
+		{"F1: words before by", "- cap: drop it → killed in both directions by `T` (a.log)", false},
+		{"F1: assertion in", "- cap: drop it → killed by assertion in `T` (a.log)", false},
+		{"F1: a link", "- cap: drop it → killed by [`T`](x_test.go) (a.log)", false},
+		{"F1: names in parentheses", "- cap: drop it → killed by 2 tests (`A`, `B`) (a.log)", false},
+		{"F1: new test", "- cap: drop it → killed by new test `T` (a.log)", false},
+		{"F1: test and a colon", "- cap: drop it → killed by test: `T` (a.log)", false},
+		{"F1: subtest of", "- cap: drop it → killed by subtest `a` of `T` (a.log)", false},
+		{"a name after a command", "- cap: drop it → killed by `go test ./x` in `T` (a.log)", false},
+		{"a name after a denied one", "- cap: drop it → killed not by `A` but by `B` (a.log)", false},
+		{"a name after a denied cause", "- cap: drop it → killed not by hand but by `B` (a.log)", false},
+		{"a name before a denied one", "- cap: drop it → killed by `A`, not by `B` (a.log)", false},
+		{"not only", "- cap: drop it → killed not only by `A` (a.log)", false},
+		{"a test title with spaces", "- cap: drop it → killed by `closes the pane when it is idle` (a.log)", false},
+		{"a test title that starts like a program", "- cap: drop it → killed by `make sure it closes` (a.log)", false},
+		{"a subtest that names a log", "- cap: drop it → killed by `TestRead/skips a.log` (a.log)", false},
+		{"subtests of a test", "- cap: drop it → killed by two subtests of `A` (a.log)", false},
+		{"after a line that describes the columns", "Each row: behavior → mutation → killed by → log.\n- cap: drop it → killed by `A` (a.log)", false},
+		{"log without parentheses", "- cap: drop it → killed by `A`, log `mut/a.log`", false},
+		{"emphasis", "- cap: drop it → **killed** by **`A`** (a.log)", false},
+		{"subtest with spaces and accents", "- limite: não aplica o limite → killed by `TestLimite/não passa do máximo` (a.log)", false},
+		{"numbered", "1. cap: drop it → killed by `A` (a.log)", false},
+		{"star", "* cap: drop it → killed by `A` (a.log)", false},
+		{"plus after mixed tab and spaces", " \t+\tcap: drop it → killed by `A` (a.log)", false},
+		{"table row", "| cap: drop it → killed by `A` (a.log) |", false},
+		{"CRLF", "- cap: drop it → killed by `A` (a.log)\r\n- cap: skip it → killed by `B` (b.log)\r", false},
+		{"wrapped before the arrow", "- cap: a long mutation\n  → killed by `A` (a.log)", false},
+		{"wrapped after the arrow", "- cap: a long mutation →\n  killed by `A` (a.log)", false},
+		{"wrapped before the name", "- cap: a long mutation → killed by\n  `A` (a.log)", false},
+		{"wrapped at the log", "- cap: a long mutation → killed by `A`\n  (`log`)", false},
+		{"wrapped inside a Rust mutation", "- cap: `Some(a)` →\n  `None::<T>` → killed by `A` (a.log)", false},
+		{"wrapped without indentation", "- cap: a long\nmutation → killed by `A` (a.log)", false},
+		{"wrapped before the name without indentation", "- cap: a long mutation → killed by\n`A` (a.log)", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errText := soh984Run(t, tc.item)
+			if strings.Contains(errText, soh835bMissingNeedle) || strings.Contains(errText, soh835bNotKilledNeedl) {
+				t.Fatalf("a killed item reads as not killed: %q", errText)
+			}
+			if got := strings.Contains(errText, "report of 'worker' has 1 "+soh984NoLogNeedle); got != tc.noLog {
+				t.Fatalf("no-log warning=%v want %v: %q", got, tc.noLog, errText)
+			}
+			if !tc.noLog && soh835bHasAnyTestStrengthWarning(errText) {
+				t.Fatalf("a complete item warned: %q", errText)
+			}
+		})
+	}
+}
+
+// TestStrengthNotKilledForms covers SOH-984 E1 and E2: another result, an
+// empty mutation and a missing test name are not killed; only the last one
+// earns the missing-name clause.
+func TestStrengthNotKilledForms(t *testing.T) {
+	const nameClause = "the test name is missing in 1 of them"
+	for _, tc := range []struct {
+		name    string
+		item    string
+		unnamed bool
+	}{
+		{"card: tests without a name", "- cap: drop it → killed by both hard-cap tests", true},
+		{"only a log in backticks", "- cap: drop it → killed by both hard-cap tests (`a.log`)", true},
+		{"a log in the place of the name", "- cap: drop it → killed by `a.log`", true},
+		{"a flag of the suite", "- cap: drop it → killed by the suite with `-race` (a.log)", true},
+		{"backticks in the next sentence", "- cap: drop it → killed by the suite. The `cap` flag stays (a.log)", true},
+		{"killed alone", "- cap: drop it → killed (a.log)", true},
+		{"a list item with an arrow after by", "- cap: drop it → killed by → the suite (a.log)", true},
+		{"F2: denied after another cause", "- cap: drop it → killed by hand, not by the `T` test (a.log)", true},
+		{"F2: a tool command", "- cap: drop it → killed by the compiler and `go vet` (a.log)", true},
+		{"F2: none of", "- cap: drop it → killed by none of `T` (a.log)", true},
+		{"F2: not a test", "- cap: drop it → killed by a timeout, not a test `T` (a.log)", true},
+		{"F2: a command in the middle", "- cap: drop it → killed by the `go build` error (a.log)", true},
+		{"denied with more words", "- cap: drop it → killed by hand, not by the regression test `T` (a.log)", true},
+		{"no test named", "- cap: drop it → killed by the build, no test named `T` ran (a.log)", true},
+		{"a denied list", "- cap: drop it → killed by neither `A` nor `B`, `C` (a.log)", true},
+		{"denied in brackets", "- cap: drop it → killed by hand (not [`T`](x_test.go), a.log)", true},
+		{"denied in Portuguese", "- cap: drop it → killed by timeout, não pelo teste `T` (a.log)", true},
+		{"other commands", "- cap: drop it → killed by `npm run lint`, `cargo check`, `CGO_ENABLED=0 go test ./x`, `make test`, `node x.mjs` and `-race` (a.log)", true},
+		{"logs of other kinds", "- cap: drop it → killed by the suite (`run/a.txt`, `b.out`, `.soho/ws/reports/run.d/a`, `log`)", true},
+		{"no by", "- cap: drop it → killed, see `T` (a.log)", true},
+		{"an empty name", "- cap: drop it → killed by ` ` (a.log)", true},
+		{"survived", "- cap: drop it → survived", false},
+		{"survived after an arrow in the mutation", "- cap: `Some(x)` → `None` → survived, killed by `T` only on Linux (a.log)", false},
+		{"killed quoted in the mutation", "- cap: drop `x → killed by `T`` → survived", false},
+		{"not run", "- cap: drop it → not run (a.log)", false},
+		{"not killed", "- cap: drop it → not killed by `T` (a.log)", false},
+		{"unknown result", "- cap: `Some(x)` → `None`", false},
+		{"the word killed in the mutation", "- cap: a killed worker → stays, by `T` (a.log)", false},
+		{"empty mutation without a log", "- cap: → killed by `T`", false},
+		{"empty mutation in a table row", "| cap: | → killed by `T` (a.log) |", false},
+		{"wrapped", "- cap: a long mutation\n  → survived", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			errText := soh984Run(t, tc.item)
+			if !strings.Contains(errText, "report of 'worker' has 1 "+soh835bNotKilledNeedl+" (cap)") || !strings.Contains(errText, soh984Form) {
+				t.Fatalf("the item did not warn as not killed with the form: %q", errText)
+			}
+			if got := strings.Contains(errText, nameClause); got != tc.unnamed {
+				t.Fatalf("missing-name clause=%v want %v: %q", got, tc.unnamed, errText)
+			}
+			if strings.Contains(errText, soh984NoLogNeedle) {
+				t.Fatalf("a not-killed item was counted without a log: %q", errText)
+			}
+		})
+	}
+	t.Run("a missing arrow leaves the section without a killed mutant", func(t *testing.T) {
+		if errText := soh984Run(t, "- cap: drop it, killed by `T` (a.log)"); !strings.Contains(errText, soh835bMissingNeedle) {
+			t.Fatalf("err=%q", errText)
+		}
+	})
+	t.Run("an indented item without a marker keeps its own result", func(t *testing.T) {
+		errText := soh984Run(t, "- cap: drop it → survived\n  order: swap it → killed by `T` (a.log)")
+		if !strings.Contains(errText, "has 1 "+soh835bNotKilledNeedl+" (cap)") {
+			t.Fatalf("a wrapped item hid the survivor: %q", errText)
+		}
+	})
+}
+
+// TestStrengthNoLog covers SOH-984 E3: killed items without a log give one
+// softer warning with their number, silenced by a log named for the section.
+func TestStrengthNoLog(t *testing.T) {
+	items := "- cap: drop it → killed by `A`\n- order: swap it → killed by `B`\n"
+	t.Run("counts only the killed items without a log, once", func(t *testing.T) {
+		f := soh835bFixture(t, soh835bReport(items+soh835bKilled, ""), metricsBriefBackend)
+		_, errText, rc := f.run(t)
+		if rc != 0 || !strings.Contains(errText, "report of 'worker' has 2 "+soh984NoLogNeedle) || strings.Count(errText, soh984Form) != 1 {
+			t.Fatalf("rc=%d err=%q", rc, errText)
+		}
+		if strings.Contains(errText, soh835bNotKilledNeedl) || strings.Contains(errText, soh835bMissingNeedle) {
+			t.Fatalf("a missing log reads as not killed: %q", errText)
+		}
+		if _, again, _ := f.run(t); soh835bHasAnyTestStrengthWarning(again) {
+			t.Fatalf("the second poll warned again: %q", again)
+		}
+	})
+	t.Run("goes out beside the not-killed warning", func(t *testing.T) {
+		errText := soh984Run(t, items+"- lock: skip it → survived")
+		if !strings.Contains(errText, "has 1 "+soh835bNotKilledNeedl+" (lock)") || !strings.Contains(errText, "has 2 "+soh984NoLogNeedle) {
+			t.Fatalf("err=%q", errText)
+		}
+	})
+	for name, section := range map[string]string{
+		"before the items":            "Logs: `.tmp/mut/a.log`\n\n" + items,
+		"without the word log":        "Every run is in .tmp/mut/a.log.\n\n" + items,
+		"a folder of logs":            "The logs are in `.tmp/mut/`.\n\n" + items,
+		"after the items":             items + "\nLog of all: a.log",
+		"a text log":                  "Output: `mut/run.txt`\n\n" + items,
+		"a log with another ending":   "Log of the runs: `mut/run.json`\n\n" + items,
+		"a folder without backticks":  "Logs: ./mut/\n\n" + items,
+		"a path in the report folder": "See `.soho/ws/reports/slice.d/mutants`.\n\n" + items,
+		"a list line that is no item": "- log: `a.log`\n" + items,
+		"a subheading":                "### Round 1 (`a.log`)\n\n" + items,
+	} {
+		t.Run("section log "+name, func(t *testing.T) {
+			if errText := soh984Run(t, section); soh835bHasAnyTestStrengthWarning(errText) {
+				t.Fatalf("a section log did not silence the warning: %q", errText)
+			}
+		})
+	}
+	for name, section := range map[string]string{
+		"no log kept":           "No log was kept in `mut/`.\n\n" + items,
+		"a word only":           "The logs follow.\n\n" + items,
+		"a call":                "The mutants edit `console.log(x)`.\n\n" + items,
+		"F4: a source folder":   "The `internal/log/x.go` file changed.\n\n" + items,
+		"a bare source folder":  "The internal/log/x.go file changed.\n\n" + items,
+		"a source log package":  "The log package `internal/log/` changed.\n\n" + items,
+		"a source after a log":  "The log reader is in `internal/x.go`.\n\n" + items,
+		"a folder with a log":   "Edited `a.log/x.go`.\n\n" + items,
+		"a source as the note":  "- cap: drop it → killed by [`A`](internal/log/x_test.go)\n- order: swap it → killed by `B` in (`internal/log/x.go`)",
+		"a log in a fence":      "```text\na.log\n```\n\n" + items,
+		"a log in a comment":    "<!-- a.log -->\n\n" + items,
+		"a log of one item":     items + soh835bKilled,
+		"a note in place of it": "- cap: drop it → killed by `A` (both hosts)\n- order: swap it → killed by `B` (strengthened)",
+	} {
+		t.Run("no section log "+name, func(t *testing.T) {
+			if errText := soh984Run(t, section); !strings.Contains(errText, "has 2 "+soh984NoLogNeedle) {
+				t.Fatalf("err=%q", errText)
+			}
+		})
+	}
+}
+
+// TestStrengthHostileArrowRun keeps the parse of hostile text bounded: a long
+// run of arrows and wrapped lines settles, and the behavior stays escaped.
+func TestStrengthHostileArrowRun(t *testing.T) {
+	section := "- cap\u202e: " + strings.Repeat("->", 50000) + strings.Repeat("\n  → `", 5000) + "\n  → survived"
+	errText := soh984Run(t, section)
+	if !strings.Contains(errText, "has 1 "+soh835bNotKilledNeedl+` (cap\u202e)`) {
+		t.Fatalf("err=%.400q", errText)
+	}
+}
+
+// TestStrengthReportWithLayerEvidence settles the SOH-962 shape through wait:
+// the counts of the done line are the two layers, and nothing warns.
+func TestStrengthReportWithLayerEvidence(t *testing.T) {
+	layers := "\n## Test layers\n\n- unit: PASS — the owned packages\n  - command: go test ./internal/x\n  - log: a.log\n  - 12 tests\n- mutation: PASS — both killed\n  - `m1` killed\n  - `m2` killed\n  - log: b.log\n"
+	f := soh835bFixture(t, soh835bReport(soh835bKilled, "")+layers, metricsBriefBackend)
+	out, errText, rc := f.run(t)
+	if rc != 0 || !strings.Contains(out, `"test_layers":{"pass":2,"fail":0,"not_run":0,"blocked":0,"na":0,"unmarked":0,"ci_only":0}`) {
+		t.Fatalf("rc=%d out=%q", rc, out)
+	}
+	if strings.Contains(errText, "Test layers") {
+		t.Fatalf("nested evidence warned: %q", errText)
+	}
 }

@@ -880,7 +880,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		if cause == "" {
 			cause = "the assistant reported an error"
 		}
-		cause = appendMissingKeyHint(cause, text.RedactSecrets(st.Msg))
+		cause = appendMissingKeyHint(cause, text.RedactSecrets(st.Msg), loginShellAdvice(core.RosterLine(sd, agent), ctx, env))
 		writeWaitFile(sd, agent, "provider-cause", cause+"\n")
 		return "provider-error"
 	}
@@ -2790,7 +2790,8 @@ var (
 // name is read from the redacted message before the cause is truncated, so a
 // cut-off name never reaches the hint; a token that is not a plain variable
 // name adds nothing. Only the name is read: the variable's value never is.
-func appendMissingKeyHint(cause, message string) string {
+// advice ends the sentence (loginShellAdvice).
+func appendMissingKeyHint(cause, message, advice string) string {
 	m := printenvRE.FindStringSubmatch(strings.Join(strings.Fields(message), " "))
 	if m == nil {
 		return cause
@@ -2803,7 +2804,7 @@ func appendMissingKeyHint(cause, message string) string {
 	// is shortened to make room, and a hint that cannot fit is left out. It
 	// never suggests --env-from: that hand-off is for non-secret metadata,
 	// because Core retains the values.
-	hint := "no " + name + " in the worker: native workers skip your shell profile; set login_shell=on"
+	hint := "no " + name + " in the worker: native workers skip your shell profile" + advice
 	if len(hint) > maxCauseUnits-len(". ") {
 		return cause
 	}
@@ -2816,6 +2817,21 @@ func appendMissingKeyHint(cause, message string) string {
 		sep = ". "
 	}
 	return cause + sep + hint
+}
+
+// loginShellAdvice names the login_shell key that decides for the worker's
+// assistant, read from its roster row; a row without a kind gets the general
+// key. An assistant that cannot use the login shell gets no advice: turning a
+// key on would warn again or refuse its next spawn.
+func loginShellAdvice(row string, ctx *core.Config, env platform.Env) string {
+	kind := ""
+	if fields := strings.Split(row, "\t"); len(fields) > 2 {
+		kind = fields[2]
+	}
+	if core.LoginShellUnsupported(kind) {
+		return ""
+	}
+	return core.LoginShellFor(ctx, kind, env).NameKey("; set login_shell=on")
 }
 
 // maxCauseUnits is the provider cause's limit, the same 200 units
