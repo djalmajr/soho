@@ -118,10 +118,8 @@ var piKeyProbeCore = func(env platform.Env, variable string) bool {
 // with --env-drop is absent whatever its source: the drop is applied at
 // exec, after the snapshot, the profile and the login shell.
 func piKeyVariablePresent(o *spawnOptions, env platform.Env, variable string) bool {
-	for _, dropped := range o.envDrop {
-		if dropped == variable {
-			return false
-		}
+	if envDropRemoves(o.envDrop, variable, platform.Current()) {
+		return false
 	}
 	if value := preSpawnEnvOverrides(o)[variable]; value != "" {
 		return true

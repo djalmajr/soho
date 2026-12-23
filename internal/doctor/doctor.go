@@ -514,7 +514,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 		}
 	}
 	used := usedKinds(ctx, env, cwd)
-	checkCodex := uiRoleUsesCodex(ctx, env, cwd)
+	checkCodex := uiRoleUsesCodex(ctx, env, cwd, func(string) bool { return true })
 	for _, kind := range used {
 		if kind == "codex" {
 			checkCodex = true
@@ -740,7 +740,15 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	}
 	doctorCodexApprovalOverrides(ctx, env, cwd, s)
 	doctorCodexNetwork(ctx, env, cwd, s)
-	codexenv.DoctorCodexPolicyWarnings(env, platform.Current(), s.Warning)
+	doctorAccountFolders(ctx, env, cwd, s)
+	codexAccounts, _ := doctorAccounts("codex", ctx, env, cwd)
+	for _, account := range codexAccounts {
+		file := ""
+		if !account.own {
+			file = account.display(codexConfigPath(account.env))
+		}
+		codexenv.DoctorCodexAccountPolicyWarnings(account.env, platform.Current(), file, s.Warning)
+	}
 	doctorFeedback(ctx, env, s)
 	minRaw := core.Cfg(ctx, "split_min_pane", "0.18", env)
 	if !regexp.MustCompile(`^0?\.[0-9]+$`).MatchString(minRaw) {
@@ -1683,12 +1691,14 @@ func doctorModelPairs(ctx *core.Config, env platform.Env, cwd string, s *Say) {
 		if res.Kind == "" || res.ModelSpec == "" {
 			continue
 		}
+		// The catalog of the account the role's worker gets (SOH-981).
+		catalogEnv := spawn.ConfigDirEnv(env, res.Kind, roleConfigDir(res, ctx, env))
 		specs := res.LaneModels
 		if len(specs) == 0 {
 			specs = []string{res.ModelSpec}
 		}
 		for _, spec := range specs {
-			if unresolvedModel(res.Kind, spec, env) {
+			if unresolvedModel(res.Kind, spec, catalogEnv) {
 				s.Warning(fmt.Sprintf("config: role '%s' model '%s' (%s) does not resolve for kind '%s' (%s)", role, spec, sourceLayer(res.ModelFrom), res.Kind, sourceLayer(res.KindFrom)))
 			}
 		}
@@ -1997,14 +2007,20 @@ func claudeUserSettingsPath(env platform.Env) string {
 }
 
 // doctorFeedbackHookChecks reads, but never writes, the user and project
-// Claude settings. The user hook is the only place feedback belongs now.
-func doctorFeedbackHookChecks(root string, env platform.Env, s *Say, entry string, setupLocal bool) {
-	if userFile := claudeUserSettingsPath(env); userFile != "" {
+// Claude settings, the user ones in every claude account. The user hook is
+// the only place feedback belongs now.
+func doctorFeedbackHookChecks(root string, ctx *core.Config, env platform.Env, cwd string, s *Say, entry string, setupLocal bool) {
+	accounts, _ := doctorAccounts("claude", ctx, env, cwd)
+	for _, account := range accounts {
+		userFile := claudeUserSettingsPath(account.env)
+		if userFile == "" {
+			continue
+		}
 		raw, err := platform.ReadTextFile(userFile)
 		if err != nil || !setuptext.FeedbackHookPresent(&raw) {
 			entry := jsonjs.Stringify(jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookFeedback())}))
-			display := userFile
-			if !filepath.IsAbs(env.Get("CLAUDE_CONFIG_DIR")) {
+			display := account.display(userFile)
+			if !filepath.IsAbs(account.env.Get("CLAUDE_CONFIG_DIR")) {
 				// Keep the usual home-relative spelling when the variable is
 				// empty or relative; it names the file without leaking the
 				// machine's absolute home path.
@@ -2139,7 +2155,7 @@ func checkSetup(ctx *core.Config, env platform.Env, cwd string, s *Say, memo *do
 			s.Warning(fmt.Sprintf("missing soho hooks: %s; run '%s setup%s' (%s)", strings.Join(missing, ", "), entry, remedy, hookList))
 		}
 	}
-	doctorFeedbackHookChecks(root, env, s, entry, ll || setupLocal)
+	doctorFeedbackHookChecks(root, ctx, env, cwd, s, entry, ll || setupLocal)
 }
 
 // settingsDoctorStatus is the parsed state of the generated hooks in one or

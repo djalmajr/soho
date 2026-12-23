@@ -33,6 +33,7 @@ const compactPollInterval = 2 * time.Second
 type compactBudget struct {
 	ctx              context.Context
 	svc              transport.Services
+	account          transport.Services // svc with the account of the worker
 	screen           string
 	thinkingChanged  bool
 	thinkingRestored bool
@@ -101,9 +102,19 @@ func (b *compactBudget) sendKeys(pane, keys string) bool {
 	return ok
 }
 
+// accountServices is svc for reads that depend on the worker's account: when
+// the roster row records a config_dir, a backend that resolves the assistant's
+// files in that directory; otherwise svc itself.
+func accountServices(svc transport.Services, env platform.Env, kind string, fields []string) transport.Services {
+	if dir, err := spawn.RosterConfigDir(fields); err != nil || dir == "" {
+		return svc
+	}
+	return backend.New(spawn.LiveWorkerEnv(env, kind, fields))
+}
+
 func (b *compactBudget) transcript(agent string) string {
 	b.check()
-	path := b.svc.Legacy.ClaudeTranscriptPath(b.ctx, transport.Target{ID: agent}).Value
+	path := b.account.Legacy.ClaudeTranscriptPath(b.ctx, transport.Target{ID: agent}).Value
 	b.check()
 	b.transcriptPath = path
 	b.transcriptState = "missing"
@@ -643,6 +654,7 @@ func compactRunWithScreens(agent, pane, kind, role, lane, model string, timeoutM
 	budgetCtx, cancel := compactContext(context.Background(), time.Duration(timeoutMS)*time.Millisecond)
 	defer cancel()
 	budget := &compactBudget{ctx: budgetCtx, svc: backend.New(env), transcriptState: "missing"}
+	budget.account = accountServices(budget.svc, env, kind, strings.Split(core.RosterLine(core.StateDirPath(ctx, env, cwd), agent), "\t"))
 	before := ""
 	timedOut := false
 	var timeoutElapsed int64

@@ -767,7 +767,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		core.DieFriction(message, 2, frictionLogPath, "dispatch")
 	}
-	if kind == "codex" && !dispatchNativeArg(at(13), "--no-daemon") && !dispatchNativeArg(at(13), "--remote") && dispatchCodexSupportsNoDaemon(env, cwd) {
+	if kind == "codex" && !dispatchNativeArg(at(13), "--no-daemon") && !dispatchNativeArg(at(13), "--remote") && dispatchCodexSupportsNoDaemon(spawn.LiveWorkerEnv(env, kind, rosterFields), cwd) {
 		fmt.Fprintf(platform.Stderr, "soho: dispatch: '%s' was started without --no-daemon: codex runs its commands through a shared server that may carry another pane's identity, so its procs, copies and send can land in another workspace. Release it with --close and spawn it again\n", agent)
 	}
 	roleFile := core.RoleFile(role, env, cwd)
@@ -806,7 +806,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	guardOMPDispatchPolicy(rosterFields, role, at(3), agent, explicitRole, svc, env, cwd)
 	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, noWait, ctx, env, cwd, writer)
 	warnSecurityBrief(briefRaw, brief, agent, at(3), at(14), cwd, ctx, env)
-	warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, env)
+	warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, spawn.LiveWorkerEnv(env, kind, rosterFields))
 	// The report and the composed prompt follow the state dir only when the
 	// worker can reach it: a sandboxed worker writes inside its own cwd, so
 	// a sandboxed codex (approvals other than unsandboxed) with a non-empty
@@ -1583,7 +1583,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		var path string
 		switch kind {
 		case "claude":
-			path = svc.Legacy.ClaudeTranscriptPath(context.Background(), transport.Target{ID: agent}).Value
+			path = accountServices(svc, env, kind, rosterFields).Legacy.ClaudeTranscriptPath(context.Background(), transport.Target{ID: agent}).Value
 		case "pi":
 			path = svc.Legacy.PiSessionPath(context.Background(), transport.Target{ID: agent}).Value
 		default:

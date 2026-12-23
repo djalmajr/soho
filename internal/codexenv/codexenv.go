@@ -146,10 +146,21 @@ func ReadCodexPolicy(env platform.Env, goos string) *Policy {
 }
 
 func DoctorCodexPolicyWarnings(env platform.Env, goos string, warn func(string)) {
+	DoctorCodexAccountPolicyWarnings(env, goos, "", warn)
+}
+
+// DoctorCodexAccountPolicyWarnings checks the account env selects. file, when
+// not empty, is the printable name of its config.toml: the line of an account
+// that is not the caller's own says which one it is about.
+func DoctorCodexAccountPolicyWarnings(env platform.Env, goos, file string, warn func(string)) {
 	p := ReadCodexPolicy(env, goos)
 	e := EvaluateCodexPolicy(p)
 	if e.Drops {
-		warn(fmt.Sprintf(`codex: shell_environment_policy drops HERDR_* (%s): commands Codex runs cannot see Herdr; see the Codex section of docs/guide.md`, e.Reason))
+		in := ""
+		if file != "" {
+			in = " in " + file
+		}
+		warn(fmt.Sprintf(`codex: shell_environment_policy%s drops HERDR_* (%s): commands Codex runs cannot see Herdr; see the Codex section of docs/guide.md`, in, e.Reason))
 	}
 }
 

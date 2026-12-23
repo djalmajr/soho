@@ -71,7 +71,7 @@ func TestHcDoneReviewerLaneReuse(t *testing.T) {
 			if _, err := fakecli.Install(t, bin, "hc", []fakecli.Rule{{Argv: []string{"get", "review", "--json"}, Stdout: `{"address":"t7","state":"live","status":{"state":"` + tc.state + `","app":"codex"}}`}}); err != nil {
 				t.Fatal(err)
 			}
-			request := laneReuseRequest{role: "reviewer", kind: "codex", model: "gpt-5", effort: "high", approvals: "full", mcp: "inherit", workerCwd: cwd, sd: sd, env: env, processCwd: cwd}
+			request := laneReuseRequest{role: "reviewer", kind: "codex", model: "gpt-5", effort: "high", approvals: "full", mcp: "inherit", workerCwd: cwd, sd: sd, env: env, catalogEnv: env, processCwd: cwd}
 			var gone []string
 			picked := request.pick(core.LaneWorkers(sd, "review", ctx, env, cwd), backend.New(env).Runtime, nil, &gone)
 			got, _, _ := strings.Cut(picked.line, "\t")
