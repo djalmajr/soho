@@ -718,3 +718,28 @@ func TestReportConfigUnreadableLayerExitsOne(t *testing.T) {
 		})
 	}
 }
+
+// SOH-962: the JSON of soho report shows the two layers of a section whose
+// evidence is nested, in the counts and in the list.
+func TestReportLayersSkipNestedEvidence(t *testing.T) {
+	env, cwd, _, report := reportFixture(t)
+	writeReportFixtureFile(t, report, "# report fixture\n- [done] a\n## Test layers\n"+
+		"- unit: PASS\n  - command: go test\n  - log: a.log\n  - unit: FAIL: before the fix\n"+
+		"- mutation: PASS\n  - `m1` killed\n  - `m2` killed\n  - log: b.log\n")
+	code, out, stderr := runIn(t, []string{"report", "worker", "--json"}, env, cwd)
+	if code != 0 || stderr != "" {
+		t.Fatalf("code=%d stderr=%q", code, stderr)
+	}
+	got := parseReportOutput(t, out)
+	if got.TestLayers.Pass != 2 || got.TestLayers.Fail != 0 || got.TestLayers.Unmarked != 0 {
+		t.Fatalf("test layers: %+v", got.TestLayers)
+	}
+	if len(got.TestLayers.Layers) != 2 || got.TestLayers.Layers[0].Name != "unit" || got.TestLayers.Layers[1].Name != "mutation" {
+		t.Fatalf("layers: %+v", got.TestLayers.Layers)
+	}
+	for _, kind := range reportWarningKinds(got) {
+		if strings.HasPrefix(kind, "test-layers") {
+			t.Fatalf("nested evidence warned: %v", got.Warnings)
+		}
+	}
+}

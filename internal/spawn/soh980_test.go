@@ -293,7 +293,7 @@ func TestSoh980ReopenWritesTheWorkerFile(t *testing.T) {
 	t.Cleanup(func() { platform.Stdout, platform.Stderr = oldOut, oldErr })
 	cmdSpawnPrepared([]string{"reviewer"}, f.ctx, f.env, f.cwd, func(c *core.Config, o *spawnOptions, k string, e platform.Env, a []string) {
 		startHcAgentUsingServices(c, o, k, e, a, backend.NewWithClient(e, client))
-	}, false, true)
+	}, false, true, false)
 	_, params := parseTerminalRunReq(t, conn.getWritten())
 	if got := soh980WorkerTrustFile(f, params); got != f.homeFile {
 		t.Fatalf("the worker reads %s, want %s", got, f.homeFile)

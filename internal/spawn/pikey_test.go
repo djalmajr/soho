@@ -395,3 +395,71 @@ func TestSoh662PiKeyDroppedByEnvDropRefuses(t *testing.T) {
 		t.Errorf("terminal.run requests=%d, want 0 (refused before start)", len(runs))
 	}
 }
+
+// login_shell.pi decides whether the login shell can supply the key: with on
+// the spawn neither probes nor warns; with off it probes, and the remedy names
+// login_shell.pi, because login_shell would not reach pi.
+func TestPiKeyFollowsLoginShellPi(t *testing.T) {
+	skipLoginShellOnWindows(t)
+	for _, tc := range []struct {
+		general, pi string
+		probes      int
+	}{
+		{general: "off", pi: "on", probes: 0},
+		{general: "on", pi: "off", probes: 1},
+	} {
+		t.Run("general "+tc.general+", pi "+tc.pi, func(t *testing.T) {
+			cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "pi")
+			pinPiKeyWindowsHome(env, cwd)
+			writePiKeyModels(t, cwd, piKeyModelsBody("$OPENCODE_API_KEY"))
+			env["SHELL"], env["SOHO_LOGIN_SHELL"], env["SOHO_LOGIN_SHELL_PI"] = "/bin/sh", tc.general, tc.pi
+			calls := 0
+			stubPiKeyProbe(t, false, &calls)
+			if _, err := fakecli.Install(t, bin, "hc", piKeySpawnRules()); err != nil {
+				t.Fatal(err)
+			}
+			exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker", "--model", "opencode-go/subq-savant-1.4-free"}, ctx, env, cwd, newFakeSpawnRPCConn())
+			if calls != tc.probes {
+				t.Errorf("core probe calls=%d, want %d", calls, tc.probes)
+			}
+			if refused := exit != nil && exit.Code == 7; refused != (tc.probes == 1) {
+				t.Fatalf("exit=%+v stderr=%q", exit, stderr)
+			}
+			if tc.probes == 1 {
+				if got := stderr.String(); !strings.Contains(got, "set login_shell.pi=on (soho config set login_shell.pi on, or --user)") || strings.Contains(got, "login_shell=on") {
+					t.Errorf("the remedy does not name login_shell.pi: %s", got)
+				}
+			}
+		})
+	}
+}
+
+// The post-start check names the key that kept the login shell off for pi.
+func TestPiKeyStartupRefusalNamesLoginShellPi(t *testing.T) {
+	cwd, bin, _, env, ctx := hcSpawnFixture(t, "worker", "pi")
+	env["SOHO_LOGIN_SHELL"], env["SOHO_LOGIN_SHELL_PI"] = "on", "off"
+	screen, err := json.Marshal(map[string]any{"text": "No API key found for provider\n", "complete": true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	rules := append(hcFixtureRules(),
+		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: hcReadyWorker},
+		fakecli.Rule{Argv: []string{"read", "t7", "--lines", "0", "--json"}, Stdout: string(screen)},
+		fakecli.Rule{Argv: []string{"kill", "t7", "--json"}, Stdout: `{"address":"t7","state":"finished"}`},
+		fakecli.Rule{Argv: []string{"rm", "t7", "--json"}, Stdout: `{"address":"t7"}`})
+	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
+		t.Fatal(err)
+	}
+	exit, _, stderr, _ := spawnHcExitWithConn(t, bin, []string{"worker"}, ctx, env, cwd, newFakeSpawnRPCConn())
+	if exit == nil || exit.Code != 7 {
+		t.Fatalf("exit=%+v stderr=%q", exit, stderr)
+	}
+	for _, want := range []string{"login_shell.pi=off is in effect", "soho config set login_shell.pi on (or --user)"} {
+		if !strings.Contains(stderr.String(), want) {
+			t.Errorf("missing %q in %s", want, stderr)
+		}
+	}
+	if strings.Contains(stderr.String(), "SOHO_LOGIN_SHELL=off") {
+		t.Errorf("the refusal blames SOHO_LOGIN_SHELL: %s", stderr)
+	}
+}
