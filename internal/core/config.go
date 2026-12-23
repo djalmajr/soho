@@ -956,7 +956,7 @@ func ConfigKeyOk(key string) bool {
 		name, _ := WorkerEnvNameFromKey(key)
 		return WorkerEnvNameOk(name)
 	}
-	return dottedKeyRE.MatchString(key)
+	return loginShellKeyKnown(key) || dottedKeyRE.MatchString(key)
 }
 
 // SpawnRetries resolves spawn_retries (SOH-571): a value config set would
@@ -1124,6 +1124,8 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return decimalRE.MatchString(value)
 	case key == "multi_role" || key == "reuse_workers" || key == "lanes" || key == "trust_cwd" || key == "login_shell" || key == "config_override_warnings" || key == "dispatch_wake" || key == "stop_hook":
 		return value == "on" || value == "off"
+	case strings.HasPrefix(key, loginShellKeyPrefix):
+		return loginShellKindOk(key) && (value == "on" || value == "off")
 	case key == "setup_target":
 		return value == "canonical" || value == "local"
 	case key == "setup.block":
@@ -1281,9 +1283,9 @@ func configuredRetiredKind(key, value string) string {
 
 // keyKindSegment extracts the kind segment of a per-kind dotted key
 // (model.<kind>..., args.<kind>, effort.<kind>, context_window.<kind>,
-// background_patterns.<kind>).
+// background_patterns.<kind>, login_shell.<kind>).
 func keyKindSegment(key string) (string, bool) {
-	for _, prefix := range []string{"model.", "args.", "effort.", "context_window.", "background_patterns."} {
+	for _, prefix := range []string{"model.", "args.", "effort.", "context_window.", "background_patterns.", loginShellKeyPrefix} {
 		if rest, found := strings.CutPrefix(key, prefix); found {
 			if segment, _, _ := strings.Cut(rest, "."); segment != "" {
 				return segment, true
@@ -1306,7 +1308,7 @@ func perKindSegmentRetired(key string) bool {
 func PersistedRetiredKindKeys(ctx *Config, env platform.Env) []string {
 	var out []string
 	for _, retired := range []string{"cursor", "gemini"} {
-		for _, template := range []string{"model.%s", "model.%s.worker", "model.%s.orchestrator", "args.%s", "effort.%s", "context_window.%s", "background_patterns.%s"} {
+		for _, template := range []string{"model.%s", "model.%s.worker", "model.%s.orchestrator", "args.%s", "effort.%s", "context_window.%s", "background_patterns.%s", "login_shell.%s"} {
 			key := fmt.Sprintf(template, retired)
 			switch source := CfgSource(ctx, strings.ReplaceAll(key, ".", "_"), env); source {
 			case "", "defaults", "builtin":
@@ -1867,6 +1869,9 @@ func DottedKeyName(key string, ctx *Config, env platform.Env, cwd string) string
 	if head == "background" && len(parts) >= 3 && parts[1] == "patterns" {
 		return "background_patterns." + strings.Join(parts[2:], ".")
 	}
+	if head == "login" && len(parts) >= 3 && parts[1] == "shell" {
+		return loginShellKeyPrefix + strings.Join(parts[2:], ".")
+	}
 	if head == "worker" && len(parts) >= 5 && parts[1] == "messages" && parts[2] == "rules" {
 		// worker_messages.rules.<name>.<field>: the name may hold underscores,
 		// so the field is the longest known suffix of the joined tail.
@@ -2116,7 +2121,7 @@ func ConfigScalarValue(ctx *Config, key string, env platform.Env, cwd string) st
 var ruleNameRE = regexp.MustCompile(`^[a-z][a-z0-9_]*$`)
 
 func isDottedNormalizedKey(key string) bool {
-	return strings.HasPrefix(key, "args_") || strings.HasPrefix(key, "role_") || strings.HasPrefix(key, "model_") || strings.HasPrefix(key, "effort_") || strings.HasPrefix(key, "lane_") || strings.HasPrefix(key, "context_window_") || strings.HasPrefix(key, "background_patterns_") || strings.HasPrefix(key, "worker_messages_rules_")
+	return strings.HasPrefix(key, "args_") || strings.HasPrefix(key, "role_") || strings.HasPrefix(key, "model_") || strings.HasPrefix(key, "effort_") || strings.HasPrefix(key, "lane_") || strings.HasPrefix(key, "context_window_") || strings.HasPrefix(key, "background_patterns_") || strings.HasPrefix(key, "login_shell_") || strings.HasPrefix(key, "worker_messages_rules_")
 }
 
 func padUTF16(value string, width int) string {
