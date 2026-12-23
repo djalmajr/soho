@@ -1232,8 +1232,8 @@ func TestReviewGuardBaselineAncestryModes(t *testing.T) {
 			if code != tc.code || strings.Count(msg, reviewGuardNotAncestor) != tc.notices {
 				t.Fatalf("code=%d out=%s msg=%q, want code %d and %d notices", code, out, msg, tc.code, tc.notices)
 			}
-			if tc.notices == 1 && !strings.Contains(msg, "`Baseline: "+g.base+"`") {
-				t.Fatalf("msg %q does not name the merge base %s", msg, g.base)
+			if tc.notices == 1 && (!strings.Contains(msg, "`Baseline: "+g.base+"`") || strings.Count(msg, "if the branch was rebased, the right Baseline is the commit that it starts from now") != 1) {
+				t.Fatalf("msg %q does not name the merge base %s and the rebase case once", msg, g.base)
 			}
 			if tc.code == 2 {
 				if !strings.Contains(msg, "(brief_lint=strict)") {
@@ -1342,6 +1342,130 @@ func TestReviewGuardBaselineAncestryLintCommand(t *testing.T) {
 			code, out, msg := runIn(t, append([]string{"lint", g.f.brief}, tc.args...), g.f.env, g.f.root)
 			if strings.Count(msg, reviewGuardNotAncestor) != tc.notices || strings.Count(msg, "`Baseline: "+g.base+"`") != tc.notices || code != tc.notices {
 				t.Fatalf("code=%d out=%s msg=%q, want %d notices", code, out, msg, tc.notices)
+			}
+		})
+	}
+}
+
+// rebaseAt rebases the declared worktree inside the numbered recheck, so the
+// Baseline g.head, an ancestor until then, leaves its history. after runs in
+// the same recheck, once the first probes have answered.
+func (g *reviewGuardFixture) rebaseAt(t *testing.T, at int, after func()) *int {
+	t.Helper()
+	commit := func(subject string) {
+		g.git(t, g.wt, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", subject)
+	}
+	commit("third")
+	calls, original := new(int), reviewGuardRecheckProbe
+	reviewGuardRecheckProbe = func(f dispatch.ReviewWorktreeFinding, env platform.Env, within time.Duration) (string, string) {
+		*calls++
+		if *calls != at {
+			return original(f, env, within)
+		}
+		g.git(t, g.wt, "reset", "-q", "--hard", g.base)
+		commit("rebased")
+		equal, dirty := original(f, env, within)
+		after()
+		return equal, dirty
+	}
+	t.Cleanup(func() { reviewGuardRecheckProbe = original })
+	return calls
+}
+
+// Under warn, what the first send boundary reported is not repeated by the
+// boundary of the busy retry on native Core.
+func TestReviewGuardRecheckReportsOnceAcrossCoreRetry(t *testing.T) {
+	for _, tc := range []struct {
+		name, kind string
+		args       []string
+	}{{"retry after idle", "", nil}, {"queued retry", "claude", []string{"--queue"}}} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := newReviewGuardFixture(t)
+			f := newDispatchHcFixture(t, firstResendBaseRules(firstResendSendRule(1, 10, firstResendMismatch), firstResendSendRule(2, 0, "")))
+			if tc.kind != "" {
+				f.setKind(t, tc.kind)
+			}
+			f.env["PATH"] = f.bin + string(os.PathListSeparator) + testenv.HostPath()
+			f.env["SOHO_BRIEF_LINT"] = "warn"
+			writeRoleFixture(t, filepath.Join(f.env["SOHO_ROLES"], "reviewer.md"), "---\nname: Reviewer\nmode: read-only\n---\nRole body.\n")
+			writeRoleFixture(t, f.brief, reviewGuardBriefWith(g.wt, g.head)+reviewGuardBodySections)
+			calls := g.rebaseAt(t, 1, func() {})
+			rebase := reviewGuardRecheckProbe
+			reviewGuardRecheckProbe = func(finding dispatch.ReviewWorktreeFinding, env platform.Env, within time.Duration) (string, string) {
+				if err := os.WriteFile(filepath.Join(g.wt, "waited.txt"), []byte("x\n"), 0o600); err != nil {
+					t.Fatal(err)
+				}
+				return rebase(finding, env, within)
+			}
+			code, _, msg := f.run(t, append([]string{"worker", f.brief, "--no-wait", "--role", "reviewer"}, tc.args...)...)
+			sends := len(hcSends(f.hcCalls(t)))
+			if *calls != 2 || sends != 2 {
+				t.Fatalf("code=%d probes=%d sends=%d, want both boundaries reached: %q", code, *calls, sends, msg)
+			}
+			for _, notice := range []string{reviewGuardNotAncestor, "became dirty before submission"} {
+				if n := strings.Count(msg, notice); n != 1 {
+					t.Fatalf("%q printed %d times, want 1: %q", notice, n, msg)
+				}
+			}
+		})
+	}
+}
+
+// legacyResendFixture is a legacy worker whose first prompt never proves its
+// arrival and whose composer stays empty, so dispatch reaches its one resend.
+func legacyResendFixture(t *testing.T) *reviewGuardFixture {
+	t.Helper()
+	g := newReviewGuardArrivalFixture(t,
+		fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Call: 1, ArgvPrefix: true, Stdout: "boot before\n"},
+		fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Call: 2, ArgvPrefix: true, Stdout: "boot redraw\n"},
+		fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, ArgvPrefix: true, Stdout: "›\n"},
+	)
+	g.f.env["SOHO_BRIEF_LINT"] = "warn"
+	writeRoleFixture(t, g.f.brief, reviewGuardBriefWith(g.wt, g.head)+reviewGuardBodySections)
+	return g
+}
+
+// Legacy dispatch sends at most twice: the first send and one resend. The
+// notice of the first boundary is not repeated at the second.
+func TestReviewGuardBaselineAncestryReportsOnceAcrossLegacyResend(t *testing.T) {
+	g := legacyResendFixture(t)
+	calls := g.rebaseAt(t, 1, func() {})
+	code, _, msg := g.f.run(t, "worker", g.f.brief, "--no-wait", "--role", "reviewer")
+	if got := reviewGuardPromptCalls(t, g.f); got != 2 || *calls != 2 || code != 15 || strings.Count(msg, reviewGuardNotAncestor) != 1 {
+		t.Fatalf("prompts=%d probes=%d code=%d msg=%q, want two sends and one notice", got, *calls, code, msg)
+	}
+}
+
+// The ancestry recheck takes the time left in the --no-wait ceiling, not the
+// default window. The injected clock spends the ceiling after the first
+// probes, so the ancestry probe must not start at either boundary.
+func TestReviewGuardBaselineAncestryRecheckUsesTimeLeft(t *testing.T) {
+	for _, tc := range []struct {
+		name              string
+		at, code, prompts int
+		expires           bool
+	}{
+		{"before the first send", 1, 10, 0, true},
+		{"before the resend", 2, 15, 1, true},
+		{"control: time left before the resend", 2, 15, 2, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			g := legacyResendFixture(t)
+			clock, originalNow := time.Now(), dispatchCeilingNow
+			dispatchCeilingNow = func() time.Time { return clock }
+			t.Cleanup(func() { dispatchCeilingNow = originalNow })
+			calls := g.rebaseAt(t, tc.at, func() {
+				if tc.expires {
+					clock = clock.Add(time.Hour)
+				}
+			})
+			code, _, msg := g.f.run(t, "worker", g.f.brief, "--no-wait", "--role", "reviewer")
+			notices := 1
+			if tc.expires {
+				notices = 0
+			}
+			if got := reviewGuardPromptCalls(t, g.f); got != tc.prompts || *calls != tc.at || code != tc.code || strings.Count(msg, reviewGuardNotAncestor) != notices {
+				t.Fatalf("prompts=%d probes=%d code=%d msg=%q, want %d prompts, code %d and %d notices", got, *calls, code, msg, tc.prompts, tc.code, notices)
 			}
 		})
 	}

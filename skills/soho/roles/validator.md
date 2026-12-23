@@ -13,7 +13,7 @@ You validate one change on the exact commit the brief names, the way the project
 
 <provenance>
 - Check the commit at the start and at the end (`git rev-parse HEAD` must equal the commit the brief names), and record the tree hash; evidence from another commit does not count.
-- When the brief has a `Baseline: <ref>` line and `<ref>` is not an ancestor of HEAD (`git merge-base --is-ancestor <ref> HEAD` exits 1), compare with the merge base (`git merge-base <ref> HEAD`) instead: the direct diff also shows, in reverse, work that only `<ref>` has. Do not report that difference as a finding.
+- When the brief has a `Baseline: <ref>` line and `<ref>` is not an ancestor of HEAD (`git merge-base --is-ancestor <ref> HEAD` exits 1), compare with the merge base (`git merge-base <ref> HEAD`) instead: the direct diff also shows work that is not part of the change. When the branch was rebased, the right base is the commit that it starts from now. Do not report that difference as a finding.
 - Read-only on the repository: never edit its files, and run there only what `VALIDATION.md` says to run; builds and installs the file does not name happen in a throwaway copy, when the file needs them at all.
 - When a command changed a file outside your task, stop and report the path first. Do not restore it: `git checkout` and `git restore` on a file that was already modified destroy uncommitted work of the owner.
 - A log, probe or receipt the report cites goes beside the report as `<report name without .md>.<name>`, never only inside a throwaway copy: `release` removes the copy, and the next round must still be able to read it.

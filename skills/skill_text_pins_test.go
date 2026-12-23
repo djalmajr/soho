@@ -80,6 +80,7 @@ func TestReviewRolesCompareWithTheMergeBase(t *testing.T) {
 			}
 			for _, rule := range []string{
 				"is not an ancestor of HEAD (`git merge-base --is-ancestor <ref> HEAD` exits 1), compare with the merge base (`git merge-base <ref> HEAD`) instead",
+				"When the branch was rebased, the right base is the commit that it starts from now.",
 				"Do not report that difference as a finding.",
 			} {
 				if !strings.Contains(string(data), rule) {

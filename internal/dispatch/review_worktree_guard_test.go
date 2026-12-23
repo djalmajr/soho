@@ -625,12 +625,12 @@ func TestReviewGuardBaselineAncestryNamesMergeBase(t *testing.T) {
 	check := func(t *testing.T, tree, baseline, mode string) {
 		t.Helper()
 		got := ancestryMessage(t, env, tree, baseline, mode)
-		for _, want := range []string{"brief brief.md declares Baseline: " + baseline, "not an ancestor of HEAD", tree, "`Baseline: " + first + "`"} {
+		for _, want := range []string{"brief brief.md declares Baseline: " + baseline, "not an ancestor of HEAD", tree, "`Baseline: " + first + "`", "if the branch was rebased, the right Baseline is the commit that it starts from now"} {
 			if !strings.Contains(got, want) {
 				t.Fatalf("Baseline %q: message %q lacks %q", baseline, got, want)
 			}
 		}
-		if strings.Contains(got, head) || strings.Contains(got, "one of") {
+		if strings.Contains(got, head) || strings.Contains(got, "one of") || strings.Contains(got, "in reverse") {
 			t.Fatalf("Baseline %q: message must name only the one merge base: %q", baseline, got)
 		}
 	}

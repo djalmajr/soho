@@ -39,7 +39,7 @@ func reviewGuardRole(role string) bool {
 // both equal and dirty still carries the equality message alone, because
 // committing is the remedy for both. AncestryMessage follows brief_lint like
 // DirtyMessage: the resolved Baseline is not in the history of HEAD, so the
-// diff from it also shows, in reverse, work that is not the slice's.
+// diff from it also shows work that is not the slice's.
 type ReviewWorktreeFinding struct {
 	Applicable      bool
 	Brief           string
@@ -201,18 +201,21 @@ func baselineAncestryMessage(env platform.Env, deadline time.Time, briefPath, tr
 	if !ancestry.NotAncestor {
 		return ""
 	}
-	message := fmt.Sprintf("brief %s declares Baseline: %s, which is not an ancestor of HEAD in Worktree: %s: the diff from it also shows, in reverse, work that is not part of the change; ",
+	message := fmt.Sprintf("brief %s declares Baseline: %s, which is not an ancestor of HEAD in Worktree: %s: the diff from it also shows work that is not part of the change; ",
 		text.SanitizeCause(briefPath), text.SanitizeCause(value), text.SanitizeCause(tree))
+	// A rebase can drop the Baseline from the branch; the merge base is then
+	// older than the commit the branch starts from.
+	const rebased = "; if the branch was rebased, the right Baseline is the commit that it starts from now"
 	switch {
 	case ancestry.MergeBase == "":
-		return message + "the two have no common history, so there is no merge base to use: correct the Baseline or the Worktree"
+		return message + "the two have no common history, so there is no merge base to use: correct the Baseline or the Worktree" + rebased
 	case ancestry.MergeBase == head:
 		// Naming HEAD as the Baseline would only meet the equality refusal.
 		return message + fmt.Sprintf("their merge base is HEAD itself (%s), so the branch has no commit of its own: commit the change in that worktree or correct the Worktree", head)
 	case ancestry.Others > 0:
-		return message + fmt.Sprintf("use the merge base (one of %d): `Baseline: %s`", ancestry.Others+1, ancestry.MergeBase)
+		return message + fmt.Sprintf("use the merge base (one of %d): `Baseline: %s`", ancestry.Others+1, ancestry.MergeBase) + rebased
 	}
-	return message + fmt.Sprintf("use the merge base: `Baseline: %s`", ancestry.MergeBase)
+	return message + fmt.Sprintf("use the merge base: `Baseline: %s`", ancestry.MergeBase) + rebased
 }
 
 // BaseAncestry compares two resolved commits of the repository at tree

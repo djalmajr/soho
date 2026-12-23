@@ -83,8 +83,8 @@ func (r runner) Run(args ...string) (string, error) {
 		return result.Stdout, nil
 	}
 	status := -1
-	// A process ended by the time bound can still carry an exit code (1 on
-	// Windows); that code is not an answer.
+	// platform.RunCli already clears the exit code of a run it timed out.
+	// This condition is a second barrier: such a code is not an answer.
 	if result.Status != nil && !result.TimedOut {
 		status = *result.Status
 	}
