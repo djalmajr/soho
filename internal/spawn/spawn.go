@@ -1203,6 +1203,7 @@ type spawnOptions struct {
 	launchProfile      kinds.LaunchProfile
 	nativeArgsSnapshot string
 	loginShell         string
+	loginShellSetting  core.LoginShellSetting // the login_shell key that decided loginShell
 	// hooksOff is the resolved worker.hooks_off value (SOH-633), "" when
 	// absent or invalid; the fresh start wraps it as SOHO_HOOKS_OFF.
 	hooksOff string
@@ -1396,17 +1397,17 @@ func CmdSpawn(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 }
 
 func cmdSpawnWithHcStarter(argv []string, ctx *core.Config, env platform.Env, cwd string, startHC func(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string)) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHC, false, false)
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHC, false, false, false)
 }
 
 // PreflightFreshSpawn observes the same preparation as a real spawn, without
 // allocating or retiring worker state. Admission is not a reservation: the
 // actual spawn must prepare and validate again after release.
 func PreflightFreshSpawn(argv []string, ctx *core.Config, env platform.Env, cwd string) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, false)
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, false, false)
 }
 
-func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd string, startHC func(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string), admissionOnly, reopenName bool) {
+func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd string, startHC func(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string), admissionOnly, reopenName, reopenKindAsked bool) {
 	callerGatePhase := false
 	if admissionOnly {
 		defer func() {
@@ -1613,9 +1614,19 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	warnBeforeAdmission(func() { warnDistributedKind(o.role, res); warnDroppedConfigDir(res, ctx, env, warn) })
 	// R316: login_shell=on starts a native worker through the caller's login
-	// shell. Refused here, before any warning, reuse or terminal; the roster
-	// and the JSON keep the agent's own argv.
-	o.loginShell = resolveLoginShell(ctx, env, kind)
+	// shell. Refused here, before any reuse or terminal; the roster and the
+	// JSON keep the agent's own argv. login_shell.<kind> decides first, and a
+	// general on that the kind cannot use only warns.
+	loginShell, loginShellWarning, loginShellSetting := resolveLoginShell(ctx, env, kind, func() string {
+		if reopenName && !reopenKindAsked && res.KindFrom == "flag" {
+			return "the reopened worker"
+		}
+		return core.RoleKindOrigin(o.role, res, ctx, env, cwd)
+	})
+	o.loginShell, o.loginShellSetting = loginShell, loginShellSetting
+	if loginShellWarning != "" {
+		warnBeforeAdmission(func() { warn(loginShellWarning, ctx, env, "spawn") })
+	}
 	o.hooksOff = core.WorkerHooksOff(ctx, o.role, env)
 	// SOH-781: worker.path_prepend prepends absolute directories to the
 	// native worker's PATH at exec. Resolved and validated here, before any
@@ -2573,7 +2584,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if kind == "fx" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked {
 		reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible"}, transport.Call{})
 		if ev := startup.EvaluateFxSignIn(reply.Value, reply.Err == nil && reply.Valid); ev.Refuses() {
-			Warn(fxSignInScreenWarning(o.name), ctx, env, "spawn")
+			Warn(o.loginShellSetting.NameKey(fxSignInScreenWarning(o.name)), ctx, env, "spawn")
 		}
 	}
 	contextWindow := ""
@@ -3316,7 +3327,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 						_ = pishutdown.DiscardLaunch(o.registryDir, rep.Value)
 					}
 					managed = nil
-					warnHcStartup(o, env, piKeyStartupRefusal(o))
+					warnHcStartup(o, env, o.loginShellSetting.NameKey(piKeyStartupRefusal(o)))
 					_, _ = fmt.Fprint(platform.Stdout, o.outputText(screen.Value))
 					platform.Die("", 7)
 				}
@@ -4329,14 +4340,15 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 }
 
 // CmdSpawnReopen starts the replacement worker. Its recorded name does not
-// need the naming advisory for a new name.
-func CmdSpawnReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, false, true)
+// need the naming advisory for a new name. argv always carries --kind;
+// kindAsked tells that the user asked for it, not the recorded worker.
+func CmdSpawnReopen(argv []string, ctx *core.Config, env platform.Env, cwd string, kindAsked bool) {
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, false, true, kindAsked)
 }
 
 // PreflightFreshSpawnReopen checks the replacement without starting a worker.
 func PreflightFreshSpawnReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, true)
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, true, false)
 }
 
 // warnFreshSpawnModelOrigin runs on the fresh-worker path. It states only

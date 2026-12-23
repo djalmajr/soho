@@ -718,3 +718,19 @@ func TestSpawnClaudeTrustAiJailSkipsSeed(t *testing.T) {
 		t.Fatalf("stderr=%q want full warning=%q", got, want)
 	}
 }
+
+// The note about the shell profile follows login_shell.claude and names it.
+func TestClaudeTrustNoteFollowsLoginShellClaude(t *testing.T) {
+	skipLoginShellOnWindows(t)
+	for _, tc := range []struct{ general, claude, note string }{
+		{"off", "on", "; login_shell.claude=on: a shell profile that sets CLAUDE_CONFIG_DIR makes the worker read another file"},
+		{"on", "off", ""},
+	} {
+		t.Run("general "+tc.general+", claude "+tc.claude, func(t *testing.T) {
+			f := newHcClaudeTrustFixture(t)
+			f.env["SHELL"], f.env["SOHO_LOGIN_SHELL"], f.env["SOHO_LOGIN_SHELL_CLAUDE"] = "/bin/sh", tc.general, tc.claude
+			_, stderr, _ := f.run(t)
+			soh980AssertLine(t, stderr, f.root, f.homeFile, tc.note)
+		})
+	}
+}

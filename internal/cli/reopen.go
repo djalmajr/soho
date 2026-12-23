@@ -314,7 +314,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	// refuse the new pane once the old worker is gone. A spawn refusal cannot
 	// leave a redispatch behind; the warning names what release already
 	// closed before re-panicking with the spawn's own code.
-	spawnReopenedWorker(agent, pane, briefPath, redispatch, spawnArgs, ctx, env, cwd)
+	spawnReopenedWorker(agent, pane, briefPath, redispatch, spawnArgs, kindOverride != "", ctx, env, cwd)
 	if !redispatch {
 		return 0
 	}
@@ -412,7 +412,7 @@ func crushReopenCarry(kind, mcp, model, effort string) (string, string) {
 	return model, effort
 }
 
-func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnArgs []string, ctx *core.Config, env platform.Env, cwd string) {
+func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnArgs []string, kindAsked bool, ctx *core.Config, env platform.Env, cwd string) {
 	defer func() {
 		value := recover()
 		if value == nil {
@@ -430,7 +430,7 @@ func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnAr
 		}
 		panic(value)
 	}()
-	spawn.CmdSpawnReopen(spawnArgs, ctx, env, cwd)
+	spawn.CmdSpawnReopen(spawnArgs, ctx, env, cwd, kindAsked)
 }
 
 // reopenRecoveryCommand rebuilds the spawn the reopen would have run after

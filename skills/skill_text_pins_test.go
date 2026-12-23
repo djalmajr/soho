@@ -68,3 +68,28 @@ func TestRolesThatRunCommandsStopOnAChangedOutsideFile(t *testing.T) {
 		})
 	}
 }
+
+// TestReportFormsWaitAccepts pins the two report forms wait reads (SOH-984,
+// SOH-962) where a worker looks them up: the report template and the tester
+// role.
+func TestReportFormsWaitAccepts(t *testing.T) {
+	const mutant = "- <behavior>: <mutation> → killed by `<test>` (<log path>)"
+	for _, rel := range []string{"soho/templates/report.md", "soho/roles/tester.md"} {
+		t.Run(rel, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.FromSlash(rel))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range []string{
+				mutant,
+				"one line that names the log of the whole section",
+				"- <layer>: PASS|FAIL|NOT RUN|BLOCKED|n/a|CI-only",
+				"goes in bullets indented under its line by two columns or more",
+			} {
+				if !strings.Contains(strings.ToLower(string(data)), strings.ToLower(want)) {
+					t.Errorf("%s misses %q", rel, want)
+				}
+			}
+		})
+	}
+}
