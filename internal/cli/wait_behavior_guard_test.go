@@ -374,6 +374,36 @@ func TestWaitBehaviorGuard(t *testing.T) {
 		}
 	})
 
+	t.Run("guards without a test check say so", func(t *testing.T) {
+		g := newGuardRepo(t)
+		// A test file past the byte cap of the audit stops its test part.
+		big := filepath.Join(g.root, "big.test.ts")
+		body := "// " + strings.Repeat("x", 1<<20) + "\n"
+		if err := os.WriteFile(big, []byte(body), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		headGit(t, g.env, g.root, "add", "big.test.ts")
+		headGit(t, g.env, g.root, "commit", "-m", "big test file")
+		dispatchGuardRepo(t, g)
+		if err := os.WriteFile(big, []byte(body+"run();\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		g.writeReport(t, guardCombinedReport)
+		code, out, stderr := g.runWait(t)
+		if code != 0 || strings.Contains(stderr, "not checked") || strings.Contains(out, "behavior_changes_omitted") {
+			t.Fatalf("wait = %d, want a silent 0 without an entry; out=%s stderr=%s", code, out, stderr)
+		}
+		g.removeGuard(t)
+		code, out, stderr = g.runWait(t)
+		if code != 0 {
+			t.Fatalf("wait = %d, want 0; out=%s stderr=%s", code, out, stderr)
+		}
+		assertGuardOmissionEntry(t, parseGuardWaitLine(t, out).Omitted)
+		if want := "soho: warning: report of 'worker' omits 1 removed behavior guard from ## Behavior changes; the tests were not checked"; warningLines(stderr, want) != 1 {
+			t.Fatalf("stderr = %s, want %q; out=%s", stderr, want, out)
+		}
+	})
+
 	t.Run("disclosed tests are silent and one omission is singular", func(t *testing.T) {
 		g := newGuardWaitFixture(t)
 		g.weakenTests(t)

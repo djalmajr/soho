@@ -50,14 +50,16 @@ const (
 
 // testSkip is one form that disables a test: its line, the trimmed text of the
 // line and its kind. offset is where the form is, and anchor where the list of
-// annotations that holds it can be read from. inBody marks a call whose kind
-// also depends on the block around it. suite is the offset of the suite that
-// the form disables, one more than it, or zero.
+// annotations that holds it can be read from, or the whole call of a JavaScript
+// form. inBody marks a call whose kind also depends on the block around it.
+// suite is the offset of the suite that the form disables, one more than it, or
+// zero.
 //
 // key, title and the scope belong to a skip that no test holds. key is the
 // identity of its suite or class, zero for the others, and title its own name.
-// place names where it stands when its suite was renamed. The scope is the range that the form disables: the suite, or the whole file
-// for a form at the top level. It is empty for a helper.
+// place names where it stands when its suite was renamed. The scope is the range
+// that the form disables: the suite, or the whole file for a form at the top
+// level. It is empty for a helper.
 type testSkip struct {
 	line   int
 	text   string
@@ -123,7 +125,7 @@ var (
 	pythonTests = &testLanguage{testPath: pythonTestPath, quotes: "\"'", triple: "\"'", lineComment: "#", scan: scanPythonTests, annotated: pythonAnnotated, classes: pythonClass, indent: true}
 	// Rust keeps its unit tests inside the normal source files.
 	rustTests  = &testLanguage{testPath: func(string) bool { return true }, multiline: "\"", rust: true, lineComment: "//", blockComment: true, scan: scanRustTests, annotated: rustAnnotated}
-	jvmTests   = &testLanguage{testPath: jvmTestPath, quotes: "\"'", triple: "\"", lineComment: "//", blockComment: true, scan: scanJVMTests, annotated: annotatedName, classes: braceClass}
+	jvmTests   = &testLanguage{testPath: jvmTestPath, quotes: "\"'`", triple: "\"", lineComment: "//", blockComment: true, scan: scanJVMTests, annotated: annotatedName, classes: braceClass}
 	swiftTests = &testLanguage{testPath: swiftTestPath, quotes: "\"", triple: "\"", lineComment: "//", blockComment: true, scan: scanSwiftTests, annotated: annotatedName, classes: braceClass}
 )
 
@@ -379,7 +381,7 @@ func (s *testSource) direct(language *testLanguage, skip testSkip, owner int, br
 	if language.indent {
 		return s.directLine(skip.offset)
 	}
-	if language == jsTests && s.jsGuarded(skip.offset) {
+	if language == jsTests && s.jsGuarded(skip.anchor) {
 		return false
 	}
 	if len(brackets) == 0 {
@@ -541,14 +543,20 @@ func (s *testSource) declare(first, start, end, line int) {
 	s.out.decls = append(s.out.decls, testDecl{name: s.text[start:end], line: s.line(line), last: s.line(start), from: first, at: start})
 }
 
+// testTextLimit bounds the text kept for the line of a skip. The comparison
+// reads it once for each skip, and one line can hold thousands of them.
+const testTextLimit = 256
+
 // skip records a disabling form at an offset.
 func (s *testSource) skip(offset int, kind skipKind) *testSkip {
 	line := s.line(offset)
-	end := len(s.text)
+	text := s.text[s.starts[line-1]:]
 	if line < len(s.starts) {
-		end = s.starts[line]
+		text = s.text[s.starts[line-1]:s.starts[line]]
 	}
-	s.out.skips = append(s.out.skips, testSkip{line: line, text: strings.TrimSpace(s.text[s.starts[line-1]:end]), kind: kind, offset: offset, anchor: offset})
+	text = strings.TrimSpace(text)
+	text = text[:min(len(text), testTextLimit)]
+	s.out.skips = append(s.out.skips, testSkip{line: line, text: text, kind: kind, offset: offset, anchor: offset})
 	return &s.out.skips[len(s.out.skips)-1]
 }
 
@@ -1085,7 +1093,7 @@ func (s *testSource) jsTest(root, end int) {
 		off, kind, inBody = only, skipFocus, false
 	}
 	skip := s.skip(off, kind)
-	skip.inBody = inBody
+	skip.inBody, skip.anchor = inBody, root
 	if suite && called {
 		skip.suite = root + 1
 	}

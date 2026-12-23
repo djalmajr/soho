@@ -1768,7 +1768,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				// removed guards, or disabled or removed tests (SOH-945), are
 				// undisclosed; status, exit code, verdict and the other audits are
 				// unchanged, and it writes no marker.
-				omitted, guardsChecked := waitBehaviorOmissions(sd, report, text, readErr == nil, deadline, env, cwd, matches)
+				omitted, checked := waitBehaviorOmissions(sd, report, text, readErr == nil, deadline, env, cwd, matches)
 				admitted := false
 				if len(omitted) > 0 {
 					entries := make([]any, len(omitted))
@@ -1791,11 +1791,11 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				}
 				jsonLine(line)
 				if admitted {
-					unchecked := ""
-					if !guardsChecked {
-						unchecked = "; the removed behavior guards were not checked"
-					}
-					sendWarning(fmt.Sprintf("report of '%s' omits %s from ## Behavior changes%s", agent, behaviorOmissionCounts(omitted), unchecked))
+					// The list is silent about a part of the audit that was not
+					// read whole, so the warning names that part. Without an
+					// entry there is no warning: a missing one was never proof
+					// that nothing was omitted.
+					sendWarning(fmt.Sprintf("report of '%s' omits %s from ## Behavior changes%s", agent, behaviorOmissionCounts(omitted), checked.Unchecked()))
 				}
 				for _, warning := range PartialWarnings(agent, partial, envCount) {
 					marker := warning.Kind + "-warned"
@@ -2200,27 +2200,27 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 // sidecar resolves, or the audit is unavailable (truncated citations, a legacy
 // or unverifiable/moved origin, a canceled context, a failed live check). Zero
 // omissions is an empty result. It writes no marker and changes no state.
-func waitBehaviorOmissions(sd, report, text string, readOK bool, deadline time.Time, env platform.Env, cwd string, matches gittree.GuardOriginMatcher) (omitted []gittree.RemovedBehaviorOmission, guardsChecked bool) {
+func waitBehaviorOmissions(sd, report, text string, readOK bool, deadline time.Time, env platform.Env, cwd string, matches gittree.GuardOriginMatcher) (omitted []gittree.RemovedBehaviorOmission, checked gittree.AuditChecks) {
 	if matches == nil || !readOK || core.Nowrite(env) {
-		return nil, false
+		return nil, gittree.AuditChecks{}
 	}
 	// Start the advisory context before looking up the sidecar so the lookup
 	// spends the remaining wait budget as well.
 	remaining := deadline.Sub(platform.Now())
 	if remaining <= 0 {
-		return nil, false
+		return nil, gittree.AuditChecks{}
 	}
 	ctx, cancel := context.WithTimeout(context.Background(), remaining)
 	defer cancel()
 	sidecar := gittree.SidecarInspect(sd, report)
 	if sidecar == "" || ctx.Err() != nil {
-		return nil, false
+		return nil, gittree.AuditChecks{}
 	}
-	omissions, guardsChecked, ok := gittree.AuditRemovedBehavior(ctx, env, sidecar, cwd, text, matches)
+	omissions, checked, ok := gittree.AuditRemovedBehavior(ctx, env, sidecar, cwd, text, matches)
 	if !ok {
-		return nil, false
+		return nil, gittree.AuditChecks{}
 	}
-	return omissions, guardsChecked
+	return omissions, checked
 }
 
 // behaviorOmissionCounts names what a report omitted: the removed guards, the

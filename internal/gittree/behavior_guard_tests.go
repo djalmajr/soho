@@ -40,19 +40,15 @@ func (c guardTestChange) line() int {
 }
 
 // auditGuardTests runs collectGuardTests in half of the time the audit has
-// left. An unavailable collection is no change at all.
-func auditGuardTests(ctx context.Context, env platform.Env, baseline guardDispatchBaseline) []guardTestChange {
+// left. An unavailable collection is no change at all, and false.
+func auditGuardTests(ctx context.Context, env platform.Env, baseline guardDispatchBaseline) ([]guardTestChange, bool) {
 	deadline, ok := ctx.Deadline()
 	if !ok {
-		return nil
+		return nil, false
 	}
 	ctx, cancel := context.WithTimeout(ctx, time.Until(deadline)/2)
 	defer cancel()
-	changes, ok := collectGuardTests(ctx, env, baseline)
-	if !ok {
-		return nil
-	}
-	return changes
+	return collectGuardTests(ctx, env, baseline)
 }
 
 // undisclosedGuardTests keeps the changes that no citation names by exact path
@@ -294,7 +290,7 @@ func readGuardTestFile(ctx context.Context, env platform.Env, baseline guardDisp
 	if !ok {
 		return guardTestFile{}, false
 	}
-	return compareTestSides(relPath, before, after), true
+	return compareTestSides(ctx, relPath, before, after)
 }
 
 // testSide is one side of a changed file: its lines and, for each, the 1-based
@@ -337,8 +333,9 @@ func guardTestSides(relPath, patch string) (before, after testSide, ok bool) {
 
 // compareTestSides pairs the tests of one file by declared name, one old for
 // one new: first the declarations on a line that both sides share, then the rest
-// in order. When fewer remain, the later ones are reported.
-func compareTestSides(relPath string, before, after testSide) guardTestFile {
+// in order. When fewer remain, the later ones are reported. It stops with false
+// when the context ends.
+func compareTestSides(ctx context.Context, relPath string, before, after testSide) (guardTestFile, bool) {
 	oldScan := scanTestSource(relPath, before.lines)
 	newScan := scanTestSource(relPath, after.lines)
 	file := guardTestFile{path: relPath, decls: newScan.decls, stayed: make([]bool, len(newScan.decls)), fresh: len(before.lines) == 0}
@@ -366,6 +363,9 @@ func compareTestSides(relPath string, before, after testSide) guardTestFile {
 	}
 	var freed []testSkip
 	for i, decl := range oldScan.decls {
+		if ctx.Err() != nil {
+			return guardTestFile{}, false
+		}
 		if partner[i] < 0 && len(free[decl.name]) > 0 {
 			partner[i] = free[decl.name][0]
 			free[decl.name] = free[decl.name][1:]
@@ -392,7 +392,7 @@ func compareTestSides(relPath string, before, after testSide) guardTestFile {
 	}
 	file.loose, file.settled, file.lostLoose = compareLooseSkips(oldScan, newScan, before, after)
 	file.loose = pulledOutSkips(file.loose, append(freed, oldScan.doubt...))
-	return file
+	return file, ctx.Err() == nil
 }
 
 // gainedSkips lists the skips by which now exceeds before, two states of one

@@ -233,6 +233,9 @@ func TestAuditTestForms(t *testing.T) {
 		{"java new test and new reason", "src/test/java/FTest.java", "class FTest {\n  @Test\n  @Disabled(\"a\")\n  void javaF() {}\n}\n", "class FTest {\n  @Test\n  @Disabled(\"b\")\n  void javaF() {}\n\n  @Test\n  @DisabledOnOs(OS.WINDOWS)\n  void javaF2() {}\n}\n", nil},
 		{"java swapped marker", "src/test/java/GTest.java", "class GTest {\n  @Disabled\n  @Test void javaG1() {}\n  @Test void javaG2() {}\n}\n", "class GTest {\n  @Test void javaG1() {}\n  @Disabled\n  @Test void javaG2() {}\n}\n", []entry{{new: 3}}},
 		{"java class disabled", "src/test/java/HTest.java", "class HTest {\n  @Test void javaH() {}\n}\n", "@Disabled(\"x\")\nclass HTest {\n  @Test void javaH() {}\n}\n", []entry{{new: 1}}},
+		{"kotlin names with code words", "src/test/kotlin/KTest.kt", "class KTest {\n  @Test fun `returns class name`() {}\n  @Test\n  fun `decodes object identifier`() {}\n  @Test fun `saves record to disk`() {}\n  @Test fun `doesn't fail`() { run(1) }\n  @Test fun `kept class member`() {}\n}\n", "class KTest {\n  @Test fun `kept class member`() {}\n}\n", []entry{{old: 2}, {old: 4}, {old: 5}, {old: 6}}},
+		{"kotlin new disabled name with a code word", "src/test/kotlin/LTest.kt", "class LTest {\n  @Test fun `kotlin l`() {}\n}\n", "class LTest {\n  @Test fun `kotlin l`() {}\n  @Disabled\n  @Test fun `returns class l`() {}\n}\n", nil},
+		{"kotlin known name with a code word disabled", "src/test/kotlin/MTest.kt", "class MTest {\n  @Test fun `returns class m`() {}\n}\n", "class MTest {\n  @Disabled\n  @Test fun `returns class m`() {}\n}\n", []entry{{new: 2}}},
 		{"kotlin new reason", "src/test/kotlin/ITest.kt", "class ITest {\n  @Disabled(\"a\") @Test fun kotlinI() {}\n}\n", "class ITest {\n  @Disabled(\"b\") @Test fun kotlinI() {}\n}\n", nil},
 		{"java disabled", "src/test/java/ATest.java", "class ATest {\n  @Test\n  void javaA() {}\n}\n", "class ATest {\n  @Test\n  @DisabledOnOs(OS.WINDOWS)\n  void javaA() {}\n}\n", []entry{{new: 3}}},
 		{"java ignore", "src/test/java/BTest.java", "class BTest {\n  @Test public void javaB() {}\n}\n", "class BTest {\n  @Ignore(\"x\") @Test public void javaB() {}\n}\n", []entry{{new: 2}}},
@@ -267,6 +270,7 @@ func TestAuditTestStrings(t *testing.T) {
 		{"js new suite with a template", "js/c.test.ts", "test('sc', f);\n", "test('sc', f);\ndescribe.skip('sc suite', () => {\n  test('sc2', () => { run(`\n  x\n  `); });\n});\n", nil},
 		{"js regular expression", "js/d.test.ts", "test('sd', (t) => {\n  t.skip('old');\n});\n", "test('sd', (t) => {\n  t.skip('new');\n  expect(x).toMatch(/foo\\(['\"`[/]/);\n  const half = a / b; t.log(c / d);\n});\n", nil},
 		{"js regular expression before a real change", "js/e.test.ts", "test('se', (t) => {\n  x.match(/\\(`/);\n});\ntest('se2', (t) => {\n  t.skip();\n});\n", "test('se', (t) => {\n  x.match(/\\(`/);\n  t.skip();\n});\ntest('se2', (t) => {\n});\n", []entry{{new: 3}}},
+		{"js regular expression after return", "js/h.test.ts", "test('sh', (t) => {\n  t.skip();\n  each(x => { return /[`(]/.test(x); });\n});\ntest('sh2', (t) => {\n  each(x => { return /[`(]/.test(x); });\n});\n", "test('sh', (t) => {\n  each(x => { return /[`(]/.test(x); });\n});\ntest('sh2', (t) => {\n  t.skip();\n  each(x => { return /[`(]/.test(x); });\n});\n", []entry{{new: 5}}},
 		{"js apostrophe in markup", "js/f.test.tsx", "test('sf', (t) => {\n  render(<p>don't</p>);\n  t.skip('old');\n});\n", "test('sf', (t) => {\n  render(<p>don't</p>);\n  t.skip('new');\n});\n", nil},
 		{"js comment with a quote", "js/g.test.ts", "test('sg', (t) => {\n  run(a/* don't */); // it's\n  t.skip('old');\n});\n", "test('sg', (t) => {\n  run(a/* don't */); // it's\n  t.skip('new');\n});\n", nil},
 		{"py triple quotes", "py/test_a.py", "def test_sa():\n    x = \"\"\"\nfoo\n\"\"\"\n    pytest.skip('old')\n", "def test_sa():\n    x = \"\"\"\nfoo it's\npytest.skip('x')\n\"\"\"\n    pytest.skip('new')\n", nil},
@@ -317,6 +321,10 @@ func TestAuditTestKinds(t *testing.T) {
 		{"py condition written as true", "k/test_d.py", "@pytest.mark.skipif(win, reason='r')\ndef test_kd():\n    pass\n", "@pytest.mark.skipif(True, reason='r')\ndef test_kd():\n    pass\n", []entry{{new: 1}}},
 		{"py xfail condition dropped", "k/test_e.py", "@pytest.mark.xfail(win, reason='r')\ndef test_ke():\n    pass\n", "@pytest.mark.xfail(reason='r')\ndef test_ke():\n    pass\n", []entry{{new: 1}}},
 		{"js guard without a block", "k/b.test.ts", "test('kb', (t) => {\n  if (win) t.skip();\n});\ntest('kb2', (t) => {\n  win && t.skip();\n});\n", "test('kb', (t) => {\n  t.skip();\n});\ntest('kb2', (t) => {\n  run()\n  t.skip()\n});\n", []entry{{new: 2}, {new: 6}}},
+		{"js guards before the whole call", "k/e.test.ts", "test('ke', () => {\n  if (win) test.skip();\n});\ntest('ke2', () => {\n  if (win) test.fixme();\n});\ntest('ke3', () => {\n  win && test.skip();\n});\ntest('ke4', function () {\n  if (win) this.skip();\n});\n", "test('ke', () => {\n  test.skip();\n});\ntest('ke2', () => {\n  test.fixme();\n});\ntest('ke3', () => {\n  test.skip();\n});\ntest('ke4', function () {\n  this.skip();\n});\n", []entry{{new: 2}, {new: 5}, {new: 8}, {new: 11}}},
+		{"js guard that returns the call", "k/f.test.ts", "test('kf', (t) => {\n  if (win) return t.skip();\n});\ntest('kf2', () => {\n  if (win) return test.skip();\n});\n", "test('kf', (t) => {\n  t.skip();\n});\ntest('kf2', () => {\n  test.skip();\n});\n", []entry{{new: 2}, {new: 5}}},
+		{"js guard that loses its block", "k/g.test.ts", "test('kg', () => {\n  if (win) { test.skip(); }\n});\ntest('kg2', () => {\n  test.skip(win, 'r');\n});\n", "test('kg', () => {\n  if (win) test.skip();\n});\ntest('kg2', () => {\n  if (win) test.skip();\n});\n", nil},
+		{"go switch in a helper dropped", "k/h_test.go", "package a\n\nfunc need(t *testing.T) {\n\tswitch os {\n\tcase 1:\n\t\tt.Skip(\"a\")\n\t}\n}\n", "package a\n\nfunc need(t *testing.T) {\n\tt.Skip(\"a\")\n}\n", []entry{{new: 4}}},
 		{"js option condition dropped", "k/c.test.ts", "test('kc', { skip: win }, f);\n", "test('kc', { skip: true }, f);\n", []entry{{new: 1}}},
 		{"js suite condition dropped", "k/d.test.ts", "describe.skipIf(win)('kd', f);\n", "describe.skip('kd', f);\n", []entry{{new: 1}}},
 		{"java class condition dropped", "k/BTest.java", "@DisabledOnOs(OS.WINDOWS)\nclass KB {\n @Test void kb() {}\n}\n", "@Disabled\nclass KB {\n @Test void kb() {}\n}\n", []entry{{new: 1}}},
@@ -608,6 +616,19 @@ func TestAuditTestOmissions(t *testing.T) {
 		f.want(t, nil)
 	})
 
+	t.Run("Kotlin name with a code word in a new file", func(t *testing.T) {
+		f := newWeakFixture(t, map[string]string{"ATest.kt": "class A {\n  @Test fun `returns class name`() {}\n}\n"}, nil)
+		f.remove(t, "ATest.kt")
+		f.repo.write(t, "BTest.kt", "class A {\n  @Test fun `returns class name`() {}\n}\n")
+		f.want(t, nil)
+		f.repo.write(t, "BTest.kt", "class A {\n  @Disabled\n  @Test fun `returns class name`() {}\n}\n")
+		f.want(t, []RemovedBehaviorOmission{skippedAt("BTest.kt", 2)})
+	})
+	t.Run("thousands of skips on one line", func(t *testing.T) {
+		f := newWeakFixture(t, map[string]string{"a_test.go": goTest("TestA", "")}, nil)
+		f.repo.write(t, "a_test.go", goTest("TestA", "\t"+strings.Repeat("t.Skip();", 7000)+"\n"))
+		f.want(t, []RemovedBehaviorOmission{skippedAt("a_test.go", 6)})
+	})
 	t.Run("move to a tracked file past the byte cap", func(t *testing.T) {
 		big := "// " + strings.Repeat("x", 1<<20) + "\n"
 		f := newWeakFixture(t, map[string]string{"a_test.go": two, "z_test.go": "package a\n" + big, "src/g.go": auditGuarded}, nil)
@@ -709,8 +730,11 @@ func TestAuditTestBudget(t *testing.T) {
 	}
 	env["PATH"] = bin
 	start := time.Now()
-	got, _, ok := AuditRemovedBehavior(context.Background(), env, f.sidecar, f.repo.tree, auditReport(), (&auditMatcher{}).match)
+	got, checked, ok := AuditRemovedBehavior(context.Background(), env, f.sidecar, f.repo.tree, auditReport(), (&auditMatcher{}).match)
 	auditWantAvailable(t, got, ok, []RemovedBehaviorOmission{{Path: "src/g.go", OldLine: 4, Category: "if"}})
+	if !checked.Guards || checked.Tests {
+		t.Fatalf("checked = %+v, want the guards only", checked)
+	}
 	if elapsed := time.Since(start); elapsed >= guardPatchTimeout {
 		t.Fatalf("audit took %s, past its %s budget", elapsed, guardPatchTimeout)
 	}
@@ -763,6 +787,57 @@ func TestAuditTestRace(t *testing.T) {
 			auditWantAvailable(t, got, ok, want)
 			f.want(t, want)
 		})
+	}
+}
+
+// TestAuditTestLongLine bounds what the comparison reads for one line that holds
+// many skips: the text kept for all of them together stays near the size of the
+// line, and is not the line once for each skip.
+func TestAuditTestLongLine(t *testing.T) {
+	line := strings.Repeat("t.Skip();", 10000)
+	scan := scanTestSource("a_test.go", strings.Split(goTest("TestA", line+"\n"), "\n"))
+	if len(scan.decls) != 1 || len(scan.decls[0].skips) != 10000 {
+		t.Fatalf("scan = %d tests, want one with 10000 skips", len(scan.decls))
+	}
+	kept := 0
+	for _, skip := range scan.decls[0].skips {
+		kept += len(skip.text)
+	}
+	if kept > 50*len(line) {
+		t.Fatalf("the skips keep %d bytes of a line of %d", kept, len(line))
+	}
+}
+
+// endingContext ends after a number of checks, and counts them.
+type endingContext struct {
+	context.Context
+	left, checks int
+}
+
+func (c *endingContext) Err() error {
+	if c.checks++; c.checks > c.left {
+		return context.Canceled
+	}
+	return nil
+}
+
+// TestAuditTestComparisonStops ends the context in the middle of the comparison
+// of a file with many tests.
+func TestAuditTestComparisonStops(t *testing.T) {
+	var lines []string
+	for i := range 1000 {
+		lines = append(lines, fmt.Sprintf("func TestStop%d(t *testing.T) { t.Skip() }", i))
+	}
+	side := testSide{lines: lines, peers: make([]int, len(lines))}
+	ctx := &endingContext{Context: context.Background(), left: 10}
+	if file, ok := compareTestSides(ctx, "a_test.go", side, side); ok {
+		t.Fatalf("comparison went on after the context: %d tests", len(file.decls))
+	}
+	if ctx.checks != 11 {
+		t.Fatalf("the context was read %d times, want 11: the comparison did not stop at its end", ctx.checks)
+	}
+	if _, ok := compareTestSides(context.Background(), "a_test.go", side, side); !ok {
+		t.Fatal("comparison stopped without a reason")
 	}
 }
 
