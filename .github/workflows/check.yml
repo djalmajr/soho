@@ -201,9 +201,10 @@ jobs:
         # (killed at 1800s on 2026-12-04 while the race leg passed the same
         # package in 2475s under 60m). It took 3110s and 3333s there on
         # 2026-12-22, so the watchdog is 90 minutes on the hosted Windows
-        # runner, which leaves a third of it free, and 30 minutes elsewhere.
+        # runner, which leaves a third of it free. The hosted macOS runner took
+        # 1595s on 2026-12-23, so it has 45 minutes there, and 30 elsewhere.
         run: |
-          $timeout = if ($IsWindows) { '90m' } else { '30m' }
+          $timeout = if ($IsWindows) { '90m' } elseif ($IsMacOS) { '45m' } else { '30m' }
           if ('${{ matrix.shard }}' -eq 'cli') {
             $packages = @('./internal/cli/...')
           } else {

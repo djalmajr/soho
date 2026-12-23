@@ -183,7 +183,8 @@ func TestSoh739WorkflowContract(t *testing.T) {
 // gains a shard axis (cli runs ./internal/cli/... in parallel with rest,
 // which runs every other package through soho-ci-affected rest-packages),
 // gofmt/vet run once in the rest native shard, the native and race
-// timeouts are fixed (the native one on Windows since SOH-989: 90 minutes),
+// timeouts are fixed (the native one is 90 minutes on Windows since SOH-989, and
+// 45 on macOS),
 // and the macOS race exclusion on pull requests drops both shards. The passed gating names entries os/suite/shard.
 func TestSoh282WorkflowShardContract(t *testing.T) {
 	root := filepath.Join("..", "..")
@@ -224,7 +225,7 @@ func TestSoh282WorkflowShardContract(t *testing.T) {
             $packages = @('./internal/cli/...')
           } else {
             $packages = @(go run ./cmd/soho-ci-affected rest-packages)`
-	native := "          $timeout = if ($IsWindows) { '90m' } else { '30m' }\n" + shardSelect
+	native := "          $timeout = if ($IsWindows) { '90m' } elseif ($IsMacOS) { '45m' } else { '30m' }\n" + shardSelect
 	race := "          $timeout = if ($IsWindows) { '120m' } else { '60m' }\n" + shardSelect
 	for _, want := range []string{
 		native,
