@@ -20,6 +20,14 @@ const guardWorkflow = "name: e2e\non: push\njobs:\n  e2e:\n    if: ${{ always() 
 
 const guardWorkflowPath = ".github/workflows/e2e.yaml"
 
+// guardTests is the committed test file: the fixtures skip the test of line 1
+// and remove the test of line 2.
+const guardTests = "test('login', run);\ntest('logout', run);\nrun();\n"
+
+const guardTestsWeakened = "test.skip('login', run);\nrun();\n"
+
+const guardTestsPath = "e2e/login.test.ts"
+
 const guardCombinedReport = "findings: 0 (P0 0, P1 0, P2 0, P3 0) | verdict: pass\n\n" +
 	"## Mutations\n\n- Mutation reference: `" + guardWorkflowPath + ":1`\n"
 
@@ -33,6 +41,7 @@ type guardWaitFixture struct {
 	report   string
 	marker   string
 	workflow string
+	tests    string
 }
 
 func newGuardWaitFixture(t *testing.T) *guardWaitFixture {
@@ -71,15 +80,51 @@ func newGuardRepo(t *testing.T) *guardWaitFixture {
 	if err := os.WriteFile(workflow, []byte(guardWorkflow), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	headGit(t, f.env, f.root, "add", guardWorkflowPath)
+	tests := filepath.Join(f.root, filepath.FromSlash(guardTestsPath))
+	if err := os.MkdirAll(filepath.Dir(tests), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(tests, []byte(guardTests), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	headGit(t, f.env, f.root, "add", guardWorkflowPath, guardTestsPath)
 	headGit(t, f.env, f.root, "commit", "-m", "ci workflow")
 	// The workflow is Owned so the independent diff audit stays quiet and the
 	// only warning under test is the behavior guard advisory.
-	brief := "# Goal\n\nGuard the workflow.\n\n# Owned files\n\n- `" + guardWorkflowPath + "`\n\n# Report\n\ndone\n"
+	brief := "# Goal\n\nGuard the workflow.\n\n# Owned files\n\n- `" + guardWorkflowPath + "`\n- `" + guardTestsPath + "`\n\n# Report\n\ndone\n"
 	if err := os.WriteFile(f.brief, []byte(brief), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return &guardWaitFixture{dispatchArrivalFixture: f, workflow: workflow}
+	return &guardWaitFixture{dispatchArrivalFixture: f, workflow: workflow, tests: tests}
+}
+
+// weakenTests skips one committed test and removes the other.
+func (g *guardWaitFixture) weakenTests(t *testing.T) {
+	t.Helper()
+	if err := os.WriteFile(g.tests, []byte(guardTestsWeakened), 0o600); err != nil {
+		t.Fatal(err)
+	}
+}
+
+// assertWeakenedTests proves the exact JSON of the two entries, field order
+// included, after the given guard entries, and the one warning.
+func assertWeakenedTests(t *testing.T, out, stderr, guards, warning string) {
+	t.Helper()
+	want := `"behavior_changes_omitted":[` + guards +
+		`{"path":"` + guardTestsPath + `","old_line":2,"category":"test removed"},` +
+		`{"path":"` + guardTestsPath + `","new_line":1,"category":"test skipped"}]`
+	if !strings.Contains(out, want) {
+		t.Fatalf("settlement = %s, want %s", out, want)
+	}
+	line := "soho: warning: report of 'worker' omits " + warning + " from ## Behavior changes"
+	if warningLines(stderr, line) != 1 || strings.Count(stderr, "## Behavior changes") != 1 {
+		t.Fatalf("stderr = %s, want only %q", stderr, line)
+	}
+	for _, forbidden := range []string{guardTestsPath, "login", "logout"} {
+		if strings.Contains(stderr, forbidden) {
+			t.Fatalf("stderr leaks %q:\n%s", forbidden, stderr)
+		}
+	}
 }
 
 // removeGuard deletes the always() condition from the committed workflow in
@@ -274,6 +319,60 @@ func TestWaitBehaviorGuard(t *testing.T) {
 			t.Fatalf("wait = %d, want 0; out=%s stderr=%s", code, out, stderr)
 		}
 		assertNoGuardOmission(t, out, stderr)
+	})
+
+	t.Run("undisclosed weakened tests warn", func(t *testing.T) {
+		g := newGuardWaitFixture(t)
+		g.weakenTests(t)
+		g.writeReport(t, guardCombinedReport)
+		code, out, stderr := g.runWait(t)
+		if code != 0 {
+			t.Fatalf("wait = %d, want 0; out=%s stderr=%s", code, out, stderr)
+		}
+		assertWeakenedTests(t, out, stderr, "", "2 disabled or removed tests")
+		assertGuardEvidence(t, out)
+	})
+
+	t.Run("a guard and tests are counted apart", func(t *testing.T) {
+		g := newGuardWaitFixture(t)
+		g.removeGuard(t)
+		g.weakenTests(t)
+		g.writeReport(t, guardCombinedReport)
+		code, out, stderr := g.runWait(t)
+		if code != 0 {
+			t.Fatalf("wait = %d, want 0; out=%s stderr=%s", code, out, stderr)
+		}
+		assertWeakenedTests(t, out, stderr, `{"path":"`+guardWorkflowPath+`","old_line":5,"category":"always()"},`, "1 removed behavior guard and 2 disabled or removed tests")
+	})
+
+	t.Run("disclosed tests are silent and one omission is singular", func(t *testing.T) {
+		g := newGuardWaitFixture(t)
+		g.weakenTests(t)
+		disclosed := "# Report\n\n## Behavior changes\n\n- `" + guardTestsPath + ":2`: removed, the page is gone\n"
+		g.writeReport(t, disclosed)
+		_, out, stderr := g.runWait(t)
+		if want := "soho: warning: report of 'worker' omits 1 disabled or removed test from ## Behavior changes"; warningLines(stderr, want) != 1 {
+			t.Fatalf("stderr = %s, want %q; out=%s", stderr, want, out)
+		}
+		g.writeReport(t, disclosed+"- `"+guardTestsPath+":1`: skipped, the login server is down\n")
+		code, out, stderr := g.runWait(t)
+		if code != 0 || strings.Contains(out, "behavior_changes_omitted") || strings.Contains(stderr, "## Behavior changes") {
+			t.Fatalf("wait = %d, want a silent 0; out=%s stderr=%s", code, out, stderr)
+		}
+	})
+
+	t.Run("the blocking dispatch reports weakened tests", func(t *testing.T) {
+		g := newGuardRepo(t)
+		result := runBlockingGuardDispatch(t, g, func(t *testing.T, report string) {
+			g.weakenTests(t)
+			if err := os.WriteFile(report, []byte(guardCombinedReport), 0o600); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if result.code != 0 || dispatchOutputStatus(t, result.out) != "done" {
+			t.Fatalf("blocking dispatch = %d, want 0 done; out=%s stderr=%s", result.code, result.out, result.stderr)
+		}
+		assertWeakenedTests(t, result.out, result.stderr, "", "2 disabled or removed tests")
 	})
 
 	t.Run("observe neither audits nor settles", func(t *testing.T) {

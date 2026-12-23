@@ -60,9 +60,15 @@ type guardPatchParser struct {
 	// Hunk state: the next old-side line number and how many old and new
 	// lines the current hunk still expects.
 	oldLine int
+	newLine int
 	oldLeft int
 	newLeft int
 	inHunk  bool
+
+	// onLine, when set, receives every hunk line with its marker and the
+	// old-side and new-side numbers it starts at; the test audit rebuilds both
+	// sides of the file from it.
+	onLine func(marker byte, oldLine, newLine int, content string)
 
 	hunks       int
 	fileSeen    bool
@@ -164,11 +170,11 @@ func (p *guardPatchParser) line(n int, line string) error {
 		if !p.oldHeader || !p.newHeader {
 			return fmt.Errorf("gittree: patch line %d: hunk without a file header", n)
 		}
-		oldStart, oldCount, _, newCount, err := parseGuardHunkHeader(line)
+		oldStart, oldCount, newStart, newCount, err := parseGuardHunkHeader(line)
 		if err != nil {
 			return fmt.Errorf("gittree: patch line %d: %w", n, err)
 		}
-		p.oldLine = oldStart
+		p.oldLine, p.newLine = oldStart, newStart
 		p.oldLeft, p.newLeft = oldCount, newCount
 		p.hunks++
 		p.inHunk = p.oldLeft != 0 || p.newLeft != 0
@@ -204,12 +210,14 @@ func (p *guardPatchParser) hunkLine(n int, line string) error {
 		return fmt.Errorf("gittree: patch line %d: missing diff marker inside a hunk", n)
 	}
 	marker, content := line[0], line[1:]
+	oldLine, newLine := p.oldLine, p.newLine
 	switch marker {
 	case ' ':
 		if p.oldLeft == 0 || p.newLeft == 0 {
 			return fmt.Errorf("gittree: patch line %d: context line overflows the hunk", n)
 		}
 		p.oldLine++
+		p.newLine++
 		p.oldLeft--
 		p.newLeft--
 		p.lastContent = true
@@ -228,6 +236,7 @@ func (p *guardPatchParser) hunkLine(n int, line string) error {
 			return fmt.Errorf("gittree: patch line %d: addition line overflows the hunk", n)
 		}
 		p.added = append(p.added, strings.TrimSpace(content))
+		p.newLine++
 		p.newLeft--
 		p.lastContent = true
 	case '\\':
@@ -237,6 +246,9 @@ func (p *guardPatchParser) hunkLine(n int, line string) error {
 		p.lastContent = false
 	default:
 		return fmt.Errorf("gittree: patch line %d: invalid diff marker %q inside a hunk", n, marker)
+	}
+	if p.onLine != nil && marker != '\\' {
+		p.onLine(marker, oldLine, newLine, content)
 	}
 	if p.oldLeft == 0 && p.newLeft == 0 {
 		p.inHunk = false

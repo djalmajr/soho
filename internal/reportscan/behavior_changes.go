@@ -7,9 +7,11 @@ import (
 )
 
 // BehaviorChangeCitation is one explicit behavior-change disclosure: the
-// repo-relative path and canonical positive old-side line read from the
-// backticks, and the report line as written (trimmed of surrounding whitespace
-// and CR). The path is literal: it is never opened, and the description is
+// repo-relative path and canonical positive line read from the backticks, and
+// the report line as written (trimmed of surrounding whitespace and CR). The
+// line is the one before the change, except for a disabled test, where it is
+// the one after it; the reader cannot tell them apart and stores both in
+// OldLine. The path is literal: it is never opened, and the description is
 // never executed.
 type BehaviorChangeCitation struct {
 	Path    string

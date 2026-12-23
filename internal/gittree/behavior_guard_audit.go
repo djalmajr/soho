@@ -13,14 +13,23 @@ import (
 // package never imports cli; a nil matcher is refused before any Git work.
 type GuardOriginMatcher func(ctx context.Context, env platform.Env, repository, worktree, recorded string) bool
 
-// RemovedBehaviorOmission is one removed behavior guard that a report did not
-// disclose: the repository-relative path exactly as the inventory spelled it,
-// the parser's old-side line and the guard category in the existing spelling.
-// It carries no line text and no patch.
+// RemovedBehaviorOmission is one removed behavior guard, or one disabled or
+// removed test, that a report did not disclose: the repository-relative path
+// exactly as the inventory spelled it, the line and the category in the
+// existing spelling. The line is OldLine for everything that is gone and
+// NewLine for a disabled test, whose line exists only after the change; the
+// other one is zero. It carries no line text, no test name and no patch.
 type RemovedBehaviorOmission struct {
 	Path     string
 	OldLine  int
+	NewLine  int
 	Category string
+}
+
+// IsTest reports whether the omission is a disabled or removed test instead of
+// a removed guard.
+func (o RemovedBehaviorOmission) IsTest() bool {
+	return o.Category == string(guardTestSkipped) || o.Category == string(guardTestRemoved)
 }
 
 // AuditRemovedBehavior composes the dispatch baseline, the bound worktree
@@ -46,8 +55,16 @@ type RemovedBehaviorOmission struct {
 // an atomic snapshot or distinguish a byte-identical substitution of the
 // marker, which the audit does not claim.
 //
+// The disabled and removed tests are a second collection inside the same
+// context (collectGuardTests). It gets half of the time left after the guards,
+// so a slow test read cannot consume the final verification and silence the
+// guards. When it is unavailable it adds nothing. The other way round, a guard
+// batch refused by a cap does not hide the tests: a deleted test file easily
+// holds more removed guards than the cap.
+//
 // The first result is available and non-nil whenever the whole audit
-// completed: an empty slice means every removed guard was disclosed. It is nil
+// completed: an empty slice means everything was disclosed. The guards come
+// first, in their order, then the tests. It is nil
 // whenever anything was unavailable - no matcher, an already ended context, an
 // unreadable or unbound sidecar, truncated citations, a failed live check or
 // marker verification, an unavailable collection, or a context that ended
@@ -86,8 +103,12 @@ func AuditRemovedBehavior(ctx context.Context, env platform.Env, sidecar, reposi
 	if !matches(ctx, gitEnv, repository, record.baseline.worktree, marker) {
 		return nil, false
 	}
-	groups, ok := collectGuardRemovalBatch(ctx, env, record.baseline)
-	if !ok {
+	groups, guardsOK := collectGuardRemovalBatch(ctx, env, record.baseline)
+	if ctx.Err() != nil {
+		return nil, false
+	}
+	tests := undisclosedGuardTests(auditGuardTests(ctx, env, record.baseline), disclosures.Citations)
+	if !guardsOK && len(tests) == 0 {
 		return nil, false
 	}
 	if !verifyGuardDispatchBaseline(ctx, env, record.baseline) {
@@ -100,9 +121,12 @@ func AuditRemovedBehavior(ctx context.Context, env platform.Env, sidecar, reposi
 	if !ok || ctx.Err() != nil {
 		return nil, false
 	}
-	out := make([]RemovedBehaviorOmission, 0, len(omissions))
+	out := make([]RemovedBehaviorOmission, 0, len(omissions)+len(tests))
 	for _, omission := range omissions {
 		out = append(out, RemovedBehaviorOmission{Path: omission.path, OldLine: omission.oldLine, Category: string(omission.category)})
+	}
+	for _, change := range tests {
+		out = append(out, RemovedBehaviorOmission{Path: change.path, OldLine: change.oldLine, NewLine: change.newLine, Category: string(change.category)})
 	}
 	return out, true
 }

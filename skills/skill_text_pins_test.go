@@ -68,3 +68,30 @@ func TestRolesThatRunCommandsStopOnAChangedOutsideFile(t *testing.T) {
 		})
 	}
 }
+
+// TestTestDisclosureTexts pins the SOH-945 disclosure: every text that asks for
+// ## Behavior changes from a role that edits tests names both categories and
+// the side of the change each line comes from.
+func TestTestDisclosureTexts(t *testing.T) {
+	const rule = "for a disabled test the line is the one after the change, for a removed test the one before it"
+	for rel, wants := range map[string][]string{
+		"skills/soho/roles/implementer.md":          {rule},
+		"skills/soho/roles/critical-implementer.md": {rule},
+		"skills/soho/roles/tester.md":               {rule},
+		"skills/soho/roles/designer.md":             {rule},
+		"skills/soho/roles/tasker.md":               {rule},
+		"skills/soho/templates/report.md":           {"disabled or removed no test", "for a disabled test, the line after the change"},
+		"skills/soho/SKILL.md":                      {"`test skipped`: ", "`test removed`: ", "`new_line` instead of `old_line`", "It does not see subtests", "a build tag, `runIf`, `@EnabledIf…`"},
+		"docs/guide.md":                             {"disabled (path and new line) or removed (path and old line)"},
+	} {
+		data, err := os.ReadFile(filepath.Join("..", filepath.FromSlash(rel)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, want := range wants {
+			if !strings.Contains(string(data), want) {
+				t.Errorf("%s misses %q", rel, want)
+			}
+		}
+	}
+}
