@@ -45,7 +45,7 @@ func resolveLoginShell(ctx *core.Config, env platform.Env, kind string, kindOrig
 		if setting.Scoped {
 			core.DieFriction(fmt.Sprintf(loginShellNoKind, setting.Key, kind, setting.Origin), 2, "", "spawn")
 		}
-		return "", fmt.Sprintf("spawn: %s=on (%s) does not apply to %s workers (kind from %s); the worker starts without the login shell. Set login_shell.%s=off to end this warning",
+		return "", fmt.Sprintf("spawn: %s=on (%s) does not apply to %s workers (kind from %s); the worker starts without the login shell, so keys and PATH entries that only the shell profile sets do not reach it. Set login_shell.%s=off to end this warning",
 			setting.Key, setting.Origin, kind, kindOrigin(), strings.ToLower(kind)), setting
 	}
 	if startup.CurrentPlatform() == "win32" {

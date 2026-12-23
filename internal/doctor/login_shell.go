@@ -2,7 +2,6 @@ package doctor
 
 import (
 	"fmt"
-	"maps"
 	"slices"
 	"strings"
 
@@ -55,19 +54,4 @@ func doctorLoginShell(ctx *core.Config, env platform.Env, cwd string, s *Say) {
 		s.Warning(fmt.Sprintf("config: %s=on (%s) does not apply to %s workers (%s); %s. Set login_shell.%s=off",
 			setting.Key, setting.Origin, kind, strings.Join(sides, "; "), outcome, kind))
 	}
-}
-
-// loginShellReaderEnv is env for a reader that knows only the general
-// login_shell key: when login_shell.<kind> decided the setting, the general
-// variable carries that decision.
-func loginShellReaderEnv(setting core.LoginShellSetting, env platform.Env) platform.Env {
-	if !setting.Scoped {
-		return env
-	}
-	out := maps.Clone(env)
-	out["SOHO_LOGIN_SHELL"] = "off"
-	if setting.On {
-		out["SOHO_LOGIN_SHELL"] = "on"
-	}
-	return out
 }

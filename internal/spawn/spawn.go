@@ -1397,17 +1397,17 @@ func CmdSpawn(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 }
 
 func cmdSpawnWithHcStarter(argv []string, ctx *core.Config, env platform.Env, cwd string, startHC func(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string)) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHC, false, false)
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHC, false, false, false)
 }
 
 // PreflightFreshSpawn observes the same preparation as a real spawn, without
 // allocating or retiring worker state. Admission is not a reservation: the
 // actual spawn must prepare and validate again after release.
 func PreflightFreshSpawn(argv []string, ctx *core.Config, env platform.Env, cwd string) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, false)
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, false, false)
 }
 
-func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd string, startHC func(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string), admissionOnly, reopenName bool) {
+func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd string, startHC func(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string), admissionOnly, reopenName, reopenKindAsked bool) {
 	callerGatePhase := false
 	if admissionOnly {
 		defer func() {
@@ -1618,7 +1618,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// JSON keep the agent's own argv. login_shell.<kind> decides first, and a
 	// general on that the kind cannot use only warns.
 	loginShell, loginShellWarning, loginShellSetting := resolveLoginShell(ctx, env, kind, func() string {
-		if reopenName && res.KindFrom == "flag" {
+		if reopenName && !reopenKindAsked && res.KindFrom == "flag" {
 			return "the reopened worker"
 		}
 		return core.RoleKindOrigin(o.role, res, ctx, env, cwd)
@@ -4340,14 +4340,15 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 }
 
 // CmdSpawnReopen starts the replacement worker. Its recorded name does not
-// need the naming advisory for a new name.
-func CmdSpawnReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, false, true)
+// need the naming advisory for a new name. argv always carries --kind;
+// kindAsked tells that the user asked for it, not the recorded worker.
+func CmdSpawnReopen(argv []string, ctx *core.Config, env platform.Env, cwd string, kindAsked bool) {
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, false, true, kindAsked)
 }
 
 // PreflightFreshSpawnReopen checks the replacement without starting a worker.
 func PreflightFreshSpawnReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, true)
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, true, false)
 }
 
 // warnFreshSpawnModelOrigin runs on the fresh-worker path. It states only

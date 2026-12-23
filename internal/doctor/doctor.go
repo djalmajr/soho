@@ -568,10 +568,9 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	for _, w := range hooksOffWarnings(ctx, env) {
 		s.Warning(w)
 	}
-	piLoginShell := core.LoginShellFor(ctx, "pi", env)
-	declared, warnings := kinds.OwnProviderDoctorLines(ctx, loginShellReaderEnv(piLoginShell, env), cwd)
+	declared, warnings := kinds.OwnProviderDoctorLines(ctx, env, cwd)
 	for _, w := range warnings {
-		s.Warning(piLoginShell.NameKey(w))
+		s.Warning(w)
 	}
 	if declared && len(warnings) == 0 {
 		s.Ok("own providers: no known trap")

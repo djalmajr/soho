@@ -372,7 +372,7 @@ footprint_warn_gb=5
 tmp_max_size_mb=2048
 
 # Native transport (transport=hc) only: on = `spawn` starts the worker through the caller's login shell (SHELL: an absolute path to zsh, bash, ksh or sh; not on Windows) so the shell profile runs first, then the agent replaces the shell. Use it when the profile provides the worker's PATH or provider keys. off = the worker starts from Core's own environment. Ignored on the legacy transport.
-# login_shell.<kind>=on|off sets it for one assistant and wins over login_shell whatever file sets either one. opencode cannot use the login shell: with login_shell=on it starts without it and spawn warns until login_shell.opencode=off; login_shell.opencode=on makes spawn exit 2.
+# login_shell.<kind>=on|off sets it for one assistant and wins over login_shell whatever layer sets either one: SOHO_LOGIN_SHELL does not win over it either (SOHO_LOGIN_SHELL_<KIND> does). opencode cannot use the login shell: with login_shell=on it starts without it, so keys and PATH entries that only the profile sets do not reach it, and spawn warns until login_shell.opencode=off; login_shell.opencode=on makes spawn exit 2.
 login_shell=off
 # login_shell.pi=on
 # login_shell.opencode=off

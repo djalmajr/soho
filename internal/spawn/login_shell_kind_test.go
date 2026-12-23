@@ -184,7 +184,7 @@ func TestSpawnLoginShellGeneralOnWarnsForOpencode(t *testing.T) {
 				t.Error("opencode started through the login shell")
 			}
 			want := "soho: warning: spawn: login_shell=on (" + tc.setBy(f) + ") does not apply to opencode workers (kind from " + tc.kindOrigin(f) +
-				"); the worker starts without the login shell. Set login_shell.opencode=off to end this warning\n"
+				"); the worker starts without the login shell, so keys and PATH entries that only the shell profile sets do not reach it. Set login_shell.opencode=off to end this warning\n"
 			if strings.Count(stderr, want) != 1 || strings.Count(stderr, "does not apply to opencode workers") != 1 {
 				t.Errorf("stderr=%q\nwant once %q", stderr, want)
 			}
@@ -242,7 +242,7 @@ func TestSpawnLoginShellKindReopenReadsTheKeyAgain(t *testing.T) {
 			svc := backend.NewWithClient(e, client)
 			svc.Terminal = capture
 			startHcAgentUsingServices(c, o, k, e, a, svc)
-		}, false, true)
+		}, false, true, false)
 		return capture.start.LoginShell, errOut.String()
 	}
 	t.Run("pi", func(t *testing.T) {
