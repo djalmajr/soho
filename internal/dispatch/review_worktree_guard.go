@@ -8,6 +8,7 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/reviewctx"
 	"github.com/djalmajr/soho/internal/text"
 )
 
@@ -36,15 +37,18 @@ func reviewGuardRole(role string) bool {
 // refuses under brief_lint=strict and skips under off. Equality is checked
 // independently of dirtiness and its refusal has precedence: a tree that is
 // both equal and dirty still carries the equality message alone, because
-// committing is the remedy for both.
+// committing is the remedy for both. AncestryMessage follows brief_lint like
+// DirtyMessage: the resolved Baseline is not in the history of HEAD, so the
+// diff from it also shows, in reverse, work that is not the slice's.
 type ReviewWorktreeFinding struct {
-	Applicable   bool
-	Brief        string
-	Tree         string
-	Baseline     string
-	mode         string
-	EqualMessage string
-	DirtyMessage string
+	Applicable      bool
+	Brief           string
+	Tree            string
+	Baseline        string
+	mode            string
+	EqualMessage    string
+	AncestryMessage string
+	DirtyMessage    string
 }
 
 // ReviewWorktreeGuard probes the effective declared worktree of a review-role
@@ -89,6 +93,9 @@ func ReviewWorktreeGuard(briefPath, body, inheritedBody, role, mode string, env 
 			finding.EqualMessage = fmt.Sprintf("dispatch: brief %s declares Worktree: %s whose HEAD is the declared Baseline %s: the review would see the baseline, not a change; commit the change in that worktree or correct the Baseline; nothing was sent.",
 				text.SanitizeCause(briefPath), text.SanitizeCause(tree), text.SanitizeCause(value))
 			return finding
+		}
+		if mode != "off" && headOK && baseOK {
+			finding.AncestryMessage = baselineAncestryMessage(env, time.Time{}, briefPath, tree, value, base, head)
 		}
 	}
 	if mode != "off" && reviewTreeIsDirty(env, tree) {
@@ -141,6 +148,87 @@ func (f ReviewWorktreeFinding) RecheckWithin(env platform.Env, within time.Durat
 			text.SanitizeCause(f.Brief), text.SanitizeCause(f.Tree))
 	}
 	return "", ""
+}
+
+// RecheckAncestry repeats the ancestry check at the send boundary, under the
+// bound RecheckWithin documents. It resolves the Baseline and HEAD again,
+// because a rebase during the wait moves either one. It answers empty under
+// off, and when the guard point or an earlier recheck already reported it.
+func (f ReviewWorktreeFinding) RecheckAncestry(env platform.Env, within time.Duration) string {
+	if !f.Applicable || within < 0 || f.mode == "off" || f.Baseline == "" || f.AncestryMessage != "" {
+		return ""
+	}
+	deadline := time.Time{}
+	if within > 0 {
+		deadline = time.Now().Add(within)
+	}
+	return declaredBaselineAncestry(env, deadline, f.Brief, f.Tree, f.Baseline)
+}
+
+// lintBaselineAncestry is the same check for `soho lint` and the pre-spawn
+// lint of `soho run`. The dispatch lint is left out (ExpandedBody marks it):
+// there ReviewWorktreeGuard reports the finding, once. A standalone lint
+// without --role runs as the default edit role, so for it a Type: review
+// brief counts as one for a covered role.
+func lintBaselineAncestry(briefPath, body string, options BriefLintOptions, env platform.Env) string {
+	standaloneReview := options.LintInheritHintPath != "" && !options.ReadOnly && BriefType(body) == "review"
+	if options.ExpandedBody != "" || !reviewGuardRole(options.Role) && !standaloneReview {
+		return ""
+	}
+	tree := DeclaredWorktree(body)
+	value, _ := declaredBaselineValue(body)
+	if tree == "" || value == "" || !existingReviewTree(tree) {
+		return ""
+	}
+	return declaredBaselineAncestry(env, time.Time{}, briefPath, tree, value)
+}
+
+// declaredBaselineAncestry resolves the Baseline and HEAD once and compares
+// those two commits.
+func declaredBaselineAncestry(env platform.Env, deadline time.Time, briefPath, tree, value string) string {
+	head, headOK := resolveCommitObjectDeadline(env, deadline, tree, "HEAD")
+	base, baseOK := resolveCommitObjectDeadline(env, deadline, tree, value)
+	if !headOK || !baseOK {
+		return ""
+	}
+	return baselineAncestryMessage(env, deadline, briefPath, tree, value, base, head)
+}
+
+// baselineAncestryMessage is the text of a Baseline that is proven not to be
+// an ancestor of HEAD, and empty in every other case.
+func baselineAncestryMessage(env platform.Env, deadline time.Time, briefPath, tree, value, base, head string) string {
+	ancestry := baseAncestryDeadline(env, deadline, tree, base, head)
+	if !ancestry.NotAncestor {
+		return ""
+	}
+	message := fmt.Sprintf("brief %s declares Baseline: %s, which is not an ancestor of HEAD in Worktree: %s: the diff from it also shows, in reverse, work that is not part of the change; ",
+		text.SanitizeCause(briefPath), text.SanitizeCause(value), text.SanitizeCause(tree))
+	switch {
+	case ancestry.MergeBase == "":
+		return message + "the two have no common history, so there is no merge base to use: correct the Baseline or the Worktree"
+	case ancestry.MergeBase == head:
+		// Naming HEAD as the Baseline would only meet the equality refusal.
+		return message + fmt.Sprintf("their merge base is HEAD itself (%s), so the branch has no commit of its own: commit the change in that worktree or correct the Worktree", head)
+	case ancestry.Others > 0:
+		return message + fmt.Sprintf("use the merge base (one of %d): `Baseline: %s`", ancestry.Others+1, ancestry.MergeBase)
+	}
+	return message + fmt.Sprintf("use the merge base: `Baseline: %s`", ancestry.MergeBase)
+}
+
+// BaseAncestry compares two resolved commits of the repository at tree
+// through the environment-cleaned ReferenceGit runner.
+func BaseAncestry(env platform.Env, tree, base, head string) reviewctx.Ancestry {
+	return baseAncestryDeadline(env, time.Time{}, tree, base, head)
+}
+
+func baseAncestryDeadline(env platform.Env, deadline time.Time, tree, base, head string) reviewctx.Ancestry {
+	return reviewctx.ProbeAncestry(func(args ...string) (string, int) {
+		res := ReferenceGitWithin(probeBound(deadline), env, append([]string{"-C", tree}, args...)...)
+		if res.NotFound || res.TimedOut || res.Status == nil {
+			return "", -1
+		}
+		return res.Stdout, *res.Status
+	}, base, head)
 }
 
 // existingReviewTree is the existence check of the effective declaration: a

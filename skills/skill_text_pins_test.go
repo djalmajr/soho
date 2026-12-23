@@ -68,3 +68,24 @@ func TestRolesThatRunCommandsStopOnAChangedOutsideFile(t *testing.T) {
 		})
 	}
 }
+
+// TestReviewRolesCompareWithTheMergeBase pins the SOH-970 rule in every role
+// whose dispatch the Baseline ancestry check covers.
+func TestReviewRolesCompareWithTheMergeBase(t *testing.T) {
+	for _, role := range []string{"reviewer", "security-reviewer", "validator"} {
+		t.Run(role, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("soho", "roles", role+".md"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, rule := range []string{
+				"is not an ancestor of HEAD (`git merge-base --is-ancestor <ref> HEAD` exits 1), compare with the merge base (`git merge-base <ref> HEAD`) instead",
+				"Do not report that difference as a finding.",
+			} {
+				if !strings.Contains(string(data), rule) {
+					t.Fatalf("skills/soho/roles/%s.md misses the rule %q", role, rule)
+				}
+			}
+		})
+	}
+}

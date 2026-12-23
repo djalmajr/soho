@@ -199,3 +199,49 @@ func TestReviewContextCommandHcAdmission(t *testing.T) {
 		t.Fatalf("hc nowrite --out created the file: %v", err)
 	}
 }
+
+// A base outside the history of the head keeps the two-point pack, on stdout
+// and in the file, and adds one stderr line with the merge base.
+func TestReviewContextNamesMergeBaseOfDivergedBase(t *testing.T) {
+	f := newReviewContextFixture(t)
+	git := func(args ...string) string {
+		t.Helper()
+		cmd := exec.Command("git", args...)
+		cmd.Dir, cmd.Env = f.repo, f.env.List()
+		out, err := cmd.CombinedOutput()
+		if err != nil {
+			t.Fatalf("git %v: %v\n%s", args, err, out)
+		}
+		return strings.TrimSpace(string(out))
+	}
+	fork := git("rev-parse", "HEAD~1")
+	git("branch", "slice")
+	git("checkout", "-q", "-b", "release", fork)
+	if err := os.WriteFile(filepath.Join(f.repo, "release-only.txt"), []byte("release\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	git("add", "-A")
+	git("commit", "-qm", "release work")
+	orphan := git("commit-tree", "-m", "orphan", fork+"^{tree}")
+
+	code, out, errOut := runIn(t, []string{"review-context", "release..slice", "--cwd", f.repo}, f.env, f.outside)
+	if code != 0 || strings.Count(errOut, "\n") != 1 || !strings.Contains(errOut, "base release is not an ancestor of slice") || !strings.HasSuffix(errOut, "merge base: "+fork+"\n") {
+		t.Fatalf("code=%d err=%q", code, errOut)
+	}
+	if !strings.Contains(out, "- D release-only.txt\n") || strings.Contains(out, "merge base") {
+		t.Fatalf("the pack must stay the two-point diff:\n%s", out)
+	}
+	dest := filepath.Join(f.outside, "diverged.md")
+	code, fileOut, errOut := runIn(t, []string{"review-context", "release..slice", "--cwd", f.repo, "--out", dest}, f.env, f.outside)
+	written, err := os.ReadFile(dest)
+	if code != 0 || fileOut != "" || err != nil || string(written) != out || strings.Count(errOut, "merge base: "+fork) != 1 {
+		t.Fatalf("--out: code=%d out=%q err=%q read=%v same=%v", code, fileOut, errOut, err, string(written) == out)
+	}
+	code, _, errOut = runIn(t, []string{"review-context", orphan + "..slice", "--cwd", f.repo}, f.env, f.outside)
+	if code != 0 || strings.Count(errOut, "\n") != 1 || !strings.Contains(errOut, "no common history") || strings.Contains(errOut, "merge base:") {
+		t.Fatalf("unrelated: code=%d err=%q", code, errOut)
+	}
+	if code, _, errOut = runIn(t, []string{"review-context", fork + "..slice", "--cwd", f.repo}, f.env, f.outside); code != 0 || errOut != "" {
+		t.Fatalf("ancestor: code=%d err=%q", code, errOut)
+	}
+}

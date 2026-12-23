@@ -83,7 +83,9 @@ func (r runner) Run(args ...string) (string, error) {
 		return result.Stdout, nil
 	}
 	status := -1
-	if result.Status != nil {
+	// A process ended by the time bound can still carry an exit code (1 on
+	// Windows); that code is not an answer.
+	if result.Status != nil && !result.TimedOut {
 		status = *result.Status
 	}
 	return "", &CommandError{Args: args, Status: status, Stderr: strings.TrimSpace(strings.Join([]string{result.Stderr, result.Error}, " ")) + gitTimeoutSuffix(result.TimedOut)}

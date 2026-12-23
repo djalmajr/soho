@@ -156,3 +156,53 @@ func TestDeclaredBaselineValue(t *testing.T) {
 		})
 	}
 }
+
+// The lint runs the guard's own ancestry check, for the roles the guard
+// covers, and leaves the dispatch lint to the guard.
+func TestBriefLintBaselineAncestry(t *testing.T) {
+	env := repoTestEnv(t)
+	_, tree, first, _, ahead := ancestryTree(t, env)
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	sections := "# Goal\nReview it.\n# Expected result\nReport findings.\n# Forbidden\nNo commit/push.\n# Report\nWrite the report.\n"
+	reviewer := BriefLintOptions{ReadOnly: true, Role: "reviewer"}
+	for _, tc := range []struct {
+		name, body, mode string
+		options          BriefLintOptions
+		warns            bool
+	}{
+		{"reviewer", reviewGuardBrief(tree, ahead) + sections, "warn", reviewer, true},
+		{"strict joins the refusals", reviewGuardBrief(tree, ahead) + sections, "strict", reviewer, true},
+		{"off", reviewGuardBrief(tree, ahead) + sections, "off", reviewer, false},
+		{"an ancestor", reviewGuardBrief(tree, first) + sections, "warn", reviewer, false},
+		{"no Worktree", "Type: review\nBaseline: " + ahead + "\n" + sections, "warn", reviewer, false},
+		{"a role the guard leaves out", reviewGuardBrief(tree, ahead) + sections, "warn", BriefLintOptions{ReadOnly: true, Role: "scouter"}, false},
+		{"standalone lint of a review brief without a role", reviewGuardBrief(tree, ahead) + sections, "warn", BriefLintOptions{Role: "implementer", LintInheritHintPath: "brief.md"}, true},
+		{"standalone lint of a backend brief", strings.Replace(reviewGuardBrief(tree, ahead), "review", "backend", 1) + sections, "warn", BriefLintOptions{Role: "implementer", LintInheritHintPath: "brief.md"}, false},
+		{"the dispatch lint", reviewGuardBrief(tree, ahead) + sections, "warn", BriefLintOptions{ReadOnly: true, Role: "reviewer", ExpandedBody: reviewGuardBrief(tree, ahead) + sections}, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			file := filepath.Join(t.TempDir(), "brief.md")
+			if err := os.WriteFile(file, []byte(tc.body), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			run := env.Clone()
+			run["SOHO_BRIEF_LINT"] = tc.mode
+			got := BriefLintFindings(file, ctx, run, tc.options)
+			count := func(list []string) (n int) {
+				for _, w := range list {
+					if strings.Contains(w, "not an ancestor of HEAD") && strings.Contains(w, "`Baseline: "+first+"`") {
+						n++
+					}
+				}
+				return n
+			}
+			want := 0
+			if tc.warns {
+				want = 1
+			}
+			if count(got.Warnings) != want || count(got.UnseenPaths) != want {
+				t.Fatalf("warnings=%q refusals=%q, want %d of each", got.Warnings, got.UnseenPaths, want)
+			}
+		})
+	}
+}

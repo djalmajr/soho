@@ -1206,3 +1206,143 @@ func TestReviewGuardProbeWindowCeilingMapping(t *testing.T) {
 		t.Fatalf("a reached ceiling must skip the probes (-1), got %s", got)
 	}
 }
+
+// commitAhead moves the main line past the branch point of the declared
+// worktree and returns the new tip: a Baseline the branch does not contain.
+func (g *reviewGuardFixture) commitAhead(t *testing.T) string {
+	t.Helper()
+	ahead := filepath.Join(t.TempDir(), "ahead")
+	g.git(t, g.wt, "worktree", "add", "-q", "-b", "ahead", ahead, g.base)
+	g.git(t, ahead, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "release work")
+	return "ahead"
+}
+
+const reviewGuardNotAncestor = "which is not an ancestor of HEAD"
+
+func TestReviewGuardBaselineAncestryModes(t *testing.T) {
+	for _, tc := range []struct {
+		lint          string
+		code, notices int
+	}{{"warn", 0, 1}, {"strict", 2, 1}, {"off", 0, 0}} {
+		t.Run(tc.lint, func(t *testing.T) {
+			g := newReviewGuardFixture(t)
+			g.f.env["SOHO_BRIEF_LINT"] = tc.lint
+			writeRoleFixture(t, g.f.brief, reviewGuardBriefWith(g.wt, g.commitAhead(t))+reviewGuardBodySections)
+			code, out, msg := g.f.run(t, "worker", g.f.brief, "--no-wait", "--role", "reviewer")
+			if code != tc.code || strings.Count(msg, reviewGuardNotAncestor) != tc.notices {
+				t.Fatalf("code=%d out=%s msg=%q, want code %d and %d notices", code, out, msg, tc.code, tc.notices)
+			}
+			if tc.notices == 1 && !strings.Contains(msg, "`Baseline: "+g.base+"`") {
+				t.Fatalf("msg %q does not name the merge base %s", msg, g.base)
+			}
+			if tc.code == 2 {
+				if !strings.Contains(msg, "(brief_lint=strict)") {
+					t.Fatalf("msg %q does not name the mode", msg)
+				}
+				assertRoleNoSend(t, g.f)
+				return
+			}
+			assertReviewGuardSent(t, g.f)
+		})
+	}
+}
+
+// The branch is rebased while dispatch waits: the Baseline was its parent at
+// the guard point and is gone from its history at the send.
+func TestReviewGuardBaselineAncestryRecheck(t *testing.T) {
+	for _, tc := range []struct {
+		lint                   string
+		code, notices, prompts int
+	}{{"warn", 0, 1, 1}, {"strict", 2, 1, 0}, {"off", 0, 0, 1}} {
+		t.Run(tc.lint, func(t *testing.T) {
+			g := newReviewGuardFixture(t)
+			g.f.env["SOHO_BRIEF_LINT"] = tc.lint
+			g.git(t, g.wt, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "third")
+			writeRoleFixture(t, g.f.brief, reviewGuardBriefWith(g.wt, g.head)+reviewGuardBodySections)
+			original := reviewGuardRecheckProbe
+			reviewGuardRecheckProbe = func(f dispatch.ReviewWorktreeFinding, env platform.Env, within time.Duration) (string, string) {
+				g.git(t, g.wt, "reset", "-q", "--hard", g.base)
+				g.git(t, g.wt, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "commit", "--allow-empty", "-qm", "rebased")
+				return original(f, env, within)
+			}
+			t.Cleanup(func() { reviewGuardRecheckProbe = original })
+			code, out, msg := g.f.run(t, "worker", g.f.brief, "--no-wait", "--when-idle", "--role", "reviewer")
+			if code != tc.code || strings.Count(msg, reviewGuardNotAncestor) != tc.notices || reviewGuardPromptCalls(t, g.f) != tc.prompts {
+				t.Fatalf("code=%d out=%s msg=%q, want code %d, %d notices and %d prompts", code, out, msg, tc.code, tc.notices, tc.prompts)
+			}
+			if tc.notices == 1 && !strings.Contains(msg, "`Baseline: "+g.base+"`") {
+				t.Fatalf("msg %q does not name the merge base", msg)
+			}
+			if tc.code == 2 {
+				for _, name := range []string{"task-report-worker.json", "last-report-worker"} {
+					if _, err := os.Stat(filepath.Join(g.f.state, "ws", name)); !os.IsNotExist(err) {
+						t.Fatalf("refused recheck kept %s: %v", name, err)
+					}
+				}
+			}
+		})
+	}
+}
+
+// The rebase lands between the first send and its resend: strict suppresses
+// the resend and claims nothing about the first send.
+func TestReviewGuardBaselineAncestrySuppressesResend(t *testing.T) {
+	for _, tc := range []struct {
+		lint             string
+		prompts, notices int
+	}{{"strict", 1, 1}, {"warn", 2, 1}} {
+		t.Run(tc.lint, func(t *testing.T) {
+			g := newReviewGuardArrivalFixture(t,
+				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Call: 1, ArgvPrefix: true, Stdout: "boot before\n"},
+				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, Call: 2, ArgvPrefix: true, Stdout: "boot redraw\n"},
+				fakecli.Rule{Argv: []string{"agent", "read", "worker", "--source", "visible"}, ArgvPrefix: true, Stdout: "›\n"},
+			)
+			g.f.env["SOHO_BRIEF_LINT"] = tc.lint
+			baseline := g.commitAhead(t)
+			g.git(t, g.wt, "-c", "user.name=Test", "-c", "user.email=test@example.invalid", "merge", "-q", "--no-ff", "-m", "merge release", baseline)
+			writeRoleFixture(t, g.f.brief, reviewGuardBriefWith(g.wt, baseline)+reviewGuardBodySections)
+			original, calls := reviewGuardRecheckProbe, 0
+			reviewGuardRecheckProbe = func(f dispatch.ReviewWorktreeFinding, env platform.Env, within time.Duration) (string, string) {
+				if calls++; calls == 2 {
+					g.git(t, g.wt, "reset", "-q", "--hard", g.head)
+				}
+				return original(f, env, within)
+			}
+			t.Cleanup(func() { reviewGuardRecheckProbe = original })
+			code, _, msg := g.f.run(t, "worker", g.f.brief, "--no-wait", "--role", "reviewer")
+			if got := reviewGuardPromptCalls(t, g.f); got != tc.prompts || code != 15 || calls != 2 || strings.Count(msg, reviewGuardNotAncestor) != tc.notices {
+				t.Fatalf("prompts=%d code=%d probes=%d msg=%q", got, code, calls, msg)
+			}
+			if tc.lint == "strict" {
+				assertReviewGuardUncertainKept(t, g, code, msg)
+				assertReviewGuardHeldMarker(t, g)
+				if !strings.Contains(msg, "the retry was suppressed, delivery stays unconfirmed") || strings.Contains(msg, "nothing was sent") {
+					t.Fatalf("msg %q", msg)
+				}
+			}
+		})
+	}
+}
+
+func TestReviewGuardBaselineAncestryLintCommand(t *testing.T) {
+	g := newReviewGuardFixture(t)
+	g.f.env["SOHO_BRIEF_LINT"] = "warn"
+	ahead := g.commitAhead(t)
+	for _, tc := range []struct {
+		name, baseline string
+		args           []string
+		notices        int
+	}{
+		{"reviewer", ahead, []string{"--role", "reviewer"}, 1},
+		{"no role", ahead, nil, 1},
+		{"an ancestor", g.base, []string{"--role", "reviewer"}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			writeRoleFixture(t, g.f.brief, reviewGuardBriefWith(g.wt, tc.baseline)+reviewGuardBodySections)
+			code, out, msg := runIn(t, append([]string{"lint", g.f.brief}, tc.args...), g.f.env, g.f.root)
+			if strings.Count(msg, reviewGuardNotAncestor) != tc.notices || strings.Count(msg, "`Baseline: "+g.base+"`") != tc.notices || code != tc.notices {
+				t.Fatalf("code=%d out=%s msg=%q, want %d notices", code, out, msg, tc.notices)
+			}
+		})
+	}
+}
