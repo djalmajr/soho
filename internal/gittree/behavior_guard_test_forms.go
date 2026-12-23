@@ -39,7 +39,8 @@ type testDecl struct {
 // line and, when the form is part of a declaration, the name of the test.
 // focus marks .only, which disables the other tests of the file instead of its
 // own. offset is where the form is, and anchor where the list of annotations
-// that holds it can be read from.
+// that holds it can be read from. scope is the offset after the suite or class
+// that the form disables, zero when it is not one.
 type testSkip struct {
 	line   int
 	text   string
@@ -47,18 +48,27 @@ type testSkip struct {
 	focus  bool
 	offset int
 	anchor int
+	scope  int
 }
 
-// test is the pairing key of a named skip.
-func (s testSkip) test() string {
+// key pairs a skip that belongs to no test: a suite by its title, everything
+// else by the text of the line.
+func (s testSkip) key() string {
+	kind := "off\x00"
 	if s.focus {
-		return "only\x00" + s.name
+		kind = "only\x00"
 	}
-	return "off\x00" + s.name
+	if s.name != "" {
+		return kind + "name\x00" + s.name
+	}
+	return kind + "text\x00" + s.text
 }
 
+// testScan is the content of one side of a file. loose are the skips that no
+// declaration holds and every focus, which disables the other tests.
 type testScan struct {
 	decls []testDecl
+	loose []testSkip
 	skips []testSkip
 }
 
@@ -66,7 +76,8 @@ type testScan struct {
 // lineComment and blockComment the comment forms. scan reads the masked text.
 // body returns the end of the test whose name ends at an offset; it is nil when
 // scan already sets it. annotated returns the offset after a list of annotations
-// and the offset of the function name under it, or -1.
+// and the offset of the function name under it, or -1. classBody returns the end
+// of the class that starts there, or zero.
 type testLanguage struct {
 	testPath     func(relPath string) bool
 	quotes       string
@@ -77,16 +88,17 @@ type testLanguage struct {
 	scan         func(s *testSource)
 	body         func(s *testSource, nameEnd int) int
 	annotated    func(s *testSource, i int) (read, name int)
+	classBody    func(s *testSource, i int) int
 }
 
 var (
 	goTests     = &testLanguage{testPath: goTestPath, quotes: "\"'`", rawBacktick: true, lineComment: "//", blockComment: true, scan: scanGoTests, body: (*testSource).braceBody}
 	jsTests     = &testLanguage{testPath: jsTestPath, quotes: "\"'`", lineComment: "//", blockComment: true, scan: scanJSTests}
-	pythonTests = &testLanguage{testPath: pythonTestPath, quotes: "\"'", lineComment: "#", scan: scanPythonTests, body: (*testSource).indentBody, annotated: pythonAnnotated}
+	pythonTests = &testLanguage{testPath: pythonTestPath, quotes: "\"'", lineComment: "#", scan: scanPythonTests, body: (*testSource).indentBody, annotated: pythonAnnotated, classBody: pythonClassBody}
 	// Rust keeps its unit tests inside the normal source files.
 	rustTests  = &testLanguage{testPath: func(string) bool { return true }, quotes: "\"", charLiteral: true, lineComment: "//", blockComment: true, scan: scanRustTests, body: (*testSource).braceBody, annotated: rustAnnotated}
-	jvmTests   = &testLanguage{testPath: jvmTestPath, quotes: "\"'", lineComment: "//", blockComment: true, scan: scanJVMTests, body: (*testSource).braceBody, annotated: annotatedName}
-	swiftTests = &testLanguage{testPath: swiftTestPath, quotes: "\"", lineComment: "//", blockComment: true, scan: scanSwiftTests, body: (*testSource).braceBody, annotated: annotatedName}
+	jvmTests   = &testLanguage{testPath: jvmTestPath, quotes: "\"'", lineComment: "//", blockComment: true, scan: scanJVMTests, body: (*testSource).braceBody, annotated: annotatedName, classBody: (*testSource).braceClass}
+	swiftTests = &testLanguage{testPath: swiftTestPath, quotes: "\"", lineComment: "//", blockComment: true, scan: scanSwiftTests, body: (*testSource).braceBody, annotated: annotatedName, classBody: (*testSource).braceClass}
 )
 
 // testLanguageOf returns the language of a path that holds test code by the
@@ -214,9 +226,9 @@ func scanTestSource(relPath string, lines []string) testScan {
 }
 
 // attachSkips gives each skip to the test it disables: the innermost test whose
-// body or call holds it, or the function under its list of annotations. A skip
-// of a whole suite, class or file belongs to no test. One pass over both sorted
-// lists keeps it linear.
+// body or call holds it, or the function under its list of annotations. The
+// others are loose: a skip of a whole suite, class or file, or one in a helper.
+// One pass over both sorted lists keeps it linear.
 func (s *testSource) attachSkips(language *testLanguage) {
 	decls := s.out.decls
 	byName := make(map[int]int, len(decls))
@@ -227,9 +239,10 @@ func (s *testSource) attachSkips(language *testLanguage) {
 		}
 	}
 	var open []int
-	next, read, under := 0, 0, -1
+	next, read, under, scope := 0, 0, -1, 0
 	for _, skip := range s.out.skips {
 		if skip.focus {
+			s.out.loose = append(s.out.loose, skip)
 			continue
 		}
 		for ; next < len(decls) && decls[next].from <= skip.offset; next++ {
@@ -245,14 +258,21 @@ func (s *testSource) attachSkips(language *testLanguage) {
 		if language.annotated != nil && s.at(skip.anchor) != 0 && strings.IndexByte("@#", s.at(skip.anchor)) >= 0 {
 			if skip.anchor >= read {
 				read, under = language.annotated(s, skip.anchor)
+				scope = 0
+				if language.classBody != nil && under < 0 {
+					scope = language.classBody(s, read)
+				}
 			}
-			owner = -1
 			if i, ok := byName[under]; ok && under >= 0 {
 				owner = i
+			} else {
+				skip.scope = scope
 			}
 		}
 		if owner >= 0 {
 			decls[owner].skips = append(decls[owner].skips, skip)
+		} else {
+			s.out.loose = append(s.out.loose, skip)
 		}
 	}
 }
@@ -278,7 +298,20 @@ func (s *testSource) braceBody(nameEnd int) int {
 	return end
 }
 
-// indentBody is the end of the lines after a Python def that are indented more
+// braceClass is the end of the block of the class declared at i.
+func (s *testSource) braceClass(i int) int {
+	block := strings.IndexAny(s.window(i), "{;}@")
+	if block < 0 || s.at(i+block) != '{' {
+		return 0
+	}
+	end, ok := s.closing(i + block)
+	if !ok {
+		return 0
+	}
+	return end
+}
+
+// indentBody is the end of the lines after a Python def or class that are indented more
 // than it.
 func (s *testSource) indentBody(nameEnd int) int {
 	indent := func(line int) int {
@@ -291,8 +324,8 @@ func (s *testSource) indentBody(nameEnd int) int {
 	}
 	line := s.line(nameEnd)
 	own := indent(line)
-	if i := strings.IndexByte(s.window(nameEnd), '('); i >= 0 {
-		if end, ok := s.closing(nameEnd + i); ok {
+	if i := s.space(nameEnd); s.at(i) == '(' {
+		if end, ok := s.closing(i); ok {
 			line = s.line(end - 1)
 		}
 	}
@@ -573,11 +606,13 @@ func (s *testSource) jsTest(root, end int) {
 		called = true
 		arg := s.space(i + 1)
 		if start, end, ok := s.literal(arg); ok {
-			name = s.text[start:end]
+			name = unescapeTestName(s.text[start:end])
 			if declares {
 				s.declare(root, start, end, root)
+				decl := &s.out.decls[len(s.out.decls)-1]
+				decl.name = name
 				if after, ok := s.closing(i); ok {
-					s.out.decls[len(s.out.decls)-1].end = after
+					decl.end = after
 				}
 			}
 			if arg = s.space(end + 1); s.at(arg) == ',' {
@@ -593,9 +628,32 @@ func (s *testSource) jsTest(root, end int) {
 	}
 	if off >= 0 {
 		s.skip(off, name, false)
+		if after, ok := s.closing(i); ok && suite {
+			s.out.skips[len(s.out.skips)-1].scope = after
+		}
 	} else if only >= 0 {
 		s.skip(only, name, true)
 	}
+}
+
+// unescapeTestName removes the backslash before a quote or a backslash, so a
+// name keeps its identity when a formatter changes its quotes. Any other escape
+// stays apart from the same characters written plainly.
+func unescapeTestName(name string) string {
+	if strings.IndexByte(name, '\\') < 0 {
+		return name
+	}
+	var out strings.Builder
+	for i := 0; i < len(name); i++ {
+		if name[i] == '\\' && i+1 < len(name) {
+			i++
+			if strings.IndexByte("\"'`\\", name[i]) < 0 {
+				out.WriteByte(0)
+			}
+		}
+		out.WriteByte(name[i])
+	}
+	return out.String()
 }
 
 // jsOption finds skip or todo in the options object at i, unless its value is
@@ -627,14 +685,31 @@ func (s *testSource) jsChoice(i int) bool {
 // Python: the pytest marks and functions and the unittest decorators, also when
 // they are imported by name and used as a decorator.
 var (
-	pythonTestDecl = regexp.MustCompile(`(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+(test_\w*)[ \t]*\(`)
-	pythonTestSkip = regexp.MustCompile(`\b(?:pytest\s*\.\s*)?mark\s*\.\s*(?:skip|skipif|xfail)\b|\bpytest\s*\.\s*(?:skip|xfail)\s*\(|\bunittest\s*\.\s*(?:skip|skipIf|skipUnless)\b|@[ \t]*(?:skip|skipIf|skipUnless)\b|\bself\s*\.\s*skipTest\s*\(|\braise\s+unittest\s*\.\s*SkipTest\b`)
-	pythonTestFn   = regexp.MustCompile(`^(?:async\s+)?def\s+(\w+)`)
+	pythonTestDecl  = regexp.MustCompile(`(?m)^[ \t]*(?:async[ \t]+)?def[ \t]+(test_\w*)[ \t]*\(`)
+	pythonTestSkip  = regexp.MustCompile(`\b(?:pytest\s*\.\s*)?mark\s*\.\s*(?:skip|skipif|xfail)\b|\bpytest\s*\.\s*(?:skip|xfail)\s*\(|\bunittest\s*\.\s*(?:skip|skipIf|skipUnless)\b|@[ \t]*(?:skip|skipIf|skipUnless)\b|\bself\s*\.\s*skipTest\s*\(|\braise\s+unittest\s*\.\s*SkipTest\b`)
+	pythonDecorator = regexp.MustCompile(`(?m)^[ \t]*(@)`)
+	pythonTestFn    = regexp.MustCompile(`^(?:async\s+)?def\s+(\w+)`)
 )
 
 func scanPythonTests(s *testSource) {
+	read := 0
 	for _, m := range pythonTestDecl.FindAllStringSubmatchIndex(s.masked, -1) {
 		s.declare(m[2], m[2], m[3], m[2])
+	}
+	byName := make(map[int]int, len(s.out.decls))
+	for i, decl := range s.out.decls {
+		byName[decl.at] = i
+	}
+	// The decorators open the test, so a mark inside their arguments is its own.
+	for _, m := range pythonDecorator.FindAllStringSubmatchIndex(s.masked, -1) {
+		if m[2] < read {
+			continue
+		}
+		var name int
+		read, name = pythonAnnotated(s, m[2])
+		if i, ok := byName[name]; ok {
+			s.out.decls[i].from = m[2]
+		}
 	}
 	s.skipAll(pythonTestSkip)
 	for i := range s.out.skips {
@@ -643,6 +718,16 @@ func scanPythonTests(s *testSource) {
 			s.out.skips[i].anchor = at - 1
 		}
 	}
+}
+
+var pythonClass = regexp.MustCompile(`^class\s+(\w+)`)
+
+func pythonClassBody(s *testSource, i int) int {
+	class := pythonClass.FindStringSubmatchIndex(s.window(i))
+	if class == nil {
+		return 0
+	}
+	return s.indentBody(i + class[3])
 }
 
 func pythonAnnotated(s *testSource, i int) (read, name int) {

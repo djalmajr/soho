@@ -46,7 +46,12 @@ type guardWaitFixture struct {
 
 func newGuardWaitFixture(t *testing.T) *guardWaitFixture {
 	t.Helper()
-	g := newGuardRepo(t)
+	return dispatchGuardRepo(t, newGuardRepo(t))
+}
+
+// dispatchGuardRepo runs the real --no-wait dispatch over a prepared repository.
+func dispatchGuardRepo(t *testing.T, g *guardWaitFixture) *guardWaitFixture {
+	t.Helper()
 	composed, report := firstDispatch(t, g.dispatchArrivalFixture)
 	g.composed = composed
 	g.sidecar = dispatch.DispatchSidecar(composed)
@@ -343,6 +348,30 @@ func TestWaitBehaviorGuard(t *testing.T) {
 			t.Fatalf("wait = %d, want 0; out=%s stderr=%s", code, out, stderr)
 		}
 		assertWeakenedTests(t, out, stderr, `{"path":"`+guardWorkflowPath+`","old_line":5,"category":"always()"},`, "1 removed behavior guard and 2 disabled or removed tests")
+	})
+
+	t.Run("tests without a guard check say so", func(t *testing.T) {
+		g := newGuardRepo(t)
+		// 129 removed conditions pass the cap of the guard batch.
+		many := filepath.Join(g.root, "many.go")
+		if err := os.WriteFile(many, []byte("package a\n"+strings.Repeat("if x {\n}\n", 129)), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		headGit(t, g.env, g.root, "add", "many.go")
+		headGit(t, g.env, g.root, "commit", "-m", "many guards")
+		dispatchGuardRepo(t, g)
+		if err := os.Remove(many); err != nil {
+			t.Fatal(err)
+		}
+		g.weakenTests(t)
+		g.writeReport(t, guardCombinedReport)
+		code, out, stderr := g.runWait(t)
+		if code != 0 {
+			t.Fatalf("wait = %d, want 0; out=%s stderr=%s", code, out, stderr)
+		}
+		if want := "soho: warning: report of 'worker' omits 2 disabled or removed tests from ## Behavior changes; the removed behavior guards were not checked"; warningLines(stderr, want) != 1 {
+			t.Fatalf("stderr = %s, want %q; out=%s", stderr, want, out)
+		}
 	})
 
 	t.Run("disclosed tests are silent and one omission is singular", func(t *testing.T) {
