@@ -3,6 +3,7 @@ package core
 import (
 	"bytes"
 	"fmt"
+	"math"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -138,6 +139,24 @@ var nudgeKeys = []string{"nudge_max", "nudge_idle_seconds"}
 // ConfigScalarKeys, so `soho config` keeps the row order pinned by the frozen
 // parity oracle; config set and config get accept it.
 var loopKeys = []string{"loop_detect_minutes"}
+
+// copyWarnKeys is the SOH-994 size over which a settled `wait` names a copy
+// of the worker. Like loopKeys it stays out of ConfigScalarKeys, so `soho
+// config` keeps the frozen listing order; config set and config get accept it.
+var copyWarnKeys = []string{"copy_warn_mb"}
+
+// CopyWarnDefaultMB is the default of copy_warn_mb.
+const CopyWarnDefaultMB = 5120
+
+// CopyWarnMB parses copy_warn_mb: a whole number of MB (1 MB = 1024^2
+// bytes) that fits in bytes; 0 is off.
+func CopyWarnMB(raw string) (int64, bool) {
+	if !decimalRE.MatchString(raw) {
+		return 0, false
+	}
+	value, err := strconv.ParseInt(raw, 10, 64)
+	return value, err == nil && value <= math.MaxInt64>>20
+}
 
 // hooksOffKeys is the SOH-633 worker.hooks_off key: the global checklist /
 // feedback hooks a worker inherits turned off. Like loopKeys it stays out of
@@ -904,6 +923,11 @@ func ConfigKeyOk(key string) bool {
 			return true
 		}
 	}
+	for _, scalar := range copyWarnKeys {
+		if scalar == key {
+			return true
+		}
+	}
 	for _, scalar := range loopKeys {
 		if scalar == key {
 			return true
@@ -1075,6 +1099,9 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// A non-negative integer; 0 turns loop detection off (SOH-683).
 		_, err := strconv.ParseInt(value, 10, 64)
 		return decimalRE.MatchString(value) && err == nil
+	case key == "copy_warn_mb":
+		_, ok := CopyWarnMB(value)
+		return ok
 	case key == "spawn_retries":
 		// An integer from 0 to SpawnRetriesMax (SOH-571): 0 turns the
 		// before-receipt spawn retry off, the maximum is the cap.

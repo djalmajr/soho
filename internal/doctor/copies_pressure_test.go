@@ -126,12 +126,7 @@ func TestDoctorCopiesPressureSizeDeadline(t *testing.T) {
 	t.Cleanup(func() {
 		platform.DiskFree, platform.DiskDevice, doctorCopiesSize, doctorCopiesSizeTimeout = oldDisk, oldDevice, oldSize, oldTimeout
 	})
-	platform.DiskFree = func(path string) (int64, int64, bool) {
-		if path == parent {
-			return 1, 100, true
-		}
-		return 50, 100, true
-	}
+	platform.DiskFree = func(string) (int64, int64, bool) { return 1, 100, true }
 	platform.DiskDevice = func(string) (string, bool) { return "copy", true }
 	doctorCopiesSizeTimeout = 10 * time.Millisecond
 	doctorCopiesSize = func(ctx context.Context, _ string) (int64, bool) { <-ctx.Done(); return 0, false }
@@ -167,7 +162,9 @@ func TestDoctorCopiesPressurePendingRegistration(t *testing.T) {
 	cfg := core.LoadConfig(env, cwd)
 	var out bytes.Buffer
 	doctorCopiesPressure(&cfg, env, cwd, &Say{Out: &out})
-	if strings.Contains(out.String(), queued) || !strings.Contains(out.String(), control) {
+	// SOH-994: under pressure the registered copies are listed too, with the
+	// owner that the queued line names.
+	if !strings.Contains(out.String(), queued+"  this project") || !strings.Contains(out.String(), "source=source  worker=live  terminal=pane") || !strings.Contains(out.String(), control+"  unknown project") {
 		t.Fatalf("incorrect listing: %s", out.String())
 	}
 	if len(core.PendingCopiesFor(state, "ws", env)) != 1 {
@@ -215,5 +212,52 @@ func TestDoctorCopiesPressureUnreadableSize(t *testing.T) {
 	a, b := strings.Index(out.String(), "1 B  "+known), strings.Index(out.String(), "size unknown  "+unknown)
 	if a < 0 || b <= a {
 		t.Fatalf("incorrect sizes or order: %s", out.String())
+	}
+}
+
+// SOH-994: the Go build cache is named only while the disk is low, and
+// without pressure doctor neither lists the copies nor measures the cache.
+func TestDoctorCopiesGoCacheOnlyUnderPressure(t *testing.T) {
+	for _, free := range []int64{1, 50} {
+		t.Run(fmt.Sprintf("free=%d", free), func(t *testing.T) {
+			env, cwd := paneContextFixture(t, doctorFootprintRules())
+			parent, cache := t.TempDir(), t.TempDir()
+			env["TMPDIR"], env["SOHO_COPIES_DIR"], env["HERDR_WORKSPACE_ID"] = parent, parent, "ws"
+			env["SOHO_PRESSURE_DISK_FREE_MIN_GB"] = "0"
+			env["GOCACHE"] = cache
+			copyPath := filepath.Join(parent, "soho-mutation-a")
+			if err := os.Mkdir(copyPath, 0700); err != nil {
+				t.Fatal(err)
+			}
+			oldDisk, oldDevice, oldSize := platform.DiskFree, platform.DiskDevice, doctorCopiesSize
+			t.Cleanup(func() { platform.DiskFree, platform.DiskDevice, doctorCopiesSize = oldDisk, oldDevice, oldSize })
+			platform.DiskFree = func(string) (int64, int64, bool) { return free, 100, true }
+			platform.DiskDevice = func(string) (string, bool) { return "copy", true }
+			doctorCopiesSize = func(_ context.Context, path string) (int64, bool) {
+				if path == cache {
+					return 48 << 30, true
+				}
+				return 5, true
+			}
+			cfg := core.LoadConfig(env, cwd)
+			var out bytes.Buffer
+			doctorCopiesPressure(&cfg, env, cwd, &Say{Out: &out})
+			got := out.String()
+			if free == 50 {
+				if got != "" {
+					t.Fatalf("without pressure doctor printed: %s", got)
+				}
+				return
+			}
+			for _, want := range []string{
+				"  largest mutation copies on the low disk (all projects):\n",
+				"5 B  " + copyPath + "  unknown project  age=0m  source=unknown  worker=unknown  terminal=unknown\n",
+				"  Go build cache: 48.0 GB in " + cache + "; 'go clean -cache' empties it for every project (soho never runs it)\n",
+			} {
+				if !strings.Contains(got, want) {
+					t.Errorf("%q is missing in:\n%s", want, got)
+				}
+			}
+		})
 	}
 }

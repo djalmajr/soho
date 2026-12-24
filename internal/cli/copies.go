@@ -12,7 +12,6 @@ import (
 	"sort"
 	"strconv"
 	"strings"
-	"sync"
 	"syscall"
 	"time"
 
@@ -36,7 +35,6 @@ const (
 	// gcUnregisteredHeader is the separate output block for mutation copies
 	// that the registry does not know.
 	gcUnregisteredHeader = "unregistered mutation copies (another project or an older version may own them):"
-	gcMeasureWorkers     = 4
 )
 
 // copyRefusal is the single decision-7 safety check release, gc and copies
@@ -1089,7 +1087,7 @@ func gcRemoveIdleOwnerCopy(cand gcCandidate, sd string, env platform.Env, svc tr
 		return false
 	}
 	removePrepareLogForRoot(sd, env, cand.path)
-	_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", cand.path, humanSize(cand.size))
+	_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", cand.path, cand.size)
 	return true
 }
 
@@ -1362,13 +1360,9 @@ func warnLiveCopies(sd, owner, caller string, env platform.Env) {
 	}
 	sort.Strings(ordered)
 	_, _ = fmt.Fprintf(platform.Stderr, "warning: %d registered copies held by %s:\n", len(ordered), owner)
+	sizer := copySizer{}
 	for _, path := range ordered {
-		size, known := core.CopiesDirSize(context.Background(), path)
-		label := "size unknown"
-		if known {
-			label = humanSize(size)
-		}
-		_, _ = fmt.Fprintf(platform.Stderr, "  %s  %s\n", path, label)
+		_, _ = fmt.Fprintf(platform.Stderr, "  %s  %s\n", path, sizer.size(path))
 	}
 	_, _ = fmt.Fprintln(platform.Stderr, "release superseded copies from outside them: soho copies release <path>")
 }
@@ -1460,7 +1454,7 @@ type gcCandidate struct {
 	path    string
 	owner   string
 	age     time.Duration
-	size    int64
+	size    core.CopySize
 	missing bool
 	row     core.CopyRow
 	idle    *gcIdleClosed
@@ -1473,7 +1467,7 @@ type gcCandidate struct {
 // the registry does not know, with the class of its origin marker.
 type gcUnregisteredCopy struct {
 	path   string
-	size   int64
+	size   core.CopySize
 	age    time.Duration
 	origin string
 }
@@ -1633,11 +1627,12 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	// read. It runs at the first line that needs it, after the registries and
 	// the markers were read, so a terminal that a line names is never newer
 	// than the listing.
-	listed := listTerminalsOnce(svc)
+	listed := listTerminalsOnce(svc, env)
 	unregistered := gcUnregistered(env, rows, now, threshold, cwd, listed)
 
 	candidates := []gcCandidate{}
 	unverifiedCopies := []gcCandidate{}
+	ownedLines := []string{}
 	inUseCount := 0
 	for _, row := range rows {
 		rowState, ownerState := copyRowOwnerState(row, sd, env, listed)
@@ -1664,6 +1659,8 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 				// so the reads that decide removal stay as on main (R575).
 				// No size measure.
 				inUseCount++
+			} else if row.Owner == "-" {
+				ownedLines = append(ownedLines, fmt.Sprintf("kept %s (its terminal %s is live; from that terminal: %s)", core.PrintableText(row.Path), core.PrintableText(row.Pane), core.CopyReleaseCommand(row.Path)))
 			}
 		}
 		// the other owned lines are never touched
@@ -1687,12 +1684,18 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	// Worker-exit roots are scanned with the same reads: darwin/linux only,
 	// under the /tmp literal, and measured before anything is printed or
 	// removed. Windows and every other platform scan nothing.
+	sizes := newGcMeasure()
+	defer func() { sizes.cancel() }()
+	parents := core.CopyParents(env, listed)
+	for _, line := range gcLowDiskLines(ctx, sd, rows, env, cwd, now, sizes, parents) {
+		_, _ = fmt.Fprintln(platform.Stdout, line)
+	}
 	workerExitRoots := gcWorkerExitScan(svc, env, now)
 	workerExitPaths := make([]string, len(workerExitRoots))
 	for i := range workerExitRoots {
 		workerExitPaths[i] = workerExitRoots[i].path
 	}
-	gcMeasureCopies(workerExitPaths, func(i int, size int64) { workerExitRoots[i].size = size })
+	sizes.copies(workerExitPaths, func(i int, size core.CopySize) { workerExitRoots[i].size = size })
 
 	candidatePaths := make([]string, len(candidates))
 	measureCount := len(unregistered)
@@ -1710,7 +1713,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		_, _ = fmt.Fprintf(platform.Stderr, "gc: measuring the size of %d copies; each line appears as soon as its copy is measured\n", measureCount)
 	}
 
-	total := int64(0)
+	total := core.CopySize{}
 	keptCount := 0
 	printKept := func() {
 		if keptCount > 0 {
@@ -1727,6 +1730,9 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	// owned rows the liveness rule kept out of the candidate list, without
 	// measuring them or changing which rows gc removes.
 	printInUse := func() {
+		for _, line := range ownedLines {
+			_, _ = fmt.Fprintln(platform.Stdout, line)
+		}
 		if inUseCount == 0 {
 			return
 		}
@@ -1763,7 +1769,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		plannedRemovals := []string{}
 		plannedSnapshots := gcPlannedSnapshotPaths(sd, env, cwd)
 		if len(candidates) > 0 {
-			gcMeasureCopies(candidatePaths, func(i int, size int64) {
+			sizes.copies(candidatePaths, func(i int, size core.CopySize) {
 				cand := candidates[i]
 				cand.size = size
 				if held := guarded[cand.path]; len(held) > 0 {
@@ -1808,23 +1814,23 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 				}
 				removable++
 				plannedRemovals = append(plannedRemovals, cand.path)
-				total += size
+				total = total.Add(size)
 				if cand.idle != nil {
-					_, _ = fmt.Fprintf(platform.Stdout, "would remove %s  %s  %s  %s  %s\n", cand.path, humanSize(cand.size), cand.owner, humanAge(cand.age), gcIdleOwnerMark)
+					_, _ = fmt.Fprintf(platform.Stdout, "would remove %s  %s  %s  %s  %s\n", cand.path, cand.size, cand.owner, humanAge(cand.age), gcIdleOwnerMark)
 					return
 				}
-				_, _ = fmt.Fprintf(platform.Stdout, "would remove %s  %s  %s  %s\n", cand.path, humanSize(cand.size), cand.owner, humanAge(cand.age))
+				_, _ = fmt.Fprintf(platform.Stdout, "would remove %s  %s  %s  %s\n", cand.path, cand.size, cand.owner, humanAge(cand.age))
 			})
 		}
 		for _, root := range workerExitRoots {
-			_, _ = fmt.Fprintf(platform.Stdout, "would remove %s  %s  %s  worker-exit root (%s)\n", root.path, humanSize(root.size), humanAge(root.age), root.rule)
-			total += root.size
+			_, _ = fmt.Fprintf(platform.Stdout, "would remove %s  %s  %s  worker-exit root (%s)\n", root.path, root.size, humanAge(root.age), root.rule)
+			total = total.Add(root.size)
 		}
 		if removable > 0 || len(workerExitRoots) > 0 {
 			// The total counts only what --yes removes from disk, copies
 			// and worker-exit roots alike. The hint goes out for removals
 			// and for lines to drop.
-			_, _ = fmt.Fprintf(platform.Stdout, "total: %s\n", humanSize(total))
+			_, _ = fmt.Fprintf(platform.Stdout, "total: %s\n", total)
 		}
 		if removable > 0 || dropLines > 0 || len(workerExitRoots) > 0 {
 			_, _ = fmt.Fprintln(platform.Stdout, "run 'soho gc --yes' to remove them")
@@ -1833,9 +1839,9 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		printInUse()
 		if len(unregistered) > 0 {
 			_, _ = fmt.Fprintln(platform.Stdout, gcUnregisteredHeader)
-			listing := gcUnregisteredListing{verbose: verbose}
+			listing := gcUnregisteredListing{verbose: verbose, parents: parents}
 			eligible := false
-			gcMeasureCopies(unregisteredPaths, func(i int, size int64) {
+			sizes.copies(unregisteredPaths, func(i int, size core.CopySize) {
 				entry := unregistered[i]
 				if entry.origin == originThisProject {
 					if _, _, cause := checkedCopy(entry.path, env, cwd); cause != "" {
@@ -1903,8 +1909,8 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 
 	// Finish every measurement before deleting anything: nested copy paths
 	// must retain the sizes they had before the destructive phase.
-	gcMeasureCopies(candidatePaths, func(i int, size int64) { candidates[i].size = size })
-	gcMeasureCopies(unregisteredPaths, func(i int, size int64) { unregistered[i].size = size })
+	sizes.copies(candidatePaths, func(i int, size core.CopySize) { candidates[i].size = size })
+	sizes.copies(unregisteredPaths, func(i int, size core.CopySize) { unregistered[i].size = size })
 
 	// The lock gates the destructive phase: without it within the timeout
 	// the command exits 4 before deleting anything. The removals then run
@@ -1961,7 +1967,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		}
 	}
 	volumes := gcMeasureVolumes(volumePaths)
-	freed := int64(0)
+	freed := core.CopySize{}
 	removedAny := false
 	removedOnDisk := false
 	procsHandled := 0
@@ -2017,7 +2023,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 				volumes.removed(cand.path)
 				removedAny = true
 				removedOnDisk = true
-				freed += cand.size
+				freed = freed.Add(cand.size)
 			} else {
 				keptCount++
 			}
@@ -2082,9 +2088,9 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		volumes.removed(cand.path)
 		removedAny = true
 		removedOnDisk = true
-		freed += cand.size
+		freed = freed.Add(cand.size)
 		removePrepareLogForRoot(sd, env, cand.path)
-		_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", cand.path, humanSize(cand.size))
+		_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", cand.path, cand.size)
 	}
 	if len(removedLines) > 0 || len(stagedDescendants) > 0 {
 		if gcBeforeBatchHook != nil {
@@ -2110,9 +2116,9 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		}
 		removedAny = true
 		removedOnDisk = true
-		freed += root.size
+		freed = freed.Add(root.size)
 		removedWorkerExitRoots = append(removedWorkerExitRoots, root.path)
-		_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", root.path, humanSize(root.size))
+		_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", root.path, root.size)
 	}
 	if len(removedWorkerExitRoots) > 0 {
 		if err := gcWorkerExitPruneIndex(sd, removedWorkerExitRoots); err != nil {
@@ -2185,12 +2191,12 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 				removedAny = true
 				removedOnDisk = true
 				volumes.removed(entry.path)
-				freed += entry.size
+				freed = freed.Add(entry.size)
 				removePrepareLogForRoot(sd, env, entry.path)
-				_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", entry.path, humanSize(entry.size))
+				_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", entry.path, entry.size)
 			}
 		} else {
-			listing := gcUnregisteredListing{verbose: verbose}
+			listing := gcUnregisteredListing{verbose: verbose, parents: parents}
 			for _, entry := range unregistered {
 				listing.print(entry, entry.size)
 			}
@@ -2219,7 +2225,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			unlock()
 		}
 		// These lines were read again, so they get a listing of their own.
-		listed := listTerminalsOnce(svc)
+		listed := listTerminalsOnce(svc, env)
 		for _, row := range cands {
 			// Owned lines are never touched, and an unverified one (its
 			// terminal could not be checked) is kept and listed: only a
@@ -2253,13 +2259,13 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	if removedAny {
 		if volumes.printsAny() {
 			volumes.print()
-			_, _ = fmt.Fprintf(platform.Stdout, "copies removed: %s (logical size)\n", humanSize(freed))
+			_, _ = fmt.Fprintf(platform.Stdout, "copies removed: %s (logical size)\n", freed)
 		} else if !removedOnDisk {
 			// Only registry lines whose copies were already gone: no
 			// volume line follows, so none is promised.
-			_, _ = fmt.Fprintf(platform.Stdout, "freed: %s (the copies were already gone from disk)\n", humanSize(freed))
+			_, _ = fmt.Fprintf(platform.Stdout, "freed: %s (the copies were already gone from disk)\n", freed)
 		} else {
-			_, _ = fmt.Fprintf(platform.Stdout, "freed: %s\n", humanSize(freed))
+			_, _ = fmt.Fprintf(platform.Stdout, "freed: %s\n", freed)
 		}
 	}
 	if procsHandled > 0 {
@@ -2379,16 +2385,24 @@ func gcPressureThreshold(ctx *core.Config, key string, limit int, env platform.E
 type gcUnregisteredListing struct {
 	verbose bool
 	count   int
-	size    int64
+	size    core.CopySize
+	// parents answers the parent of a terminal for the owner fields.
+	parents func(string) string
 }
 
-func (listing *gcUnregisteredListing) print(entry gcUnregisteredCopy, size int64) {
+func (listing *gcUnregisteredListing) print(entry gcUnregisteredCopy, size core.CopySize) {
 	if !listing.verbose && strings.HasPrefix(entry.origin, originOtherProject) {
 		listing.count++
-		listing.size += size
+		listing.size = listing.size.Add(size)
 		return
 	}
-	_, _ = fmt.Fprintf(platform.Stdout, "%s  %s  %s  %s\n", entry.path, humanSize(size), humanAge(entry.age), entry.origin)
+	owner := ""
+	if strings.HasPrefix(entry.origin, originOtherProject) {
+		fields := core.ReadCopyOwner(entry.path, nil)
+		fields.Parent = listing.parents(fields.Terminal)
+		owner = "  " + fields.Fields()
+	}
+	_, _ = fmt.Fprintf(platform.Stdout, "%s  %s  %s  %s%s\n", core.PrintableText(entry.path), size, humanAge(entry.age), entry.origin, owner)
 }
 
 func (listing *gcUnregisteredListing) summary() {
@@ -2399,7 +2413,7 @@ func (listing *gcUnregisteredListing) summary() {
 	if listing.count == 1 {
 		noun, verb = "copy", "is"
 	}
-	_, _ = fmt.Fprintf(platform.Stdout, "%d unregistered %s of other projects (%s) %s not listed; 'soho gc --verbose' lists them\n", listing.count, noun, humanSize(listing.size), verb)
+	_, _ = fmt.Fprintf(platform.Stdout, "%d unregistered %s of other projects (%s) %s not listed; 'soho gc --verbose' lists them\n", listing.count, noun, listing.size, verb)
 }
 
 // unregisteredHasThisProject reports whether the marker of at least one
@@ -2454,14 +2468,11 @@ func copyOrigin(copyPath, current string) string {
 	if current != "" && sameOriginProject(project, current) {
 		return originThisProject
 	}
-	return originOtherProject + source
+	return originOtherProject + core.PrintableText(source)
 }
 
 func sameOriginProject(marker, current string) bool {
-	if platform.Current() == "win32" {
-		return strings.EqualFold(marker, current)
-	}
-	return marker == current
+	return core.SameCopyProject(marker, current)
 }
 
 // gcUnregistered lists the soho-mutation-* directories directly below
@@ -2494,16 +2505,45 @@ func gcUnregistered(env platform.Env, rows []core.CopyRow, now time.Time, thresh
 
 // listTerminalsOnce is svc with a machine-wide terminal listing that runs
 // once, at the first use, and answers every later one from memory.
-func listTerminalsOnce(svc transport.Services) transport.Services {
+func listTerminalsOnce(svc transport.Services, env platform.Env) transport.Services {
+	native := env.Get("SOHO_TRANSPORT") == "hc" && svc.Runtime != nil
+	if native {
+		svc.Runtime = &onceRuntime{Transport: svc.Runtime}
+	}
 	if svc.Window != nil {
-		svc.Window = &onceWindow{Window: svc.Window}
+		window := &onceWindow{Window: svc.Window}
+		if native {
+			window.terminals = svc.Runtime
+		}
+		svc.Window = window
 	}
 	return svc
 }
 
+// onceRuntime keeps the machine-wide terminal listing, parents included.
+type onceRuntime struct {
+	transport.Transport
+	all *transport.Reply[[]transport.Terminal]
+}
+
+func (r *onceRuntime) List(ctx context.Context, scope transport.Scope, call transport.Call) transport.Reply[[]transport.Terminal] {
+	if scope != (transport.Scope{All: true}) {
+		return r.Transport.List(ctx, scope, call)
+	}
+	if r.all == nil {
+		reply := r.Transport.List(ctx, scope, call)
+		r.all = &reply
+	}
+	return *r.all
+}
+
+// onceWindow keeps the machine-wide pane listing. On native Core terminals
+// is set, the panes are the terminals, and both answers come from its one
+// listing.
 type onceWindow struct {
 	transport.Window
-	all *transport.Reply[[]transport.View]
+	terminals transport.Transport
+	all       *transport.Reply[[]transport.View]
 }
 
 func (w *onceWindow) ListPanes(ctx context.Context, scope transport.Scope, call transport.Call) transport.Reply[[]transport.View] {
@@ -2511,7 +2551,16 @@ func (w *onceWindow) ListPanes(ctx context.Context, scope transport.Scope, call 
 		return w.Window.ListPanes(ctx, scope, call)
 	}
 	if w.all == nil {
-		reply := w.Window.ListPanes(ctx, scope, call)
+		reply := transport.Reply[[]transport.View]{}
+		if w.terminals == nil {
+			reply = w.Window.ListPanes(ctx, scope, call)
+		} else {
+			listed := w.terminals.List(ctx, scope, call)
+			reply.Err, reply.Valid = listed.Err, listed.Valid
+			for _, terminal := range listed.Value {
+				reply.Value = append(reply.Value, transport.View{ID: terminal.PaneID, PaneID: terminal.PaneID, WorkspaceID: terminal.WorkspaceID})
+			}
+		}
 		w.all = &reply
 	}
 	return *w.all
@@ -2529,7 +2578,9 @@ func markerTerminalHolds(terminal string, env platform.Env, svc transport.Servic
 	if env.Get("SOHO_TRANSPORT") != "hc" || terminal == registrantUnverifiedPane {
 		return ""
 	}
-	switch terminalOwnership(svc, terminal) {
+	state := terminalOwnership(svc, terminal)
+	terminal = core.PrintableText(terminal)
+	switch state {
 	case terminalLive:
 		return "; its terminal " + terminal + " is live"
 	case terminalUnknown:
@@ -2681,18 +2732,7 @@ func parseGcHours(value string) (int64, error) {
 }
 
 // humanAge renders an age for the copies and gc output: 0m, 3h, 2d.
-func humanAge(d time.Duration) string {
-	if d < time.Minute {
-		return "0m"
-	}
-	if d < time.Hour {
-		return fmt.Sprintf("%dm", int64(d.Minutes()))
-	}
-	if d < 24*time.Hour {
-		return fmt.Sprintf("%dh", int64(d.Hours()))
-	}
-	return fmt.Sprintf("%dd", int64(d.Hours())/24)
-}
+func humanAge(d time.Duration) string { return core.HumanAge(d) }
 
 // humanSize renders a byte count in base-1024 human units (1.2 GB).
 // humanSize is core.HumanSize: the shared byte formatting of the copy and
@@ -2700,46 +2740,79 @@ func humanAge(d time.Duration) string {
 // doctor warning format the sizes in one place).
 func humanSize(n int64) string { return core.HumanSize(n) }
 
-// copyDirSize sums the sizes of the regular files under root without
-// following symlinks: the shared walk moved to core (DirSize) so the
-// footprint measure and the copy measure cannot drift apart.
-func copyDirSize(root string) int64 {
-	size, _ := core.CopiesDirSize(context.Background(), root)
-	return size
+// copySizeTimeout bounds the walks of one command that measures copies: gc,
+// copies add, copies release and mutation-copy.
+var copySizeTimeout = 30 * time.Second
+
+// copyMeasure is the walk of every copy measure of these commands, and the
+// tests' seam.
+var copyMeasure = core.CopiesDirSize
+
+// copySizer measures copies one after another. All its walks together take
+// at most copySizeTimeout; the time spent between them does not count, so a
+// long removal does not take the measure of the next copy.
+type copySizer struct{ spent time.Duration }
+
+func (s *copySizer) size(root string) core.CopySize {
+	ctx, cancel := context.WithTimeout(context.Background(), copySizeTimeout-s.spent)
+	defer cancel()
+	start := time.Now()
+	bytes, whole := copyMeasure(ctx, root)
+	s.spent += time.Since(start)
+	return core.CopySize{Bytes: bytes, Partial: !whole}
 }
 
-// gcCopyDirSize is the measurement seam; other copy consumers keep using
-// copyDirSize directly.
-var gcCopyDirSize = copyDirSize
+// gcMeasure is the measure of one gc run: one deadline for every walk, from
+// the first one on, and each copy walked once.
+type gcMeasure struct {
+	ctx    context.Context
+	cancel context.CancelFunc
+	known  map[string]core.CopySize
+}
 
-// gcMeasureCopies walks at most four directories concurrently, delivering
-// sizes in input order on the caller's goroutine as each next result arrives.
-// An empty path represents a missing registry entry and requires no walk.
-func gcMeasureCopies(paths []string, consume func(int, int64)) {
-	jobs := make(chan int, len(paths))
-	results := make([]chan int64, len(paths))
+func newGcMeasure() *gcMeasure {
+	return &gcMeasure{cancel: func() {}, known: map[string]core.CopySize{}}
+}
+
+func (m *gcMeasure) deadline() context.Context {
+	if m.ctx == nil {
+		m.ctx, m.cancel = context.WithTimeout(context.Background(), copySizeTimeout)
+	}
+	return m.ctx
+}
+
+// copies delivers the sizes in input order as each next one is ready. An
+// empty path is a registry line without a folder and needs no walk.
+func (m *gcMeasure) copies(paths []string, consume func(int, core.CopySize)) {
+	walk := make([]string, len(paths))
 	for i, path := range paths {
-		results[i] = make(chan int64, 1)
-		if path == "" {
-			results[i] <- 0
-		} else {
-			jobs <- i
+		if _, ok := m.known[path]; !ok {
+			walk[i] = path
 		}
 	}
-	close(jobs)
-	measure := gcCopyDirSize
-	var workers sync.WaitGroup
-	for range min(gcMeasureWorkers, len(jobs)) {
-		workers.Go(func() {
-			for i := range jobs {
-				results[i] <- measure(paths[i])
-			}
-		})
+	core.MeasureCopies(m.deadline(), copyMeasure, walk, func(i int, size core.CopySize) {
+		if walk[i] == "" {
+			size = m.known[paths[i]]
+		}
+		consume(i, size)
+	})
+}
+
+// gcLowDiskLines is what gc adds while a disk of the state folder or of the
+// copies is under the warning limit: the largest copies of all projects with
+// their owners, and the Go build cache. It removes nothing.
+func gcLowDiskLines(ctx *core.Config, sd string, rows []core.CopyRow, env platform.Env, cwd string, now time.Time, sizes *gcMeasure, parents func(string) string) []string {
+	low := core.CopiesLowDisks(ctx, env, sd)
+	if len(low) == 0 {
+		return nil
 	}
-	defer workers.Wait()
-	for i := range paths {
-		consume(i, <-results[i])
+	project, _ := gitCommonDirResolved(cwd, env)
+	copies := core.CopiesOnLowDisks(low, mutationCopyScanDirs(env, cwd), rows, project, now)
+	lines := core.LowDiskReport(sizes.deadline(), copyMeasure, low, copies, parents, env)
+	for _, entry := range copies {
+		sizes.known[entry.Path] = entry.Size
 	}
+	return lines
 }
 
 const gitRepositoryCause = "contains a .git (another repository or a worktree)"
