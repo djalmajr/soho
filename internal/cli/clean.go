@@ -13,6 +13,7 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/text"
+	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
 var cleanDaysPattern = regexp.MustCompile(`^[0-9]+$`)
@@ -150,9 +151,10 @@ func cmdClean(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 			if entry.IsDir() {
 				// SOH-838: an evidence folder shares its report's lifetime, so
 				// its files are never aged one by one. Without its report it
-				// goes when it is old itself.
+				// goes when it is old itself. A folder with such a name that
+				// wait did not write is like any other: each file by its age.
 				owner, evidence := core.ReportEvidenceOwner(entry.Name())
-				if dir != "reports" || !evidence {
+				if dir != "reports" || !evidence || !waitpkg.WroteEvidence(file) {
 					return nil
 				}
 				if owner != "" {
@@ -184,8 +186,8 @@ func cmdClean(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 			}
 			if os.Remove(file) == nil {
 				removed++
-				if dir == "reports" && strings.HasSuffix(file, ".md") {
-					removed += core.RemoveReportEvidence(core.ReportEvidenceName(file))
+				if folder := core.ReportEvidenceName(file); dir == "reports" && strings.HasSuffix(file, ".md") && waitpkg.WroteEvidence(folder) {
+					removed += core.RemoveReportEvidence(folder)
 				}
 				if strings.HasSuffix(file, ".dispatch.json") {
 					for _, marker := range []string{".git-checked", ".diff-checked", ".snapshot"} {

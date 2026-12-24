@@ -1778,7 +1778,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				// are kept beside the report before release removes the copy.
 				evidenceKept, evidenceWarnings := 0, []ReportWarning{}
 				if readErr == nil {
-					evidenceKept, evidenceWarnings = settleCopyEvidence(sd, agent, report, text, env)
+					evidenceKept, evidenceWarnings = settleCopyEvidence(sd, agent, report, text, ctx, env, cwd)
 				}
 				if evidenceKept > 0 {
 					line.Set("evidence_kept", evidenceKept)

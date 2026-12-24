@@ -313,7 +313,7 @@ func TestSoh838RefusedKinds(t *testing.T) {
 		{"link-outside", "it is a link", func(t *testing.T, dir, outside string) string {
 			return soh838Link(t, filepath.Join(outside, "secret.log"), filepath.Join(dir, "link.log"))
 		}},
-		{"folder-link-outside", "it cannot be reached inside the copy", func(t *testing.T, dir, outside string) string {
+		{"folder-link-outside", "a link stands in its path inside the copy", func(t *testing.T, dir, outside string) string {
 			soh838Link(t, outside, filepath.Join(dir, "logs"))
 			return filepath.Join(dir, "logs", "secret.log")
 		}},
@@ -420,7 +420,9 @@ func TestSoh838FileThatChangesWhileRead(t *testing.T) {
 			if calls != 1 {
 				t.Fatalf("the change ran %d times, want 1", calls)
 			}
-			if reads != 0 {
+			// The folder is held open, so there the bytes are still those of
+			// the checked file; the last look at the path refuses them.
+			if reads != 0 && tc.name != "folder-link-before-open" {
 				t.Fatal("wait read what took the place of the checked file")
 			}
 			f.wantNothing(t)
@@ -566,7 +568,7 @@ func TestSoh838WindowsCitations(t *testing.T) {
 		`D:\Copies\one-evil\run.log`:  "",
 		`D:\Copies\two\run.log`:       "",
 	} {
-		c, ok := ownCopyCitation("worker", cited, rows, platform.Env{})
+		c, ok := ownCopyCitation("worker", cited, rows, nil)
 		if ok != (want != "") || ok && c.rel != want {
 			t.Errorf("citation %q = %+v, %v; want the path %q", cited, c, ok, want)
 		}
@@ -599,6 +601,18 @@ func TestSoh838SecondWaitKeepsTheFolder(t *testing.T) {
 		}
 	}
 	check("the copy still there")
+	// F2: a file that the report cites only now is not kept, and is named.
+	late := soh838Write(t, "late", dir, "late.log")
+	f.cite(t, log, late)
+	if err := os.Remove(filepath.Join(f.sd, "wait", "worker.copy-evidence-warned")); err != nil && !os.IsNotExist(err) {
+		t.Fatal(err)
+	}
+	_, stderr := f.settle(t)
+	f.want(t, [3]string{log, "run.log", "first"})
+	wantSoh838Refused(t, stderr, "'"+late+"'", "it was not kept when the report settled first")
+	if strings.Contains(stderr, "'"+log+"'") {
+		t.Fatalf("the kept file was named too: %q", stderr)
+	}
 	if err := os.RemoveAll(dir); err != nil {
 		t.Fatal(err)
 	}
@@ -634,7 +648,9 @@ func TestSoh838TwoWaitsAtOnce(t *testing.T) {
 	var done sync.WaitGroup
 	kept, warned := make([]int, waits), make([][]ReportWarning, waits)
 	for i := range waits {
-		done.Go(func() { kept[i], warned[i] = settleCopyEvidence(f.sd, "worker", f.report, string(body), f.env) })
+		done.Go(func() {
+			kept[i], warned[i] = settleCopyEvidence(f.sd, "worker", f.report, string(body), f.ctx, f.env, "")
+		})
 	}
 	done.Wait()
 	for i := range waits {
@@ -703,13 +719,20 @@ func TestSoh838FailedWriteLeavesNothing(t *testing.T) {
 		t.Fatal(err)
 	}
 	defer parent.Close()
-	// The second file needs a folder where the first one is, so its write
-	// fails after the first file is in the build folder.
-	files := []evidenceFile{{cited: log, kept: "x", sum: strings.Repeat("0", 64), data: []byte("x")}, {cited: log, kept: "x/y", sum: strings.Repeat("0", 64), data: []byte("y")}}
-	if err := publishEvidence(parent, filepath.Base(f.evidence), files); err == nil {
+	// A folder of another writer has the name, so the last step fails after
+	// every file is in the build folder.
+	foreign := soh838Write(t, "note", f.evidence, "note.txt")
+	files := []evidenceFile{{cited: log, kept: "run.log", sum: strings.Repeat("0", 64), data: []byte("x")}}
+	if _, _, err := publishEvidence(parent, filepath.Base(f.evidence), files); err == nil {
 		t.Fatal("the publication passed, want an error")
 	}
-	f.wantNothing(t)
+	f.noStage(t)
+	if got, err := os.ReadFile(foreign); err != nil || string(got) != "note" {
+		t.Fatalf("the other folder changed: %q, err=%v", got, err)
+	}
+	if err := os.RemoveAll(f.evidence); err != nil {
+		t.Fatal(err)
+	}
 
 	if runtime.GOOS == "windows" || os.Getuid() == 0 {
 		return
@@ -834,5 +857,150 @@ func TestSoh838LookupIgnoresTheFolder(t *testing.T) {
 	other := soh838Write(t, "# Report\n", reports, "worker-20261224T110000.md")
 	if got := ResolveRenamedReport(sd, "worker", expected, platform.Env{}); got != other {
 		t.Fatalf("control: lookup = %q, want %q", got, other)
+	}
+}
+
+// F3: two forms of one name are one file on some file systems. Every file is
+// kept, the unrelated one included.
+func TestSoh838NameTakenOnTheFileSystem(t *testing.T) {
+	f := newSoh838Fixture(t)
+	dir := f.addCopy(t, "one", "worker")
+	composed := soh838Write(t, "coffee", dir, "caf\u00e9.log")
+	decomposed := soh838Write(t, "coffee", dir, "cafe\u0301.log")
+	good := soh838Write(t, "good", dir, "good.log")
+	f.cite(t, composed, decomposed, good)
+	_, stderr := f.settle(t)
+	second := "cafe\u0301.log"
+	if _, err := os.Stat(filepath.Join(f.evidence, "one")); err == nil {
+		second = "one/" + second
+	} else if runtime.GOOS == "darwin" {
+		t.Fatalf("the second form has no name of its own: %v", err)
+	}
+	f.want(t, [3]string{composed, "caf\u00e9.log", "coffee"}, [3]string{decomposed, second, "coffee"}, [3]string{good, "good.log", "good"})
+	if strings.Contains(stderr, soh838Warning) {
+		t.Fatalf("stderr=%q", stderr)
+	}
+}
+
+// F3: a file that finds no name at all is refused alone.
+func TestSoh838FileWithoutAName(t *testing.T) {
+	dir := t.TempDir()
+	parent, err := os.OpenRoot(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer parent.Close()
+	bad, good := evidenceFile{cited: "/c/bad", kept: "bad\x00name", data: []byte("b")}, evidenceFile{cited: "/c/good", kept: "good.log", data: []byte("g")}
+	kept, refused, err := publishEvidence(parent, "r.evidence", []evidenceFile{bad, good})
+	if err != nil || len(kept) != 1 || kept[0].cited != "/c/good" || len(refused) != 1 || refused[0].cited != "/c/bad" || !strings.Contains(refused[0].reason, "no free name") {
+		t.Fatalf("kept=%v refused=%v err=%v", kept, refused, err)
+	}
+	if got, err := os.ReadFile(filepath.Join(dir, "r.evidence", "good.log")); err != nil || string(got) != "g" {
+		t.Fatalf("good.log = %q, err=%v", got, err)
+	}
+	if kept, refused, err := publishEvidence(parent, "none.evidence", []evidenceFile{bad}); err != nil || len(kept) != 0 || len(refused) != 1 {
+		t.Fatalf("kept=%v refused=%v err=%v", kept, refused, err)
+	}
+	if entries, err := os.ReadDir(dir); err != nil || len(entries) != 1 {
+		t.Fatalf("entries=%v err=%v, want only the first folder", entries, err)
+	}
+}
+
+// F4: a link in any component refuses the file, also when it stays inside the
+// copy; the same file by its own path follows the owner of its copy.
+func TestSoh838LinkInAnyComponent(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a link needs a right that the runner does not have")
+	}
+	for _, kind := range []string{"nested-copy-of-a-peer", "folder-of-the-same-copy", "deep"} {
+		t.Run(kind, func(t *testing.T) {
+			f := newSoh838Fixture(t)
+			dir := f.addCopy(t, "one", "worker")
+			good := soh838Write(t, "good", dir, "logs", "run.log")
+			cited := filepath.Join(dir, "alias", "run.log")
+			switch kind {
+			case "nested-copy-of-a-peer":
+				soh838Write(t, "theirs", f.addCopy(t, filepath.Join("one", "inner"), "peer"), "run.log")
+				soh838Link(t, "inner", filepath.Join(dir, "alias"))
+			case "folder-of-the-same-copy":
+				soh838Link(t, "logs", filepath.Join(dir, "alias"))
+			case "deep":
+				soh838Write(t, "x", dir, "a", "b", "run.log")
+				soh838Link(t, "a", filepath.Join(dir, "alias"))
+				cited = filepath.Join(dir, "alias", "b", "run.log")
+			}
+			f.cite(t, cited, good)
+			_, stderr := f.settle(t)
+			f.want(t, [3]string{good, "logs/run.log", "good"})
+			wantSoh838Refused(t, stderr, "'"+cited+"'", "a link stands in its path inside the copy")
+		})
+	}
+}
+
+// F6: a file whose name usually holds a secret is refused with that reason;
+// the example names are kept.
+func TestSoh838SecretNames(t *testing.T) {
+	secrets := []string{
+		".env", ".env.local", "server.pem", "server.key", "store.p12", "store.pfx",
+		"id_rsa", "id_ed25519", "id_ecdsa", ".netrc", ".npmrc", ".pypirc",
+		"credentials", "credentials.json", "auth.json", "sub/.env", "sub/ID_ED25519", "CERT.PEM", ".ENV.Production",
+	}
+	for _, name := range secrets {
+		t.Run(name, func(t *testing.T) {
+			f := newSoh838Fixture(t)
+			dir := f.addCopy(t, "one", "worker")
+			good := soh838Write(t, "good", dir, "good.log")
+			secret := soh838Write(t, "token", dir, filepath.FromSlash(name))
+			opened := []string{}
+			evidenceBeforeOpen = func(rel string) { opened = append(opened, rel) }
+			t.Cleanup(func() { evidenceBeforeOpen = nil })
+			f.cite(t, secret, good)
+			_, stderr := f.settle(t)
+			f.want(t, [3]string{good, "good.log", "good"})
+			wantSoh838Refused(t, stderr, "'"+secret+"'", "a file with this name usually holds a secret")
+			if strings.Join(opened, " ") != "good.log" {
+				t.Fatalf("wait opened %q, want only good.log", opened)
+			}
+		})
+	}
+	t.Run("kept", func(t *testing.T) {
+		f := newSoh838Fixture(t)
+		dir := f.addCopy(t, "one", "worker")
+		cited, want := []string{}, [][3]string{}
+		for _, name := range []string{".env.example", ".env.sample", ".env.template", ".ENV.EXAMPLE.d/run.log", "keys.log", "environment", "credentials-test.log", "id_rsa.pub", "oauth.json"} {
+			cited = append(cited, soh838Write(t, name, dir, filepath.FromSlash(name)))
+			want = append(want, [3]string{cited[len(cited)-1], name, name})
+		}
+		f.cite(t, cited...)
+		_, stderr := f.settle(t)
+		f.want(t, want...)
+		if strings.Contains(stderr, soh838Warning) {
+			t.Fatalf("stderr=%q", stderr)
+		}
+	})
+	t.Run("windows-stream", func(t *testing.T) {
+		setWaitPlatform(t, "win32")
+		if !secretFileName(".env::$DATA") {
+			t.Fatal("another way to write .env passed")
+		}
+	})
+}
+
+// F7: copies_dir is a link and the report cites the copy through it.
+func TestSoh838CopyCitedThroughTheCopiesDirLink(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("a link needs a right that the runner does not have")
+	}
+	f := newSoh838Fixture(t)
+	link := soh838Link(t, f.copies, filepath.Join(t.TempDir(), "copies"))
+	f.ctx.Entries["copies_dir"] = core.ConfigEntry{Value: link}
+	f.env["TMPDIR"] = t.TempDir()
+	soh838Write(t, "log", f.addCopy(t, "one", "worker"), "run.log")
+	cited := filepath.Join(link, "one", "run.log")
+	f.cite(t, cited, filepath.Join(link, "one"))
+	_, stderr := f.settle(t)
+	f.want(t, [3]string{cited, "run.log", "log"})
+	if strings.Contains(stderr, soh838Warning) {
+		t.Fatalf("stderr=%q", stderr)
 	}
 }

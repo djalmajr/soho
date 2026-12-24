@@ -34,6 +34,13 @@ const (
 	evidenceIndexLimit = 1 << 20
 )
 
+// QueuedCopies prepares the copies of a worker whose registration is still in
+// the queue of its sandbox, with the checks that release makes, and returns
+// the checked rows, of any owner, that are not in copies.tsv yet. The cli package sets it:
+// the checks are there, and it imports this package. With write it moves the
+// worker's queue lines into the registry first. Nil reads the registry only.
+var QueuedCopies func(agent, sd string, write bool, env platform.Env, cwd string) []core.CopyRow
+
 // Test seams for the two windows of a read: between the check of a file and
 // its open, and between its last byte and the second check.
 var (
@@ -42,11 +49,11 @@ var (
 )
 
 // evidenceFile is one kept file: the path as the report cites it, the kept
-// path relative to the evidence folder (with slashes), the content and its
-// SHA-256 in hexadecimal.
+// path relative to the evidence folder (with slashes), the name of its copy,
+// the content and its SHA-256 in hexadecimal.
 type evidenceFile struct {
-	cited, kept, sum string
-	data             []byte
+	cited, kept, copyName, sum string
+	data                       []byte
 }
 
 // evidenceRefusal is one cited path that was not kept, and why.
@@ -60,12 +67,19 @@ type evidenceCitation struct{ cited, copyDir, rel string }
 // how many files its evidence folder holds, with the warning that names what
 // was not kept. SOHO_NOWRITE=1 keeps nothing and only warns. A failure never
 // changes the result of the wait.
-func settleCopyEvidence(sd, agent, report, text string, env platform.Env) (int, []ReportWarning) {
+func settleCopyEvidence(sd, agent, report, text string, ctx *core.Config, env platform.Env, cwd string) (int, []ReportWarning) {
+	queued := []core.CopyRow{}
+	if QueuedCopies != nil {
+		queued = QueuedCopies(agent, sd, !core.Nowrite(env), env, cwd)
+	}
 	rows, err := core.ReadCopiesLimited(sd, 1<<20)
 	if err != nil {
 		rows = nil
 	}
-	citations := ownCopyCitations(agent, text, rows, env)
+	// The registry comes first: for one path, its owner is the one that counts.
+	rows = append(rows, queued...)
+	links := copyLinks(ctx, env, cwd)
+	citations := ownCopyCitations(agent, text, rows, links)
 	if core.Nowrite(env) {
 		return 0, copyEvidenceWarning(agent, citations)
 	}
@@ -76,17 +90,18 @@ func settleCopyEvidence(sd, agent, report, text string, env platform.Env) (int, 
 	defer func() { _ = parent.Close() }()
 	name := core.ReportEvidenceName(filepath.Base(report))
 	if _, err := parent.Lstat(name); err == nil {
-		kept, refused := settledEvidence(parent, name, agent, citations, rows, env)
+		kept, refused := settledEvidence(parent, name, agent, citations, rows, links)
 		return kept, notKeptWarning(agent, refused)
 	}
-	files, refused := collectEvidence(citations, env)
+	files, refused := collectEvidence(citations, links)
 	if len(files) == 0 {
 		return 0, notKeptWarning(agent, refused)
 	}
-	if err := publishEvidence(parent, name, files); err != nil {
+	published, unnamed, err := publishEvidence(parent, name, files)
+	if err != nil {
 		if _, statErr := parent.Lstat(name); statErr == nil {
 			// Another wait published the folder of this report first.
-			kept, late := settledEvidence(parent, name, agent, citations, rows, env)
+			kept, late := settledEvidence(parent, name, agent, citations, rows, links)
 			return kept, notKeptWarning(agent, late)
 		}
 		for _, file := range files {
@@ -94,13 +109,17 @@ func settleCopyEvidence(sd, agent, report, text string, env platform.Env) (int, 
 		}
 		return 0, notKeptWarning(agent, refused)
 	}
-	fmt.Fprintf(platform.Stderr, "soho: wait: kept %d file(s) that the report of '%s' cites inside its mutation copy in %s\n", len(files), agent, filepath.Join(filepath.Dir(report), name))
-	return len(files), notKeptWarning(agent, refused)
+	refused = append(refused, unnamed...)
+	if len(published) == 0 {
+		return 0, notKeptWarning(agent, refused)
+	}
+	fmt.Fprintf(platform.Stderr, "soho: wait: kept %d file(s) that the report of '%s' cites inside its mutation copy in %s\n", len(published), agent, filepath.Join(filepath.Dir(report), name))
+	return len(published), notKeptWarning(agent, refused)
 }
 
 // settledEvidence reads the folder that an earlier settle published: nothing
 // is copied again, and a citation without a line in the index is refused.
-func settledEvidence(parent *os.Root, name, agent string, citations []evidenceCitation, rows []core.CopyRow, env platform.Env) (int, []evidenceRefusal) {
+func settledEvidence(parent *os.Root, name, agent string, citations []evidenceCitation, rows []core.CopyRow, links []string) (int, []evidenceRefusal) {
 	refused := []evidenceRefusal{}
 	index, err := readEvidenceIndex(parent, name)
 	if err != nil {
@@ -111,7 +130,7 @@ func settledEvidence(parent *os.Root, name, agent string, citations []evidenceCi
 	}
 	kept := map[[2]string]bool{}
 	for _, file := range index {
-		if c, ok := ownCopyCitation(agent, file.cited, rows, env); ok {
+		if c, ok := ownCopyCitation(agent, file.cited, rows, links); ok {
 			kept[c.key()] = true
 		}
 	}
@@ -130,11 +149,11 @@ func (c evidenceCitation) key() [2]string {
 
 // ownCopyCitations lists, in report order and once for each file, the cited
 // paths inside the worker's own copies. The root of a copy is not evidence.
-func ownCopyCitations(agent, text string, rows []core.CopyRow, env platform.Env) []evidenceCitation {
+func ownCopyCitations(agent, text string, rows []core.CopyRow, links []string) []evidenceCitation {
 	out := []evidenceCitation{}
 	seen := map[[2]string]bool{}
 	for _, cited := range citedAbsolutePaths(text) {
-		c, ok := ownCopyCitation(agent, cited, rows, env)
+		c, ok := ownCopyCitation(agent, cited, rows, links)
 		if !ok || c.rel == "." || seen[c.key()] {
 			continue
 		}
@@ -148,13 +167,13 @@ func ownCopyCitations(agent, text string, rows []core.CopyRow, env platform.Env)
 // the file system is not asked about a path that a report names. The deepest
 // registered copy wins, so a copy of another worker inside this worker's copy
 // stays that worker's.
-func ownCopyCitation(agent, cited string, rows []core.CopyRow, env platform.Env) (evidenceCitation, bool) {
+func ownCopyCitation(agent, cited string, rows []core.CopyRow, links []string) (evidenceCitation, bool) {
 	best, depth, owner := evidenceCitation{}, -1, ""
 	for _, row := range rows {
 		if !DeclaredPathAbs(row.Path) {
 			continue
 		}
-		for _, dir := range copySpellings(row.Path, env) {
+		for _, dir := range copySpellings(row.Path, links) {
 			rel, ok := pathBelow(cited, dir)
 			// The shorter the rest, the deeper the copy.
 			if ok && (depth < 0 || relDepth(rel) < depth) {
@@ -192,10 +211,10 @@ func pathBelow(cited, dir string) (string, bool) {
 }
 
 // copySpellings gives the other names of a registered copy that a report can
-// use: the registry holds the resolved path, while a worker's TMPDIR can go
-// through a link (/var and /private/var on macOS). They come from the
-// registry and from soho's own TMPDIR, never from the report.
-func copySpellings(dir string, env platform.Env) []string {
+// use: the registry holds the resolved path, while the folder of the copies
+// can go through a link (/var and /private/var on macOS). They come from the
+// registry and from links (copyLinks), never from the report.
+func copySpellings(dir string, links []string) []string {
 	out := []string{dir}
 	if startup.CurrentPlatform() == "darwin" {
 		for _, link := range []string{"/var", "/tmp", "/etc"} {
@@ -206,12 +225,25 @@ func copySpellings(dir string, env platform.Env) []string {
 			}
 		}
 	}
-	if tmp := env.Get("TMPDIR"); tmp != "" && DeclaredPathAbs(tmp) {
-		if resolved, err := filepath.EvalSymlinks(tmp); err == nil {
+	for _, link := range links {
+		if resolved, err := filepath.EvalSymlinks(link); err == nil {
 			if rel, ok := pathBelow(dir, resolved); ok {
-				out = append(out, filepath.Join(tmp, filepath.FromSlash(rel)))
+				out = append(out, filepath.Join(link, filepath.FromSlash(rel)))
 			}
 		}
+	}
+	return out
+}
+
+// copyLinks lists the folders where soho makes copies, as the settings name
+// them: TMPDIR and copies_dir. Each one can be a link.
+func copyLinks(ctx *core.Config, env platform.Env, cwd string) []string {
+	out := []string{}
+	if tmp := env.Get("TMPDIR"); DeclaredPathAbs(tmp) {
+		out = append(out, tmp)
+	}
+	if parent, configured, err := core.CopiesParent(ctx, env, cwd); err == nil && configured {
+		out = append(out, parent)
 	}
 	return out
 }
@@ -219,7 +251,7 @@ func copySpellings(dir string, env platform.Env) []string {
 // openCopyRoot opens the folder of a registered copy. The registry holds a
 // resolved path: when a link now stands anywhere in it, or the folder changes
 // between the check and the open, the copy is not the registered one.
-func openCopyRoot(dir string, env platform.Env) (*os.Root, string) {
+func openCopyRoot(dir string, links []string) (*os.Root, string) {
 	resolved, err := filepath.EvalSymlinks(dir)
 	if errors.Is(err, fs.ErrNotExist) {
 		return nil, "the copy is gone"
@@ -228,7 +260,7 @@ func openCopyRoot(dir string, env platform.Env) (*os.Root, string) {
 		return nil, "the copy cannot be opened"
 	}
 	goos, same := startup.CurrentPlatform(), false
-	for _, spelling := range copySpellings(dir, env) {
+	for _, spelling := range copySpellings(dir, links) {
 		same = same || platform.CanonPath(spelling, goos) == platform.CanonPath(resolved, goos)
 	}
 	if !same {
@@ -250,7 +282,7 @@ func openCopyRoot(dir string, env platform.Env) (*os.Root, string) {
 }
 
 // collectEvidence reads the cited files, in report order, up to the limits.
-func collectEvidence(citations []evidenceCitation, env platform.Env) ([]evidenceFile, []evidenceRefusal) {
+func collectEvidence(citations []evidenceCitation, links []string) ([]evidenceFile, []evidenceRefusal) {
 	files, refused := []evidenceFile{}, []evidenceRefusal{}
 	roots, causes := map[string]*os.Root{}, map[string]string{}
 	defer func() {
@@ -260,13 +292,11 @@ func collectEvidence(citations []evidenceCitation, env platform.Env) ([]evidence
 			}
 		}
 	}()
-	// The index has its own name, which no kept file can take.
-	taken := map[string]bool{core.ReportEvidenceIndex: true}
 	total := int64(0)
 	for _, c := range citations {
 		root, opened := roots[c.copyDir]
 		if !opened {
-			root, causes[c.copyDir] = openCopyRoot(c.copyDir, env)
+			root, causes[c.copyDir] = openCopyRoot(c.copyDir, links)
 			roots[c.copyDir] = root
 		}
 		if root == nil {
@@ -289,26 +319,28 @@ func collectEvidence(citations []evidenceCitation, env platform.Env) ([]evidence
 		}
 		total += int64(len(data))
 		sum := sha256.Sum256(data)
-		files = append(files, evidenceFile{cited: c.cited, kept: freeEvidenceName(taken, c), sum: hex.EncodeToString(sum[:]), data: data})
+		files = append(files, evidenceFile{cited: c.cited, kept: c.rel, copyName: path.Base(strings.ReplaceAll(c.copyDir, `\`, "/")), sum: hex.EncodeToString(sum[:]), data: data})
 	}
 	return files, refused
 }
 
-// freeEvidenceName gives the kept path of a file: its path inside the copy.
-// When a file of another copy has that path, the name of the copy goes in
-// front, and then a number. Letter case is folded, because the folder can be
-// on a file system that does not tell it apart.
-func freeEvidenceName(taken map[string]bool, c evidenceCitation) string {
-	base := path.Base(strings.ReplaceAll(c.copyDir, `\`, "/"))
-	name := c.rel
-	for n := 2; !evidenceNameFree(taken, name); n++ {
-		name = path.Join(base, c.rel)
-		if n > 2 {
-			name = path.Join(fmt.Sprintf("%s-%d", base, n-1), c.rel)
-		}
+// evidenceNames gives the names that a kept file can take, best first: its
+// path inside the copy, then the same below the name of the copy, then with a
+// number. There are more names than files, so one is free.
+func evidenceNames(file evidenceFile) []string {
+	out := []string{file.kept}
+	base := file.copyName
+	if base == "" {
+		base = "copy"
 	}
-	taken[strings.ToLower(name)] = true
-	return name
+	for n := 1; n <= evidenceCountLimit+1; n++ {
+		folder := base
+		if n > 1 {
+			folder = fmt.Sprintf("%s-%d", base, n)
+		}
+		out = append(out, path.Join(folder, file.kept))
+	}
+	return out
 }
 
 // evidenceNameFree refuses a path that is taken, that needs a folder where a
@@ -323,9 +355,75 @@ func evidenceNameFree(taken map[string]bool, name string) bool {
 	return true
 }
 
-// checkEvidenceFile looks at one entry without following it when it is a link.
+// secretFileNames are the names of files that usually hold a secret. A kept
+// file outlives its copy, so these are refused by name; no file is opened to
+// look for a secret.
+var secretFileNames = []string{
+	".env", ".env.*", "*.pem", "*.key", "*.p12", "*.pfx", "id_rsa", "id_ed25519", "id_ecdsa",
+	".netrc", ".npmrc", ".pypirc", "credentials", "credentials.*", "auth.json",
+}
+
+// These match a name above and hold no secret.
+var exampleFileNames = []string{".env.example", ".env.sample", ".env.template"}
+
+func secretFileName(name string) bool {
+	name = strings.ToLower(name)
+	if startup.CurrentPlatform() == "win32" {
+		// "name::$DATA" is another way to write name there.
+		name, _, _ = strings.Cut(name, ":")
+	}
+	matches := func(patterns []string) bool {
+		for _, pattern := range patterns {
+			if ok, _ := path.Match(pattern, name); ok {
+				return true
+			}
+		}
+		return false
+	}
+	return matches(secretFileNames) && !matches(exampleFileNames)
+}
+
+// openEvidenceDir opens the folder that holds rel, one component at a time by
+// descriptor, and gives the last component. A link in any of them is refused:
+// it can lead into the copy of another worker inside this one.
+func openEvidenceDir(root *os.Root, rel string) (*os.Root, string, string) {
+	parts := strings.Split(rel, "/")
+	dir, err := root.OpenRoot(".")
+	if err != nil {
+		return nil, "", "the copy cannot be opened"
+	}
+	for _, part := range parts[:len(parts)-1] {
+		info, err := dir.Lstat(part)
+		next := (*os.Root)(nil)
+		if err == nil && info.Mode()&fs.ModeSymlink == 0 {
+			next, err = mirrorDirectory(dir, part, false)
+		}
+		_ = dir.Close()
+		switch {
+		case errors.Is(err, fs.ErrNotExist):
+			return nil, "", "it is not there"
+		case err != nil:
+			return nil, "", "it cannot be reached inside the copy"
+		case next == nil:
+			return nil, "", "a link stands in its path inside the copy"
+		}
+		dir = next
+	}
+	return dir, parts[len(parts)-1], ""
+}
+
+// checkEvidenceFile looks at one entry without following a link.
 func checkEvidenceFile(root *os.Root, rel string) (fs.FileInfo, string) {
-	info, err := root.Lstat(filepath.FromSlash(rel))
+	dir, name, reason := openEvidenceDir(root, rel)
+	if reason != "" {
+		return nil, reason
+	}
+	defer func() { _ = dir.Close() }()
+	return checkEvidenceEntry(dir, name)
+}
+
+func checkEvidenceEntry(dir *os.Root, name string) (fs.FileInfo, string) {
+	info, err := dir.Lstat(name)
 	switch {
 	case errors.Is(err, fs.ErrNotExist):
 		return nil, "it is not there"
@@ -337,6 +435,8 @@ func checkEvidenceFile(root *os.Root, rel string) (fs.FileInfo, string) {
 		return nil, "it is a folder"
 	case !info.Mode().IsRegular():
 		return nil, "it is not a regular file"
+	case secretFileName(name):
+		return nil, "a file with this name usually holds a secret"
 	case info.Size() > evidenceFileLimit:
 		return nil, fmt.Sprintf("it has %d bytes and the limit is %d for each file", info.Size(), evidenceFileLimit)
 	}
@@ -349,7 +449,12 @@ func checkEvidenceFile(root *os.Root, rel string) (fs.FileInfo, string) {
 // a link that takes the place of the file. A pipe in its place never blocks.
 func readEvidenceFile(root *os.Root, rel string, room int64) ([]byte, string) {
 	const changed = "it changed while it was read"
-	info, reason := checkEvidenceFile(root, rel)
+	dir, name, reason := openEvidenceDir(root, rel)
+	if reason != "" {
+		return nil, reason
+	}
+	defer func() { _ = dir.Close() }()
+	info, reason := checkEvidenceEntry(dir, name)
 	if reason != "" {
 		return nil, reason
 	}
@@ -359,16 +464,15 @@ func readEvidenceFile(root *os.Root, rel string, room int64) ([]byte, string) {
 	if evidenceBeforeOpen != nil {
 		evidenceBeforeOpen(rel)
 	}
-	name := filepath.FromSlash(rel)
-	file, err := root.OpenFile(name, platform.ReadOnlyNonBlocking, 0)
+	file, err := dir.OpenFile(name, platform.ReadOnlyNonBlocking, 0)
 	if err != nil {
 		return nil, "it cannot be read"
 	}
 	defer func() { _ = file.Close() }()
-	unchanged := func(now fs.FileInfo, err error) bool {
-		return err == nil && now.Mode().IsRegular() && os.SameFile(info, now) && now.Size() == info.Size() && now.ModTime().Equal(info.ModTime())
+	unchanged := func(now fs.FileInfo) bool {
+		return now != nil && now.Mode().IsRegular() && os.SameFile(info, now) && now.Size() == info.Size() && now.ModTime().Equal(info.ModTime())
 	}
-	if !unchanged(file.Stat()) {
+	if opened, err := file.Stat(); err != nil || !unchanged(opened) {
 		return nil, changed
 	}
 	data, err := io.ReadAll(io.LimitReader(file, info.Size()+1))
@@ -378,7 +482,12 @@ func readEvidenceFile(root *os.Root, rel string, room int64) ([]byte, string) {
 	if evidenceBeforeCheck != nil {
 		evidenceBeforeCheck(rel)
 	}
-	if int64(len(data)) != info.Size() || !unchanged(file.Stat()) || !unchanged(root.Lstat(name)) {
+	after, err := file.Stat()
+	if err != nil || int64(len(data)) != info.Size() || !unchanged(after) {
+		return nil, changed
+	}
+	// The same path, from the root again, must still be the same file.
+	if entry, _ := checkEvidenceFile(root, rel); !unchanged(entry) {
 		return nil, changed
 	}
 	return data, ""
@@ -386,41 +495,88 @@ func readEvidenceFile(root *os.Root, rel string, room int64) ([]byte, string) {
 
 // publishEvidence writes the folder under a private name and renames it into
 // place, so a reader sees all of it or nothing. A folder that is already there
-// is never replaced: the rename fails on one that has files.
-func publishEvidence(parent *os.Root, name string, files []evidenceFile) (err error) {
+// is never replaced: the rename fails on one that has files. It returns the
+// files with the name each one took. The file system decides whether a name is
+// free (it can fold case, or two forms of one letter), and a file that finds no
+// name is refused alone. Without any file there is no folder.
+func publishEvidence(parent *os.Root, name string, files []evidenceFile) (kept []evidenceFile, refused []evidenceRefusal, err error) {
 	stage := core.ReportEvidenceStageName(rand.Text())
 	if err := parent.Mkdir(stage, 0o700); err != nil {
-		return err
+		return nil, nil, err
 	}
+	published := false
 	defer func() {
-		if err != nil {
+		if !published {
 			_ = parent.RemoveAll(stage)
 		}
 	}()
+	// The index has its own name, which no kept file can take.
+	taken := map[string]bool{core.ReportEvidenceIndex: true}
 	index := strings.Builder{}
 	for _, file := range files {
-		target := filepath.Join(stage, filepath.FromSlash(file.kept))
-		if err := parent.MkdirAll(filepath.Dir(target), 0o700); err != nil {
-			return err
+		out, taking, err := createEvidenceFile(parent, stage, file, taken)
+		if err != nil {
+			refused = append(refused, evidenceRefusal{file.cited, "it found no free name beside the report (" + err.Error() + ")"})
+			continue
 		}
-		if err := writeEvidenceFile(parent, target, file.data); err != nil {
-			return err
+		_, writeErr := out.Write(file.data)
+		if err := errors.Join(writeErr, out.Close()); err != nil {
+			return nil, nil, err
 		}
+		file.kept = taking
+		taken[strings.ToLower(taking)] = true
+		kept = append(kept, file)
 		index.WriteString(file.cited + "\t" + file.kept + "\t" + file.sum + "\n")
 	}
-	if err := writeEvidenceFile(parent, filepath.Join(stage, core.ReportEvidenceIndex), []byte(index.String())); err != nil {
-		return err
+	if len(kept) == 0 {
+		return nil, refused, nil
 	}
-	return parent.Rename(stage, name)
+	out, err := parent.OpenFile(filepath.Join(stage, core.ReportEvidenceIndex), os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
+	if err != nil {
+		return nil, nil, err
+	}
+	_, writeErr := out.WriteString(index.String())
+	if err := errors.Join(writeErr, out.Close()); err != nil {
+		return nil, nil, err
+	}
+	if err := parent.Rename(stage, name); err != nil {
+		return nil, nil, err
+	}
+	published = true
+	return kept, refused, nil
 }
 
-func writeEvidenceFile(parent *os.Root, name string, data []byte) error {
-	file, err := parent.OpenFile(name, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-	if err != nil {
-		return err
+// createEvidenceFile creates a kept file under the first name that is free in
+// taken and on the file system, and returns that name.
+func createEvidenceFile(parent *os.Root, stage string, file evidenceFile, taken map[string]bool) (*os.File, string, error) {
+	cause := errors.New("every name is taken")
+	for _, name := range evidenceNames(file) {
+		if !evidenceNameFree(taken, name) {
+			continue
+		}
+		target := filepath.Join(stage, filepath.FromSlash(name))
+		err := parent.MkdirAll(filepath.Dir(target), 0o700)
+		if err == nil {
+			var out *os.File
+			if out, err = parent.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
+				return out, name, nil
+			}
+		}
+		cause = err
 	}
-	_, writeErr := file.Write(data)
-	return errors.Join(writeErr, file.Close())
+	return nil, "", cause
+}
+
+// WroteEvidence reports whether dir is an evidence folder that wait wrote: a
+// real folder with an index.tsv of the right form.
+func WroteEvidence(dir string) bool {
+	parent, err := os.OpenRoot(filepath.Dir(dir))
+	if err != nil {
+		return false
+	}
+	defer func() { _ = parent.Close() }()
+	_, err = readEvidenceIndex(parent, filepath.Base(dir))
+	return err == nil
 }
 
 // readEvidenceIndex reads the index of a published folder, without content.
@@ -438,7 +594,10 @@ func readEvidenceIndex(parent *os.Root, name string) ([]evidenceFile, error) {
 	out := []evidenceFile{}
 	for _, line := range strings.Split(strings.TrimSuffix(string(raw), "\n"), "\n") {
 		fields := strings.Split(line, "\t")
-		if len(fields) != 3 || !filepath.IsLocal(filepath.FromSlash(fields[1])) || len(fields[2]) != 2*sha256.Size || len(out) == evidenceCountLimit {
+		if len(fields) != 3 {
+			return nil, errors.New(core.ReportEvidenceIndex + ": malformed")
+		}
+		if _, err := hex.DecodeString(fields[2]); err != nil || !filepath.IsLocal(filepath.FromSlash(fields[1])) || len(fields[2]) != 2*sha256.Size || len(out) == evidenceCountLimit {
 			return nil, errors.New(core.ReportEvidenceIndex + ": malformed")
 		}
 		out = append(out, evidenceFile{cited: fields[0], kept: fields[1], sum: fields[2]})
@@ -477,10 +636,14 @@ func mirrorEvidence(from, to *os.Root, report string) error {
 		room -= int64(len(data))
 		files[i].data = data
 	}
-	if err := publishEvidence(to, name, files); err != nil {
+	_, refused, err := publishEvidence(to, name, files)
+	if err != nil {
 		if _, statErr := to.Lstat(name); statErr != nil {
 			return err
 		}
+	}
+	if len(refused) > 0 {
+		return fmt.Errorf("%s: %s", refused[0].cited, refused[0].reason)
 	}
 	return nil
 }

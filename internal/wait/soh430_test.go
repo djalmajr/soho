@@ -32,7 +32,7 @@ func soh430Registry(t *testing.T, sd, owner string) string {
 // the function wait calls: its warning only names the first cited path.
 func soh430Warnings(t *testing.T, agent, text, sd string) []ReportWarning {
 	t.Helper()
-	kept, warnings := settleCopyEvidence(sd, agent, filepath.Join(sd, "reports", "worker.md"), text, platform.Env{"SOHO_NOWRITE": "1"})
+	kept, warnings := settleCopyEvidence(sd, agent, filepath.Join(sd, "reports", "worker.md"), text, &core.Config{}, platform.Env{"SOHO_NOWRITE": "1"}, "")
 	if kept != 0 {
 		t.Fatalf("a settle under SOHO_NOWRITE=1 kept %d files", kept)
 	}

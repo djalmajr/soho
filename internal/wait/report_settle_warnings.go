@@ -704,7 +704,7 @@ func BlockedOwnedWarnings(agent, text string, owned []string) []ReportWarning {
 // warning of a settle that keeps nothing (SOHO_NOWRITE=1); one that keeps
 // the files names what it did not keep (settleCopyEvidence).
 func CopyEvidenceWarnings(agent, text string, rows []core.CopyRow) []ReportWarning {
-	return copyEvidenceWarning(agent, ownCopyCitations(agent, text, rows, platform.Env{}))
+	return copyEvidenceWarning(agent, ownCopyCitations(agent, text, rows, nil))
 }
 
 func copyEvidenceWarning(agent string, citations []evidenceCitation) []ReportWarning {
