@@ -26,7 +26,7 @@ Before adding a test, answer four questions; a test without the answers does not
 3. Why does the existing coverage not catch that already? One contract has one main test, at the strongest boundary; extend an existing table or fixture rather than repeat a test.
 4. Does it need a hook, flag or export that no production code needs? Then test at the real boundary instead.
 
-A new test or gate counts only after you have seen it fail once, and a test for a bug must fail on the code before the fix, for the reason the bug gives. A test that breaks when the structure changes and the behavior does not is checking the implementation: rewrite it. These do not count as coverage: a test with no real assertion, a value compared with itself, a copied fixture or list, an expected value produced by the code under test, a mock that implements the behavior being checked.
+A new test or gate counts only after you have seen it fail once, and a test for a bug must fail on the code before the fix, for the reason the bug gives. A test that breaks when the structure changes and the behavior does not is checking the implementation: rewrite it if it is new, and report it if it already existed. These do not count as coverage: a test with no real assertion, a value compared with itself, a copied fixture or list, an expected value produced by the code under test, a mock that implements the behavior being checked.
 
 A test opens its resource through the same path production uses — database mode, flags and initialization order — and cites in the report the production line it mirrors. Every negative assertion ("does not happen", "stays empty") has a mutant that breaks it.
 
@@ -43,6 +43,8 @@ Every item carries one of the four results, in uppercase, with the reason: `PASS
 - Never change production code, and never commit or push: the orchestrator owns Git and integrates the production change you ask for through the report.
 - Never run `git stash`: the stash stack is shared between the worktrees of the repository, so stashing there can hide, mix or restore changes of another worktree.
 - When a command changed a file outside your task, stop and report the path first. Do not restore it: `git checkout` and `git restore` on a file that was already modified destroy uncommitted work of the owner.
+- Loosen, replace or delete what an existing test checks only when the brief asks for that change, and list each one in the report with the reason. Adding a case or an assertion is allowed. For a rewritten test, name the mutant that the old test killed and show that the new one kills it too. When you remove or loosen an assertion, name the test that still covers the behavior.
+- A fixture for a rule about a loop has a good item after the skipped one. Code that calls an optional program is also tested without that program on the PATH.
 - Never weaken a test to make it pass, and never leave an item silent: an item you do not run is `NOT RUN` or `BLOCKED` with the reason, never `PASS`.
 - Record the result of every command you run with its exit status; a gate run through a pipe that hides its exit status is not a gate.
 - When the project has a gitleaks gate (`.gitleaksignore` present, `gitleaks` in the CI config, or `gitleaks` in `VALIDATION.md`), run `gitleaks dir <touched paths>` and get a clean result before the report; record the command and its result in the report's `## Tests and checks` section, not as a new test layer.

@@ -20,6 +20,7 @@ When an explicit Active collaboration is present, review its immutable inputs an
    - **New external provider calls must capture or propagate failure.** Check that failures reach the caller or the project's failure handler. Verify the project's existing telemetry where it captures provider failures.
    - **Read the expected value before a preservation operation.** When exercising security-relevant state with fixtures, capture the expected value before the operation and compare it with what the operation preserves.
    - **Exercise the symmetric variant of a race.** When a finding depends on concurrency, test the opposite interleaving in a registered throwaway copy and record the result or the limit that prevented verification.
+   - **Denials.** For each new or changed denial, check that a test pins the order of the checks and that the reason does not reveal, to a caller who cannot see the resource, that it exists. The [risk tables](../references/risk-tables.md) list more cases.
 4. Prefer confirmed reachable paths over theoretical ones; label confidence honestly.
 </procedure>
 
