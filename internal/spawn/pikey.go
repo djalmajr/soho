@@ -118,10 +118,8 @@ var piKeyProbeCore = func(env platform.Env, variable string) bool {
 // with --env-drop is absent whatever its source: the drop is applied at
 // exec, after the snapshot, the profile and the login shell.
 func piKeyVariablePresent(o *spawnOptions, env platform.Env, variable string) bool {
-	for _, dropped := range o.envDrop {
-		if dropped == variable {
-			return false
-		}
+	if envDropRemoves(o.envDrop, variable, platform.Current()) {
+		return false
 	}
 	if value := preSpawnEnvOverrides(o)[variable]; value != "" {
 		return true
@@ -183,6 +181,6 @@ func enforcePiKeyPresent(o *spawnOptions, env platform.Env) {
 // refusePiKeyMissing refuses a fresh pi spawn whose declared key variable
 // is absent, with the startup family's exit 7, before any terminal exists.
 func refusePiKeyMissing(o *spawnOptions, env platform.Env, decl piKeyDeclaration) {
-	warnHcStartup(o, env, piKeyMissingRefusal(o, env, decl))
+	warnHcStartup(o, env, o.loginShellSetting.NameKey(piKeyMissingRefusal(o, env, decl)))
 	platform.Die("", 7)
 }

@@ -29,7 +29,7 @@ import (
 var briefSectionHeadings = map[string][]string{
 	"Goal":            {"Goal"},
 	"Expected result": {"Expected result", "Acceptance", "Definition of done"},
-	"Owned files":     {"Owned files", "Owned"},
+	"Owned files":     gittree.OwnedHeadings[:2],
 	"Forbidden":       {"Forbidden", "Non-goals", "Constraints"},
 	"Report":          {"Report"},
 	// SOH-568: Checklist is a recognized section for heading matching and
@@ -41,7 +41,7 @@ var briefSectionHeadings = map[string][]string{
 var briefSectionPortugueseHeadings = map[string][]string{
 	"Goal":            {"Objetivo", "Meta"},
 	"Expected result": {"Resultado esperado", "Critérios de aceitação", "Critérios de aceite", "Pronto quando"},
-	"Owned files":     {"Arquivos"},
+	"Owned files":     gittree.OwnedHeadings[2:],
 	"Forbidden":       {"Proibido", "Proibidos", "Fora do escopo", "Restrições"},
 	"Report":          {"Relatório"},
 	"Checklist":       {"Lista de tarefas"},
@@ -173,34 +173,7 @@ func normalizeBriefHeading(value string) string {
 }
 
 func startsWithHeadingPrefix(title string, prefixes []string, strictBoundary bool) bool {
-	normalizedTitle := normalizeBriefHeading(title)
-	for _, prefix := range prefixes {
-		normalizedPrefix := normalizeBriefHeading(prefix)
-		if normalizedPrefix == "" || !strings.HasPrefix(normalizedTitle, normalizedPrefix) {
-			continue
-		}
-		if !strictBoundary {
-			return true
-		}
-		remainder := strings.TrimLeftFunc(normalizedTitle[len(normalizedPrefix):], isLintWhitespace)
-		if remainder == "" {
-			return true
-		}
-		var r rune
-		for _, first := range remainder {
-			r = first
-			break
-		}
-		if !unicode.IsLetter(r) && !unicode.IsNumber(r) {
-			return true
-		}
-	}
-	return false
-}
-
-func isLintWhitespace(r rune) bool {
-	return r == '\t' || r == '\n' || r == '\v' || r == '\f' || r == '\r' || r == ' ' ||
-		unicode.Is(unicode.Zs, r) || r == '\u2028' || r == '\u2029' || r == '\ufeff'
+	return gittree.HeadingHasPrefix(title, prefixes, strictBoundary)
 }
 
 func briefHeadingTitle(line string) (string, bool) {
@@ -227,6 +200,9 @@ func briefHeadingTitle(line string) (string, bool) {
 // BriefSectionTitleMatches shares the lint and ownership heading rules,
 // including strict Portuguese boundaries and explicitly configured aliases.
 func BriefSectionTitleMatches(title, label string, aliases map[string][]string) bool {
+	if label == "Owned files" {
+		return gittree.OwnedHeadingMatches(title, aliases[label])
+	}
 	return startsWithHeadingPrefix(title, briefSectionHeadings[label], false) ||
 		startsWithHeadingPrefix(title, briefSectionPortugueseHeadings[label], true) ||
 		startsWithHeadingPrefix(title, aliases[label], false)
@@ -669,18 +645,41 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		}
 		result.MissingMessage += finding
 	}
-	for _, v := range verifies {
-		if briefverify.IsUnfilteredSuite(v.Command) {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: Verify line %d runs a whole suite (%s); name the packages or add a -run filter", brief, v.Line, v.Command))
-		}
-		// SOH-730: Verify lines run without a shell, so a quote passes into
-		// the argument itself. Like the whole-suite warning above it only
-		// warns, never refuses, in warn and strict alike (and brief_lint=off
-		// already returned above).
-		if strings.ContainsAny(v.Command, "'\"") {
-			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: Verify line %d quotes an argument (%s); Verify lines run without a shell, so the quotes become part of the argument: remove them", brief, v.Line, v.Command))
+	lintVerifyCommands := func(kind string, lines []briefverify.Verify) {
+		for _, v := range lines {
+			if briefverify.IsUnfilteredSuite(v.Command) {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: %s line %d runs a whole suite (%s); name the packages or add a -run filter", brief, kind, v.Line, v.Command))
+			}
+			// SOH-730: Verify lines run without a shell, so a quote passes into
+			// the argument itself. Like the whole-suite warning above it only
+			// warns, never refuses, in warn and strict alike (and brief_lint=off
+			// already returned above).
+			if strings.ContainsAny(v.Command, "'\"") {
+				result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: %s line %d quotes an argument (%s); %s lines run without a shell, so the quotes become part of the argument: remove them", brief, kind, v.Line, v.Command, kind))
+			}
 		}
 	}
+	lintVerifyCommands("Verify", verifies)
+	// SOH-944: a Hard verify: line has the same faults and warnings. A
+	// read-only role never runs it, and a hard check must not be ignored in
+	// silence, so there each line is a fault of its own.
+	hardVerifies, malformedHard := briefverify.ParseHard(body)
+	hardFaults := []string{}
+	for _, m := range malformedHard {
+		hardFaults = append(hardFaults, fmt.Sprintf("malformed Hard verify line %d: %s", m.Line, m.Reason))
+	}
+	if options.ReadOnly {
+		for _, v := range hardVerifies {
+			hardFaults = append(hardFaults, fmt.Sprintf("Hard verify line %d never runs for a read-only role; use an edit role or remove it", v.Line))
+		}
+	}
+	for _, fault := range hardFaults {
+		if result.MissingMessage != "" {
+			result.MissingMessage += "; "
+		}
+		result.MissingMessage += fault
+	}
+	lintVerifyCommands("Hard verify", hardVerifies)
 	// SOH-718: a read-only role asked to run a state-changing command is
 	// warned, never refused, in warn and strict alike; brief_lint=off
 	// silences it above like the other findings.
@@ -757,22 +756,28 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// lint tree (one `git ls-files` listing, argv only). One candidate is an
 	// informative warning line, never a refusal; zero or several candidates
 	// are a fault on the MissingMessage channel (warn warns, strict
-	// refuses). Without a known tree, or when git cannot list it, the
-	// warnings stay as they were: one os.Stat per bare name at the root.
+	// refuses), and so is an item that is not one path with an optional note
+	// (SOH-961), judged even without a tree. When git cannot list the tree,
+	// the bare-name check is one os.Stat per name at the root; without a
+	// known tree there is none.
 	ownedLines := ownedBriefSectionLines(body, aliases)
-	if lintTree != "" {
-		ownedWarnings, ownedFaults := ownedItemLintWarnings(brief, lintTree, ownedLines, env)
-		result.Warnings = append(result.Warnings, ownedWarnings...)
-		for _, fault := range ownedFaults {
-			if options.ReadOnly || options.PathsOnly {
-				result.Warnings = append(result.Warnings, fault)
-			} else {
-				if result.MissingMessage != "" {
-					result.MissingMessage += "; "
-				}
-				result.MissingMessage += fault
+	ownedWarnings, ownedFaults := ownedItemLintWarnings(brief, lintTree, ownedLines, env)
+	result.Warnings = append(result.Warnings, ownedWarnings...)
+	for _, fault := range ownedFaults {
+		if options.ReadOnly || options.PathsOnly {
+			result.Warnings = append(result.Warnings, fault)
+		} else {
+			if result.MissingMessage != "" {
+				result.MissingMessage += "; "
 			}
+			result.MissingMessage += fault
 		}
+	}
+	if heading := gittree.OwnedUnreadHeading(body, aliases["Owned files"]); heading != "" {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: the heading '%s' is not read as the Owned files section; if it lists what this worker may edit, title it 'Owned files' (in an amendment, that section replaces the scope of the task)", brief, heading))
+	}
+	for _, finding := range gittree.OwnedLooseLineFindings(body, aliases["Owned files"]) {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: Owned files: %s", brief, finding))
 	}
 	if options.PathsOnly {
 		// SOH-748: an amendment keeps the original brief's scope, but the
@@ -947,6 +952,12 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		if !found || value == "" {
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has Type: review and no 'Baseline: <ref>' line: nothing tells the reviewer which behavior is already on the base", brief))
 		}
+	}
+	// SOH-970: strict refuses this warning, so it also joins UnseenPaths, the
+	// list its callers refuse from.
+	if message := lintBaselineAncestry(brief, body, options, env); message != "" {
+		result.Warnings = append(result.Warnings, message)
+		result.UnseenPaths = append(result.UnseenPaths, message)
 	}
 	// SOH-623 (stage c2): a malformed Read-only: line, or one naming a path
 	// the brief owns, joins the fault list — warn warns, strict refuses —
@@ -1423,39 +1434,15 @@ func unseenPathWarningsWithEnv(brief, body, workerCwd string, roots []string, en
 	return out
 }
 
-// ownedBriefSectionLines returns the fenced-filtered lines of the brief's
-// Owned files section, using the same heading aliases as the other lint
-// checks. A negative Owned label is kept out by OwnedSectionLines.
+// ownedBriefSectionLines returns the items of the brief's Owned files section
+// as every reader counts them (gittree.OwnedLines), or nil when the brief has
+// no such section.
 func ownedBriefSectionLines(body string, aliases map[string][]string) []string {
-	lines := strings.Split(body, "\n")
-	fenced := briefFenceMask(lines)
-	start, level := -1, 0
-	for i, line := range lines {
-		if fenced[i] {
-			continue
-		}
-		title, ok := briefHeadingTitle(line)
-		if !ok || !BriefSectionTitleMatches(title, "Owned files", aliases) {
-			continue
-		}
-		start, level = i, briefHeadingLevel(line)
-		break
-	}
-	if start < 0 {
+	lines, found := gittree.OwnedLines(body, aliases["Owned files"])
+	if !found {
 		return nil
 	}
-	end := len(lines)
-	for i := start + 1; i < len(lines); i++ {
-		if fenced[i] {
-			continue
-		}
-		if _, ok := briefHeadingTitle(lines[i]); ok && briefHeadingLevel(lines[i]) <= level {
-			end = i
-			break
-		}
-	}
-	filtered, _ := OwnedSectionLines(lines[start+1 : end])
-	return filtered
+	return lines
 }
 
 func briefHeadingLevel(line string) int {
@@ -1490,7 +1477,25 @@ func ownedItemLintWarnings(brief, tree string, input []string, env platform.Env)
 	// is anchored by a path at its start; a backticked name inside a
 	// parenthesized note (or after prose) is not a path item.
 	messages := gittree.OwnedItemLintMessagesAnchored(lines, tree)
-	bareNames := gittree.OwnedBareNamesAnchored(lines, tree)
+	// SOH-961 and SOH-924: an item that is not one path with an optional
+	// note after an em dash. A name the finding already resolved against the
+	// folder of the item's first path gets no second, root-relative message.
+	var bareNames []string
+	for _, line := range lines {
+		finding, resolved := gittree.OwnedItemFinding(line, tree)
+		if finding != "" {
+			faults = append(faults, fmt.Sprintf("brief %s: Owned files: %s", brief, finding))
+		}
+		for _, name := range gittree.OwnedBareNamesAnchored([]string{line}, tree) {
+			if !containsString(resolved, name) && !containsString(bareNames, name) {
+				bareNames = append(bareNames, name)
+			}
+		}
+	}
+	if tree == "" {
+		// Without a known tree only the shape of an item can be judged.
+		return nil, faults
+	}
 	warnings = make([]string, 0, len(messages)+len(bareNames))
 	for _, message := range messages {
 		warnings = append(warnings, fmt.Sprintf("brief %s: Owned files item %s", brief, message))
@@ -1956,38 +1961,10 @@ func scopeOwnedCovers(item, found string) bool {
 	return false
 }
 
-// scopeOwnedMatch mirrors gittree's unexported diffOwnedMatch, the Owned
-// pattern matcher of the audit: the pattern covers the path segment by
-// segment, each pattern segment globs with filepath.Match, "**" spans any
-// number of segments and a trailing slash makes the pattern a directory
-// covering its children.
+// scopeOwnedMatch is the audit's own pattern matcher, so the scope check and
+// the settled audit cover the same files.
 func scopeOwnedMatch(pattern, file string) bool {
-	directory := strings.HasSuffix(pattern, "/")
-	parts, names := strings.Split(strings.TrimSuffix(pattern, "/"), "/"), strings.Split(file, "/")
-	type state struct{ part, name int }
-	memo := map[state]bool{}
-	visited := map[state]bool{}
-	var match func(int, int) bool
-	match = func(i, j int) bool {
-		key := state{i, j}
-		if visited[key] {
-			return memo[key]
-		}
-		visited[key] = true
-		result := false
-		switch {
-		case i == len(parts):
-			result = j == len(names) && !directory || j < len(names) && directory
-		case parts[i] == "**":
-			result = match(i+1, j) || j < len(names) && match(i, j+1)
-		case j < len(names):
-			matched, err := filepath.Match(parts[i], names[j])
-			result = err == nil && matched && match(i+1, j+1)
-		}
-		memo[key] = result
-		return result
-	}
-	return match(0, 0)
+	return gittree.OwnedPathCovers(pattern, file)
 }
 
 // scopeListPaths renders the outside-Owned list: up to 10 paths joined with
@@ -2130,7 +2107,6 @@ func readOnlyPathValue(value string) (string, string) {
 }
 
 var readOnlyBulletRE = regexp.MustCompile(`^\s*(?:[-*+]|\d+[.)])\s+`)
-var readOnlyQuotedRE = regexp.MustCompile("`([^`\\r\\n]+)`")
 
 // readOnlyOwnedToken normalizes one Owned token before the Read-only
 // overlap check the way a declared Read-only path is normalized (review
@@ -2175,9 +2151,6 @@ func readOnlyOwnedToken(raw, lintTree string) string {
 // Read-only lines: one per malformed line and one per well-formed path
 // an Owned files item covers (the path itself, a path inside an Owned
 // directory, or a glob match — the scope check's own coverage rule).
-// Both the bulleted items the scope reader counts and the plain section
-// lines contribute their normalized paths, so an unbulleted Owned section
-// overlaps the same way.
 func readOnlyLintFindings(brief, body string, aliases map[string][]string, lintTree string) []string {
 	lines := ReadOnlyLines(body)
 	if len(lines) == 0 {
@@ -2195,32 +2168,6 @@ func readOnlyLintFindings(brief, body string, aliases map[string][]string, lintT
 	}
 	for _, item := range scopeOwnedItems(body, aliases, lintTree) {
 		addOwned(item)
-	}
-	// The scope reader counts bulleted items through the lint's anchored
-	// reader; a plain (unbulleted) Owned section line contributes its
-	// paths through the shared OwnedItemPaths reader (backticked spans
-	// included), or its plain path-shaped tokens when it has no span.
-	for _, line := range ownedBriefSectionLines(body, aliases) {
-		if readOnlyBulletRE.MatchString(line) {
-			continue
-		}
-		item := strings.TrimSpace(line)
-		if item == "" {
-			continue
-		}
-		var tokens []string
-		if matches := readOnlyQuotedRE.FindAllStringSubmatch(item, -1); len(matches) > 0 {
-			quoted := make([]string, 0, len(matches))
-			for _, m := range matches {
-				quoted = append(quoted, m[1])
-			}
-			tokens = gittree.OwnedItemPaths(item, quoted, lintTree, nil)
-		} else {
-			tokens = gittree.OwnedPlainPaths(item)
-		}
-		for _, p := range tokens {
-			addOwned(p)
-		}
 	}
 	var out []string
 	for _, line := range lines {

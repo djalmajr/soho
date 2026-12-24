@@ -17,12 +17,14 @@ func ownedLabelValue(value, labelEmphasis string) string {
 	return gittree.OwnedLabelValue(value, labelEmphasis)
 }
 
-// OwnedSectionLines filters one Owned section, retaining its line positions.
-// A negative label excludes itself and subsequent lines until a positive label;
-// fenced lines never contribute or change the state.
+// OwnedSectionLines reduces the lines of one Owned section to its list items,
+// retaining the line positions (gittree.OwnedItemLines). A negative label
+// excludes itself and subsequent lines until a positive label; fenced lines
+// never contribute or change the state.
 func OwnedSectionLines(lines []string) ([]string, []bool) {
 	mask := briefFenceMask(lines)
-	return gittree.OwnedSectionLinesWithMask(lines, mask), mask
+	items, _ := gittree.OwnedItemLines(lines, gittree.OwnedSectionLinesWithMask(lines, mask), mask)
+	return items, mask
 }
 
 func hasForbiddenLabel(body string) bool {

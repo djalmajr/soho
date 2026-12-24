@@ -29,7 +29,8 @@ func cmdReleaseOrAccept(command string, argv []string, ctx *core.Config, env pla
 // does, writes the acceptance record, then closes the worker through the
 // release --close path (or keeps it open with --keep <reason>). It never
 // waits: a report that is not complete yet exits 9 before anything is
-// written or closed.
+// written or closed, and one whose Hard verify: check did not pass exits 16
+// the same way (SOH-944).
 func cmdAccept(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	agent, keep, keepSet := "", "", false
 	for i := 0; i < len(argv); i++ {
@@ -57,6 +58,8 @@ func cmdAccept(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		core.DieFriction("accept: give an agent name", 2, frictionLogPath, "accept")
 	}
 
+	refuseSelfTarget("accept", agent, core.StateDirPath(ctx, env, cwd), env)
+
 	inRoster, complete := acceptReportComplete(ctx, env, cwd, agent)
 	if inRoster && !complete {
 		platform.Die(fmt.Sprintf("accept: %s has no complete report yet; arm soho wait %s --wake", agent, agent), 9)
@@ -70,6 +73,9 @@ func cmdAccept(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	platform.Stdout = io.MultiWriter(previous, &captured)
 	defer func() { platform.Stdout = previous }()
 	code := waitpkg.CmdWaitWithGuardOrigin([]string{agent}, ctx, env, cwd, snapshotOriginMatchesContext)
+	if code == waitpkg.HardVerifyExit {
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: accept: '%s' is not accepted: a Hard verify line did not pass; %s\n", agent, waitpkg.HardVerifyNext(agent, acceptHardFailed(captured.String(), agent)))
+	}
 	if code != 0 {
 		return code
 	}
@@ -140,6 +146,28 @@ func acceptSettledReport(output, agent string) string {
 		}
 	}
 	return ""
+}
+
+// acceptHardFailed reads the status and the reason of each hard_failed item
+// out of the done JSON line wait printed for agent.
+func acceptHardFailed(output, agent string) [][2]string {
+	failed := [][2]string{}
+	for _, line := range strings.Split(output, "\n") {
+		var parsed struct {
+			Agent      string `json:"agent"`
+			HardFailed []struct {
+				Status string `json:"status"`
+				Reason string `json:"reason"`
+			} `json:"hard_failed"`
+		}
+		if json.Unmarshal([]byte(line), &parsed) != nil || parsed.Agent != agent {
+			continue
+		}
+		for _, item := range parsed.HardFailed {
+			failed = append(failed, [2]string{item.Status, item.Reason})
+		}
+	}
+	return failed
 }
 
 // writeAcceptanceRecord writes <state>/accepted/<agent> atomically: one

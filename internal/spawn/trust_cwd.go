@@ -67,6 +67,9 @@ func trustRootPath(root string, env platform.Env, owned func(os.FileInfo) bool) 
 	if home == "" {
 		home = env.Get("USERPROFILE")
 	}
+	if home == "" {
+		home = trustUserHome(env)
+	}
 	home, err := filepath.EvalSymlinks(home)
 	if err != nil || !filepath.IsAbs(home) {
 		return "", "cannot resolve home directory"
@@ -86,6 +89,22 @@ func trustRootPath(root string, env platform.Env, owned func(os.FileInfo) bool) 
 		return "", "repository root is not owned by the current user"
 	}
 	return root, ""
+}
+
+// trustUserHome is the operating system's home of the user, the fallback of
+// platform.HomeDir when the environment names none (--env-drop HOME), or ""
+// when there is none: the check then refuses the root instead of ending the
+// spawn.
+func trustUserHome(env platform.Env) (home string) {
+	defer func() {
+		if value := recover(); value != nil {
+			if _, ok := value.(*platform.ExitError); !ok {
+				panic(value)
+			}
+			home = ""
+		}
+	}()
+	return platform.HomeDir(platform.Current(), env)
 }
 
 func trustWithin(parent, child string) bool {

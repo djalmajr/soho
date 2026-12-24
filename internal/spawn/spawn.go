@@ -622,12 +622,13 @@ func ResolvedRoleKind(role string, ctx *core.Config, env platform.Env, cwd strin
 
 // ResolveSpawnEffort resolves the configured effort for a worker of a known kind.
 func ResolveSpawnEffort(role, lane, kind string, _ int, ctx *core.Config, env platform.Env, cwd, model string) string {
-	return clampResolvedEffort(core.ConfiguredRoleEffort(role, lane, kind, ctx, env, cwd), kind, model, ctx, env)
+	return clampResolvedEffort(core.ConfiguredRoleEffort(role, lane, kind, ctx, env, cwd), kind, model, ctx, env, env)
 }
 
 // legacyLaneSessionEffort preserves the original precedence for roster rows
-// written before opening effort was recorded.
-func legacyLaneSessionEffort(role, lane, kind string, kindLayer int, ctx *core.Config, env platform.Env, cwd, model string) string {
+// written before opening effort was recorded. The limit of a codex model comes
+// from the catalog of the account the row records.
+func legacyLaneSessionEffort(role, lane, kind string, kindLayer int, ctx *core.Config, env platform.Env, cwd, model string, fields []string) string {
 	effort := ""
 	if lane != "" {
 		layer := kindLayer
@@ -644,14 +645,14 @@ func legacyLaneSessionEffort(role, lane, kind string, kindLayer int, ctx *core.C
 			effort = core.FmGet(file, "effort")
 		}
 	}
-	return clampResolvedEffort(effort, kind, model, ctx, env)
+	return clampResolvedEffort(effort, kind, model, ctx, env, LiveWorkerEnv(env, kind, fields))
 }
 
-func clampResolvedEffort(effort, kind, model string, ctx *core.Config, env platform.Env) string {
+func clampResolvedEffort(effort, kind, model string, ctx *core.Config, env, catalogEnv platform.Env) string {
 	if text.HasWord(strings.Join(core.EffortLadder, " "), effort) {
 		effort = kinds.ClampTo(kinds.ClampTo(effort, kinds.KindEffortCeiling(kind)), core.Cfg(ctx, "max_effort", "", env))
 		if kind == "codex" {
-			effort = kinds.ClampTo(effort, kinds.CodexEffortCeiling(model, env))
+			effort = kinds.ClampTo(effort, kinds.CodexEffortCeiling(model, catalogEnv))
 		}
 	}
 	return effort
@@ -663,6 +664,12 @@ func clampResolvedEffort(effort, kind, model string, ctx *core.Config, env platf
 // warns when it is already at the cap. The returned spec still goes through
 // the kind's normal model resolution before argv and the roster see it.
 func ChooseSpawnModel(flagModel string, res core.RoleSettings, ctx *core.Config, env platform.Env, cwd, kind, effort string, warn func(string, *core.Config, platform.Env, string)) (string, string) {
+	return chooseSpawnModel(flagModel, res, ctx, env, env, cwd, kind, effort, warn)
+}
+
+// chooseSpawnModel resolves the models with catalogEnv, the environment of the
+// worker's account, and reads the configuration and the roster with env.
+func chooseSpawnModel(flagModel string, res core.RoleSettings, ctx *core.Config, env, catalogEnv platform.Env, cwd, kind, effort string, warn func(string, *core.Config, platform.Env, string)) (string, string) {
 	capN, capped := core.ModelCap(ctx, env)
 	lane := res.Lane
 	if models := res.LaneModels; len(models) > 0 {
@@ -672,7 +679,7 @@ func ChooseSpawnModel(flagModel string, res core.RoleSettings, ctx *core.Config,
 		counts := core.LiveModelCounts(ctx, env, cwd)
 		full := make([]string, 0, len(models))
 		for _, spec := range models {
-			resolved, _ := kinds.ResolveModel(kind, spec, effort, env, func(string) {})
+			resolved, _ := kinds.ResolveModel(kind, spec, effort, catalogEnv, func(string) {})
 			count := counts[resolved]
 			if count < capN {
 				return spec, "list"
@@ -683,7 +690,7 @@ func ChooseSpawnModel(flagModel string, res core.RoleSettings, ctx *core.Config,
 	}
 	spec, choice := modelForRequest(flagModel, res)
 	if spec != "" && capped {
-		resolved, _ := kinds.ResolveModel(kind, spec, effort, env, func(string) {})
+		resolved, _ := kinds.ResolveModel(kind, spec, effort, catalogEnv, func(string) {})
 		if count := core.LiveModelCounts(ctx, env, cwd)[resolved]; count >= capN {
 			warn(fmt.Sprintf("spawn: model '%s' already has %d live workers (model_cap %d)", resolved, count, capN), ctx, env, "spawn")
 		}
@@ -1203,6 +1210,7 @@ type spawnOptions struct {
 	launchProfile      kinds.LaunchProfile
 	nativeArgsSnapshot string
 	loginShell         string
+	loginShellSetting  core.LoginShellSetting // the login_shell key that decided loginShell
 	// hooksOff is the resolved worker.hooks_off value (SOH-633), "" when
 	// absent or invalid; the fresh start wraps it as SOHO_HOOKS_OFF.
 	hooksOff string
@@ -1396,17 +1404,17 @@ func CmdSpawn(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 }
 
 func cmdSpawnWithHcStarter(argv []string, ctx *core.Config, env platform.Env, cwd string, startHC func(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string)) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHC, false, false)
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHC, false, false, false)
 }
 
 // PreflightFreshSpawn observes the same preparation as a real spawn, without
 // allocating or retiring worker state. Admission is not a reservation: the
 // actual spawn must prepare and validate again after release.
 func PreflightFreshSpawn(argv []string, ctx *core.Config, env platform.Env, cwd string) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, false)
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, false, false)
 }
 
-func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd string, startHC func(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string), admissionOnly, reopenName bool) {
+func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd string, startHC func(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string), admissionOnly, reopenName, reopenKindAsked bool) {
 	callerGatePhase := false
 	if admissionOnly {
 		defer func() {
@@ -1613,9 +1621,19 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	warnBeforeAdmission(func() { warnDistributedKind(o.role, res); warnDroppedConfigDir(res, ctx, env, warn) })
 	// R316: login_shell=on starts a native worker through the caller's login
-	// shell. Refused here, before any warning, reuse or terminal; the roster
-	// and the JSON keep the agent's own argv.
-	o.loginShell = resolveLoginShell(ctx, env, kind)
+	// shell. Refused here, before any reuse or terminal; the roster and the
+	// JSON keep the agent's own argv. login_shell.<kind> decides first, and a
+	// general on that the kind cannot use only warns.
+	loginShell, loginShellWarning, loginShellSetting := resolveLoginShell(ctx, env, kind, func() string {
+		if reopenName && !reopenKindAsked && res.KindFrom == "flag" {
+			return "the reopened worker"
+		}
+		return core.RoleKindOrigin(o.role, res, ctx, env, cwd)
+	})
+	o.loginShell, o.loginShellSetting = loginShell, loginShellSetting
+	if loginShellWarning != "" {
+		warnBeforeAdmission(func() { warn(loginShellWarning, ctx, env, "spawn") })
+	}
 	o.hooksOff = core.WorkerHooksOff(ctx, o.role, env)
 	// SOH-781: worker.path_prepend prepends absolute directories to the
 	// native worker's PATH at exec. Resolved and validated here, before any
@@ -1732,10 +1750,14 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			guardOMPReuseName(svc, reuseDir, o, env, cwd)
 		}
 	}
+	// SOH-981: the model and effort of a codex launch come from the catalog of
+	// the account the worker gets, not from the caller's.
+	catalogEnv := codexSpawnModelEnv(&o, kind, env)
 	request := newLaneReuseRequest(o, res, reuseDir, native, ctx, env, cwd)
+	request.catalogEnv = catalogEnv
 	request.ompLegacy = svc.Legacy
 	modelSpec, modelChoice := modelForRequest(flagModel, res)
-	request.model, _ = kinds.ResolveModel(kind, modelSpec, o.effort, codexSpawnModelEnv(env, kind, o.configDir), func(string) {})
+	request.model, _ = kinds.ResolveModel(kind, modelSpec, o.effort, catalogEnv, func(string) {})
 	var plan laneSpawnPlan
 	var capacity core.WorkerCapacity
 	var refuseParts []string
@@ -1785,7 +1807,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 		canStart := env.Get("SOHO_TRANSPORT") != "hc" || kinds.NativeStatusSupported(kind, nativeProfile)
 		if opens && canStart && len(refuseParts) == 0 && !capacity.Full {
-			modelSpec, modelChoice = ChooseSpawnModel(flagModel, res, ctx, codexSpawnModelEnv(env, kind, o.configDir), cwd, kind, request.effort, warn)
+			modelSpec, modelChoice = chooseSpawnModel(flagModel, res, ctx, env, catalogEnv, cwd, kind, request.effort, warn)
 		}
 	}
 	if len(res.LaneModels) != 0 {
@@ -1793,21 +1815,21 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	o.model = modelSpec
 	if modelSpec != "" {
-		o.model, _ = kinds.ResolveModel(kind, modelSpec, o.effort, codexSpawnModelEnv(env, kind, o.configDir), func(msg string) {
+		o.model, _ = kinds.ResolveModel(kind, modelSpec, o.effort, catalogEnv, func(msg string) {
 			warnBeforeAdmission(func() { Warn(msg+"; check "+sources.changeSetting("model", o.role, res), ctx, env, "spawn") })
 		})
 	}
 	if kind == "codex" && o.effort != "" {
-		mc := kinds.CodexEffortCeiling(o.model, codexSpawnModelEnv(env, kind, o.configDir))
+		mc := kinds.CodexEffortCeiling(o.model, catalogEnv)
 		if kinds.EffortRank(o.effort) > kinds.EffortRank(mc) {
-			if kinds.CodexModelCeiling(o.model, codexSpawnModelEnv(env, kind, o.configDir)) != "" {
+			if kinds.CodexModelCeiling(o.model, catalogEnv) != "" {
 				warn(fmt.Sprintf("codex model %s supports up to '%s'; effort '%s' clamped (requested by %s)", o.model, mc, o.effort, sources.changeSetting("effort", o.role, res)), ctx, env, "spawn")
 			} else {
 				label := o.model
 				if label == "" {
 					label = "(CLI default)"
 				}
-				warn(fmt.Sprintf("codex model %s is not in ~/.codex/models_cache.json; effort '%s' clamped to '%s' (requested by %s)", label, o.effort, mc, sources.changeSetting("effort", o.role, res)), ctx, env, "spawn")
+				warn(fmt.Sprintf("codex model %s is not in %s; effort '%s' clamped to '%s' (requested by %s)", label, codexCatalogLabel(catalogEnv), o.effort, mc, sources.changeSetting("effort", o.role, res)), ctx, env, "spawn")
 			}
 			o.effort = mc
 		}
@@ -2234,7 +2256,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		// The query also gets the absolute worker executable this spawn
 		// resolved, so the Core's own PATH cannot divert it to a different
 		// harness than the one the worker runs.
-		outcome := grokWorkerCatalogWithEnv(svc, o.pane, created, o.cwd, sd, env, o.loginShell, o.envDrop, o.workerExe, effectivePreSpawnEnv(env, &o))
+		outcome := grokWorkerCatalogWithEnv(svc, o.pane, created, o.cwd, sd, env, o.loginShell, o.envDrop, o.workerExe, preSpawnEnvOverrides(&o))
 		if message := kinds.GrokEffortCatalogWarning(o.model, o.effort, outcome); message != "" {
 			warn(message, ctx, env, "spawn")
 		}
@@ -2573,7 +2595,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	if kind == "fx" && env.Get("SOHO_TRANSPORT") == "hc" && !blocked {
 		reply := svc.Runtime.Read(context.Background(), transport.Target{ID: o.pane}, transport.Read{Source: "visible"}, transport.Call{})
 		if ev := startup.EvaluateFxSignIn(reply.Value, reply.Err == nil && reply.Valid); ev.Refuses() {
-			Warn(fxSignInScreenWarning(o.name), ctx, env, "spawn")
+			Warn(o.loginShellSetting.NameKey(fxSignInScreenWarning(o.name)), ctx, env, "spawn")
 		}
 	}
 	contextWindow := ""
@@ -3316,7 +3338,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 						_ = pishutdown.DiscardLaunch(o.registryDir, rep.Value)
 					}
 					managed = nil
-					warnHcStartup(o, env, piKeyStartupRefusal(o))
+					warnHcStartup(o, env, o.loginShellSetting.NameKey(piKeyStartupRefusal(o)))
 					_, _ = fmt.Fprint(platform.Stdout, o.outputText(screen.Value))
 					platform.Die("", 7)
 				}
@@ -3345,7 +3367,8 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 				// unverified. The refusal runs before the worker-exit join
 				// so it leaves no live registration behind.
 				o.modelCheckRan = true
-				check := verifyOpenCodeStartModel(svc.Runtime, env, rep.Value, o.cwd, kinds.OpenCodeLaunchModel(o.model, o.effort), startAt, openCodeStartDeadline(startAt, o.timeout))
+				accountEnv := workerLaunchEnv(o, kind, env)
+				check := verifyOpenCodeStartModel(svc.Runtime, accountEnv, rep.Value, o.cwd, kinds.OpenCodeLaunchModel(o.model, o.effort), startAt, openCodeStartDeadline(startAt, o.timeout))
 				switch check.state {
 				case openCodeModelMismatch:
 					closed := svc.Runtime.Close(context.Background(), transport.Target{ID: rep.Value}, transport.Call{})
@@ -3355,10 +3378,10 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 						discardWorkerExit(o.registryDir, workerSession)
 						workerSession = nil
 					}
-					warnHcStartup(o, env, openCodeModelMismatchMessage(o.name, o.model, check.effective, env))
+					warnHcStartup(o, env, openCodeModelMismatchMessage(o.name, o.model, check.effective, accountEnv))
 					platform.Die("", 7)
 				case openCodeModelUnreadable:
-					warnHcStartup(o, env, openCodeModelUnreadableMessage(o.name, env, check.footer))
+					warnHcStartup(o, env, openCodeModelUnreadableMessage(o.name, accountEnv, check.footer))
 				default:
 					o.modelVerified = true
 					o.effectiveModel = check.effective
@@ -4140,7 +4163,10 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		}
 	}
 	refuseLegacyOpenCodeModel(o, kind, ctx, env, warn)
-	if kind == "grok" && kinds.GrokClaudeHooksRisk(env, platform.ProjectRoot(env, o.cwd)) == kinds.GrokHooksWarn {
+	if !admissionOnly {
+		noteCodexLoginShellAccount(&o, kind, env)
+	}
+	if kind == "grok" && kinds.GrokClaudeHooksRisk(workerLaunchEnv(&o, kind, env), platform.ProjectRoot(env, o.cwd)) == kinds.GrokHooksWarn {
 		warnOnce("grok-claude-hooks", kinds.GrokClaudeHooksWarningText, ctx, env, o.cwd, admissionOnly, warn)
 	}
 	var native string
@@ -4227,19 +4253,10 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		// from mcp_servers.*; a restricted launch turns them off per process,
 		// before the per-server args and whatever the listing returns.
 		args = append(args, "-c", "features.apps=false")
-		// SOH-727: with a config dir the worker reads CODEX_HOME=<config dir>,
-		// so every listing of this spawn (initial, neutral and the override
-		// check, plus codexProjectAbove) runs with that same home. The clone
-		// keeps the caller's environment untouched; without a config dir the
-		// env passes through byte-identical. SOH-860 round 2 (F1): the
-		// listing runs in the worker's effective environment — caller, then
-		// the family, the --env-from snapshot and the profile, the final
-		// start's order — and this explicit flag channel stays above them.
-		mcpEnv := effectivePreSpawnEnv(env, &o)
-		if o.configDir != "" {
-			mcpEnv = mcpEnv.Clone()
-			mcpEnv["CODEX_HOME"] = o.configDir
-		}
+		// Every listing of this spawn (initial, neutral and the override
+		// check, plus codexProjectAbove) runs with the environment the launch
+		// sends (SOH-727, SOH-860, SOH-981).
+		mcpEnv := workerLaunchEnv(&o, kind, env)
 		mcpArgs, ok, reason, stayOn, projectOnly, missing := codexMcpTranslate(mcpEnv, o.cwd, keep)
 		stayOnTail := "they stay on, the others are off"
 		if len(keep) > 0 {
@@ -4295,7 +4312,7 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		}
 	}
 	if kind == "codex" && core.TrustCwdMode(ctx, env) == "on" {
-		root, reason := trustRootEnv(o.cwd, env, trustOwned)
+		root, reason := trustRootEnv(o.cwd, workerLaunchEnv(&o, kind, env), trustOwned)
 		if reason == "" {
 			args = append(args, "-c", trustCwdArgument(root))
 		} else {
@@ -4329,14 +4346,15 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 }
 
 // CmdSpawnReopen starts the replacement worker. Its recorded name does not
-// need the naming advisory for a new name.
-func CmdSpawnReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, false, true)
+// need the naming advisory for a new name. argv always carries --kind;
+// kindAsked tells that the user asked for it, not the recorded worker.
+func CmdSpawnReopen(argv []string, ctx *core.Config, env platform.Env, cwd string, kindAsked bool) {
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, false, true, kindAsked)
 }
 
 // PreflightFreshSpawnReopen checks the replacement without starting a worker.
 func PreflightFreshSpawnReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, true)
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, true, false)
 }
 
 // warnFreshSpawnModelOrigin runs on the fresh-worker path. It states only
@@ -4433,18 +4451,24 @@ func warnHcStartup(o *spawnOptions, env platform.Env, message string) {
 	core.Warn(o.outputText(message), logFile, "spawn")
 }
 
-// codexSpawnModelEnv returns the env for a codex spawn's model resolution
-// and effort-ceiling calls: a clone with CODEX_HOME=<config dir> when the
-// spawn has a resolved config dir (the same clone the MCP listing gets),
-// otherwise the caller's env unchanged. The clone never mutates the
-// caller's environment (SOH-728).
-func codexSpawnModelEnv(env platform.Env, kind, configDir string) platform.Env {
-	if kind != "codex" || configDir == "" {
+// codexSpawnModelEnv returns the environment for a codex spawn's model
+// resolution and effort ceiling: the one its launch sends (SOH-981). Every
+// other kind keeps the caller's: their model lists share one cache file per
+// kind, whatever the account.
+func codexSpawnModelEnv(o *spawnOptions, kind string, env platform.Env) platform.Env {
+	if kind != "codex" {
 		return env
 	}
-	clone := env.Clone()
-	clone["CODEX_HOME"] = configDir
-	return clone
+	return workerLaunchEnv(o, kind, env)
+}
+
+// codexCatalogLabel names the catalog file a codex message is about: the usual
+// spelling for the home folder, the escaped path for another account.
+func codexCatalogLabel(env platform.Env) string {
+	if home := env.Get("CODEX_HOME"); filepath.IsAbs(home) {
+		return text.QuoteControls(filepath.Join(home, "models_cache.json"))
+	}
+	return "~/.codex/models_cache.json"
 }
 
 // staleRosterLinesHook is a nil-by-default test interleaving seam.

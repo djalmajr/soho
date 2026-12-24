@@ -71,7 +71,7 @@ func cmdReviewContext(args []string, env platform.Env, cwd string) int {
 			return fail(err)
 		}
 	}
-	pack, err := reviewctx.Pack(reviewctx.NewRunner(env, repo), repo, base, head)
+	pack, ancestry, err := reviewctx.Pack(reviewctx.NewRunner(env, repo), repo, base, head)
 	if err != nil {
 		return fail(err)
 	}
@@ -80,12 +80,32 @@ func cmdReviewContext(args []string, env platform.Env, cwd string) int {
 		if err != nil {
 			return fail(err)
 		}
+		warnReviewBase("review-context", base, head, ancestry)
 		return 0
 	}
 	if err := writeReviewContextOut(out, pack); err != nil {
 		return fail(err)
 	}
+	warnReviewBase("review-context", base, head, ancestry)
 	return 0
+}
+
+// warnReviewBase prints the one stderr line of a two-point diff whose base is
+// not in the history of its head. The output itself does not change.
+func warnReviewBase(command, base, head string, ancestry reviewctx.Ancestry) {
+	if !ancestry.NotAncestor {
+		return
+	}
+	line := fmt.Sprintf("base %s is not an ancestor of %s: the diff also shows, in reverse, the work that only the base has; ", base, head)
+	switch {
+	case ancestry.MergeBase == "":
+		line += "the two have no common history, so there is no merge base"
+	case ancestry.Others > 0:
+		line += fmt.Sprintf("merge base: %s (one of %d)", ancestry.MergeBase, ancestry.Others+1)
+	default:
+		line += "merge base: " + ancestry.MergeBase
+	}
+	fmt.Fprintf(platform.Stderr, "soho: %s: %s\n", command, text.QuoteControls(line))
 }
 
 // reviewContextCheckOut refuses every existing entry at the destination,

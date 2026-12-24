@@ -199,7 +199,7 @@ brief_max_owned_dirs=3
 # stages (SOH-585). The wait line then carries slice_minutes. Positive integer.
 slice_max_minutes=120
 
-# Verify: lines of an implementer brief (SOH-587). When the wait settles an implementer or critical-implementer report it runs each line in the task's worktree through soho gate (a visible child terminal on native Core) and adds verify (verified | failed | not-run per line) and verify_log to the wait line, once per report. on | warn | off: on warns once per report when a Verify line failed (verify-failed), warns once more that the report and the run disagree when the report admits no partial, env or skipped item (verify-diverged) and counts the failed lines as partial items in the metrics; warn gives only the warnings; off runs nothing. Shell syntax is never run.
+# Verify: lines of an implementer brief (SOH-587). When the wait settles an implementer or critical-implementer report it runs each line in the task's worktree through soho gate (a visible child terminal on native Core) and adds verify (verified | failed | not-run per line) and verify_log to the wait line, once per report. on | warn | off: on warns once per report when a Verify line failed (verify-failed), warns once more that the report and the run disagree when the report admits no partial, env or skipped item (verify-diverged) and counts the failed lines as partial items in the metrics; warn gives only the warnings; off runs nothing. Shell syntax is never run. The Hard verify: lines of a brief run whatever this key says (SOH-944).
 verify=on
 # Seconds each Verify: command may run before it is stopped (not-run
 # (timeout)); positive integer, a larger value runs as 3600.
@@ -371,8 +371,11 @@ footprint_warn_gb=5
 # Total size of the project's `.tmp/` directory at which `doctor` warns. Positive integer, MB (1 MB = 1024^2 bytes); the measurement stops after 2 s or 200000 entries and the warning then says "at least".
 tmp_max_size_mb=2048
 
-# Native transport (transport=hc) only: on = `spawn` starts the worker through the caller's login shell (SHELL: an absolute path to zsh, bash, ksh or sh; not on Windows; not for opencode) so the shell profile runs first, then the agent replaces the shell. Use it when the profile provides the worker's PATH or provider keys. off = the worker starts from Core's own environment. Ignored on the legacy transport.
+# Native transport (transport=hc) only: on = `spawn` starts the worker through the caller's login shell (SHELL: an absolute path to zsh, bash, ksh or sh; not on Windows) so the shell profile runs first, then the agent replaces the shell. Use it when the profile provides the worker's PATH or provider keys. off = the worker starts from Core's own environment. Ignored on the legacy transport.
+# login_shell.<kind>=on|off sets it for one assistant and wins over login_shell whatever layer sets either one: SOHO_LOGIN_SHELL does not win over it either (SOHO_LOGIN_SHELL_<KIND> does). opencode cannot use the login shell: with login_shell=on it starts without it, so keys and PATH entries that only the profile sets do not reach it, and spawn warns until login_shell.opencode=off; login_shell.opencode=on makes spawn exit 2.
 login_shell=off
+# login_shell.pi=on
+# login_shell.opencode=off
 
 # State root: briefs, reports, roster. Relative paths are under the repo root.
 # Must be writable by every worker sandbox (Codex denies .agents/ and .codex/).

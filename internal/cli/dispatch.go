@@ -395,6 +395,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// resolving the command's state path before the baseline position.
 	stateDirExists := frictionLogPath != ""
 	if stateDirExists {
+		// A worker released without --close comes back before anything below
+		// reads its roster row. An amendment has no open task to amend, and a
+		// missing brief is refused below with the worker still released.
+		if info, err := os.Stat(brief); !amend && err == nil && info.Mode().IsRegular() {
+			spawn.AdoptReleasedWorker("dispatch", "nothing was sent", newDispatchServices(env), core.StateDirPath(ctx, env, cwd), agent, ctx, env, cwd)
+		}
 		dispatchLiveRunPreflight(agent, brief, ctx, env, cwd)
 	}
 	// One shared ceiling for every --no-wait wait. The deferred recovery
@@ -761,7 +767,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		core.DieFriction(message, 2, frictionLogPath, "dispatch")
 	}
-	if kind == "codex" && !dispatchNativeArg(at(13), "--no-daemon") && !dispatchNativeArg(at(13), "--remote") && dispatchCodexSupportsNoDaemon(env, cwd) {
+	if kind == "codex" && !dispatchNativeArg(at(13), "--no-daemon") && !dispatchNativeArg(at(13), "--remote") && dispatchCodexSupportsNoDaemon(spawn.LiveWorkerEnv(env, kind, rosterFields), cwd) {
 		fmt.Fprintf(platform.Stderr, "soho: dispatch: '%s' was started without --no-daemon: codex runs its commands through a shared server that may carry another pane's identity, so its procs, copies and send can land in another workspace. Release it with --close and spawn it again\n", agent)
 	}
 	roleFile := core.RoleFile(role, env, cwd)
@@ -800,7 +806,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	guardOMPDispatchPolicy(rosterFields, role, at(3), agent, explicitRole, svc, env, cwd)
 	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, noWait, ctx, env, cwd, writer)
 	warnSecurityBrief(briefRaw, brief, agent, at(3), at(14), cwd, ctx, env)
-	warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, env)
+	warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, spawn.LiveWorkerEnv(env, kind, rosterFields))
 	// The report and the composed prompt follow the state dir only when the
 	// worker can reach it: a sandboxed worker writes inside its own cwd, so
 	// a sandboxed codex (approvals other than unsandboxed) with a non-empty
@@ -915,6 +921,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if reviewGuard.EqualMessage != "" {
 		core.DieFriction(reviewGuard.EqualMessage, 2, frictionLogPath, "dispatch")
 	}
+	if reviewGuard.AncestryMessage != "" {
+		if findings.Mode == "strict" {
+			core.DieFriction(reviewGuard.AncestryMessage+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
+		}
+		core.Warn(reviewGuard.AncestryMessage, frictionLogPath, "dispatch")
+	}
 	if reviewGuard.DirtyMessage != "" {
 		if findings.Mode == "strict" {
 			core.DieFriction(reviewGuard.DirtyMessage+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
@@ -930,6 +942,15 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// state dir, the composed brief, the task file, the sidecar, the pointer
 	// and the send).
 	guardDispatchRounds(briefRaw, sd, agent, kind, role, amend, noWait, ctx, env, cwd, writer)
+	// SOH-944: an amendment inherits the Hard verify: lines of the open task;
+	// one that could not hold them is refused before anything is sent.
+	var hardPrior waitpkg.HardVerifyTask
+	if amend {
+		hardPrior = waitpkg.ReadHardVerifyTask(sd, agent)
+		if refusal := hardPrior.AmendRefusal(role, env, cwd); refusal != "" {
+			core.DieFriction("dispatch: --amend to '"+agent+"': "+refusal+"; nothing was sent", 2, frictionLogPath, "dispatch")
+		}
+	}
 	if timeoutRaw == "" {
 		timeoutRaw = strconv.FormatInt(core.RoleTimeoutMs(role, ctx, env, cwd), 10)
 	}
@@ -1285,7 +1306,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	prompt := composition.Prompt
 	prompt = dispatchReferencePrompt(prompt, briefRaw, role, sd, report, env)
-	prompt = dispatchPreviousPrompt(prompt, briefRaw)
+	prompt = dispatch.OwnedReadingPrompt(dispatchPreviousPrompt(prompt, briefRaw), briefRaw, sd, agent, workerCwd, cwd, amend, priorPointer, ctx, env)
 	if port := core.RosterE2EPort(cols); port != "" {
 		prompt += "\nUse E2E_PORT=" + port + " (already exported in your shell) for any local server or e2e run; never the project's default port.\n"
 	}
@@ -1326,7 +1347,18 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	if composition.AtomicReportPublish {
 		pointer.Set(taskreport.AtomicReportKey, 1)
 	}
+	// SOH-944: the Hard verify: lines are kept in the state folder before the
+	// task is published or sent, so the settle never depends on the brief.
+	hardLines, err := waitpkg.KeepHardVerifyLines(sd, agent, report, prompt, hardPrior)
+	if err != nil {
+		cause := "could not keep the Hard verify lines: " + sanitizeDispatchCause(err.Error())
+		return writeDispatchError(agent, role, kind, composed, report, taskReport, sd, cause, 4, cause+"; nothing was sent", writer)
+	}
+	if hardLines {
+		pointer.Set(waitpkg.HardVerifyKey, 1)
+	}
 	if err := taskreport.WriteTaskReportPointer(sd, agent, pointer); err != nil {
+		waitpkg.DropHardVerifyLines(sd, agent, report)
 		panic(err)
 	}
 	published = true
@@ -1411,7 +1443,11 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			return
 		}
 		equal, dirty := reviewGuardRecheckProbe(reviewGuard, env, reviewGuardProbeWindow(ceiling))
-		if equal == "" && dirty == "" {
+		ancestry := ""
+		if equal == "" {
+			ancestry = reviewGuard.RecheckAncestry(env, reviewGuardProbeWindow(ceiling))
+		}
+		if equal == "" && ancestry == "" && dirty == "" {
 			// SOH-535 amend: the re-probe must not overrun the shared
 			// --no-wait ceiling and then send anyway. Past the deadline this
 			// pre-write boundary takes the shared exit 10, whose recovery
@@ -1420,8 +1456,14 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			return
 		}
 		if equal == "" && findings.Mode != "strict" {
-			core.Warn(dirty, frictionLogPath, "dispatch")
-			reviewGuard.DirtyMessage = dirty
+			if ancestry != "" {
+				core.Warn(ancestry, frictionLogPath, "dispatch")
+				reviewGuard.AncestryMessage = ancestry
+			}
+			if dirty != "" {
+				core.Warn(dirty, frictionLogPath, "dispatch")
+				reviewGuard.DirtyMessage = dirty
+			}
 			ceiling.abort("the review worktree recheck", 10)
 			return
 		}
@@ -1431,6 +1473,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		published = false
 		if equal != "" {
 			core.DieFriction(equal, 2, frictionLogPath, "dispatch")
+		}
+		if ancestry != "" {
+			core.DieFriction(ancestry+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
 		}
 		core.DieFriction(dirty+" (brief_lint=strict)", 2, frictionLogPath, "dispatch")
 	}
@@ -1538,7 +1583,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		var path string
 		switch kind {
 		case "claude":
-			path = svc.Legacy.ClaudeTranscriptPath(context.Background(), transport.Target{ID: agent}).Value
+			path = accountServices(svc, env, kind, rosterFields).Legacy.ClaudeTranscriptPath(context.Background(), transport.Target{ID: agent}).Value
 		case "pi":
 			path = svc.Legacy.PiSessionPath(context.Background(), transport.Target{ID: agent}).Value
 		default:
@@ -2082,21 +2127,34 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				return 0, false
 			}
 			equal, dirty := reviewGuardRecheckProbe(reviewGuard, env, reviewGuardProbeWindow(ceiling))
-			if equal == "" && dirty == "" {
+			ancestry := ""
+			if equal == "" {
+				ancestry = reviewGuard.RecheckAncestry(env, reviewGuardProbeWindow(ceiling))
+			}
+			if equal == "" && ancestry == "" && dirty == "" {
 				if ceiling.softHit("the review worktree recheck") {
 					return notReceivedHeld("no arrival proof before the --no-wait ceiling"), true
 				}
 				return 0, false
 			}
 			if equal == "" && findings.Mode != "strict" {
-				core.Warn(dirty, frictionLogPath, "dispatch")
-				reviewGuard.DirtyMessage = dirty
+				if ancestry != "" {
+					core.Warn(ancestry, frictionLogPath, "dispatch")
+					reviewGuard.AncestryMessage = ancestry
+				}
+				if dirty != "" {
+					core.Warn(dirty, frictionLogPath, "dispatch")
+					reviewGuard.DirtyMessage = dirty
+				}
 				if ceiling.softHit("the review worktree recheck") {
 					return notReceivedHeld("no arrival proof before the --no-wait ceiling"), true
 				}
 				return 0, false
 			}
 			if equal == "" {
+				if ancestry != "" {
+					dirty = ancestry
+				}
 				core.Warn(dirty+" (brief_lint=strict): the retry was suppressed, delivery stays unconfirmed; the prompt may have arrived, so the task state was left in place", frictionLogPath, "dispatch")
 			} else {
 				core.Warn(reviewGuardEqualSuppression(reviewGuard), frictionLogPath, "dispatch")
@@ -3289,6 +3347,11 @@ func writeTaskTitleFile(path, value string) error { return platform.AtomicWrite(
 func writeNotReceivedMarker(path, value string) error { return platform.AtomicWrite(path, value) }
 
 func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *jsonjs.Object, priorSnap []byte) error {
+	// SOH-944: the kept Hard verify: lines of the task that was not sent go
+	// with its pointer; the previous task keeps its own.
+	if refused := pointerCurrent(taskreport.ReadTaskReportPointer(sd, agent)); refused != "" && refused != pointerCurrent(prior) {
+		waitpkg.DropHardVerifyLines(sd, agent, refused)
+	}
 	if prior == nil {
 		_ = os.Remove(taskreport.TaskReportPointerPath(sd, agent))
 	} else {
@@ -3312,6 +3375,16 @@ func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *js
 		return nil
 	}
 	return writeReportPointer(lastPath, string(priorLast))
+}
+
+// pointerCurrent is the current report of a task pointer, or "".
+func pointerCurrent(pointer *jsonjs.Object) string {
+	if pointer == nil {
+		return ""
+	}
+	value, _ := pointer.Get("current")
+	current, _ := value.(string)
+	return current
 }
 
 // dispatchPreviousPrompt attaches a Previous: declaration (SOH-618) to
@@ -3833,7 +3906,7 @@ func emitDispatchResultW(agent, role, kind, composed, report, taskReport, status
 		out.Set("amend", true)
 	}
 	if last != nil {
-		for _, key := range []string{"dialog", "verdict", "findings", "severity", "partial", "verdict_effective", "reference_parity", "test_layers", "validation", "finding_marks", "review_responses", "evidence_references", "env", "decisions", "ruled_out", "idle_alerts", "behavior_changes_omitted"} {
+		for _, key := range []string{"dialog", "hard_failed", "verdict", "findings", "severity", "partial", "verdict_effective", "reference_parity", "test_layers", "validation", "finding_marks", "review_responses", "evidence_references", "env", "decisions", "ruled_out", "idle_alerts", "behavior_changes_omitted", "stale_values"} {
 			if v, ok := last.Get(key); ok {
 				out.Set(key, v)
 			}
@@ -4047,20 +4120,19 @@ var ownershipExclusions = map[string]bool{"nenhum": true, "nenhuma": true, "nao"
 // ("ÁB", "BÁC") is never taken for an identifier. Callers blank the
 // backtick spans first, so an "=" inside a backtick-quoted filename (for
 // example `a=b.go`) is never seen as assignment syntax.
+var ownedBulletRE = regexp.MustCompile(`^\s*(?:[-*+]|\d+[.)])\s+`)
 var ownedSpanRE = regexp.MustCompile("`([^`]+)`")
 var ownedAssignRE = regexp.MustCompile(`(?:^|[^\p{L}\p{N}_])([A-Za-z_][A-Za-z0-9_]*)[ \t\r]*=`)
 
-// ownedAssignmentValues reports, for each backtick span on the line, whether
-// it is the value of an explicit bare ASCII identifier assignment, and
-// whether the line ends on such an assignment still waiting for its
-// backtick-quoted value on the next line. Only whitespace may sit between
-// "=" and the value: a backtick span on the same line ("B = `/base`") or
-// nothing at all ("B =" at end of line, value on the next line). "B == x",
+// ownedAssignmentValues reports, for each backtick span of an item, whether it
+// is the value of an explicit bare ASCII identifier assignment
+// ("B = `/base`"). Only whitespace may sit between "=" and the value; a value
+// on the wrapped next line of the item stands on the same line here. "B == x",
 // "B = /base" (unquoted text) and any "=" inside backticks are not
 // assignments.
-func ownedAssignmentValues(line string) (values []bool, pending bool) {
+func ownedAssignmentValues(line string) []bool {
 	spans := ownedSpanRE.FindAllStringSubmatchIndex(line, -1)
-	values = make([]bool, len(spans))
+	values := make([]bool, len(spans))
 	blanked := make([]byte, len(line))
 	copy(blanked, line)
 	for _, sp := range spans {
@@ -4086,17 +4158,13 @@ func ownedAssignmentValues(line string) (values []bool, pending bool) {
 		for j < len(gap) && (gap[j] == ' ' || gap[j] == '\t' || gap[j] == '\r') {
 			j++
 		}
-		if j == len(gap) {
-			pending = true
-			continue
-		}
-		if gap[j] == '`' {
+		if j < len(gap) && gap[j] == '`' {
 			if k, ok := spanAt(eq + 1 + j); ok {
 				values[k] = true
 			}
 		}
 	}
-	return values, pending
+	return values
 }
 
 func ownedPaths(body string, aliases map[string][]string) []string {
@@ -4104,22 +4172,11 @@ func ownedPaths(body string, aliases map[string][]string) []string {
 }
 
 // ownedPathsIn is ownedPaths with the tree whose root settles an unshaped
-// backticked token and the grammar the caller needs (concrete: below).
+// backticked token and the grammar the caller needs (concrete: below). The
+// items come from the section reader that every reader uses.
 func ownedPathsIn(body string, aliases map[string][]string, tree string, concrete bool) []string {
-	lines := strings.Split(body, "\n")
-	start, level := -1, 0
-	for i, line := range lines {
-		m := regexp.MustCompile(`^(#{1,3}) +(.+)$`).FindStringSubmatch(line)
-		if len(m) == 0 {
-			continue
-		}
-		title := m[2]
-		if dispatch.BriefSectionTitleMatches(title, "Owned files", aliases) {
-			start, level = i, len(m[1])
-			break
-		}
-	}
-	if start < 0 {
+	items, found := gittree.OwnedLines(body, aliases["Owned files"])
+	if !found {
 		return nil
 	}
 	out, seen := []string{}, map[string]bool{}
@@ -4149,33 +4206,14 @@ func ownedPathsIn(body string, aliases map[string][]string, tree string, concret
 		seen[strings.TrimRight(trimmed, "/")] = true
 		out = append(out, trimmed)
 	}
-	pendingValue := false
-	section := lines[start+1:]
-	filtered, fenced := dispatch.OwnedSectionLines(section)
-	for i, raw := range section {
-		if m := regexp.MustCompile(`^(#{1,6}) `).FindStringSubmatch(raw); !fenced[i] && len(m) > 0 && len(m[1]) <= level {
-			break
-		}
-		line := filtered[i]
-		item := strings.TrimSpace(regexp.MustCompile(`^\s*(?:[-*+]|\d+[.)])\s+`).ReplaceAllString(line, ""))
+	for _, line := range items {
+		item := strings.TrimSpace(ownedBulletRE.ReplaceAllString(line, ""))
 		words := strings.Fields(item)
-		if len(words) > 0 && ownershipExclusions[strings.ToLower(words[0])] {
-			pendingValue = false
+		if len(words) == 0 || ownershipExclusions[strings.ToLower(words[0])] {
 			continue
 		}
 		spans := ownedSpanRE.FindAllStringSubmatchIndex(line, -1)
-		skip := make([]bool, len(spans))
-		lineValues, nextPending := ownedAssignmentValues(line)
-		copy(skip, lineValues)
-		if pendingValue {
-			// The pending value must open the very next line: a list item or a
-			// heading line does not take it, so the pending assignment can
-			// neither swallow a real list item nor cross a section heading.
-			if t := strings.TrimLeft(line, " \t\r"); len(t) > 0 && t[0] == '`' && len(spans) > 0 && spans[0][0] == len(line)-len(t) {
-				skip[0] = true
-			}
-		}
-		pendingValue = nextPending
+		skip := ownedAssignmentValues(line)
 		quoted := make([]string, 0, len(spans))
 		for k, m := range spans {
 			if skip[k] {
@@ -4183,7 +4221,7 @@ func ownedPathsIn(body string, aliases map[string][]string, tree string, concret
 			}
 			quoted = append(quoted, line[m[0]+1:m[1]-1])
 		}
-		for _, token := range ownedItemValues(line, item, quoted, len(spans), tree, concrete) {
+		for _, token := range ownedItemValues(item, quoted, len(spans), tree, concrete) {
 			push(token, !concrete && len(spans) > 0)
 		}
 	}
@@ -4996,35 +5034,21 @@ func concreteOwnedPaths(body string, aliases map[string][]string) []string {
 	return ownedPathsIn(body, aliases, "", true)
 }
 
-// ownedItemValues is the value list of one Owned item: the shared grammar
-// for an item with a backticked note (backticked paths, or its first plain
-// token), through gittree.OwnedItemPaths, which applies the lint's anchored
-// rule — a span inside a parenthesized note, or after prose that opens the
-// item, names no path here either — or, with concrete, every remaining backticked span as written and a
-// plain list item as one value, which is the contract ownedPathsIn had on the
-// base. A line without any backticked span keeps the base plain list-item
-// tokenizer, including every path before or after a prose qualifier.
-func ownedItemValues(line, item string, quoted []string, spans int, tree string, concrete bool) []string {
-	if concrete {
-		out := append([]string{}, quoted...)
-		if regexp.MustCompile("^\\s*(?:[-*+]|\\d+[.)])\\s+[^`].*$").MatchString(line) {
-			out = append(out, item)
-		}
-		return out
+// ownedItemValues is the value list of one Owned item. An item with a
+// backticked span goes through gittree.OwnedItemPathsAnchored, the rule of the
+// lint and the audit; an item without one gives every plain path before its
+// note. With concrete, every remaining backticked span counts as written and a
+// plain item is one value, which is the contract ownedPathsIn had on the base.
+func ownedItemValues(item string, quoted []string, spans int, tree string, concrete bool) []string {
+	switch {
+	case concrete && strings.HasPrefix(item, "`"):
+		return quoted
+	case concrete:
+		return append(append([]string{}, quoted...), item)
+	case spans == 0:
+		return gittree.OwnedPlainPaths(item)
 	}
-	if spans == 0 {
-		if regexp.MustCompile(`^\s*(?:[-*+]|\d+[.)])\s+`).MatchString(line) {
-			return gittree.OwnedPlainPaths(item)
-		}
-		return nil
-	}
-	// Bullet items read with the lint's anchored rule, like the audit;
-	// plain section lines keep the wide reader the historical bare-
-	// identifier assignment cases pin (SOH-593/F1).
-	if regexp.MustCompile(`^\s*(?:[-*+]|\d+[.)])\s+`).MatchString(line) {
-		return gittree.OwnedItemPathsAnchored(item, quoted, tree, nil)
-	}
-	return gittree.OwnedItemPaths(item, quoted, tree, nil)
+	return gittree.OwnedItemPathsAnchored(item, quoted, tree, nil)
 }
 
 func splitRunArgs(argv []string) ([]string, []string, bool) {

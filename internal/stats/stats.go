@@ -1119,6 +1119,11 @@ func CmdCollect(args []string, command CommandContext) int {
 		}
 	}
 	core.Warn("no report file yet for '"+agent+"' (expected "+orNone(report)+"); falling back to recent terminal output", logFile, "collect")
+	if !inRoster {
+		if line := wait.ReleasedWorkerLine("collect", agent, ctx, env, cwd); line != "" {
+			fmt.Fprintln(platform.Stderr, line)
+		}
+	}
 	if hcMode {
 		code := collectRecentHC(svc, agent, lines, logFile)
 		if !inRoster {

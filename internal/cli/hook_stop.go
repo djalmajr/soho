@@ -19,6 +19,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/hc"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/sessionmeta"
 	"github.com/djalmajr/soho/internal/transport"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
@@ -110,6 +111,9 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 		stateDir := filepath.Join(core.StateRootPath(&ctx, readEnv, cwd), caller.WorkspaceID)
 		info, err := os.Stat(stateDir)
 		if err != nil || !info.IsDir() {
+			return
+		}
+		if hookCallerReleased(stateDir, caller) {
 			return
 		}
 		rows := core.RosterRows(stateDir)
@@ -392,6 +396,18 @@ func hookCallerInRosterContext(ctx context.Context, env platform.Env, cwd string
 		}
 	}
 	return false
+}
+
+// hookCallerReleased reports whether the caller is a worker that release left
+// open without --close: its terminal has a released-panes row and is not the
+// one in the session's orchestrator record. An unreadable registry or record
+// answers false, so the check goes on as for an orchestrator.
+func hookCallerReleased(stateDir string, caller transport.Caller) bool {
+	if !core.ReleasedPaneInDir(stateDir, caller.PaneID) {
+		return false
+	}
+	record, found, err := (sessionmeta.Store{StateBase: filepath.Dir(stateDir), SessionID: caller.WorkspaceID}).Read()
+	return err == nil && (!found || record.Terminal != caller.PaneID)
 }
 
 func stopHookActiveCollaboration(ctx context.Context, sd, pane, workspace string, env platform.Env) bool {

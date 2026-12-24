@@ -13,6 +13,7 @@ import (
 	"strconv"
 	"strings"
 	"sync"
+	"syscall"
 	"time"
 
 	"github.com/djalmajr/soho/internal/backend"
@@ -70,37 +71,7 @@ func isFinalSymlink(path string) bool {
 // second barrier. The .git refusal is delegated to gitRefusal so the gc
 // variant can reuse it without changing this guard.
 func checkCopyPath(path string, env platform.Env, cwd string) (string, string) {
-	if !filepath.IsAbs(path) {
-		return "", "not an absolute path"
-	}
-	resolved, err := filepath.EvalSymlinks(path)
-	if err != nil {
-		return "", "does not exist"
-	}
-	if isFinalSymlink(path) {
-		return "", "is a symlink"
-	}
-	if isFilesystemRoot(resolved) {
-		return "", "is the filesystem root"
-	}
-	if cause := protectedIdentityRefusal(resolved, env, cwd); cause != "" {
-		return "", cause
-	}
-	if home := mutationCopyHome(env); home != "" && (resolved == home || inside(resolved, home)) {
-		return "", "is HOME or above it"
-	}
-	if root := platform.StateProjectRoot(env, cwd); root != "" && (inside(root, resolved) || inside(resolved, root)) {
-		return "", "is the project root or inside it"
-	}
-	if gitInfo, gitErr := os.Lstat(filepath.Join(resolved, ".git")); gitErr == nil {
-		if gitRefusal(gitInfo, filepath.Join(resolved, ".git"), false) != "" {
-			return "", gitRepositoryCause
-		}
-	}
-	if nestedCopyGitRefusal(resolved, false) {
-		return "", gitRepositoryCause
-	}
-	return resolved, ""
+	return copyPathCheck(path, env, cwd, false, true)
 }
 
 // nestedCopyDirs are the nested-copy directories under a registered
@@ -108,43 +79,37 @@ func checkCopyPath(path string, env platform.Env, cwd string) (string, string) {
 // root while the copy itself sits at root/<suffix>, the suffix being the
 // last components of the source the origin marker beside the root names.
 // Every suffix length whose directory exists (and is not a symlink) is a
-// candidate; only the true placement exists in practice.
-func nestedCopyDirs(resolved string) []string {
+// candidate; only the true placement exists in practice. unread is true when
+// one of them could not be read, so its existence is unknown.
+func nestedCopyDirs(resolved string) (out []string, unread bool) {
 	_, source, ok := readOriginMarker(originMarkerPath(resolved))
 	if !ok || !filepath.IsAbs(source) {
-		return nil
+		return nil, false
+	}
+	source = filepath.Clean(source)
+	if volume := filepath.VolumeName(source); strings.HasSuffix(volume, ":") {
+		// A drive ("D:") is never a folder of the copy, and Windows answers
+		// "invalid name" for it, not "absent": the path would count as unread.
+		source = strings.TrimPrefix(source, volume)
 	}
 	parts := []string{}
-	for _, part := range strings.Split(filepath.Clean(source), string(os.PathSeparator)) {
+	for _, part := range strings.Split(source, string(os.PathSeparator)) {
 		if part != "" {
 			parts = append(parts, part)
 		}
 	}
-	out := []string{}
 	for d := 1; d <= len(parts); d++ {
 		cand := filepath.Join(append([]string{resolved}, parts[len(parts)-d:]...)...)
 		if cand == resolved {
 			continue
 		}
-		if info, err := os.Lstat(cand); err == nil && info.IsDir() && info.Mode()&fs.ModeSymlink == 0 {
+		info, err := os.Lstat(cand)
+		if err == nil && info.IsDir() {
 			out = append(out, cand)
 		}
+		unread = unread || err != nil && !pathAbsent(err)
 	}
-	return out
-}
-
-// nestedCopyGitRefusal reports whether a nested copy under resolved holds
-// a .git at its top (SOH-501): the veto at the registered path alone
-// misses a repository created at the top of the nested copy the JSON
-// calls copy. allowEmptyGit mirrors the caller's empty-.git exception.
-func nestedCopyGitRefusal(resolved string, allowEmptyGit bool) bool {
-	for _, nested := range nestedCopyDirs(resolved) {
-		gitDir := filepath.Join(nested, ".git")
-		if gitInfo, gitErr := os.Lstat(gitDir); gitErr == nil && gitRefusal(gitInfo, gitDir, allowEmptyGit) != "" {
-			return true
-		}
-	}
-	return false
+	return out, unread
 }
 
 // protectedIdentityRefusal compares protected directories by os.SameFile,
@@ -254,8 +219,22 @@ var removeMarkerHook func(parent string)
 // ran before the removal, or a registration was refused inside the parent
 // while it was being removed, and the recursive removal must not delete it
 // with the parent (SOH-865 review round 2 F1, slice 2). cause is the kept
-// line.
-type nestedKeepError struct{ cause string }
+// line. kind says which check kept it, so the caller prints the line that
+// check has when it refuses before the removal.
+type nestedKeepError struct {
+	cause string
+	kind  keptKind
+}
+
+type keptKind int
+
+const (
+	keptByGate  keptKind = iota // the removal gate (removalGate.keepCause)
+	keptByPath                  // the path check (copyPathCheck)
+	keptByGuard                 // the deletion guard: the copy holds another's
+	keptByRead                  // a registry the deletion guard could not read
+	keptByCore                  // a live Herdr Core, or one that cannot be ruled out
+)
 
 func (e *nestedKeepError) Error() string { return e.cause }
 
@@ -273,8 +252,16 @@ func removeCopy(resolved string, parentInfo fs.FileInfo, gate removalGate) error
 		clearRemovingClaim(gate.sd, resolved)
 		return &nestedKeepError{cause: cause}
 	}
-	err := removeVerifiedCopy(resolved, parentInfo)
+	kind := keptByGate
+	err := removeVerifiedCopy(resolved, parentInfo, func() (cause string) {
+		kind, cause = gate.secondDecision(resolved, parentInfo)
+		return cause
+	})
 	clearRemovingClaim(gate.sd, resolved)
+	var kept *nestedKeepError
+	if errors.As(err, &kept) {
+		kept.kind = kind
+	}
 	return err
 }
 
@@ -332,7 +319,16 @@ func clearRemovingClaim(sd, path string) {
 // the same verified parent descriptor, best effort and only when it is a
 // regular file: a parent swapped after the copy's removal cannot redirect
 // the marker's removal outside that directory either.
-func removeVerifiedCopy(resolved string, parentInfo fs.FileInfo) error {
+//
+// A removal that fails with a permission error runs once more, after
+// makeCopyFoldersWritable gave the user's own folders of the copy u+rwx
+// through the same descriptor (SOH-921). No mode changes before that first
+// failure. A closed folder hid its content from every check that ran before,
+// so recheck runs between the two: a non-empty cause keeps what is left of
+// the copy (nestedKeepError). The caller's removal claim stays held for both.
+// When the second removal fails, its error is the result. Modes that changed
+// stay changed, and the cause or the error then says so (openedFoldersNote).
+func removeVerifiedCopy(resolved string, parentInfo fs.FileInfo, recheck func() string) error {
 	parent := filepath.Dir(resolved)
 	base := filepath.Base(resolved)
 	root, err := openVerifiedParent(resolved, parentInfo)
@@ -340,7 +336,34 @@ func removeVerifiedCopy(resolved string, parentInfo fs.FileInfo) error {
 		return err
 	}
 	defer root.Close()
-	if err := root.RemoveAll(base); err != nil {
+	checked, err := root.Lstat(base)
+	if err != nil {
+		return errCopyChanged
+	}
+	err = root.RemoveAll(base)
+	if errors.Is(err, fs.ErrPermission) {
+		if removeRetryHook != nil {
+			removeRetryHook(resolved, false)
+		}
+		note := ""
+		if makeCopyFoldersWritable(root, base) {
+			note = openedFoldersNote
+		}
+		if removeRetryHook != nil {
+			removeRetryHook(resolved, true)
+		}
+		if cause := recheck(); cause != "" {
+			return &nestedKeepError{cause: cause + note}
+		}
+		// The second removal takes only the directory the first one took on.
+		if now, statErr := root.Lstat(base); statErr != nil || !now.IsDir() || !os.SameFile(checked, now) {
+			return errCopyChanged
+		}
+		if err = root.RemoveAll(base); err != nil && note != "" {
+			err = fmt.Errorf("%w%s", err, note)
+		}
+	}
+	if err != nil {
 		return err
 	}
 	if removeMarkerHook != nil {
@@ -403,6 +426,10 @@ func removePrepareLogFromStateDir(sd, root string) {
 	_ = fd.Remove(name)
 }
 
+// openedFoldersNote ends the kept line of a copy whose closed folders were
+// opened for the second removal: their modes stay changed.
+const openedFoldersNote = "; its closed folders are writable now"
+
 // openVerifiedParent opens a descriptor of the copy's parent (os.OpenRoot)
 // and proves it is the same file (os.SameFile) as the parent the check
 // validated and the copy inside it is a directory, not a symlink; a failed
@@ -432,6 +459,16 @@ func openVerifiedParent(resolved string, parentInfo fs.FileInfo) (*os.Root, erro
 	return root, nil
 }
 
+// discardNamePattern matches the names renameToDiscard gives. The case is
+// ignored because macOS and Windows volumes open the same directory under
+// any case.
+var discardNamePattern = regexp.MustCompile(`(?i)\.soho-gc-[0-9]+-[0-9]+$`)
+
+// isDiscardName reports whether the last component of path is a discard.
+func isDiscardName(path string) bool {
+	return discardNamePattern.MatchString(filepath.Base(path))
+}
+
 // gcDiscardNameTries bounds the search for a free discard name.
 const gcDiscardNameTries = 100
 
@@ -455,7 +492,7 @@ func renameToDiscard(resolved string, parentInfo fs.FileInfo) (string, error) {
 		if _, err := root.Lstat(originMarkerPath(name)); !errors.Is(err, fs.ErrNotExist) {
 			continue
 		}
-		if err := root.Rename(base, name); err != nil {
+		if err := renameCopyFolder(root, base, name); err != nil {
 			return "", err
 		}
 		if info, err := root.Lstat(originMarkerPath(base)); err == nil && info.Mode().IsRegular() {
@@ -683,8 +720,11 @@ func copyRowState(row core.CopyRow, sd string, env platform.Env, svc transport.S
 // copyRowOwnerState is copyRowState plus the roster owner's state from the
 // same single read ("" when the owner was not read): gc's in-use line uses
 // it without a second liveness read (SOH-416, R575).
+//
+// A path that cannot be read is not missing: gc would drop the line, and
+// with it the protection of a copy below a closed folder.
 func copyRowOwnerState(row core.CopyRow, sd string, env platform.Env, svc transport.Services) (string, string) {
-	if _, err := os.Stat(row.Path); err != nil {
+	if _, err := os.Stat(row.Path); err != nil && pathAbsent(err) {
 		return "missing", ""
 	}
 	if row.Owner != "-" && core.RosterLine(sd, row.Owner) != "" {
@@ -1021,7 +1061,7 @@ func gcRemoveIdleOwnerCopy(cand gcCandidate, sd string, env platform.Env, svc tr
 		core.DieFriction(fmt.Sprintf("%s: kept: %v", discard, guardErr), 4, frictionLogPath, "gc")
 	}
 	if held != "" {
-		_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", discard, held)
+		_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; %s\n", discard, held, discardNext(discard, env, cwd))
 		return false
 	}
 	// The copy moved to its discard name after the first check (the
@@ -1032,10 +1072,17 @@ func gcRemoveIdleOwnerCopy(cand gcCandidate, sd string, env platform.Env, svc tr
 		gcDiscardLeft(discard, scan.keptLine(resolved), env, cwd)
 		return false
 	}
-	if err := removeCopy(resolved, parentInfo, removalGate{sd: sd, remap: func(p string) string { return discard + strings.TrimPrefix(p, cand.path) }}); err != nil {
+	if err := removeCopy(resolved, parentInfo, removalGate{sd: sd, env: env, cwd: cwd, owner: cand.owner, allowEmptyGit: cand.allowEmptyGit, remap: remapRenamed(cand.path, discard)}); err != nil {
 		var nested *nestedKeepError
 		if errors.As(err, &nested) {
-			gcDiscardLeft(discard, nested.cause, env, cwd)
+			switch nested.kind {
+			case keptByRead:
+				core.DieFriction(fmt.Sprintf("%s: kept: %s", discard, nested.cause), 4, frictionLogPath, "gc")
+			case keptByGuard:
+				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; %s\n", discard, nested.cause, discardNext(discard, env, cwd))
+			default:
+				gcDiscardLeft(discard, nested.cause, env, cwd)
+			}
 			return false
 		}
 		gcDiscardLeft(discard, copyErrorCause(err), env, cwd)
@@ -1114,17 +1161,23 @@ func gcDiscardIdleOwnerCopy(cand gcCandidate, sd string, env platform.Env, cwd s
 }
 
 // gcDiscardLeft prints the kept line of a discard whose removal failed,
-// with what becomes of it. It has no registry line, so only the block of
-// the unregistered copies (gcUnregistered) can offer it again: a
-// soho-mutation-* directory directly below TMPDIR, removed by
-// --include-unregistered past --older-than when its marker names this
-// project. Any other discard is removed by hand.
+// with what becomes of it.
 func gcDiscardLeft(discard, cause string, env platform.Env, cwd string) {
-	next := "not offered again; remove it by hand"
+	_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s; %s)\n", discard, cause, discardNext(discard, env, cwd))
+}
+
+// discardNext says what becomes of a discard that stays, so a worker does
+// not try to register or release it again (SOH-921). It has no registry
+// line, so only the block of the unregistered copies (gcUnregistered) can
+// offer it again: a soho-mutation-* directory directly below TMPDIR or
+// copies_dir, removed by --include-unregistered past --older-than when its
+// marker names this project and no live terminal. gc never lists any other
+// discard, and the line says so instead of promising it.
+func discardNext(discard string, env platform.Env, cwd string) string {
 	if gcUnregisteredOffers(discard, env, cwd) {
-		next = "gc --include-unregistered removes it once older than --older-than"
+		return "nothing else to do now: the orchestrator's 'soho gc --yes --include-unregistered' removes it once it is older than --older-than and the terminal that made it is gone"
 	}
-	_, _ = fmt.Fprintf(platform.Stdout, "kept %s (%s; %s)\n", discard, cause, next)
+	return "nothing else to do now: soho gc does not list it, so name it in the report and the orchestrator removes it by hand"
 }
 
 // gcUnregisteredOffers reports whether gcUnregistered lists path, while it
@@ -1225,6 +1278,10 @@ func copiesAdd(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		return 2
 	}
 	resolved, err := filepath.EvalSymlinks(path)
+	if err == nil && isDiscardName(resolved) {
+		_, _ = fmt.Fprintf(platform.Stderr, "copies add: refusing '%s': it is what a removal left behind, not a copy; %s\n", path, discardNext(resolved, env, cwd))
+		return 2
+	}
 	if err != nil || !isExistingDir(resolved) {
 		_, _ = fmt.Fprintf(platform.Stderr, "copies add: refusing '%s': not an existing directory\n", path)
 		return 2
@@ -1572,11 +1629,18 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	now := platform.Now()
 	threshold := time.Duration(thresholdHours) * time.Hour
 
+	// One machine-wide listing serves every copy and process line of this
+	// read. It runs at the first line that needs it, after the registries and
+	// the markers were read, so a terminal that a line names is never newer
+	// than the listing.
+	listed := listTerminalsOnce(svc)
+	unregistered := gcUnregistered(env, rows, now, threshold, cwd, listed)
+
 	candidates := []gcCandidate{}
 	unverifiedCopies := []gcCandidate{}
 	inUseCount := 0
 	for _, row := range rows {
-		rowState, ownerState := copyRowOwnerState(row, sd, env, svc)
+		rowState, ownerState := copyRowOwnerState(row, sd, env, listed)
 		switch rowState {
 		case stateUnverified:
 			// Its owning terminal could not be checked: never a candidate,
@@ -1619,7 +1683,6 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		}
 		guarded[cand.path] = held
 	}
-	unregistered := gcUnregistered(env, rows, now, threshold, cwd)
 	orphanProcs := gcProjectOrphans(sd, procRows, env, cwd)
 	// Worker-exit roots are scanned with the same reads: darwin/linux only,
 	// under the /tmp literal, and measured before anything is printed or
@@ -1678,8 +1741,8 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 		// roster agent (the copies' rule). Gone and reused lines are not
 		// listed; --yes drops them with a note. Processes of live owners
 		// are never candidates.
-		orphan := gcOrphanProcs(procRows, sd, env, svc)
-		unverifiedProcs := gcProcsInState(procRows, stateUnverified, sd, env, svc)
+		orphan := gcOrphanProcs(procRows, sd, env, listed)
+		unverifiedProcs := gcProcsInState(procRows, stateUnverified, sd, env, listed)
 		// Nothing to remove or stop: only the line itself, no total and no
 		// hint (G1). Registry activity counts: the sweep's own lines above
 		// are work gc did, so the closing line would contradict them.
@@ -1994,11 +2057,20 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			continue
 		}
 		children := descendants(cand.path)
-		if err := removeCopy(resolved, parentInfo, removalGate{sd: sd, snapshot: rows}); err != nil {
+		if err := removeCopy(resolved, parentInfo, removalGate{sd: sd, snapshot: rows, env: env, cwd: cwd, owner: cand.owner, allowEmptyGit: cand.allowEmptyGit}); err != nil {
 			var nested *nestedKeepError
 			if errors.As(err, &nested) {
-				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, nested.cause)
-				keptCount++
+				if nested.kind == keptByPath {
+					gcKeptGuardLine(cand.path, nested.cause)
+				} else {
+					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", cand.path, nested.cause)
+				}
+				if nested.kind == keptByRead {
+					return 4
+				}
+				if nested.kind == keptByGate || nested.kind == keptByPath {
+					keptCount++
+				}
 				continue
 			}
 			keptCopyError(cand.path, err)
@@ -2090,11 +2162,20 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 					_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, cause)
 					continue
 				}
-				if err := removeCopy(resolved, parentInfo, removalGate{sd: sd, snapshot: rows}); err != nil {
+				if err := removeCopy(resolved, parentInfo, removalGate{sd: sd, snapshot: rows, env: env, cwd: cwd}); err != nil {
 					var nested *nestedKeepError
 					if errors.As(err, &nested) {
-						_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, nested.cause)
-						keptCount++
+						if nested.kind == keptByPath {
+							gcKeptGuardLine(entry.path, nested.cause)
+						} else {
+							_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s\n", entry.path, nested.cause)
+						}
+						if nested.kind == keptByRead {
+							return 4
+						}
+						if nested.kind == keptByGate || nested.kind == keptByPath {
+							keptCount++
+						}
 						continue
 					}
 					keptCopyError(entry.path, err)
@@ -2137,11 +2218,13 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 			}
 			unlock()
 		}
+		// These lines were read again, so they get a listing of their own.
+		listed := listTerminalsOnce(svc)
 		for _, row := range cands {
 			// Owned lines are never touched, and an unverified one (its
 			// terminal could not be checked) is kept and listed: only a
 			// successful listing that lacks the terminal makes it an orphan.
-			switch gcProcState(row, sd, env, svc) {
+			switch gcProcState(row, sd, env, listed) {
 			case "owned":
 				continue
 			case stateUnverified:
@@ -2319,11 +2402,12 @@ func (listing *gcUnregisteredListing) summary() {
 	_, _ = fmt.Fprintf(platform.Stdout, "%d unregistered %s of other projects (%s) %s not listed; 'soho gc --verbose' lists them\n", listing.count, noun, humanSize(listing.size), verb)
 }
 
-// unregisteredHasThisProject reports whether at least one unregistered copy
-// may be removed (its marker names the current project).
+// unregisteredHasThisProject reports whether the marker of at least one
+// unregistered copy names the current project, a copy kept for its live
+// terminal included.
 func unregisteredHasThisProject(entries []gcUnregisteredCopy) bool {
 	for _, entry := range entries {
-		if entry.origin == originThisProject {
+		if strings.HasPrefix(entry.origin, originThisProject) {
 			return true
 		}
 	}
@@ -2386,17 +2470,72 @@ func sameOriginProject(marker, current string) bool {
 // carries the class of the marker beside it, computed against the git
 // common dir of cwd (the current project's identity; "" when cwd is not in
 // a git repository).
-func gcUnregistered(env platform.Env, rows []core.CopyRow, now time.Time, threshold time.Duration, cwd string) []gcUnregisteredCopy {
+func gcUnregistered(env platform.Env, rows []core.CopyRow, now time.Time, threshold time.Duration, cwd string, svc transport.Services) []gcUnregisteredCopy {
 	current := ""
 	if project, err := gitCommonDirResolved(cwd, env); err == nil {
 		current = project
 	}
 	entries := core.UnregisteredCopies(mutationCopyScanDirs(env, cwd), rows, now, threshold)
 	out := make([]gcUnregisteredCopy, 0, len(entries))
-	for _, entry := range entries {
-		out = append(out, gcUnregisteredCopy{path: entry.Path, age: entry.Age, origin: copyOrigin(entry.Path, current)})
+	terminals := make([]string, len(entries))
+	for i, entry := range entries {
+		origin := copyOrigin(entry.Path, current)
+		if marker, ok := core.ReadCopyOriginMarkerFull(originMarkerPath(entry.Path)); ok && origin == originThisProject {
+			terminals[i] = marker.Terminal
+		}
+		out = append(out, gcUnregisteredCopy{path: entry.Path, age: entry.Age, origin: origin})
+	}
+	// Every marker is read before the first terminal is looked up.
+	for i, terminal := range terminals {
+		out[i].origin += markerTerminalHolds(terminal, env, svc)
 	}
 	return out
+}
+
+// listTerminalsOnce is svc with a machine-wide terminal listing that runs
+// once, at the first use, and answers every later one from memory.
+func listTerminalsOnce(svc transport.Services) transport.Services {
+	if svc.Window != nil {
+		svc.Window = &onceWindow{Window: svc.Window}
+	}
+	return svc
+}
+
+type onceWindow struct {
+	transport.Window
+	all *transport.Reply[[]transport.View]
+}
+
+func (w *onceWindow) ListPanes(ctx context.Context, scope transport.Scope, call transport.Call) transport.Reply[[]transport.View] {
+	if scope != (transport.Scope{All: true}) {
+		return w.Window.ListPanes(ctx, scope, call)
+	}
+	if w.all == nil {
+		reply := w.Window.ListPanes(ctx, scope, call)
+		w.all = &reply
+	}
+	return *w.all
+}
+
+// markerTerminalHolds is what a copy of this project adds to its origin on
+// native Core when the terminal its marker names is live, or when the
+// listing could not say (SOH-921): two sessions of one project have
+// different state directories and the same project=, so the copy of a live
+// worker of the other session is unregistered here. The longer origin is
+// not originThisProject, so gc lists the copy and never removes it. A
+// marker without a terminal ("", or the "-" and "unverified" that stand for
+// an unidentified one) adds nothing.
+func markerTerminalHolds(terminal string, env platform.Env, svc transport.Services) string {
+	if env.Get("SOHO_TRANSPORT") != "hc" || terminal == registrantUnverifiedPane {
+		return ""
+	}
+	switch terminalOwnership(svc, terminal) {
+	case terminalLive:
+		return "; its terminal " + terminal + " is live"
+	case terminalUnknown:
+		return "; its terminal " + terminal + " could not be checked"
+	}
+	return ""
 }
 
 // mutationCopyScanDirs deduplicates aliases so a copy is offered only once.
@@ -2620,11 +2759,24 @@ func gitRefusal(info os.FileInfo, gitDir string, allowEmptyGit bool) string {
 // checkCopyPath in one pass; the .git refusal is the only difference, and it
 // is shared through gitRefusal. Unregistered copies do not use this variant.
 func checkCopyPathFor(path string, env platform.Env, cwd string, allowEmptyGit bool) (string, string) {
+	return copyPathCheck(path, env, cwd, allowEmptyGit, false)
+}
+
+// copyPathCheck is the body of both. With strict, a .git (or a folder on the
+// way to it) that cannot be read refuses the path: not being able to look is
+// not the same as finding nothing. The first check of a removal is not
+// strict: nothing in a folder that cannot be read can be removed before
+// makeCopyFoldersWritable opens it, and the strict check runs right after
+// that (removalGate.secondDecision).
+func copyPathCheck(path string, env platform.Env, cwd string, allowEmptyGit, strict bool) (string, string) {
 	if !filepath.IsAbs(path) {
 		return "", "not an absolute path"
 	}
 	resolved, err := filepath.EvalSymlinks(path)
 	if err != nil {
+		if !pathAbsent(err) {
+			return "", copyPathUnverified
+		}
 		return "", "does not exist"
 	}
 	if isFinalSymlink(path) {
@@ -2642,15 +2794,28 @@ func checkCopyPathFor(path string, env platform.Env, cwd string, allowEmptyGit b
 	if root := platform.StateProjectRoot(env, cwd); root != "" && (inside(root, resolved) || inside(resolved, root)) {
 		return "", "is the project root or inside it"
 	}
-	if gitInfo, gitErr := os.Lstat(filepath.Join(resolved, ".git")); gitErr == nil {
-		if gitRefusal(gitInfo, filepath.Join(resolved, ".git"), allowEmptyGit) != "" {
+	nested, unread := nestedCopyDirs(resolved)
+	for _, dir := range append([]string{resolved}, nested...) {
+		gitDir := filepath.Join(dir, ".git")
+		info, err := os.Lstat(gitDir)
+		if err == nil && gitRefusal(info, gitDir, allowEmptyGit) != "" {
 			return "", gitRepositoryCause
 		}
+		unread = unread || err != nil && !pathAbsent(err)
 	}
-	if nestedCopyGitRefusal(resolved, allowEmptyGit) {
-		return "", gitRepositoryCause
+	if strict && unread {
+		return "", copyPathUnverified
 	}
 	return resolved, ""
+}
+
+const copyPathUnverified = "cannot verify the copy path"
+
+// pathAbsent reports whether an Lstat or Stat error proves that nothing is
+// there. Any other error, a folder that cannot be searched above all, proves
+// nothing.
+func pathAbsent(err error) bool {
+	return errors.Is(err, fs.ErrNotExist) || errors.Is(err, syscall.ENOTDIR)
 }
 
 // emptyGitRepository reports whether gitDir is the layout git init leaves

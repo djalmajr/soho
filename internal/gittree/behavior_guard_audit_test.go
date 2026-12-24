@@ -169,7 +169,7 @@ func TestAuditRemovedBehaviorDisclosures(t *testing.T) {
 		f.auditBound(t, auditMarker)
 		f.repo.write(t, "src/a.go", auditUnguarded)
 		m := &auditMatcher{}
-		got, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), m.match)
+		got, _, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), m.match)
 		auditWantAvailable(t, got, ok, []RemovedBehaviorOmission{})
 		if len(m.calls) != 2 {
 			t.Fatalf("matcher calls = %d, want 2", len(m.calls))
@@ -185,21 +185,21 @@ func TestAuditRemovedBehaviorDisclosures(t *testing.T) {
 		f.auditBound(t, auditMarker)
 		f.repo.write(t, "src/a.go", auditUnguarded)
 		m := &auditMatcher{}
-		got, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:9`: another line"), m.match)
+		got, _, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:9`: another line"), m.match)
 		auditWantAvailable(t, got, ok, []RemovedBehaviorOmission{{Path: "src/a.go", OldLine: 4, Category: "if"}})
 	})
 	t.Run("absent section is an empty disclosure list", func(t *testing.T) {
 		f := newAuditFixture(t)
 		f.auditBound(t, auditMarker)
 		f.repo.write(t, "src/a.go", auditUnguarded)
-		got, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, "# Report\n", (&auditMatcher{}).match)
+		got, _, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, "# Report\n", (&auditMatcher{}).match)
 		auditWantAvailable(t, got, ok, []RemovedBehaviorOmission{{Path: "src/a.go", OldLine: 4, Category: "if"}})
 	})
 	t.Run("empty section is an empty disclosure list", func(t *testing.T) {
 		f := newAuditFixture(t)
 		f.auditBound(t, auditMarker)
 		f.repo.write(t, "src/a.go", auditUnguarded)
-		got, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, "## Behavior changes\n", (&auditMatcher{}).match)
+		got, _, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, "## Behavior changes\n", (&auditMatcher{}).match)
 		auditWantAvailable(t, got, ok, []RemovedBehaviorOmission{{Path: "src/a.go", OldLine: 4, Category: "if"}})
 	})
 	t.Run("pre-dirty path is not attributed", func(t *testing.T) {
@@ -208,7 +208,7 @@ func TestAuditRemovedBehaviorDisclosures(t *testing.T) {
 		f.auditBound(t, auditMarker)
 		f.repo.write(t, "src/a.go", auditUnguarded+"// dirty at dispatch\n")
 		m := &auditMatcher{}
-		got, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport(), m.match)
+		got, _, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport(), m.match)
 		auditWantAvailable(t, got, ok, []RemovedBehaviorOmission{})
 		if len(m.calls) != 2 {
 			t.Fatalf("matcher calls = %d, want 2", len(m.calls))
@@ -218,7 +218,7 @@ func TestAuditRemovedBehaviorDisclosures(t *testing.T) {
 		f := newAuditFixture(t)
 		f.auditBoundExternal(t, auditMarker)
 		f.repo.write(t, "src/a.go", auditUnguarded)
-		got, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), (&auditMatcher{}).match)
+		got, _, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), (&auditMatcher{}).match)
 		auditWantAvailable(t, got, ok, []RemovedBehaviorOmission{})
 	})
 	t.Run("matcher sees the collector environment", func(t *testing.T) {
@@ -230,7 +230,7 @@ func TestAuditRemovedBehaviorDisclosures(t *testing.T) {
 		env["GIT_WORK_TREE"] = filepath.Join(f.repo.root, "hostile-tree")
 		env["GIT_INDEX_FILE"] = filepath.Join(f.repo.root, "hostile-index")
 		m := &auditMatcher{}
-		got, ok := AuditRemovedBehavior(context.Background(), env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), m.match)
+		got, _, ok := AuditRemovedBehavior(context.Background(), env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), m.match)
 		auditWantAvailable(t, got, ok, []RemovedBehaviorOmission{})
 		if len(m.calls) != 2 {
 			t.Fatalf("matcher calls = %d, want 2", len(m.calls))
@@ -293,7 +293,7 @@ func TestAuditRemovedBehaviorOrigin(t *testing.T) {
 			tc.write(t, f)
 			f.repo.write(t, "src/a.go", auditUnguarded)
 			m := &auditMatcher{}
-			got, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), m.match)
+			got, _, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), m.match)
 			auditWantUnavailable(t, got, ok)
 			if len(m.calls) != 0 {
 				t.Fatalf("matcher calls = %d, want 0: an unbound origin reached live attribution", len(m.calls))
@@ -304,7 +304,7 @@ func TestAuditRemovedBehaviorOrigin(t *testing.T) {
 		f := newAuditFixture(t)
 		f.accepted(t)
 		env, config := auditFakeGit(t, []fakecli.Rule{{AnyArgs: true}})
-		got, ok := AuditRemovedBehavior(context.Background(), env, f.sidecar, f.repo.tree, auditReport(), (&auditMatcher{}).match)
+		got, _, ok := AuditRemovedBehavior(context.Background(), env, f.sidecar, f.repo.tree, auditReport(), (&auditMatcher{}).match)
 		auditWantUnavailable(t, got, ok)
 		auditNoGit(t, config)
 	})
@@ -320,7 +320,7 @@ func TestAuditRemovedBehaviorIdentity(t *testing.T) {
 		f.repo.write(t, "README.md", "moved\n")
 		f.repo.run(t, "commit", "-q", "-am", "moved")
 		m := &auditMatcher{}
-		got, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport(), m.match)
+		got, _, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport(), m.match)
 		auditWantUnavailable(t, got, ok)
 		if len(m.calls) != 0 {
 			t.Fatalf("matcher calls = %d, want 0", len(m.calls))
@@ -337,7 +337,7 @@ func TestAuditRemovedBehaviorIdentity(t *testing.T) {
 			f.repo.write(t, "README.md", "moved\n")
 			f.repo.run(t, "commit", "-q", "-am", "moved")
 		}}
-		got, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), m.match)
+		got, _, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), m.match)
 		auditWantUnavailable(t, got, ok)
 		if len(m.calls) != 1 {
 			t.Fatalf("matcher calls = %d, want 1 (the post-collection check must run after the live one)", len(m.calls))
@@ -348,7 +348,7 @@ func TestAuditRemovedBehaviorIdentity(t *testing.T) {
 		f.auditBound(t, auditMarker)
 		f.repo.write(t, "src/a.go", auditUnguarded)
 		m := &auditMatcher{results: []bool{true, false}}
-		got, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), m.match)
+		got, _, ok := AuditRemovedBehavior(context.Background(), f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), m.match)
 		auditWantUnavailable(t, got, ok)
 		if len(m.calls) != 2 {
 			t.Fatalf("matcher calls = %d, want 2", len(m.calls))
@@ -368,7 +368,7 @@ func TestAuditRemovedBehaviorContext(t *testing.T) {
 		f := newAuditFixture(t)
 		f.auditBound(t, auditMarker)
 		env, config := auditFakeGit(t, []fakecli.Rule{{AnyArgs: true}})
-		got, ok := AuditRemovedBehavior(context.Background(), env, f.sidecar, f.repo.tree, auditReport(), nil)
+		got, _, ok := AuditRemovedBehavior(context.Background(), env, f.sidecar, f.repo.tree, auditReport(), nil)
 		auditWantUnavailable(t, got, ok)
 		auditNoGit(t, config)
 	})
@@ -378,7 +378,7 @@ func TestAuditRemovedBehaviorContext(t *testing.T) {
 		env, config := auditFakeGit(t, []fakecli.Rule{{AnyArgs: true}})
 		ctx, cancel := context.WithCancel(context.Background())
 		cancel()
-		got, ok := AuditRemovedBehavior(ctx, env, f.sidecar, f.repo.tree, auditReport(), (&auditMatcher{}).match)
+		got, _, ok := AuditRemovedBehavior(ctx, env, f.sidecar, f.repo.tree, auditReport(), (&auditMatcher{}).match)
 		auditWantUnavailable(t, got, ok)
 		auditNoGit(t, config)
 	})
@@ -391,7 +391,7 @@ func TestAuditRemovedBehaviorContext(t *testing.T) {
 		for i := 1; i <= 129; i++ {
 			fmt.Fprintf(&b, "- `src/a.go:%d`: entry\n", i)
 		}
-		got, ok := AuditRemovedBehavior(context.Background(), env, f.sidecar, f.repo.tree, b.String(), (&auditMatcher{}).match)
+		got, _, ok := AuditRemovedBehavior(context.Background(), env, f.sidecar, f.repo.tree, b.String(), (&auditMatcher{}).match)
 		auditWantUnavailable(t, got, ok)
 		auditNoGit(t, config)
 	})
@@ -405,7 +405,7 @@ func TestAuditRemovedBehaviorContext(t *testing.T) {
 				cancel()
 			}
 		}}
-		got, ok := AuditRemovedBehavior(ctx, f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), m.match)
+		got, _, ok := AuditRemovedBehavior(ctx, f.repo.env, f.sidecar, f.repo.tree, auditReport("`src/a.go:4`: removed the guard"), m.match)
 		auditWantUnavailable(t, got, ok)
 		if len(m.calls) != 2 {
 			t.Fatalf("matcher calls = %d, want 2 (the cancellation happens at final admission)", len(m.calls))
@@ -423,7 +423,7 @@ func TestAuditRemovedBehaviorContext(t *testing.T) {
 		defer cancel()
 		m := &auditMatcher{}
 		start := time.Now()
-		got, ok := AuditRemovedBehavior(ctx, env, f.sidecar, f.repo.tree, auditReport(), m.match)
+		got, _, ok := AuditRemovedBehavior(ctx, env, f.sidecar, f.repo.tree, auditReport(), m.match)
 		elapsed := time.Since(start)
 		t.Logf("audit returned at +%s: available=%t omissions=%v", elapsed, ok, got)
 		auditWantUnavailable(t, got, ok)

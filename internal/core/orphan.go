@@ -53,9 +53,45 @@ type ReleasedPane struct {
 	// Row is the agent's full roster line at release time, decoded from the
 	// registry's optional fifth column (base64.StdEncoding, so it holds no
 	// tabs or newlines). Empty when the column is absent (a row released by
-	// an older soho) or undecodable. Only a re-adopt reads it; every other
-	// reader uses the first four columns as before.
+	// an older soho) or undecodable. A re-adopt reads it, and the texts that
+	// offer one; every other reader uses the first four columns as before.
 	Row string
+}
+
+// rosterRowColumns is the number of columns every spawn has written since the
+// row carries its opening settings (the last one is the MCP choice).
+const rosterRowColumns = 16
+
+// RosterRowIdentity reports whether stored roster fields are a full row of
+// exactly this name and pane.
+func RosterRowIdentity(fields []string, name, pane string) bool {
+	return len(fields) >= rosterRowColumns && fields[0] == name && fields[1] == pane
+}
+
+// StoredFields returns the roster fields release kept, when a dispatch or a
+// reopen can write them back as they are: one line, a full row of this name
+// and pane, with a kind and a role. The row is decoded data, so a line break
+// in it would add rows to the roster.
+func (p ReleasedPane) StoredFields() ([]string, bool) {
+	if strings.ContainsAny(p.Row, "\r\n\x00") {
+		return nil, false
+	}
+	fields := strings.Split(p.Row, "\t")
+	if !RosterRowIdentity(fields, p.Name, p.Pane) || fields[2] == "" || fields[3] == "" {
+		return nil, false
+	}
+	return fields, true
+}
+
+// ReleasedPaneInDir reports whether the registry of one state directory has a
+// row for this pane. An unreadable registry has none.
+func ReleasedPaneInDir(dir, pane string) bool {
+	for _, row := range readReleasedPanes(dir) {
+		if row.Pane == pane {
+			return true
+		}
+	}
+	return false
 }
 
 // releasedRowArg returns the optional roster line a record caller stored.
@@ -71,9 +107,13 @@ const releasedPanesFile = "released-panes.tsv"
 const releasedPanesHeader = "# name\tpane\tkind\treleased\n"
 
 // ReleasedPanes reads the registry; a missing or unreadable file reads as no
-// released panes. Rows keep file order.
+// released panes. Rows keep file order. It never writes: read-only commands
+// (collect, wait --observe) ask it for a hint, and resolving the state folder
+// without SOHO_NOWRITE would add it to the project's .gitignore.
 func ReleasedPanes(ctx *Config, env platform.Env, cwd string) []ReleasedPane {
-	return readReleasedPanes(StateDirPath(ctx, env, cwd))
+	readEnv := env.Clone()
+	readEnv["SOHO_NOWRITE"] = "1"
+	return readReleasedPanes(StateDirPath(ctx, readEnv, cwd))
 }
 
 func readReleasedPanes(dir string) []ReleasedPane {

@@ -60,6 +60,15 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		}
 	}
 	sd := core.StateDirPath(ctx, env, cwd)
+	refuseSelfTarget("reopen", agent, sd, env)
+	if core.RosterLine(sd, agent) == "" {
+		refuseReleasedSelf("reopen", agent, ctx, env, cwd)
+	}
+	if !redispatch {
+		// Release retired the task, so --redispatch has no brief to send and
+		// keeps the refusal below; the plain reopen takes the worker back.
+		spawn.AdoptReleasedWorker("reopen", "nothing was closed", backend.New(env), sd, agent, ctx, env, cwd)
+	}
 	line := core.RosterLine(sd, agent)
 	if line == "" {
 		message := fmt.Sprintf("agent '%s' is not in the roster", agent)
@@ -309,7 +318,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	// refuse the new pane once the old worker is gone. A spawn refusal cannot
 	// leave a redispatch behind; the warning names what release already
 	// closed before re-panicking with the spawn's own code.
-	spawnReopenedWorker(agent, pane, briefPath, redispatch, spawnArgs, ctx, env, cwd)
+	spawnReopenedWorker(agent, pane, briefPath, redispatch, spawnArgs, kindOverride != "", ctx, env, cwd)
 	if !redispatch {
 		return 0
 	}
@@ -407,7 +416,7 @@ func crushReopenCarry(kind, mcp, model, effort string) (string, string) {
 	return model, effort
 }
 
-func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnArgs []string, ctx *core.Config, env platform.Env, cwd string) {
+func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnArgs []string, kindAsked bool, ctx *core.Config, env platform.Env, cwd string) {
 	defer func() {
 		value := recover()
 		if value == nil {
@@ -425,7 +434,7 @@ func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnAr
 		}
 		panic(value)
 	}()
-	spawn.CmdSpawnReopen(spawnArgs, ctx, env, cwd)
+	spawn.CmdSpawnReopen(spawnArgs, ctx, env, cwd, kindAsked)
 }
 
 // reopenRecoveryCommand rebuilds the spawn the reopen would have run after

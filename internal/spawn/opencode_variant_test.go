@@ -431,7 +431,7 @@ func spawnReopenHcForVariant(t *testing.T, bin string, argv []string, ctx *core.
 		cmdSpawnPrepared(argv, ctx, env, cwd, func(c *core.Config, o *spawnOptions, k string, e platform.Env, a []string) {
 			svc := backend.NewWithClient(e, client)
 			startHcAgentUsingServices(c, o, k, e, a, svc)
-		}, false, true)
+		}, false, true, false)
 	}()
 	if exit != nil {
 		t.Fatalf("reopen spawn exit=%+v stderr=%s", exit, stderr.String())

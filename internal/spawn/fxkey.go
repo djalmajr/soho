@@ -73,5 +73,5 @@ func warnFxGatewayKeyAbsent(o *spawnOptions, ctx *core.Config, env platform.Env,
 	if piKeyVariablePresent(o, env, fxGatewayKeyVariable) {
 		return
 	}
-	Warn(fxGatewayKeyMissingWarning(o.name), ctx, env, "spawn")
+	Warn(o.loginShellSetting.NameKey(fxGatewayKeyMissingWarning(o.name)), ctx, env, "spawn")
 }

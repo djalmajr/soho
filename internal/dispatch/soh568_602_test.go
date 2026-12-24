@@ -97,7 +97,7 @@ func soh568LintBrief(t *testing.T, body string) string {
 	return file
 }
 
-const soh568WellFormed = "# Goal\nDo it.\n# Expected result\nTests pass.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite the report.\n"
+const soh568WellFormed = "# Goal\nDo it.\n# Expected result\nTests pass.\n# Owned files\n- src/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite the report.\n"
 
 func TestSoh568LintWarnsEditRoleWithoutChecklist(t *testing.T) {
 	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
@@ -185,7 +185,7 @@ func TestSoh602PathsBlockFallsBackToTmpdir(t *testing.T) {
 func TestSoh602LintForbiddenPathsWarnsOnce(t *testing.T) {
 	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
 	withForbidden := func(line string) string {
-		return "# Goal\nDo it.\n# Expected result\nTests pass.\n# Owned files\nsrc/a.go\n# Forbidden\n" + line + "\n# Report\nWrite the report.\n## Checklist\n- [ ] one\n"
+		return "# Goal\nDo it.\n# Expected result\nTests pass.\n# Owned files\n- src/a.go\n# Forbidden\n" + line + "\n# Report\nWrite the report.\n## Checklist\n- [ ] one\n"
 	}
 	count := func(warnings []string, needle string) int {
 		n := 0
@@ -228,7 +228,7 @@ func TestSoh602LintForbiddenPathsWarnsOnce(t *testing.T) {
 		t.Fatalf("unrelated Forbidden line warned: %#v", got.Warnings)
 	}
 	// The same words outside the Forbidden section do not warn.
-	body := "# Goal\nTemporaries only in .tmp/, never /tmp.\n# Expected result\nTests pass.\n# Owned files\nsrc/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite the report.\n## Checklist\n- [ ] one\n"
+	body := "# Goal\nTemporaries only in .tmp/, never /tmp.\n# Expected result\nTests pass.\n# Owned files\n- src/a.go\n# Forbidden\nNo commit/push.\n# Report\nWrite the report.\n## Checklist\n- [ ] one\n"
 	file = soh568LintBrief(t, body)
 	got = BriefLintFindings(file, ctx, platform.Env{}, BriefLintOptions{})
 	if n := count(got.Warnings, "mutation cop"); n != 0 {

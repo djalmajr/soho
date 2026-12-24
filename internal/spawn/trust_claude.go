@@ -6,7 +6,6 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
-	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
@@ -25,25 +24,6 @@ func claudeTrustArgs(o spawnOptions, kind string, ctx *core.Config, env platform
 	return args
 }
 
-// claudeTrustWorkerEnv is the environment the trust root probe runs with, and
-// on the legacy transport the one the trust file is resolved from: the caller,
-// then the explicit worker channels, the config-dir override and finally the
-// env-drop filter. Keep a private copy so resolving the trust file never
-// changes the caller's environment.
-func claudeTrustWorkerEnv(o spawnOptions, env platform.Env) platform.Env {
-	effective := effectivePreSpawnEnv(env, &o)
-	withConfigDir := platform.Env(configDirOverrides(o, "claude", effective))
-	out := withConfigDir.Clone()
-	for _, dropped := range o.envDrop {
-		for name := range out {
-			if strings.EqualFold(name, dropped) {
-				delete(out, name)
-			}
-		}
-	}
-	return out
-}
-
 // claudeConfigDirEnv moves the file Claude reads its trust entries from.
 const claudeConfigDirEnv = "CLAUDE_CONFIG_DIR"
 
@@ -52,23 +32,12 @@ const claudeConfigDirEnv = "CLAUDE_CONFIG_DIR"
 // cannot know whether it sets or replaces the variable.
 const claudeTrustLoginShellNote = "; login_shell=on: a shell profile that sets " + claudeConfigDirEnv + " makes the worker read another file"
 
-// claudeEnvDropped reports whether --env-drop removes name from the native
-// worker. The match is exact, like the filter at the worker's final exec.
-func claudeEnvDropped(o spawnOptions, name string) bool {
-	for _, dropped := range o.envDrop {
-		if dropped == name {
-			return true
-		}
-	}
-	return false
-}
-
 // claudeSentConfigDir is the config directory the native Core launch itself
 // sends to the worker: worker.env, then --env-from, then the launch profile,
 // then config_dir, unless --env-drop removes it. The caller's own variable is
 // not sent, so it does not count.
 func claudeSentConfigDir(o spawnOptions) string {
-	if claudeEnvDropped(o, claudeConfigDirEnv) {
+	if envDropRemoves(o.envDrop, claudeConfigDirEnv, platform.Current()) {
 		return ""
 	}
 	return configDirOverrides(o, "claude", preSpawnEnvOverrides(&o))[claudeConfigDirEnv]
@@ -81,8 +50,8 @@ func claudeSentConfigDir(o spawnOptions) string {
 func claudeTrustDir(o spawnOptions, env, workerEnv platform.Env) (dir, note string) {
 	if env.Get("SOHO_TRANSPORT") == "hc" {
 		dir = claudeSentConfigDir(o)
-		if o.loginShell != "" && !claudeEnvDropped(o, claudeConfigDirEnv) {
-			note = claudeTrustLoginShellNote
+		if o.loginShell != "" && !envDropRemoves(o.envDrop, claudeConfigDirEnv, platform.Current()) {
+			note = o.loginShellSetting.NameKey(claudeTrustLoginShellNote)
 		}
 		if dir != "" && !filepath.IsAbs(dir) {
 			dir = filepath.Join(o.cwd, dir)
@@ -108,7 +77,7 @@ func seedClaudeTrustCwd(o spawnOptions, env platform.Env) {
 		claudeTrustWarning(o.name, "ai-jail uses a private configuration directory")
 		return
 	}
-	workerEnv := claudeTrustWorkerEnv(o, env)
+	workerEnv := workerLaunchEnv(&o, "claude", env)
 	root, reason := trustRootEnv(o.cwd, workerEnv, trustOwned)
 	if reason != "" {
 		claudeTrustWarning(o.name, reason)

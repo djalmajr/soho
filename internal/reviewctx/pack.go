@@ -43,29 +43,31 @@ type declaration struct {
 // Pack builds the Markdown context pack for one committed range. The
 // repository root and both revisions are resolved once; every later Git call
 // runs at that root with full SHAs. No working tree or index content is read.
-func Pack(runner GitRunner, cwd, base, head string) (string, error) {
+// The pack always compares the two endpoints; the Ancestry tells the caller
+// when that comparison also reverses work only the base has.
+func Pack(runner GitRunner, cwd, base, head string) (string, Ancestry, error) {
 	discovery := runner.At(cwd, "")
 	gitDirOutput, err := discovery.Run("rev-parse", "--absolute-git-dir")
 	if err != nil {
-		return "", err
+		return "", Ancestry{}, err
 	}
 	gitDir := strings.TrimSuffix(gitDirOutput, "\n")
 	if gitDir == "" {
-		return "", fmt.Errorf("cannot resolve Git directory from %s", quote(cwd))
+		return "", Ancestry{}, fmt.Errorf("cannot resolve Git directory from %s", quote(cwd))
 	}
 	// Only commits are read, so a bare repository (no working tree) is
 	// enough: its Git directory is the whole repository.
 	git := runner.At("", gitDir)
 	if bare, err := discovery.Run("rev-parse", "--is-bare-repository"); err != nil {
-		return "", err
+		return "", Ancestry{}, err
 	} else if strings.TrimSpace(bare) != "true" {
 		rootOutput, err := discovery.Run("rev-parse", "--show-toplevel")
 		if err != nil {
-			return "", err
+			return "", Ancestry{}, err
 		}
 		root := strings.TrimSuffix(rootOutput, "\n")
 		if root == "" {
-			return "", fmt.Errorf("cannot resolve repository root from %s", quote(cwd))
+			return "", Ancestry{}, fmt.Errorf("cannot resolve repository root from %s", quote(cwd))
 		}
 		// core.worktree can point at a different checkout. Keep the repository
 		// discovered from cwd even when Git reports a different working root.
@@ -73,15 +75,15 @@ func Pack(runner GitRunner, cwd, base, head string) (string, error) {
 	}
 	baseSHA, baseShort, err := resolve(git, base)
 	if err != nil {
-		return "", err
+		return "", Ancestry{}, err
 	}
 	headSHA, headShort, err := resolve(git, head)
 	if err != nil {
-		return "", err
+		return "", Ancestry{}, err
 	}
 	files, err := changedFiles(git, baseSHA, headSHA)
 	if err != nil {
-		return "", err
+		return "", Ancestry{}, err
 	}
 
 	var out strings.Builder
@@ -135,7 +137,7 @@ func Pack(runner GitRunner, cwd, base, head string) (string, error) {
 	out.WriteString("## Docs citing the changed files\n")
 	docLines, err := documentLines(git, headSHA, files)
 	if err != nil {
-		return "", err
+		return "", Ancestry{}, err
 	}
 	if len(docLines) == 0 {
 		out.WriteString("None.\n")
@@ -145,7 +147,7 @@ func Pack(runner GitRunner, cwd, base, head string) (string, error) {
 			out.WriteByte('\n')
 		}
 	}
-	return out.String(), nil
+	return out.String(), runnerAncestry(git, baseSHA, headSHA), nil
 }
 
 func resolve(git GitRunner, revision string) (full, short string, err error) {

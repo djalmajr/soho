@@ -37,11 +37,14 @@ func briefReadonlyProofWarnings(brief, body string, aliases map[string][]string)
 	if text == "" || !hasWholePhrase(text, readOnlyModePhrases) {
 		return nil
 	}
-	// A well-formed Verify: line is the brief's existing proof channel
-	// (briefverify.Parse counts the lines the lint records): a hash or
-	// mtime comparison is naturally a Verify command, so one line silences
-	// the suggestion.
+	// A well-formed Verify: or Hard verify: line is the brief's existing
+	// proof channel (briefverify.Parse counts the lines the lint records): a
+	// hash or mtime comparison is naturally a Verify command, so one line
+	// silences the suggestion.
 	if verifies, _ := briefverify.Parse(body); len(verifies) > 0 {
+		return nil
+	}
+	if verifies, _ := briefverify.ParseHard(body); len(verifies) > 0 {
 		return nil
 	}
 	if hasReadonlyProofLine(lines, mask) {

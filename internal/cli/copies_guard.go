@@ -17,19 +17,30 @@ import (
 // copyIdentityInside requires the held path itself to exist, then compares
 // each existing ancestor with the target by filesystem identity.
 func copyIdentityInside(target fs.FileInfo, held string) bool {
+	inside, unread := copyIdentityWithin(target, held)
+	return inside && !unread
+}
+
+// copyIdentityWithin is copyIdentityInside that tells a held path that does
+// not exist (not inside) from one that cannot be read: unread is then true,
+// and inside says whether a readable ancestor of it is the target.
+func copyIdentityWithin(target fs.FileInfo, held string) (inside, unread bool) {
 	if _, err := os.Stat(held); err != nil {
-		return false
+		if pathAbsent(err) {
+			return false, false
+		}
+		unread = true
 	}
 	for p := filepath.Clean(held); ; p = filepath.Dir(p) {
 		info, err := os.Stat(p)
-		if err != nil {
-			return false
+		if err != nil && !unread {
+			return false, false
 		}
-		if os.SameFile(target, info) {
-			return true
+		if err == nil && os.SameFile(target, info) {
+			return true, unread
 		}
 		if p == filepath.Dir(p) {
-			return false
+			return false, unread
 		}
 	}
 }
@@ -105,7 +116,7 @@ func copyDeletionGuard(path, owner, sd string, env platform.Env, cwd string) (st
 // every blocker, so a planned first blocker cannot hide a second one
 // that persists (SOH-399 F1).
 func copyDeletionGuardFor(path, owner, sd string, env platform.Env, cwd string, anyOwner bool) (string, error) {
-	blockers, err := copyDeletionGuardsMode(path, owner, sd, env, cwd, anyOwner, false)
+	blockers, err := copyDeletionGuardsMode(path, owner, sd, env, cwd, copyGuardMode{anyOwner: anyOwner})
 	if err != nil || len(blockers) == 0 {
 		return "", err
 	}
@@ -115,10 +126,33 @@ func copyDeletionGuardFor(path, owner, sd string, env platform.Env, cwd string, 
 // copyDeletionGuardsFor is copyDeletionGuardFor returning every blocker
 // holding the copy, in registry order, for the gc preview.
 func copyDeletionGuardsFor(path, owner, sd string, env platform.Env, cwd string, anyOwner bool) ([]string, error) {
-	return copyDeletionGuardsMode(path, owner, sd, env, cwd, anyOwner, true)
+	return copyDeletionGuardsMode(path, owner, sd, env, cwd, copyGuardMode{anyOwner: anyOwner, all: true})
 }
 
-func copyDeletionGuardsMode(path, owner, sd string, env platform.Env, cwd string, anyOwner, all bool) ([]string, error) {
+// copyGuardMode is how copyDeletionGuardsMode runs. all returns every
+// blocker. The other three belong to the decision before a second removal
+// (removalGate.secondDecision): strict makes a held path inside the copy
+// that cannot be read a blocker too, remap gives the current path of a row
+// that names the copy from before its rename, and rows are the lines the
+// run read before, for one that left the registry since.
+type copyGuardMode struct {
+	anyOwner, all, strict bool
+	remap                 func(string) string
+	rows                  []core.CopyRow
+}
+
+func copyDeletionGuardsMode(path, owner, sd string, env platform.Env, cwd string, mode copyGuardMode) ([]string, error) {
+	holds := func(target fs.FileInfo, held string) bool {
+		if mode.remap != nil {
+			held = mode.remap(held)
+		}
+		inside, unread := copyIdentityWithin(target, held)
+		if !inside || unread {
+			return inside && mode.strict
+		}
+		info, err := os.Stat(held)
+		return err == nil && !os.SameFile(target, info)
+	}
 	if cause := copyAncestorGuard(path, env, cwd); cause != "" {
 		return []string{cause}, nil
 	}
@@ -140,14 +174,11 @@ func copyDeletionGuardsMode(path, owner, sd string, env platform.Env, cwd string
 		if err != nil {
 			return nil, fmt.Errorf("cannot read copy registry %s (%v); fix it and retry", core.CopiesFile(dir), err)
 		}
-		for _, row := range rows {
-			if (anyOwner || row.Owner != owner) && copyIdentityInside(target, row.Path) {
-				held, err := os.Stat(row.Path)
-				if err == nil && !os.SameFile(target, held) {
-					blockers = append(blockers, fmt.Sprintf("holds %s registered by %s", row.Path, row.Owner))
-					if !all {
-						return blockers, nil
-					}
+		for _, row := range append(rows, mode.rows...) {
+			if (mode.anyOwner || row.Owner != owner) && holds(target, row.Path) {
+				blockers = append(blockers, fmt.Sprintf("holds %s registered by %s", row.Path, row.Owner))
+				if !mode.all {
+					return blockers, nil
 				}
 			}
 		}
@@ -157,9 +188,9 @@ func copyDeletionGuardsMode(path, owner, sd string, env platform.Env, cwd string
 		}
 		for _, row := range snapshots {
 			for _, held := range []string{row[1], row[3]} {
-				if copyIdentityInside(target, held) {
+				if holds(target, held) {
 					blockers = append(blockers, fmt.Sprintf("holds %s registered by %s", held, row[0]))
-					if !all {
+					if !mode.all {
 						return blockers, nil
 					}
 				}
@@ -193,9 +224,33 @@ var liveCoreScanRel = []string{".tmp", "e2e", "home", ".local", "state", "herdr-
 // liveHerdrCoreDialBound, so a stale socket file reads as none and never
 // blocks a removal. The dial runs on the resolved path: a link swapped in
 // after the proof cannot redirect it outside the copy.
+//
+// unread is the first path the scan could not look at. The first checks of
+// a removal ignore it, because nothing below it can be removed yet; the
+// decision before a second removal keeps the copy (undecided).
 type liveCoreScan struct {
 	socket  string
 	refused []string
+	unread  string
+}
+
+// undecided is the kept-line cause of a scan that kept the copy or could not
+// look everywhere, "" when it proved that no live core is there.
+func (s liveCoreScan) undecided(copyRoot string) string {
+	switch {
+	case s.kept():
+		return s.keptLine(copyRoot)
+	case s.unread != "":
+		return fmt.Sprintf("%s could not be read; the copy is kept so a live Herdr Core is never deleted", s.unread)
+	}
+	return ""
+}
+
+// miss records a path the scan could not look at.
+func (s *liveCoreScan) miss(path string, err error) {
+	if s.unread == "" && !pathAbsent(err) {
+		s.unread = path
+	}
 }
 
 // kept reports whether the scan keeps the copy: a live socket answered, or
@@ -220,16 +275,18 @@ func liveHerdrCoreSocket(copyRoot string) string {
 }
 
 func liveHerdrCoreScan(copyRoot string) liveCoreScan {
+	scan := liveCoreScan{}
 	root, err := filepath.EvalSymlinks(copyRoot)
 	if err != nil {
-		return liveCoreScan{}
+		scan.miss(copyRoot, err)
+		return scan
 	}
-	scan := liveCoreScan{}
 	dir := root
 	for _, component := range liveCoreScanRel {
 		dir = filepath.Join(dir, component)
 		info, err := os.Lstat(dir)
 		if err != nil {
+			scan.miss(dir, err)
 			return scan
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
@@ -241,12 +298,14 @@ func liveHerdrCoreScan(copyRoot string) liveCoreScan {
 	}
 	profiles, err := os.ReadDir(dir)
 	if err != nil {
+		scan.miss(dir, err)
 		return scan
 	}
 	for _, profile := range profiles {
 		profilePath := filepath.Join(dir, profile.Name())
 		info, err := os.Lstat(profilePath)
 		if err != nil {
+			scan.miss(profilePath, err)
 			continue
 		}
 		if info.Mode()&os.ModeSymlink != 0 {
@@ -258,6 +317,7 @@ func liveHerdrCoreScan(copyRoot string) liveCoreScan {
 		}
 		sockets, err := os.ReadDir(profilePath)
 		if err != nil {
+			scan.miss(profilePath, err)
 			continue
 		}
 		for _, entry := range sockets {
@@ -267,6 +327,7 @@ func liveHerdrCoreScan(copyRoot string) liveCoreScan {
 			socketPath := filepath.Join(profilePath, entry.Name())
 			info, err := os.Lstat(socketPath)
 			if err != nil {
+				scan.miss(socketPath, err)
 				continue
 			}
 			if info.Mode()&os.ModeSymlink != 0 {
@@ -351,10 +412,90 @@ func liveNestedCoreKeptFresh(parent, sd string, snapshot []core.CopyRow, remap f
 // snapshot are the rows the run read before (the fallback of the fresh
 // read); remap translates a registered child path to its current spelling
 // when the tree moved (the copies release phase two, the gc idle discard).
+// env, cwd, owner and allowEmptyGit are what the caller's own checks ran
+// with, for secondDecision.
 type removalGate struct {
-	sd       string
-	snapshot []core.CopyRow
-	remap    func(string) string
+	sd            string
+	snapshot      []core.CopyRow
+	remap         func(string) string
+	env           platform.Env
+	cwd           string
+	owner         string
+	allowEmptyGit bool
+}
+
+// secondDecision is the caller's whole decision again, after the closed
+// folders of target were opened and before its second removal: the path
+// check, the deletion guard, the live-core scan of the copy and of every
+// copy registered inside it, and the gate. Unlike the first time, what still
+// cannot be read keeps the copy. It returns the cause and the check it comes
+// from; "" lets the removal run.
+func (g removalGate) secondDecision(target string, parent fs.FileInfo) (keptKind, string) {
+	resolved, cause := copyPathCheck(target, g.env, g.cwd, g.allowEmptyGit, true)
+	if cause != "" {
+		return keptByPath, cause
+	}
+	// The checks read by path and the removal goes through the descriptor:
+	// both must still be the same directory.
+	now, err := statByHandle(filepath.Dir(target))
+	if err != nil || resolved != target || !os.SameFile(now, parent) {
+		return keptByPath, errCopyChanged.Error()
+	}
+	held, err := copyDeletionGuardsMode(target, g.owner, g.sd, g.env, g.cwd, copyGuardMode{anyOwner: g.allowEmptyGit, strict: true, remap: g.remap, rows: g.snapshot})
+	if err != nil {
+		return keptByRead, err.Error()
+	}
+	if len(held) > 0 {
+		return keptByGuard, held[0]
+	}
+	if cause := liveHerdrCoreScan(target).undecided(target); cause != "" {
+		return keptByCore, cause
+	}
+	rows, err := core.ReadCopies(g.sd)
+	if err != nil {
+		return keptByRead, fmt.Sprintf("cannot read copy registry %s (%v)", core.CopiesFile(g.sd), err)
+	}
+	canonical, ok := canonicalCopyPath(target)
+	for _, row := range append(rows, g.snapshot...) {
+		child := row.Path
+		if g.remap != nil {
+			child = g.remap(child)
+		}
+		if child == target || !nestedCopyInside(target, canonical, ok, child) {
+			continue
+		}
+		if cause := liveHerdrCoreScan(child).undecided(child); cause != "" {
+			return keptByCore, fmt.Sprintf("nested copy %s: %s", row.Path, cause)
+		}
+	}
+	return keptByGate, g.keepCause(target)
+}
+
+// remapRenamed gives the current path of a registered path at or below a
+// copy that was renamed from old to current beside itself, and any other
+// path as it is. The registered spelling may reach the copy's folder through
+// a link or, where names ignore case, in another case: the ancestor that
+// names the copy is found by the identity of its parent.
+func remapRenamed(old, current string) func(string) string {
+	parent, parentErr := os.Stat(filepath.Dir(old))
+	foldCase := runtime.GOOS == "darwin" || runtime.GOOS == "windows"
+	return func(path string) string {
+		if path == old || inside(old, path) {
+			return current + strings.TrimPrefix(path, old)
+		}
+		if parentErr != nil {
+			return path
+		}
+		for p := filepath.Clean(path); p != filepath.Dir(p); p = filepath.Dir(p) {
+			if base := filepath.Base(p); base != filepath.Base(old) && !(foldCase && strings.EqualFold(base, filepath.Base(old))) {
+				continue
+			}
+			if info, err := os.Stat(filepath.Dir(p)); err == nil && os.SameFile(parent, info) {
+				return current + strings.TrimPrefix(filepath.Clean(path), p)
+			}
+		}
+		return path
+	}
 }
 
 // keepCause returns the kept-line cause when the removal of target must be

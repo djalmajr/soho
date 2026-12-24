@@ -42,26 +42,7 @@ func collectGuardRemovals(ctx context.Context, env platform.Env, tree, base, rel
 	// contents, and -C fixes the worktree. The diff is zero-context against
 	// the base with external diff, text conversion, colors, renames and
 	// submodule entries disabled.
-	args := []string{
-		"--no-replace-objects",
-		"-C", tree,
-		"--literal-pathspecs",
-		"--no-pager",
-		"-c", "color.ui=false",
-		"-c", "core.autocrlf=false",
-		"diff",
-		"--no-color",
-		"--no-ext-diff",
-		"--no-textconv",
-		"--no-renames",
-		"--ignore-submodules=all",
-		"--inter-hunk-context=0",
-		"-U0",
-		base,
-		"--",
-		relPath,
-	}
-	capture, ok := captureGuardCommand(ctx, env, args)
+	capture, ok := captureGuardCommand(ctx, env, guardPatchArgs(tree, base, relPath, 0))
 	if !ok {
 		return nil, false
 	}

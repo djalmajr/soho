@@ -195,7 +195,7 @@ func TestSoh562RoundGuardAcceptsLastReview(t *testing.T) {
 	f.env["SOHO_BRIEF_LINT"] = "strict"
 	soh562cSeedRound(t, f, "soh562-guard", "reviewer", "20261217T090000", 1, "reviewer", soh562cOlderReviewBody)
 	last := soh562cSeedRound(t, f, "soh562-guard", "reviewer", "20261217T100000", 2, "reviewer", soh562cReviewBody)
-	brief := soh562WriteBrief(t, f.brief, "Slice: soh562-guard\nReview: "+last+"\n"+soh562BriefBase+soh562cClassVariants)
+	brief := soh562WriteBrief(t, f.brief, "Slice: soh562-guard\nReview: "+last+"\n"+soh562cClassVariants+soh562BriefBase)
 	code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
 	if code != 15 {
 		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)
@@ -218,7 +218,7 @@ func TestSoh562RoundGuardFaultsOlderReview(t *testing.T) {
 	f.env["SOHO_BRIEF_LINT"] = "warn"
 	soh562cSeedRound(t, f, "soh562-guard", "reviewer", "20261217T090000", 1, "reviewer", soh562cOlderReviewBody)
 	last := soh562cSeedRound(t, f, "soh562-guard", "reviewer", "20261217T100000", 2, "reviewer", soh562cReviewBody)
-	brief := soh562WriteBrief(t, f.brief, "Slice: soh562-guard\nReview: "+filepath.Join(f.state, "ws", "reports", "reviewer-20261217T090000.md")+"\n"+soh562BriefBase+soh562cClassVariants)
+	brief := soh562WriteBrief(t, f.brief, "Slice: soh562-guard\nReview: "+filepath.Join(f.state, "ws", "reports", "reviewer-20261217T090000.md")+"\n"+soh562cClassVariants+soh562BriefBase)
 	code, out, errText := f.run(t, "worker", f.brief, "--no-wait")
 	if code != 15 {
 		t.Fatalf("code=%d out=%s stderr=%s", code, out, errText)

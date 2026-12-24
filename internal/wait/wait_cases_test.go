@@ -16,8 +16,8 @@ import (
 )
 
 func TestWaitJavaScriptPureCases(t *testing.T) {
-	t.Run("waitRank: 4 > 11 > 14 > 15 > 7 > 6, everything else 0", func(t *testing.T) { // JS: "waitRank: 4 > 11 > 14 > 15 > 7 > 6, everything else 0"
-		for _, tc := range []struct{ code, want int }{{4, 6}, {11, 5}, {14, 4}, {15, 3}, {7, 2}, {6, 1}, {0, 0}, {9, 0}} {
+	t.Run("waitRank: 4 > 11 > 14 > 15 > 16 > 7 > 6, everything else 0", func(t *testing.T) { // JS: "waitRank: 4 > 11 > 14 > 15 > 7 > 6, everything else 0"
+		for _, tc := range []struct{ code, want int }{{4, 7}, {11, 6}, {14, 5}, {15, 4}, {16, 3}, {7, 2}, {6, 1}, {0, 0}, {9, 0}} {
 			if got := WaitRank(tc.code); got != tc.want {
 				t.Errorf("WaitRank(%d) = %d, want %d", tc.code, got, tc.want)
 			}

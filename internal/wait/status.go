@@ -185,6 +185,15 @@ func CmdStatus(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 			if hint := ParentRosterHint("status", agent, env); hint != "" {
 				fmt.Fprintln(platform.Stderr, hint)
 			}
+			for _, released := range core.ReleasedPanes(ctx, env, cwd) {
+				if released.Name != agent {
+					continue
+				}
+				if hint := releasedChildReason(agent, ctx, env, cwd); hint != "" {
+					fmt.Fprintf(platform.Stderr, "soho: status: %s\n", strings.TrimPrefix(hint, "; "))
+				}
+				break
+			}
 		}
 		if res.unavailable {
 			core.Warn(fmt.Sprintf("agent '%s': herdr agent get failed: %s", agent, res.unavailableCause), frictionLogFile, "status")

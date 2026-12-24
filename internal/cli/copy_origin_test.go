@@ -452,7 +452,7 @@ func TestMarkerRemovalStaysInTheVerifiedParent(t *testing.T) {
 			t.Error(err)
 		}
 	}
-	if err := removeVerifiedCopy(filepath.Join(parent, "copy"), parentInfo); err != nil {
+	if err := removeVerifiedCopy(filepath.Join(parent, "copy"), parentInfo, func() string { return "" }); err != nil {
 		t.Fatalf("removeVerifiedCopy: %v", err)
 	}
 	if _, err := os.Stat(filepath.Join(outside, "copy.soho-origin")); err != nil {

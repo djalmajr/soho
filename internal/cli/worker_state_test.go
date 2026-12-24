@@ -114,6 +114,10 @@ func TestMutationWorkerStateProcess(t *testing.T) {
 			delete(orchestratorEnv, "SOHO_REGISTRY_DIR")
 			orchestratorEnv["SOHO_DIR"] = root
 			orchestratorEnv["HERDR_ENV"] = "1"
+			// The release runs in the orchestrator's pane: a worker cannot
+			// release itself (SOH-921).
+			orchestratorEnv["HERDR_PANE_ID"] = "p-orchestrator"
+			delete(orchestratorEnv, "SOHO_AGENT")
 			orchestratorEnv["SOHO_REGRID"] = "off"
 			code, releaseOut, releaseErr := runIn(t, []string{"release", "worker", "--close", "--force"}, orchestratorEnv, orchestrator)
 			if code != 0 {

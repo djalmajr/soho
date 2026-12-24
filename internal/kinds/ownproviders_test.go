@@ -1,6 +1,7 @@
 package kinds
 
 import (
+	"context"
 	"os"
 	"path/filepath"
 	"strings"
@@ -400,4 +401,33 @@ func ownModelOut(m []OwnModel) string {
 		}
 	}
 	return b.String()
+}
+
+// The bare printenv check follows login_shell.pi, and its remedy names that key
+// when it decides.
+func TestPiBarePrintenvFollowsLoginShellPi(t *testing.T) {
+	absent := 97
+	stubPiCoreEnvLaunch(t, func(context.Context, platform.Env, ...string) platform.RunResult {
+		return platform.RunResult{Status: &absent}
+	})
+	home := t.TempDir()
+	file := filepath.Join(home, ".pi", "agent", "models.json")
+	if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(file, []byte(`{"providers":{"vendor":{"apiKey":"!printenv KEY"}}}`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct{ general, pi, want string }{
+		{"off", "on", ""},
+		{"on", "off", "set login_shell.pi=on or use"},
+		{"off", "", "set login_shell=on or use"},
+	} {
+		env := platform.Env{"HOME": home, "USERPROFILE": home, "SOHO_TRANSPORT": "hc", "SOHO_LOGIN_SHELL": tc.general, "SOHO_LOGIN_SHELL_PI": tc.pi}
+		_, warnings := OwnProviderDoctorLines(nil, env, home)
+		got := strings.Join(warnings, "\n")
+		if (tc.want == "") != (got == "") || !strings.Contains(got, tc.want) {
+			t.Errorf("login_shell=%s login_shell.pi=%q: warnings=%q, want %q", tc.general, tc.pi, got, tc.want)
+		}
+	}
 }
