@@ -106,6 +106,10 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if configDirErr != nil {
 		platform.Die("reopen: "+configDirErr.Error(), 2)
 	}
+	account, accountErr := spawn.RosterWorkerAccount(fields)
+	if accountErr != nil {
+		platform.Die("reopen: "+accountErr.Error(), 2)
+	}
 	field := func(index int) string {
 		if index < len(fields) {
 			return fields[index]
@@ -184,6 +188,11 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		// release half has already closed the worker.
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' was a %s worker; its native args are not passed to %s\n", agent, wkind, kind)
 		native = ""
+	}
+	if kind != wkind && account.Differs() {
+		// The folders are the ones the old assistant reads.
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' was opened with another %s account; the %s worker opens with the account that worker.env chooses now\n", agent, wkind, kind)
+		account = spawn.WorkerAccount{}
 	}
 	if modelOverride != "" {
 		newModel = modelOverride
@@ -287,7 +296,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	}
 	// Reopen only reuses the recorded name; its spawn half is marked so the
 	// naming advisory for a new explicit --name does not fire here.
-	spawn.PreflightFreshSpawnReopen(spawnArgs, ctx, env, cwd)
+	spawn.PreflightFreshSpawnReopen(spawnArgs, ctx, env, cwd, account)
 
 	releaseArgs := []string{agent, "--close"}
 	if force {
@@ -318,7 +327,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	// refuse the new pane once the old worker is gone. A spawn refusal cannot
 	// leave a redispatch behind; the warning names what release already
 	// closed before re-panicking with the spawn's own code.
-	spawnReopenedWorker(agent, pane, briefPath, redispatch, spawnArgs, kindOverride != "", ctx, env, cwd)
+	spawnReopenedWorker(agent, pane, briefPath, redispatch, spawnArgs, kindOverride != "", account, ctx, env, cwd)
 	if !redispatch {
 		return 0
 	}
@@ -416,7 +425,7 @@ func crushReopenCarry(kind, mcp, model, effort string) (string, string) {
 	return model, effort
 }
 
-func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnArgs []string, kindAsked bool, ctx *core.Config, env platform.Env, cwd string) {
+func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnArgs []string, kindAsked bool, account spawn.WorkerAccount, ctx *core.Config, env platform.Env, cwd string) {
 	defer func() {
 		value := recover()
 		if value == nil {
@@ -429,12 +438,15 @@ func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnAr
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: warning: reopen already closed '%s' (pane %s); no replacement was spawned and no brief was redispatched: %s\n", agent, pane, exit.Msg)
 		recovery := reopenRecoveryCommand(agent, spawnArgs)
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: to recover, run: %s\n", recovery)
+		if account.Differs() {
+			_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' was opened with another account, which that command does not carry: set worker.env to the same account before you run it\n", agent)
+		}
 		if redispatch && briefPath != "" {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: then run: soho dispatch %s %s\n", reopenShellQuote(agent), reopenShellQuote(briefPath))
 		}
 		panic(value)
 	}()
-	spawn.CmdSpawnReopen(spawnArgs, ctx, env, cwd, kindAsked)
+	spawn.CmdSpawnReopen(spawnArgs, ctx, env, cwd, kindAsked, account)
 }
 
 // reopenRecoveryCommand rebuilds the spawn the reopen would have run after

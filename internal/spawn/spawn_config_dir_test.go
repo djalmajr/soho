@@ -47,7 +47,7 @@ func TestConfigDirFlagClaudeHc(t *testing.T) {
 		t.Fatalf("spawn JSON missing config_dir fields: %s", out.String())
 	}
 	f := rosterRow(t, state, "sX")
-	if len(f) != 22 || f[configDirColumn] != configDirPrefix+dir {
+	if len(f) != 24 || f[configDirColumn] != configDirPrefix+dir {
 		t.Fatalf("roster row=%q, want %q at column %d", f, configDirPrefix+dir, configDirColumn)
 	}
 }
@@ -81,7 +81,7 @@ func TestConfigDirLaneCodexHc(t *testing.T) {
 		t.Fatalf("spawn JSON missing lane origin: %s", out.String())
 	}
 	f := rosterRow(t, state, "sX")
-	if len(f) != 22 || f[configDirColumn] != configDirPrefix+dir {
+	if len(f) != 24 || f[configDirColumn] != configDirPrefix+dir {
 		t.Fatalf("roster row=%q, want marker at column %d", f, configDirColumn)
 	}
 }
@@ -368,8 +368,8 @@ func TestConfigDirControlWithoutConfigDir(t *testing.T) {
 		t.Fatalf("control JSON carries config_dir: %s", out.String())
 	}
 	f := rosterRow(t, state, "sX")
-	if len(f) != 16 {
-		t.Fatalf("control roster row has %d columns, want the baseline 16: %q", len(f), f)
+	if len(f) != 24 || f[configDirColumn] != "" || f[23] != "account:v1:" {
+		t.Fatalf("control roster row has %d columns, want no config_dir and the account in the last one: %q", len(f), f)
 	}
 }
 

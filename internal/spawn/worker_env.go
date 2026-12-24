@@ -299,22 +299,6 @@ func envDropRemoves(dropped []string, name, goos string) bool {
 	return false
 }
 
-// LiveWorkerEnv is the environment a reader of a live worker's account uses:
-// the caller's, with the config_dir the roster row records on top. The roster
-// records nothing else of the worker's environment, so nothing else is
-// guessed. Without a recorded directory, or for a kind without a profile
-// variable, it returns the caller's environment unchanged.
-func LiveWorkerEnv(env platform.Env, kind string, fields []string) platform.Env {
-	dir, err := RosterConfigDir(fields)
-	name, ok := configDirEnvName(kind)
-	if err != nil || dir == "" || !ok {
-		return env
-	}
-	out := env.Clone()
-	out[name] = dir
-	return out
-}
-
 // ConfigDirEnv is env with the profile variable of kind set to dir: the
 // account a lane or a role config_dir selects. An empty dir, or a kind
 // without a profile variable, returns env unchanged.

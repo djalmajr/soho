@@ -29,6 +29,8 @@ type laneReuseRequest struct {
 	// catalogEnv is the environment of the account the request opens with: the
 	// model catalog and its effort limit are read from it, never from env.
 	catalogEnv platform.Env
+	// account is the account the request opens with.
+	account    accountRequest
 	processCwd string
 }
 
@@ -120,6 +122,10 @@ func (r laneReuseRequest) differences(f []string) []reuseDifference {
 		differences = append(differences, reuseDifference{"cwd", held, r.workerCwd})
 	}
 	add("args", fieldAt(f, 13), r.nativeArgs)
+	if fieldAt(f, 2) == r.kind && !r.account.matches(f, r.kind) {
+		// The folders stay out of the message and of the JSON.
+		differences = append(differences, reuseDifference{"account", "the worker's", "the requested one"})
+	}
 	if r.kind == "omp" && fieldAt(f, 2) == "omp" {
 		if state := r.ompState(f); state.identity && state.openingPolicy != "" && state.openingPolicy != r.ompPolicyPath {
 			differences = append(differences, reuseDifference{"policy", filepath.Base(state.openingPolicy), filepath.Base(r.ompPolicyPath)})
@@ -195,6 +201,8 @@ func (sources laneReuseSources) requested(field, role string, res core.RoleSetti
 		return sources.cwd
 	case "args":
 		return sources.args
+	case "account":
+		return "worker.env or the caller"
 	case "policy":
 		return "role " + role + " mode"
 	}

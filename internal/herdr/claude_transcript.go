@@ -16,6 +16,12 @@ import (
 // be resolved (CLAUDE_CONFIG_DIR, else HOME/USERPROFILE plus .claude), or
 // the transcript file does not exist.
 func ClaudeTranscriptPath(agent string, env platform.Env, callCtx ...context.Context) string {
+	return claudeTranscriptPathOf(agent, env, env, callCtx...)
+}
+
+// claudeTranscriptPathOf asks herdr with env and looks for the file in the
+// folders that account names.
+func claudeTranscriptPathOf(agent string, env, account platform.Env, callCtx ...context.Context) string {
 	r := run([]string{"agent", "get", agent}, env, callCtx...)
 	if !ok(r) {
 		return ""
@@ -33,11 +39,11 @@ func ClaudeTranscriptPath(agent string, env platform.Env, callCtx ...context.Con
 	if cwd == "" {
 		return ""
 	}
-	root := env.Get("CLAUDE_CONFIG_DIR")
+	root := account.Get("CLAUDE_CONFIG_DIR")
 	if root == "" {
-		home := env.Get("HOME")
+		home := account.Get("HOME")
 		if home == "" {
-			home = env.Get("USERPROFILE")
+			home = account.Get("USERPROFILE")
 		}
 		if home == "" {
 			return ""

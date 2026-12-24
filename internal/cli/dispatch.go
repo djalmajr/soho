@@ -806,7 +806,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	guardOMPDispatchPolicy(rosterFields, role, at(3), agent, explicitRole, svc, env, cwd)
 	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, noWait, ctx, env, cwd, writer)
 	warnSecurityBrief(briefRaw, brief, agent, at(3), at(14), cwd, ctx, env)
-	warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, spawn.LiveWorkerEnv(env, kind, rosterFields))
+	if accountEnv, err := spawn.LiveWorkerAccount(env, kind, rosterFields); err == nil {
+		warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, accountEnv)
+	}
 	// The report and the composed prompt follow the state dir only when the
 	// worker can reach it: a sandboxed worker writes inside its own cwd, so
 	// a sandboxed codex (approvals other than unsandboxed) with a non-empty
@@ -1570,6 +1572,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	transcriptCount := func(path, marker string) (int, bool) { return 0, false }
 	var copilotReceipt *transcript.CopilotReceipt
+	accountSvc := accountServices(svc, env, kind, rosterFields)
 	if checkOn && !hcMode && (kind == "claude" || kind == "pi" || kind == "copilot") {
 		if kind == "claude" {
 			transcriptCount = func(path, marker string) (int, bool) {
@@ -1583,7 +1586,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		var path string
 		switch kind {
 		case "claude":
-			path = accountServices(svc, env, kind, rosterFields).Legacy.ClaudeTranscriptPath(context.Background(), transport.Target{ID: agent}).Value
+			path = accountSvc.Legacy.ClaudeTranscriptPath(context.Background(), transport.Target{ID: agent}).Value
 		case "pi":
 			path = svc.Legacy.PiSessionPath(context.Background(), transport.Target{ID: agent}).Value
 		default:
@@ -1593,7 +1596,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			// spent leaves it unresolved, which cold-probes after the send.
 			if d, ok := copilotProbeBudget(); ok {
 				probeCtx, cancel := context.WithTimeout(context.Background(), d)
-				path = svc.Legacy.CopilotSessionPath(probeCtx, transport.Target{ID: agent}).Value
+				path = accountSvc.Legacy.CopilotSessionPath(probeCtx, transport.Target{ID: agent}).Value
 				cancel()
 			}
 		}
@@ -1698,10 +1701,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			defer cancel()
 			var accepted bool
 			if !transcriptArmed {
-				probe := svc.Legacy.CopilotReceiptProbe(probeCtx, transport.Target{ID: agent}, transcriptPathMarker(composed), transcriptPathMarker(report), copilotAttempt)
+				probe := accountSvc.Legacy.CopilotReceiptProbe(probeCtx, transport.Target{ID: agent}, transcriptPathMarker(composed), transcriptPathMarker(report), copilotAttempt)
 				accepted = probe.Valid && probe.Err == nil && probe.Value > 0
 			} else {
-				accepted = svc.Legacy.CopilotSessionPath(probeCtx, transport.Target{ID: agent}).Value == transcriptPath
+				accepted = accountSvc.Legacy.CopilotSessionPath(probeCtx, transport.Target{ID: agent}).Value == transcriptPath
 			}
 			// Re-check after the synchronous work (the growth read and the
 			// identity lookup ran in between): a positive whose result lands
@@ -2014,7 +2017,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// session after the worktree is removed. Best effort, like the sidecar
 	// write above: it never fails the dispatch.
 	if kind == "opencode" {
-		recordOpenCodeSession(sd, agent, at(6), at(7), env)
+		// An account that cannot be read records nothing: the caller's
+		// sessions are not the worker's.
+		if accountEnv, err := spawn.LiveWorkerAccount(env, kind, rosterFields); err == nil {
+			recordOpenCodeSession(sd, agent, at(6), at(7), accountEnv)
+		} else {
+			dropForeignOpenCodeSessionRecord(sd, agent, at(7))
+		}
 	}
 	// Only an accepted submission ends the failed-submission protection: a
 	// dispatch that stops before sending (a hooks review block, a restore)
@@ -2467,6 +2476,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 // nothing keeps an id recorded for this same generation; a record left by
 // an earlier generation of the name is removed instead, because release
 // --close would delete that worker's session. Only a failed write warns.
+// env is the environment of the worker's account.
 func recordOpenCodeSession(sd, agent, wdir, started string, env platform.Env) {
 	if wdir == "" {
 		return
