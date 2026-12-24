@@ -86,7 +86,8 @@ func TestSoh979CopyEvidenceSeesWindowsPaths(t *testing.T) {
 	}{
 		{`D:/Copies/one/gate.log`, true},
 		{`d:\copies\ONE\gate.log:12`, true},
-		{`D:\Copies\one`, true},
+		// The root of the copy is not evidence (SOH-838).
+		{`D:\Copies\one`, false},
 		{`D:\Copies\one-evil\gate.log`, false},
 		{`D:\Copies`, false},
 		{`Copies/one/gate.log`, false},

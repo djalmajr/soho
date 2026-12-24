@@ -23,6 +23,7 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/transport"
+	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
 const (
@@ -560,7 +561,15 @@ var (
 // stays, with a stderr line, except for a permission error: that is a
 // sandboxed worker that cannot write the state dir, and it says nothing.
 func incorporatePendingCopies(cmd, sd string, env platform.Env, cwd string) error {
-	res, err := incorporateCopies(sd, filepath.Base(sd), env, func(row core.CopyRow) (core.CopyRow, string) {
+	res, err := incorporateCopies(sd, filepath.Base(sd), env, queuedCopyCheck(env, cwd))
+	pendingResultLines(cmd, "copy", res, err)
+	return err
+}
+
+// queuedCopyCheck is the check that every queued copy passes before it counts
+// as registered.
+func queuedCopyCheck(env platform.Env, cwd string) func(core.CopyRow) (core.CopyRow, string) {
+	return func(row core.CopyRow) (core.CopyRow, string) {
 		resolved, cause := checkCopyPath(row.Path, env, cwd)
 		if cause != "" {
 			return row, cause
@@ -570,9 +579,39 @@ func incorporatePendingCopies(cmd, sd string, env platform.Env, cwd string) erro
 		}
 		row.Path = resolved
 		return row, ""
-	})
-	pendingResultLines(cmd, "copy", res, err)
-	return err
+	}
+}
+
+// The settle of wait needs the queue checks of this package, which imports
+// wait: it gets them here, for every command that settles a report.
+func init() { waitpkg.QueuedCopies = queuedCopiesOf }
+
+// queuedCopiesOf prepares the queued copies of one worker for the settle of
+// its report (SOH-838). With write it moves the worker's queue lines into
+// copies.tsv, with the locks, the check and the stderr lines of release. It
+// returns the rows that pass the check and are still in the queue, with their
+// owners: those of this worker without write or after a failed incorporation,
+// and always those of a peer, whose copy can stand inside this worker's. A
+// queue that cannot be read is a stderr line, never a failure of the settle.
+func queuedCopiesOf(agent, sd string, write bool, env platform.Env, cwd string) []core.CopyRow {
+	check, workspace := queuedCopyCheck(env, cwd), filepath.Base(sd)
+	if write {
+		res, err := core.IncorporatePendingCopiesOf(sd, workspace, agent, env, check)
+		pendingResultLines("wait", "copy", res, err)
+		if err != nil && platform.WriteRefused(err) {
+			// Silence is for a sandboxed worker; who settles must know.
+			pendingFailedLine("wait", "copy", res.Queue, err)
+		}
+	} else if _, err := core.ReadPendingCopiesFor(sd, workspace, env); err != nil {
+		pendingFailedLine("wait", "copy", core.PendingCopiesFile(env, workspace), err)
+	}
+	out := []core.CopyRow{}
+	for _, row := range core.PendingCopiesFor(sd, workspace, env) {
+		if checked, cause := check(row); cause == "" {
+			out = append(out, checked)
+		}
+	}
+	return out
 }
 
 // incorporatePendingProcs is incorporatePendingCopies for the process
@@ -591,8 +630,12 @@ func pendingResultLines(cmd, kind string, res core.PendingResult, err error) {
 		_, _ = fmt.Fprintf(platform.Stderr, "%s: dropped the queued copy '%s' from %s, not registered: %s\n", cmd, drop.What, res.Queue, drop.Cause)
 	}
 	if err != nil && !platform.WriteRefused(err) {
-		_, _ = fmt.Fprintf(platform.Stderr, "%s: the queued %s registrations in %s were not incorporated (%v); the queue stays and the registry is used as it is\n", cmd, kind, res.Queue, err)
+		pendingFailedLine(cmd, kind, res.Queue, err)
 	}
+}
+
+func pendingFailedLine(cmd, kind, queue string, err error) {
+	_, _ = fmt.Fprintf(platform.Stderr, "%s: the queued %s registrations in %s were not incorporated (%v); the queue stays and the registry is used as it is\n", cmd, kind, queue, err)
 }
 
 // cmdCopies lists the copy registry, or registers a copy made by hand.

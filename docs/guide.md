@@ -101,7 +101,7 @@ soho send build "check the report"     # peer message: a ref (local/w12:p1, wind
 soho hook inbound                      # the UserPromptSubmit hook's check of the peer messages in the prompt (`hook reminder` runs it too); a refused prompt is blocked by JSON on stdout, exit 0
 soho collaborate start <author> <reviewer> --brief <path> [--max-rounds N]   # orchestrator only: open a review cycle (see "Worker collaboration")
 soho release build --close             # closes only panes the skill created; never a participant of an active collaboration
-soho clean --older-than 7              # drop gone agents, delete old briefs/reports
+soho clean --older-than 7              # drop gone agents, delete old briefs/reports (and their .evidence folders)
 soho find [words] [--machine <label>]… [--all] [--json] [--timeout MS]  # live panes with a paste-ready reference, filtered by the words; local rows first, remotes as they arrive, under one global deadline
 soho pressure --json                   # read-only host snapshot (no Herdr): versioned JSON with UTC capture time, memory/swap bytes, cumulative swap pages and Linux PSI stall averages
 ```
