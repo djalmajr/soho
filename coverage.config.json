@@ -1,0 +1,65 @@
+{
+  "version": 1,
+  "roots": { "app": { "path": "." } },
+  "platforms": {
+    "go": {
+      "title": "Go code",
+      "format": "go",
+      "files": ["cmd/soho/**/*.go", "internal/**/*.go"],
+      "ignore": ["**/*_test.go", "**/testdata/**", "internal/testutil/**", "internal/archtest/**"],
+      "paths": { "github.com/djalmajr/soho/": "" }
+    }
+  },
+  "surfaces": {
+    "command": {
+      "title": "commands",
+      "outcomes": {
+        "0": "0", "1": "1", "2": "2", "3": "3", "4": "4", "5": "5", "6": "6", "7": "7", "8": "8", "9": "9",
+        "10": "10", "11": "11", "12": "12", "13": "13", "14": "14", "15": "15", "16": "16", "17": "17", "18": "18",
+        "19": "19", "20": "20", "21": "21", "22": "22", "24": "24", "25": "25",
+        "124": "124", "125": "125", "127": "127", "129": "129", "130": "130", "143": "143",
+        "no-code": "no-code",
+        "another-code": "-?\\d+"
+      },
+      "list": {
+        "command": ["sh", "-c", "go test ./internal/cli -run '^TestCoverageList$' -count=1 -v | sed -n 's/^coverage-list: //p'"]
+      }
+    }
+  },
+  "notMeasured": [
+    { "platform": "go", "files": ["**/*_windows*.go"], "reason": "code for Windows is not in the test binary of another system: run the source on Windows" },
+    { "platform": "go", "files": ["**/*_linux.go"], "reason": "code for Linux is not in the test binary of a Mac: run the source on Linux" },
+    {
+      "platform": "go",
+      "files": [
+        "internal/core/open_readonly_directory_other.go",
+        "internal/job/{evidence_root,launch_nofollow,launch_open}_other.go",
+        "internal/platform/{boottime,orphans,proc_exec,proc_identity,regular_open,worker_env_exec}_other.go",
+        "internal/setup/shared_exclude_policy_other.go",
+        "internal/workerexit/*_other.go"
+      ],
+      "reason": "code for systems other than macOS and Linux, which soho does not test"
+    },
+    { "platform": "go", "files": ["internal/text/genlower17.go"], "reason": "a generator that is not part of the program" }
+  ],
+  "sources": {
+    "cli": {
+      "title": "tests of the CLI",
+      "command": ["go", "test", "-timeout=90m", "-count=1", "./internal/cli", "./cmd/soho"],
+      "surfaces": ["command"],
+      "built": false
+    },
+    "packages": {
+      "title": "Go counters of every package",
+      "command": ["go", "test", "-timeout=90m", "-count=1", "-coverpkg=./cmd/soho,./internal/...", "-coverprofile={dir}/packages.out", "./cmd/soho", "./internal/..."],
+      "inputs": [{ "platform": "go", "files": "packages.out" }],
+      "built": false
+    },
+    "explore": {
+      "title": "journeys in the terminal",
+      "manual": "run --only explore --journey <id> -- <command of the exploration>, which appends the lines of surface-*.jsonl",
+      "surfaces": ["command"],
+      "built": false
+    }
+  }
+}

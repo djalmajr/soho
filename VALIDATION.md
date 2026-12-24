@@ -53,6 +53,8 @@ The repository gates run on the frozen head; `.github/workflows/check.yml` runs 
 - desktop: manual: the `e2e/` suite runs on a macOS desktop only, by hand, when the panel (`plugin/herdr-app/soho-team/`) or `e2e/` changed since the last release; see [e2e/README.md](e2e/README.md)
 - mutation: n/a: manual today — a temporary change in a throwaway copy made with `soho mutation-copy` (guarded by `soho mutation-guard`) to see a test fail; the mutation tool will be chosen in a separate slice
 
+The [usage coverage](docs/usage-coverage.md) says which commands and exit codes the tests exercise. It is not a layer and gates nothing.
+
 ## Build provenance
 
 Capture every command in this section raw (see Evidence and how to paste it). Run them in a clean checkout of the pull request head.

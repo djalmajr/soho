@@ -229,9 +229,9 @@ func rawObjects(raw []json.RawMessage) []any {
 	return out
 }
 
-// Run routes the commands implemented natively; any other command dies 2
-// without executing or probing a runtime (R1 retired the JS fallback).
+// Run routes the native commands; any other dies 2 without probing a runtime (R1 retired the JS fallback).
 func Run(args []string, env platform.Env) (code int) {
+	defer observeRun(args, &code) // First, so it sees the code the recovery below sets.
 	frictionLogPath = ""
 	herdr.ResetCallerCheck()
 	defer func() {

@@ -746,7 +746,7 @@ func init() {
 		panic(err)
 	}
 	cmd := exec.Command(self, "--soho-copy-guard-child")
-	cmd.Env, cmd.Stdout, cmd.Stderr = env.List(), os.Stdout, os.Stderr
+	cmd.Env, cmd.Stdout, cmd.Stderr = withCoverage(env.List()), os.Stdout, os.Stderr
 	if err := cmd.Run(); err != nil {
 		fmt.Printf("managed child: %v\n", err)
 		os.Exit(1)
@@ -813,7 +813,7 @@ func TestManagedGcUsesBoundCopyRegistry(t *testing.T) {
 	}
 	cmd := exec.Command(self, "job", "supervise", "--id", "job-copyguard")
 	cmd.Dir = f.repo
-	cmd.Env = env.List()
+	cmd.Env = withCoverage(env.List())
 	out, err := cmd.CombinedOutput()
 	if err != nil || !strings.Contains(string(out), "managed gc exit=0") || !strings.Contains(string(out), "holds "+child+" registered by other") {
 		t.Fatalf("managed command err=%v output=%q", err, out)

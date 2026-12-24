@@ -17,7 +17,7 @@ func TestInheritPreviousLintHintOption(t *testing.T) {
 		t.Fatal(err)
 	}
 	defaultResult := BriefLintFindings(file, &core.Config{}, platform.Env{}, BriefLintOptions{})
-	wantDefault := "brief " + file + " inherits Owned files but the worker has no previous task in this worktree"
+	wantDefault := "brief " + file + " inherits Owned files but the worker has no previous task in this worktree; list the paths in the brief"
 	if len(defaultResult.Warnings) != 1 || defaultResult.Warnings[0] != wantDefault {
 		t.Fatalf("dispatch warning=%q; want %q", defaultResult.Warnings, wantDefault)
 	}

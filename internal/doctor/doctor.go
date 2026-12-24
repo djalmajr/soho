@@ -2269,9 +2269,9 @@ func trustCwdCheck(ctx *core.Config, env platform.Env, s *Say) {
 	if raw != "on" && raw != "off" {
 		s.Warning(fmt.Sprintf("config: trust_cwd='%s' is not on|off (it applies as off)", raw))
 	}
-	description := "codex and claude workers trust their repository root; codex uses a session override and claude writes its trust file; set trust_cwd=off to keep their folder dialogs"
+	description := "codex and claude workers trust their repository root; codex uses a session override and claude writes its trust file; an agy worker gets one Enter on the question about its own folder; set trust_cwd=off to keep their folder dialogs"
 	if core.TrustCwdMode(ctx, env) == "off" {
-		description = "codex and claude workers keep their folder dialogs"
+		description = "codex, claude and agy workers keep their folder dialogs"
 	}
 	s.Ok(fmt.Sprintf("trust_cwd: %s (%s) [%s]", core.TrustCwdMode(ctx, env), description, core.CfgSource(ctx, "trust_cwd", env)))
 }

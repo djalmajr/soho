@@ -231,7 +231,7 @@ func TestManagedCommandRefusedBeforeSideEffects(t *testing.T) {
 		}
 		cmd := exec.Command(self, "job", "supervise", "--id", "job-1")
 		cmd.Dir = repo
-		cmd.Env = run.List()
+		cmd.Env = withCoverage(run.List())
 		done := make(chan struct{})
 		var out []byte
 		go func() { out, _ = cmd.CombinedOutput(); close(done) }()

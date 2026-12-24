@@ -118,7 +118,7 @@ func cmdLint(args []string, ctx *core.Config, env platform.Env, cwd string) int 
 		if readErr != nil {
 			body = nil
 		}
-		options = dispatchLintOptions(string(body), workerCwd, cwd, sd, agent, role, ctx, env)
+		options = dispatchLintOptions(string(body), workerCwd, cwd, sd, agent, role, ownedSend{}, ctx, env)
 	} else {
 		// Supply one shell word for the retry hint when it can be displayed
 		// without changing the argument.

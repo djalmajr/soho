@@ -119,7 +119,7 @@ func TestSoh400LintDispatchOptionsValidatorCredentials(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := platform.Env{"SOHO_BRIEF_LINT": "warn", "SOHO_SKILL_DIR": skillDir, "HOME": root, "XDG_CONFIG_HOME": root}
-	options := dispatchLintOptions(body, root, root, root, "agent1", "validator", ctx, env)
+	options := dispatchLintOptions(body, root, root, root, "agent1", "validator", ownedSend{}, ctx, env)
 	if options.Role != "validator" {
 		t.Fatalf("dispatchLintOptions Role = %q, want validator", options.Role)
 	}
