@@ -1,0 +1,49 @@
+name: Panel
+
+# The tests of the soho-team panel (plugin/herdr-app/soho-team) run outside
+# Herdr with Node's own test runner and no package to install: the stubs in
+# tests/stubs stand for gpui-kit, gpui-base and herdr. Conventions follow
+# check.yml: the exact SHA is checked out by hand and no third-party action
+# is used. Node comes from the runner image.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'plugin/herdr-app/**'
+      - '.github/workflows/panel.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'plugin/herdr-app/**'
+      - '.github/workflows/panel.yml'
+
+permissions:
+  contents: read
+
+concurrency:
+  group: panel-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  panel:
+    name: Panel tests
+    runs-on: ubuntu-24.04
+    timeout-minutes: 10
+    steps:
+      - name: Check out the exact commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q .
+          git config core.autocrlf false
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${{ github.sha }}"
+          git checkout -q --detach "${{ github.sha }}"
+      - name: Panel tests
+        shell: bash
+        run: |
+          set -euo pipefail
+          node --version
+          # An unmatched pattern must fail here, never run zero tests.
+          shopt -s failglob
+          node --test plugin/herdr-app/soho-team/tests/*.test.mjs

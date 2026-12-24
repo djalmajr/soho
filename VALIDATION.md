@@ -48,6 +48,7 @@ The repository gates run on the frozen head; `.github/workflows/check.yml` runs 
 - contract: n/a: there is no separate contract suite; the `job` command contract of [docs/job-contract.md](docs/job-contract.md) is exercised by the job smoke below
 - e2e: manual: the Procedure of this document, with the candidate binary built from the exact pull request head
 - tear: manual: the `Tear model tests` job of `.github/workflows/tear.yml` runs the roster, wake, settle, system and reopen models over the real binary on every pull request that touches the code, the skill or `tear/`; the commands are in [tear/README.md](tear/README.md)
+- panel: `node --test plugin/herdr-app/soho-team/tests/*.test.mjs` — the tests of the `soho-team` panel outside Herdr, over stubs; `.github/workflows/panel.yml` runs them on every pull request that touches `plugin/herdr-app/`
 - desktop: manual: the `e2e/` suite runs on a macOS desktop only, by hand, when the panel (`plugin/herdr-app/soho-team/`) or `e2e/` changed since the last release; see [e2e/README.md](e2e/README.md)
 - mutation: n/a: manual today — a temporary change in a throwaway copy made with `soho mutation-copy` (guarded by `soho mutation-guard`) to see a test fail; the mutation tool will be chosen in a separate slice
 
