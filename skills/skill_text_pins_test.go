@@ -278,3 +278,45 @@ func TestRiskRulesReachTheRoles(t *testing.T) {
 		})
 	}
 }
+
+// TestRolesSayThatWaitKeepsCitedFiles pins the SOH-838 sentence, with the
+// same words in every role that writes a report, right after the rule that
+// the log goes beside the report: the kept copy is only a safety net.
+func TestRolesSayThatWaitKeepsCitedFiles(t *testing.T) {
+	const rule = "put the whole log in a .log file beside the report and link it. As a safety net, `wait` keeps each file that the report cites inside your own mutation copy in `<report name without .md>.evidence/` beside the report, up to 5 MiB for each file and 20 files or 20 MiB in all."
+	roles, err := filepath.Glob(filepath.Join("soho", "roles", "*.md"))
+	if err != nil || len(roles) == 0 {
+		t.Fatalf("roles = %v, err=%v", roles, err)
+	}
+	for _, role := range roles {
+		t.Run(filepath.Base(role), func(t *testing.T) {
+			data, err := os.ReadFile(role)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := strings.Count(string(data), rule); n != 1 {
+				t.Fatalf("the sentence is there %d times, want 1", n)
+			}
+		})
+	}
+}
+
+// TestCopyCitationWarningIsDescribedOnce pins SOH-838: a citation inside a copy
+// warns only for a file that wait did not keep, and no text says otherwise.
+func TestCopyCitationWarningIsDescribedOnce(t *testing.T) {
+	for file, rule := range map[string]string{
+		"SKILL.md":                  "one warning names each cited file that was not kept, with the reason; a kept file and the copy itself do not warn.",
+		"references/feature-map.md": "one warning names only what was not kept, with its reason,",
+	} {
+		data, err := os.ReadFile(filepath.Join("soho", filepath.FromSlash(file)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Count(string(data), rule); n != 1 {
+			t.Errorf("%s: the rule is there %d times, want 1", file, n)
+		}
+		if strings.Contains(string(data), "cites a path inside") {
+			t.Errorf("%s: the old sentence is back", file)
+		}
+	}
+}

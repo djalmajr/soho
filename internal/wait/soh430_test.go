@@ -7,6 +7,7 @@ import (
 	"testing"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 // soh430Registry writes a copies.tsv in sd with one copy owned by owner
@@ -27,6 +28,17 @@ func soh430Registry(t *testing.T, sd, owner string) string {
 	return copyDir
 }
 
+// soh430Warnings is the settle that keeps nothing (SOHO_NOWRITE=1), through
+// the function wait calls: its warning only names the first cited path.
+func soh430Warnings(t *testing.T, agent, text, sd string) []ReportWarning {
+	t.Helper()
+	kept, warnings := settleCopyEvidence(sd, agent, filepath.Join(sd, "reports", "worker.md"), text, &core.Config{}, platform.Env{"SOHO_NOWRITE": "1"}, "")
+	if kept != 0 {
+		t.Fatalf("a settle under SOHO_NOWRITE=1 kept %d files", kept)
+	}
+	return warnings
+}
+
 // TestSoh430OwnCopyCitationWarnsOnce: a report citing paths inside its
 // own registered copy earns exactly one warning naming the first cited
 // path (without its :line) and saying the copy is removed at release
@@ -37,7 +49,7 @@ func TestSoh430OwnCopyCitationWarnsOnce(t *testing.T) {
 	first := filepath.Join(copyDir, "logs", "run.log")
 	text := "- first `" + first + ":12` and again `" + first + "`\n" +
 		"- second `" + filepath.Join(copyDir, "logs", "other.log") + "`\n"
-	got := SettledCopyEvidenceWarnings("worker", text, sd)
+	got := soh430Warnings(t, "worker", text, sd)
 	if len(got) != 1 {
 		t.Fatalf("warnings = %v, want exactly one per report", got)
 	}
@@ -62,14 +74,14 @@ func TestSoh430OtherCopyAndNoCopyStaySilent(t *testing.T) {
 	copyDir := soh430Registry(t, sd, "other-worker")
 	cited := filepath.Join(copyDir, "logs", "run.log")
 	text := "- cited `" + cited + "`\n"
-	if got := SettledCopyEvidenceWarnings("worker", text, sd); len(got) != 0 {
+	if got := soh430Warnings(t, "worker", text, sd); len(got) != 0 {
 		t.Fatalf("another agent's copy warned: %v", got)
 	}
 	rows := []core.CopyRow{{Path: copyDir, Owner: "-", Pane: "p1", Created: "c", Source: "-", Origin: "mutation-copy"}}
 	if got := CopyEvidenceWarnings("worker", text, rows); len(got) != 0 {
 		t.Fatalf("ownerless copy warned: %v", got)
 	}
-	if got := SettledCopyEvidenceWarnings("worker", text, t.TempDir()); len(got) != 0 {
+	if got := soh430Warnings(t, "worker", text, t.TempDir()); len(got) != 0 {
 		t.Fatalf("no registry warned: %v", got)
 	}
 	sibling := copyDir + "-evil"
@@ -93,7 +105,7 @@ func TestSoh430CitedPathMaskedShapesStaySilent(t *testing.T) {
 		"multiline-comment": "<!--\n`" + cited + "`\n-->\n- [done] nothing cited\n",
 	} {
 		t.Run(name, func(t *testing.T) {
-			if got := SettledCopyEvidenceWarnings("worker", text, sd); len(got) != 0 {
+			if got := soh430Warnings(t, "worker", text, sd); len(got) != 0 {
 				t.Fatalf("hidden citation warned: %v", got)
 			}
 		})
@@ -115,7 +127,7 @@ func TestSoh430CitedPathRangeTailAndCommaSplit(t *testing.T) {
 	}
 	for _, tc := range cases {
 		t.Run(tc.name, func(t *testing.T) {
-			got := SettledCopyEvidenceWarnings("worker", tc.text, sd)
+			got := soh430Warnings(t, "worker", tc.text, sd)
 			if len(got) != 1 {
 				t.Fatalf("warnings = %v, want exactly one", got)
 			}
@@ -130,12 +142,13 @@ func TestSoh430CitedPathRangeTailAndCommaSplit(t *testing.T) {
 }
 
 // soh430SettleFixture builds a metrics fixture (worker implementer)
-// whose report cites first inside its own registered copy in sd.
+// whose report cites first inside its own registered copy in sd. The cited
+// log is not there: one that is there is kept, with no warning (SOH-838).
 func soh430SettleFixture(t *testing.T) (*metricsFixture, string) {
 	t.Helper()
 	m := newMetricsFixture(t, "off", metricsImplementerRoster, "# Report\n", metricsBriefBackend, "")
 	copyDir := soh430Registry(t, m.sd, "worker")
-	first := filepath.Join(copyDir, "logs", "run.log")
+	first := filepath.Join(copyDir, "logs", "missing.log")
 	body := "# Report\n\n- [done] cited `" + first + "`\n"
 	if err := os.WriteFile(m.report, []byte(body), 0o600); err != nil {
 		t.Fatal(err)
@@ -206,7 +219,7 @@ func TestSoh430DotDotEscapeAndSymlinkedRegistry(t *testing.T) {
 		t.Skipf("symlink unavailable: %v", err)
 	}
 	text := "- cited `" + filepath.Join(realCopy, "logs", "run.log") + "`\n"
-	if got := SettledCopyEvidenceWarnings("worker", text, linkDir); len(got) != 0 {
+	if got := soh430Warnings(t, "worker", text, linkDir); len(got) != 0 {
 		t.Fatalf("symlinked copies.tsv warned (it must never be followed): %v", got)
 	}
 }

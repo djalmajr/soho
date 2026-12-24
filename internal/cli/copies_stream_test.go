@@ -2,6 +2,7 @@ package cli
 
 import (
 	"bytes"
+	"context"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -86,9 +87,9 @@ func gcStreamRun(t *testing.T, f *copiesFixture, args ...string) (*gcStreamOutpu
 
 func gcSizeSeam(t *testing.T, measure func(string) int64) {
 	t.Helper()
-	old := gcCopyDirSize
-	gcCopyDirSize = measure
-	t.Cleanup(func() { gcCopyDirSize = old })
+	old := copyMeasure
+	copyMeasure = func(_ context.Context, path string) (int64, bool) { return measure(path), true }
+	t.Cleanup(func() { copyMeasure = old })
 }
 
 func gcStreamFixture(t *testing.T, registered, unregistered int) (*copiesFixture, []string) {
