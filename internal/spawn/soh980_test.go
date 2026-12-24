@@ -279,7 +279,7 @@ func TestSoh980LoginShellNote(t *testing.T) {
 func TestSoh980ReopenWritesTheWorkerFile(t *testing.T) {
 	f := newHcClaudeTrustFixture(t)
 	f.env["CLAUDE_CONFIG_DIR"] = f.callerDir
-	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "claude", "idle")})
+	rules := append(hcFixtureRules(), coreAccountRule("CLAUDE_CONFIG_DIR"), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "claude", "idle")})
 	if _, err := fakecli.Install(t, f.bin, "hc", rules); err != nil {
 		t.Fatal(err)
 	}
@@ -305,7 +305,7 @@ func TestSoh980ReopenWritesTheWorkerFile(t *testing.T) {
 func TestSoh980IdleReuseDoesNotWrite(t *testing.T) {
 	f := newHcClaudeTrustFixture(t)
 	f.env["CLAUDE_CONFIG_DIR"] = f.callerDir
-	rules := append(hcFixtureRules(),
+	rules := append(hcFixtureRules(), coreAccountRule("CLAUDE_CONFIG_DIR"),
 		fakecli.Rule{Argv: []string{"get", "reviewer", "--json"}, Stdout: `{"address":"t7","state":"live","status":{"state":"idle"}}`},
 		fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "claude", "idle")},
 	)

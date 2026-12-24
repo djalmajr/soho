@@ -102,14 +102,12 @@ func (b *compactBudget) sendKeys(pane, keys string) bool {
 	return ok
 }
 
-// accountServices is svc for reads that depend on the worker's account: when
-// the roster row records a config_dir, a backend that resolves the assistant's
-// files in that directory; otherwise svc itself.
+// accountServices is svc for reads that depend on the worker's account: the
+// session files of the assistant are looked for in the folders that the roster
+// row records. An account that cannot be read resolves no file.
 func accountServices(svc transport.Services, env platform.Env, kind string, fields []string) transport.Services {
-	if dir, err := spawn.RosterConfigDir(fields); err != nil || dir == "" {
-		return svc
-	}
-	return backend.New(spawn.LiveWorkerEnv(env, kind, fields))
+	svc.Legacy = herdr.WithAccount(svc.Legacy, env, spawn.LiveWorkerEnv(env, kind, fields))
+	return svc
 }
 
 func (b *compactBudget) transcript(agent string) string {

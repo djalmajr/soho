@@ -149,7 +149,7 @@ func TestReopenCarriesStoredAiJailAndKeepsReports(t *testing.T) {
 			last = strings.Split(line, "\t")
 		}
 	}
-	if len(last) != 21 || last[20] != "ai-jail:v1:"+session {
+	if len(last) != 24 || last[20] != "ai-jail:v1:"+session {
 		t.Fatalf("the replacement row lost the stored choice: %q", last)
 	}
 	probes, err := fakecli.ReadCalls(filepath.Join(f.bin, "ai-jail.calls.jsonl"))

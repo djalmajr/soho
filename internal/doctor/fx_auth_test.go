@@ -45,7 +45,7 @@ func fxAuthFixture(t *testing.T, transport string, rules []fakecli.Rule) (platfo
 func fxAuthRun(env platform.Env, ctx *core.Config, used []string) string {
 	var out strings.Builder
 	s := &Say{Out: &out}
-	doctorFxAuth(ctx, env, used, s)
+	doctorFxAuth(ctx, env, env.Get("HOME"), used, s)
 	return out.String()
 }
 
@@ -175,5 +175,50 @@ func TestDoctorFxAuthMissingExecutableSilent(t *testing.T) {
 	ctx := &core.Config{Entries: map[string]core.ConfigEntry{"transport": {Value: "hc"}}}
 	if out := fxAuthRun(env, ctx, []string{"fx"}); out != "" {
 		t.Fatalf("output = %q, want silent without the executable", out)
+	}
+}
+
+// TestDoctorFxAccountOfTheWorker: 'fx status' runs in the account of the
+// workers, once for each, and never in the caller's when no worker uses it.
+func TestDoctorFxAccountOfTheWorker(t *testing.T) {
+	const missing = "fx has no gateway credential"
+	for _, tc := range []struct {
+		name  string
+		set   map[string]string
+		homes []string // the FX_HOME of each run
+		about string
+	}{
+		{"only the caller has the variable", nil, []string{""}, missing + " (the default account): run"},
+		{"worker.env chooses", map[string]string{"worker_env_FX_HOME": "/sent"}, []string{"/sent"}, missing + " (the account in worker.env.FX_HOME): run"},
+		{"two roles, one account", map[string]string{"worker_env_FX_HOME": "/sent", "lane_build_kind": "fx", "lane_build_roles": "implementer", "lane_review_kind": "fx", "lane_review_roles": "reviewer"}, []string{"/sent"}, missing + " (the account in worker.env.FX_HOME): run"},
+		{"login shell: either one", map[string]string{"login_shell": "on", "lane_build_kind": "fx", "lane_build_roles": "implementer"}, []string{"/caller", ""}, missing + " (the account in FX_HOME of this shell): run"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env, ctx, root := fxAuthFixture(t, "hc", fxStatusRule(`{"auth":"missing"}`+"\n"))
+			bin := filepath.Join(root, "bin2")
+			env["PATH"], env["SOHO_FAKECLI_CONFIG"] = bin, bin
+			if _, err := fakecli.InstallWithOptions(t, bin, "fx", fxStatusRule(`{"auth":"missing"}`+"\n"), fakecli.InstallOptions{CaptureEnv: []string{"FX_HOME"}}); err != nil {
+				t.Fatal(err)
+			}
+			env["FX_HOME"], env["SOHO_LANES"] = "/caller", "on"
+			for key, value := range tc.set {
+				ctx.Entries[key] = core.ConfigEntry{Value: value, Source: "project"}
+			}
+			out := fxAuthRun(env, ctx, []string{"fx"})
+			calls, err := fakecli.ReadCalls(filepath.Join(bin, "fx.calls.jsonl"))
+			if err != nil {
+				t.Fatal(err)
+			}
+			var homes []string
+			for _, call := range calls {
+				homes = append(homes, call.Env["FX_HOME"])
+			}
+			if strings.Join(homes, "|") != strings.Join(tc.homes, "|") || len(homes) != len(tc.homes) {
+				t.Errorf("fx status ran with FX_HOME=%q, want %q", homes, tc.homes)
+			}
+			if countLines(out, missing) != len(tc.homes) || countLines(out, tc.about) != 1 || strings.Contains(out, "/sent") || strings.Contains(out, "/caller") {
+				t.Errorf("output: %s", out)
+			}
+		})
 	}
 }

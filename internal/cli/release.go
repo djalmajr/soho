@@ -576,7 +576,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		}
 	}
 	if closes && kind == "opencode" {
-		releaseOpenCodeState(sd, agent, wdir, field(7), env)
+		releaseOpenCodeState(sd, agent, wdir, field(7), env, fields)
 	}
 
 	// hc has no layout to fix (herdr-app owns it): the regrid and the herd
@@ -869,9 +869,24 @@ func reportEmpty(sd, agent, report string) bool {
 // and no directory gets the manual commands in it); the release itself
 // never fails here, and the record is dropped on every path because the
 // release is terminal.
-func releaseOpenCodeState(sd, agent, wdir, started string, env platform.Env) {
+//
+// Every read and delete runs in the account of the worker that the roster row
+// (fields) records (SOH-997). When that account is not known, nothing is
+// deleted and one line says so: the caller's account can hold a session of the
+// same directory.
+func releaseOpenCodeState(sd, agent, wdir, started string, env platform.Env, fields []string) {
 	defer removeOpenCodeSessionRecord(sd, agent)
+	callerDB, _ := opencodestate.Paths(env)
+	env, err := spawn.LiveWorkerAccount(env, "opencode", fields)
+	if err != nil {
+		core.Warn(fmt.Sprintf("release: the opencode session of '%s' was not cleaned (the account of the worker is not known: %v); opencode keeps the session and its tab", agent, err), frictionLogPath, "release")
+		return
+	}
 	dbPath, tabsPath := opencodestate.Paths(env)
+	if dbPath == "" && callerDB != "" {
+		core.Warn(fmt.Sprintf("release: the opencode session of '%s' was not cleaned (the worker was opened without a home variable, so the folder of its state is not known); opencode keeps the session and its tab", agent), frictionLogPath, "release")
+		return
+	}
 	if !stateFileExists(dbPath) && !stateFileExists(tabsPath) {
 		return
 	}

@@ -18,7 +18,9 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"regexp"
 	"runtime"
+	"slices"
 	"strings"
 	"sync"
 	"testing"
@@ -373,6 +375,15 @@ func hcKeyProbeCall(argv []string) bool {
 	return hcKeyProbeEnvName(name) && code == fmt.Sprintf("%d", piKeyCoreAbsent)
 }
 
+// hcAccountProbeCall reports whether argv is exactly the account probe
+// (SOH-997): one shell that prints whether each named variable is set, and its
+// value, and does nothing else.
+func hcAccountProbeCall(argv []string) bool {
+	return len(argv) == 6 && slices.Equal(argv[:5], []string{"exec", "--timeout", "5", "sh", "-c"}) && hcAccountProbeRE.MatchString(argv[5])
+}
+
+var hcAccountProbeRE = regexp.MustCompile(`^printf 'soho-account-1\\0'; (if test -n "\$\{[A-Z_]+\+x\}"; then printf '[A-Z_]+=%s\\0' "\$[A-Z_]+"; else printf '[A-Z_]+\\0'; fi; )+printf 'end\\0'$`)
+
 // hcKeyProbeEnvName reports whether name is a well-formed environment
 // variable name: letters, digits and underscore, never a leading digit.
 func hcKeyProbeEnvName(name string) bool {
@@ -400,7 +411,7 @@ func hcReadBoundaryError(calls []fakecli.Call) error {
 		switch c.Argv[0] {
 		case "get", "ls", "kill", "rm", "read":
 		case "exec":
-			if !hcKeyProbeCall(c.Argv) {
+			if !hcKeyProbeCall(c.Argv) && !hcAccountProbeCall(c.Argv) {
 				return fmt.Errorf("hc call outside reads, cleanup and the Core key probe: %q", c.Argv)
 			}
 		default:
@@ -2036,8 +2047,8 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 			t.Fatalf("the fresh JSON leaks profile environment: %s", out.String())
 		}
 		f := rosterRow(t, state, "sX")
-		if len(f) != 16 || f[0] != "writer" || f[1] != "t7" || f[2] != "opencode" || f[8] != opencodePrimaryModel {
-			t.Fatalf("roster row %v, want the 16-column writer/t7/opencode row", f)
+		if len(f) != 24 || f[23] != "account:v1:" || f[0] != "writer" || f[1] != "t7" || f[2] != "opencode" || f[8] != opencodePrimaryModel {
+			t.Fatalf("roster row %v, want the 24-column writer/t7/opencode row", f)
 		}
 		if data, err := os.ReadFile(filepath.Join(state, "sX", "agents.tsv")); err == nil && strings.Contains(string(data), "OPENCODE") {
 			t.Fatalf("the roster row leaks profile environment: %q", data)
@@ -2354,8 +2365,8 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if strings.Contains(out.String(), `"launch_profile"`) {
 			t.Fatalf("the legacy JSON discloses a launch profile: %s", out.String())
 		}
-		if f := rosterRow(t, state, "sX"); len(f) != 16 {
-			t.Fatalf("roster row %v, want the legacy 16-column row", f)
+		if f := rosterRow(t, state, "sX"); len(f) != 24 || strings.Join(f[16:], "") != "account:v1:" {
+			t.Fatalf("roster row %v, want only the account after the 16 legacy columns", f)
 		}
 	})
 }

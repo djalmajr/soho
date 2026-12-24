@@ -632,7 +632,7 @@ func TestWorkerEnvGrokCatalogSeesTheFamily(t *testing.T) {
 	seedWorkerExitReceipt(t, conn)
 	_, _, calls := spawnHcWithConn(t, bin, []string{"implementer", "--model", "custom/x", "--effort", "xhigh"}, ctx, env, cwd, conn)
 	for _, call := range calls {
-		if len(call.Argv) > 0 && call.Argv[0] == "exec" {
+		if len(call.Argv) > 0 && call.Argv[0] == "exec" && !hcAccountProbeCall(call.Argv) {
 			if got := call.Env["GROK_HOME"]; got != "/worker-profile" {
 				t.Fatalf("catalog probe environment GROK_HOME=%q, want worker.env value /worker-profile", got)
 			}
@@ -701,7 +701,7 @@ func TestWorkerEnvPreSpawnEnvPrecedence(t *testing.T) {
 		envSnapshot:   map[string]string{"SHARED": "snapshot", "SNAP": "snapshot"},
 		launchProfile: kinds.LaunchProfile{EnvOverrides: map[string]string{"SHARED": "profile", "PROF_ONLY": "profile"}},
 	}
-	eff := effectivePreSpawnEnv(base, &o)
+	eff := workerLaunchEnv(&o, "pi", base)
 	want := platform.Env{"SHARED": "profile", "CALLER_ONLY": "caller", "FAMILY_ONLY": "family", "SNAP": "snapshot", "PROF_ONLY": "profile"}
 	if !reflect.DeepEqual(eff, want) {
 		t.Fatalf("effective=%v, want %v", eff, want)
@@ -717,7 +717,7 @@ func TestWorkerEnvPreSpawnEnvPrecedence(t *testing.T) {
 		t.Fatalf("the caller's environment leaked into the overrides view: %v", layers)
 	}
 	bare := spawnOptions{}
-	if got := effectivePreSpawnEnv(base, &bare); len(got) != 2 || got["SHARED"] != "caller" {
+	if got := workerLaunchEnv(&bare, "pi", base); len(got) != 2 || got["SHARED"] != "caller" {
 		t.Fatalf("absent channels changed the environment: %v", got)
 	}
 	if got := preSpawnEnvOverrides(&bare); got != nil {

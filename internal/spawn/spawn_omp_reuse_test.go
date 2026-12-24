@@ -379,7 +379,7 @@ func TestSpawnNativeOMPReuseUsesActualFreshRow(t *testing.T) {
 		t.Fatalf("fresh result=%s", freshOut.String())
 	}
 	row := rosterRow(t, state, "sX")
-	if len(row) != 20 || !strings.HasPrefix(row[19], "omp-policy:v3:") {
+	if len(row) != 24 || !strings.HasPrefix(row[19], "omp-policy:v3:") {
 		t.Fatalf("fresh row did not carry the anchored receipt: %#v", row)
 	}
 	bindingBefore, err := os.ReadFile(ompevents.StatePath(sd, "worker"))
@@ -418,7 +418,7 @@ func TestSpawnNativeOMPReuseUsesActualFreshRow(t *testing.T) {
 		t.Fatalf("reuse started a terminal: connects=%d written=%d", reuseConn.getConnectCount(), len(reuseConn.getWritten()))
 	}
 	after := rosterRow(t, state, "sX")
-	if len(after) != 20 || after[19] != row[19] || after[1] != row[1] || after[2] != "omp" {
+	if len(after) != 24 || after[19] != row[19] || after[1] != row[1] || after[2] != "omp" {
 		t.Fatalf("roster identity changed: %#v -> %#v", row, after)
 	}
 	bindingAfter, err := os.ReadFile(ompevents.StatePath(sd, "worker"))

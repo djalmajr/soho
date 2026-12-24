@@ -479,10 +479,20 @@ func TestSetupOnHc(t *testing.T) {
 			if err != nil || len(calls) == 0 {
 				t.Fatalf("Core session calls=%v err=%v", calls, err)
 			}
+			accountQuestions := 0
 			for _, call := range calls {
+				// --probe asks Core once which codex account a worker inherits (SOH-997).
+				if mode == "--probe" && len(call.Argv) == 6 && reflect.DeepEqual(call.Argv[:5], []string{"exec", "--timeout", "5", "sh", "-c"}) &&
+					strings.HasPrefix(call.Argv[5], "printf 'soho-account-1\\0'; if test -n \"${CODEX_HOME+x}\"") {
+					accountQuestions++
+					continue
+				}
 				if !reflect.DeepEqual(call.Argv, []string{"get", "t1", "--json"}) {
 					t.Fatalf("unexpected Core call: %q", call.Argv)
 				}
+			}
+			if accountQuestions > 1 {
+				t.Fatalf("setup asked Core %d times for the account, want one at most", accountQuestions)
 			}
 			legacyCalls, err := fakecli.ReadCalls(filepath.Join(bin, "herdr.calls.jsonl"))
 			if err != nil && !os.IsNotExist(err) || len(legacyCalls) != 0 {

@@ -63,26 +63,36 @@ func trustRootPath(root string, env platform.Env, owned func(os.FileInfo) bool) 
 			return "", "repository root contains control characters"
 		}
 	}
+	// Two homes count: the one the worker will see, and the one that the
+	// operating system has for the user, which --env-drop HOME or another HOME
+	// can hide. Without a home in env, the second is the worker's too.
 	home := env.Get("HOME")
 	if home == "" {
 		home = env.Get("USERPROFILE")
 	}
+	system := trustUserHome()
 	if home == "" {
-		home = trustUserHome(env)
+		home = system
 	}
 	home, err := filepath.EvalSymlinks(home)
 	if err != nil || !filepath.IsAbs(home) {
 		return "", "cannot resolve home directory"
 	}
-	if trustWithin(root, home) {
-		return "", "repository root is home or an ancestor of home"
+	homes := []string{home}
+	if system, err := filepath.EvalSymlinks(system); err == nil && filepath.IsAbs(system) && system != home {
+		homes = append(homes, system)
 	}
-	jobs := filepath.Join(home, ".herdr-jobs")
-	if resolved, err := filepath.EvalSymlinks(jobs); err == nil {
-		jobs = resolved
-	}
-	if trustWithin(jobs, root) {
-		return "", "repository root is inside the jobs directory"
+	for _, home := range homes {
+		if trustWithin(root, home) {
+			return "", "repository root is home or an ancestor of home"
+		}
+		jobs := filepath.Join(home, ".herdr-jobs")
+		if resolved, err := filepath.EvalSymlinks(jobs); err == nil {
+			jobs = resolved
+		}
+		if trustWithin(jobs, root) {
+			return "", "repository root is inside the jobs directory"
+		}
 	}
 	st, err := os.Stat(root)
 	if err != nil || !owned(st) {
@@ -91,11 +101,9 @@ func trustRootPath(root string, env platform.Env, owned func(os.FileInfo) bool) 
 	return root, ""
 }
 
-// trustUserHome is the operating system's home of the user, the fallback of
-// platform.HomeDir when the environment names none (--env-drop HOME), or ""
-// when there is none: the check then refuses the root instead of ending the
-// spawn.
-func trustUserHome(env platform.Env) (home string) {
+// trustUserHome is the operating system's home of the user, whatever the
+// environment says, or "" when there is none.
+func trustUserHome() (home string) {
 	defer func() {
 		if value := recover(); value != nil {
 			if _, ok := value.(*platform.ExitError); !ok {
@@ -104,7 +112,7 @@ func trustUserHome(env platform.Env) (home string) {
 			home = ""
 		}
 	}()
-	return platform.HomeDir(platform.Current(), env)
+	return platform.HomeDir(platform.Current(), platform.Env{})
 }
 
 func trustWithin(parent, child string) bool {

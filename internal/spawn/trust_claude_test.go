@@ -526,6 +526,7 @@ func TestSpawnClaudeTrustIdleReuseDoesNotWrite(t *testing.T) {
 // separate fixture directories. The hc transport is the only transport that
 // applies worker.env entries.
 type hcClaudeTrustFixture struct {
+	core                                       fakecli.Rule // the answer of Core; without one it has no variable
 	bin, cwd, repo, root                       string
 	env                                        platform.Env
 	ctx                                        *core.Config
@@ -579,7 +580,11 @@ func newHcClaudeTrustFixture(t *testing.T) *hcClaudeTrustFixture {
 
 func (f *hcClaudeTrustFixture) run(t *testing.T, args ...string) (string, string, map[string]any) {
 	t.Helper()
-	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "claude", "idle")})
+	core := f.core
+	if core.Argv == nil {
+		core = coreAccountRule("CLAUDE_CONFIG_DIR")
+	}
+	rules := append(hcFixtureRules(), core, fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "claude", "idle")})
 	if _, err := fakecli.Install(t, f.bin, "hc", rules); err != nil {
 		t.Fatal(err)
 	}
