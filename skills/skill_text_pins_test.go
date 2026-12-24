@@ -216,3 +216,65 @@ func TestHardVerifyAfterAKilledWaitTexts(t *testing.T) {
 		}
 	}
 }
+
+// TestRiskRulesReachTheRoles pins the rules of SOH-971, SOH-956 and SOH-958
+// where a worker or a brief writer reads them.
+func TestRiskRulesReachTheRoles(t *testing.T) {
+	const (
+		change  = "Loosen, replace or delete what an existing test checks only when the brief asks for that change, and list each one in the report with the reason. Adding a case or an assertion is allowed."
+		rewrite = "For a rewritten test, name the mutant that the old test killed and show that the new one kills it too."
+		loosen  = "When you remove or loosen an assertion, name the test that still covers the behavior."
+		loop    = "A fixture for a rule about a loop has a good item after the skipped one."
+		program = "Code that calls an optional program is also tested without that program on the PATH."
+		tables  = "](../references/risk-tables.md)"
+	)
+	files := map[string][]string{
+		"roles/reviewer.md": {
+			"Check that the test the report names still covers the behavior; do not guess.",
+			"Check each item of the `Process lifecycle` section of the implementer's brief with an executed fixture: a child that ignores TERM, a grandchild, an exit after ready.",
+			tables,
+		},
+		"roles/security-reviewer.md": {
+			"For each new or changed denial, check that a test pins the order of the checks and that the reason does not reveal, to a caller who cannot see the resource, that it exists.",
+			tables,
+		},
+		"templates/brief.md": {
+			"The risk tables in references/risk-tables.md list the cases to test",
+			"or `n/a: <reason>` when the slice refuses nobody",
+			"\nOrder of checks: ",
+			"\n## Process lifecycle (only when the slice starts processes)\n",
+			"\n- Processes: ", "\n- Whole tree: ", "\n- TERM to KILL: ", "\n- Readiness: ",
+			"After a late edit, run only the tests of the package that changed. Run the complete gate of this brief once, on the final tree.",
+		},
+		"SKILL.md": {"](references/risk-tables.md)"},
+		"references/risk-tables.md": {
+			"\n## Every slice\n",
+			"\n## Protected routes and denials\n",
+			"\n## Parsers and input validators\n",
+			"\n## List and query parameters\n",
+			"\n## Messages built from data\n",
+			"\n## Locks and guards under concurrency\n",
+			"\n## Processes\n",
+			"\n## State on disk and swaps of a file\n",
+			"\n## API documents next to the code\n",
+			"\n## User-facing errors\n",
+		},
+	}
+	for _, role := range []string{"implementer", "critical-implementer", "tasker", "tester"} {
+		files["roles/"+role+".md"] = []string{change, rewrite, loosen, loop, program}
+	}
+	files["roles/tester.md"] = append(files["roles/tester.md"], "rewrite it if it is new, and report it if it already existed.")
+	for rel, wants := range files {
+		t.Run(rel, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("soho", filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range wants {
+				if !strings.Contains(string(data), want) {
+					t.Errorf("%s misses %q", rel, want)
+				}
+			}
+		})
+	}
+}

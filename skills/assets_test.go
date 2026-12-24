@@ -893,8 +893,8 @@ func TestEmbeddedTreeBeforePackageMove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 45 {
-		t.Fatalf("embedded file count = %d, want 45", len(files))
+	if len(files) != 46 {
+		t.Fatalf("embedded file count = %d, want 46", len(files))
 	}
 	found := map[string]bool{
 		"SKILL.md":                               false,
