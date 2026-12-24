@@ -168,7 +168,7 @@ func TestSoh997ReuseFollowsTheAccount(t *testing.T) {
 					t.Fatalf("reused=%v opened=%v, want reused=%v: %s%s", got, opened, tc.reused, out, stderr)
 				}
 				assertNoFolder(t, out.String()+stderr.String(), folders["A"], folders["B"])
-				if tc.reused == false && lanes == "on" && !strings.Contains(stderr.String(), "account differs") {
+				if tc.reused == false && lanes == "on" && (!strings.Contains(stderr.String(), "account differs") || !strings.Contains(stderr.String(), "account from worker.env or Herdr Core")) {
 					t.Fatalf("the line does not say that the account differs: %s", stderr)
 				}
 			})

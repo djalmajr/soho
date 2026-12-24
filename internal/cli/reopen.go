@@ -199,7 +199,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	}
 	if kind != wkind && account.Chosen() {
 		// The folders are the ones the old assistant reads.
-		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' was opened with another %s account; the %s worker opens with the account that worker.env chooses now\n", agent, wkind, kind)
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: the recorded %s account folder of '%s' does not go to the %s worker, which opens with the account of worker.env, or else of Herdr Core\n", wkind, agent, kind)
 		account = spawn.WorkerAccount{}
 	}
 	account = account.SharingCore() // the preflight and the replacement ask Core once
@@ -455,7 +455,7 @@ func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnAr
 		recovery := reopenRecoveryCommand(agent, spawnArgs)
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: to recover, run: %s\n", recovery)
 		if account.Chosen() {
-			_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' was opened with another account, which that command does not carry: set worker.env to the same account before you run it\n", agent)
+			_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' has a recorded account folder, which that command does not carry: if worker.env or Herdr Core no longer gives that folder, set worker.env before you run it\n", agent)
 		}
 		if redispatch && briefPath != "" {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: then run: soho dispatch %s %s\n", reopenShellQuote(agent), reopenShellQuote(briefPath))

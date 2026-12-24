@@ -431,7 +431,7 @@ func applyReopenAccount(o *spawnOptions, kind string, account WorkerAccount, env
 	}
 	if env.Get("SOHO_TRANSPORT") != "hc" {
 		if account.Chosen() {
-			platform.Die(fmt.Sprintf("reopen: '%s' was opened with another account, and only native Core can open it with that account again; use transport=hc", o.name), 2)
+			platform.Die(fmt.Sprintf("reopen: '%s' has a recorded account folder, and only native Core can open it with that folder again; use transport=hc", o.name), 2)
 		}
 		return
 	}

@@ -202,7 +202,7 @@ func (sources laneReuseSources) requested(field, role string, res core.RoleSetti
 	case "args":
 		return sources.args
 	case "account":
-		return "worker.env or the caller"
+		return "worker.env or Herdr Core"
 	case "policy":
 		return "role " + role + " mode"
 	}

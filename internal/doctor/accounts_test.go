@@ -615,3 +615,32 @@ func TestDoctorAccountOfCoreForModels(t *testing.T) {
 		t.Errorf("Core was asked %d times", got)
 	}
 }
+
+// The caller's own pi account reads a key from a variable that Core lacks, but
+// every pi worker uses another account: no line about the key.
+func TestDoctorAccountPiKeyLineOnlyForWorkers(t *testing.T) {
+	f := newAccountsFixture(t, lanesOn("pi"))
+	caller, worker := f.folder(t, "caller-pi"), f.folder(t, "worker-pi")
+	f.env["PI_CODING_AGENT_DIR"] = caller
+	f.set("worker_env_PI_CODING_AGENT_DIR", worker)
+	f.write(t, filepath.Join(caller, "models.json"), `{"providers":{"vendor":{"apiKey":"!printenv VENDOR_KEY","models":[{"id":"m"}]}}}`)
+	f.write(t, filepath.Join(worker, "models.json"), `{"providers":{}}`)
+	f.coreAnswer(t, 1)
+	f.env["SOHO_TRANSPORT"] = "hc"
+	out := f.run(t)
+	if strings.Contains(out, "worker inherits only the Core environment") || strings.Contains(out, "is not set in the Core environment") {
+		t.Errorf("a key line about an account that no worker uses:\n%s", out)
+	}
+}
+
+// Core has a CODEX_HOME that is no plain folder: the folder line, and no line
+// about a model of a catalog that doctor cannot place.
+func TestDoctorAccountThatCannotBeUsedHasNoModelLine(t *testing.T) {
+	f := newAccountsFixture(t, lanesOn("codex"))
+	f.set("lane_review_model", "gpt-9-nowhere")
+	f.write(t, filepath.Join(f.home, ".codex", "models_cache.json"), `{"models":[{"slug":"gpt-home"}]}`)
+	f.coreAnswer(t, 0, "CODEX_HOME=relative/dir")
+	if out := f.run(t); strings.Contains(out, "does not resolve") || !strings.Contains(out, "CODEX_HOME of Herdr Core: its value cannot be used") {
+		t.Errorf("%s", out)
+	}
+}

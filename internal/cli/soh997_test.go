@@ -506,7 +506,7 @@ func TestSoh997ReopenWithAnotherKindLeavesTheAccount(t *testing.T) {
 	recordWorkerAccount(t, filepath.Join(f.sd, "agents.tsv"), accountField("CODEX_HOME", account))
 	code, out, stderr := f.run(t, "reopen", "worker", "--kind", "claude")
 	request, err := os.ReadFile(f.rpcRequest)
-	if code != 0 || err != nil || strings.Contains(string(request), "CODEX_HOME") || !strings.Contains(stderr, "'worker' was opened with another codex account; the claude worker opens with the account that worker.env chooses now") {
+	if code != 0 || err != nil || strings.Contains(string(request), "CODEX_HOME") || !strings.Contains(stderr, "the recorded codex account folder of 'worker' does not go to the claude worker, which opens with the account of worker.env, or else of Herdr Core") {
 		t.Fatalf("exit=%d err=%v stdout=%q stderr=%q", code, err, out, stderr)
 	}
 	if strings.Contains(out+stderr, account) {
@@ -567,7 +567,7 @@ func TestSoh997ReopenOnTheLegacyTransport(t *testing.T) {
 			}
 			continue
 		}
-		if run.code != 2 || !strings.Contains(run.stderr, "'worker' was opened with another account, and only native Core can open it with that account again; use transport=hc") || core.RosterLine(f.state, "worker") != before {
+		if run.code != 2 || !strings.Contains(run.stderr, "'worker' has a recorded account folder, and only native Core can open it with that folder again; use transport=hc") || core.RosterLine(f.state, "worker") != before {
 			t.Fatalf("exit=%d stdout=%q stderr=%q row=%q", run.code, run.stdout, run.stderr, core.RosterLine(f.state, "worker"))
 		}
 	}
@@ -576,7 +576,7 @@ func TestSoh997ReopenOnTheLegacyTransport(t *testing.T) {
 // A reopen that fails after the close says that its command does not carry a
 // chosen account, without the folder.
 func TestSoh997FailedReopenSaysTheCommandLacksTheAccount(t *testing.T) {
-	const line = "soho: reopen: 'worker' was opened with another account, which that command does not carry: set worker.env to the same account before you run it\n"
+	const line = "soho: reopen: 'worker' has a recorded account folder, which that command does not carry: if worker.env or Herdr Core no longer gives that folder, set worker.env before you run it\n"
 	for _, chosen := range []bool{true, false} {
 		f := newReopenHcFixture(t)
 		field, account := "account:v1:CLAUDE_CONFIG_DIR-", filepath.Join(t.TempDir(), "hidden-folder")
