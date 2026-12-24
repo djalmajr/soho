@@ -14,6 +14,8 @@ Worktree: `<absolute path>` — this line feeds review author measurement (`soho
 
 <!-- Before dispatching, reread this brief as the worker and run the checklist in references/orchestration-contract.md § Brief checklist: any place where the worker would have to choose is a gap. One slice covers one mechanism; the size alone does not decide. A change to a brief already in flight is its own file, sent with `dispatch <agent> amend.md --amend` — never a hand-rolled prompt. -->
 
+<!-- The [risk tables](../references/risk-tables.md) list the cases to test for each kind of slice (protected routes, parsers, messages, locks, processes, state on disk and others). Copy the rows that apply. -->
+
 ## Goal
 
 One paragraph. What must be true when you are done.
@@ -65,6 +67,16 @@ List the inputs, built hostile where it matters, and the expected response.
 | Input | Expected response |
 |---|---|
 | <the input, hostile where it matters> | <what the slice does about it> |
+
+Order of checks: <which check runs first, and what a caller who cannot see the resource gets>. A test pins this order.
+
+## Process lifecycle (only when the slice starts processes)
+
+<!-- Delete this section for any other slice. -->
+- Processes: which ones the slice starts
+- Whole tree: how the children and grandchildren are stopped too (a process group, a job object)
+- TERM to KILL: when KILL follows TERM, and the bound
+- Readiness: how it is proved after the port is bound, and what happens when the process exits after it
 
 ## UI lifecycle (Type: ui)
 
@@ -140,6 +152,7 @@ issues.detail.linkProject = "…"
 
 - <the exact focused check commands for this project and slice>
 - Run only this slice's focused tests while iterating and before the report. Run the project's full gates once at the end of the effort, not for every slice.
+- After a late edit, run only the tests of the package that changed. Run the complete gate of this brief once, on the final tree.
 - Do NOT run the formatter or e2e.
 - Give every test subprocess a bounded timeout; every branch of a fake CLI must handle its arguments explicitly.
 - UI slices: say who runs the browser smoke (you, when you can open a browser; otherwise the orchestrator or an `inspector` after your report).
