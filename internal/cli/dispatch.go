@@ -950,6 +950,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if refusal := hardPrior.AmendRefusal(role, env, cwd); refusal != "" {
 			core.DieFriction("dispatch: --amend to '"+agent+"': "+refusal+"; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
+		if warning := hardPrior.AmendWarning(role, env, cwd); warning != "" {
+			core.Warn("dispatch: --amend to '"+agent+"': "+warning, frictionLogPath, "dispatch")
+		}
 	}
 	if timeoutRaw == "" {
 		timeoutRaw = strconv.FormatInt(core.RoleTimeoutMs(role, ctx, env, cwd), 10)

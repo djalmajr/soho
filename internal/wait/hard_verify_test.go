@@ -124,7 +124,7 @@ func TestHardVerifyNotRunIsAFailure(t *testing.T) {
 	)
 	next := map[string][]string{
 		"shell syntax": {newLine}, "relative worktree": {newLine}, "malformed": {newLine},
-		"no worktree": {repair}, "timeout": {repair}, "no such program": {maybe, repair},
+		"no worktree": {repair}, "timeout": {correct, repair}, "no such program": {maybe, repair},
 		"failed": {correct, maybe}, "no test matched": {correct, maybe}, "blocked by scope": {correct},
 	}
 	for _, tc := range []struct{ name, report, brief, command, reason string }{

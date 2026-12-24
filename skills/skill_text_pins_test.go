@@ -191,3 +191,28 @@ func TestEditRolesListChangedValues(t *testing.T) {
 		}
 	}
 }
+
+// TestHardVerifyAfterAKilledWaitTexts pins what a second run after a killed
+// wait does, and what an amendment of a read-only worker does (SOH-996).
+func TestHardVerifyAfterAKilledWaitTexts(t *testing.T) {
+	for name, needles := range map[string][]string{
+		"soho/SKILL.md": {
+			"such as the child of a killed wait, holds it",
+			"is not killed and ends at its own time bound",
+			"a correction when the code hangs or crashes, or the repair",
+			"takes the amendment, with one warning that the lines do not run for its role",
+		},
+		"soho/references/commands.md": {"on the legacy transport the command of a killed wait can still run while the next wait starts the same line in the same worktree"},
+		"../docs/guide.md":            {"names both the correction and the repair"},
+	} {
+		data, err := os.ReadFile(filepath.FromSlash(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, needle := range needles {
+			if !strings.Contains(string(data), needle) {
+				t.Errorf("%s misses %q", name, needle)
+			}
+		}
+	}
+}

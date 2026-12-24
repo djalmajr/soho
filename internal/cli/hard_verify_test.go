@@ -457,6 +457,40 @@ func TestHardVerifyAmendToAReadOnlyRoleIsRefused(t *testing.T) {
 	}
 }
 
+// The lines never ran for a read-only worker, so an amendment in a read-only
+// role loses no check: it goes out with one warning.
+func TestHardVerifyAmendOfAReadOnlyWorkerWarns(t *testing.T) {
+	const warning = "they do not run for role 'reviewer', which cannot edit"
+	f := newHardTaskFixture(t, "idle")
+	f.send(t, "Hard verify: false → ok", "--role", "reviewer")
+	amend := func(args ...string) string {
+		t.Helper()
+		last := core.LastReport(f.sd, "worker")
+		reopenDispatchWrite(t, f.brief, "Look again "+strings.Join(args, " ")+".\n")
+		code, out, stderr := f.run(t, append([]string{"worker", f.brief, "--amend", "--no-wait"}, args...)...)
+		if code != 0 || core.LastReport(f.sd, "worker") == last {
+			t.Fatalf("amend %v exit=%d: %s %s", args, code, out, stderr)
+		}
+		return stderr
+	}
+	for _, args := range [][]string{nil, {"--role", "reviewer"}} {
+		if stderr := amend(args...); strings.Count(stderr, warning) != 1 || !strings.Contains(stderr, "1 Hard verify line(s)") {
+			t.Fatalf("amend %v: stderr=%q, want one warning", args, stderr)
+		}
+	}
+	// In an edit role the kept line runs, and from there the change back is
+	// a lost check again.
+	if stderr := amend("--role", "implementer"); strings.Contains(stderr, "do not run for role") {
+		t.Fatalf("an edit role warned: %q", stderr)
+	}
+	f.report(t)
+	f.refused(t, "false")
+	last := core.LastReport(f.sd, "worker")
+	if code, _, stderr := f.run(t, "worker", f.brief, "--amend", "--role", "reviewer", "--no-wait"); code != 2 || !strings.Contains(stderr, "cannot edit, so it never runs them") || core.LastReport(f.sd, "worker") != last {
+		t.Fatalf("edit task to a read-only role: exit=%d %q", code, stderr)
+	}
+}
+
 // An amendment with a passing line of its own does not hide the malformed line
 // of the brief that it amends.
 func TestHardVerifyAmendmentCarriesAMalformedLine(t *testing.T) {
