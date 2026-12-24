@@ -609,7 +609,7 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// a strict refusal.
 	result.Warnings = append(result.Warnings, spacedPathHints(brief, body)...)
 	if !options.PathsOnly && !options.PreviousTask && gittree.InheritsPrevious(body, aliases["Owned files"]...) {
-		warning := fmt.Sprintf("brief %s inherits Owned files but the worker has no previous task in this worktree", brief)
+		warning := fmt.Sprintf("brief %s inherits Owned files but the worker has no previous task in this worktree; list the paths in the brief", brief)
 		if hintPath := options.LintInheritHintPath; hintPath != "" {
 			displayPath := hintPath
 			retry := "soho lint " + hintPath + " --agent <name>"

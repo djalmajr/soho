@@ -32,6 +32,10 @@ type ownedInheritance struct {
 	tree  string
 	paths []string
 	found bool
+	// unread is true when a second send found no first one and could not read
+	// the record of a member of the task: paths is then the list of the open
+	// task, not surely the one of the first send.
+	unread bool
 }
 
 func dispatchTree(body, workerCwd, cwd string) string {
@@ -76,7 +80,9 @@ func inheritedOwned(body, workerCwd, cwd, sd, agent string, send ownedSend, prio
 	// An amendment without the directive reads the section of an earlier
 	// member, so it always records the list of the open task.
 	if !send.amend || gittree.InheritsPrevious(body, headings...) {
-		if first := firstSendSidecar(sd, prior, send); first != "" {
+		first, unread := firstSendSidecar(sd, prior, send)
+		out.unread = unread
+		if first != "" {
 			out.paths, out.found = gittree.RecordedOwned(first, out.tree)
 			return out
 		}
@@ -91,9 +97,11 @@ func inheritedOwned(body, workerCwd, cwd, sd, agent string, send ownedSend, prio
 
 // firstSendSidecar finds, for --resend, the last send of this same brief in the
 // same form among the members of the open task. Its record is the first send's.
-func firstSendSidecar(sd string, prior *jsonjs.Object, send ownedSend) string {
+// unread is true when there is none and the record of a member is missing or
+// damaged: that member may be the first send.
+func firstSendSidecar(sd string, prior *jsonjs.Object, send ownedSend) (first string, unread bool) {
 	if !send.resend {
-		return ""
+		return "", false
 	}
 	history, _ := prior.Get("history")
 	members, _ := history.([]any)
@@ -103,19 +111,25 @@ func firstSendSidecar(sd string, prior *jsonjs.Object, send ownedSend) string {
 		member, _ := members[i].(string)
 		composed, sidecar, ok := memberTaskPaths(sd, member)
 		if !ok {
+			unread = true
 			continue
 		}
 		raw, err := os.ReadFile(sidecar)
 		if err != nil {
+			unread = true
 			continue
 		}
 		value, _ := jsonjs.Parse(raw)
 		record, _ := value.(*jsonjs.Object)
-		if record != nil && authorString(record, "brief_sha256") == send.briefSHA && memberIsAmendment(composed) == send.amend {
-			return sidecar
+		if record == nil || authorString(record, "brief_sha256") == "" {
+			unread = true
+			continue
+		}
+		if authorString(record, "brief_sha256") == send.briefSHA && memberIsAmendment(composed) == send.amend {
+			return sidecar, false
 		}
 	}
-	return ""
+	return "", unread
 }
 
 func dispatchGitFields(body, workerCwd, cwd, sd, role string, ceiling *dispatchWaitBudget, amend bool, prior *jsonjs.Object, inherited ownedInheritance, env platform.Env) *jsonjs.Object {

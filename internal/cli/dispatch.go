@@ -1315,6 +1315,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	prompt := composition.Prompt
 	// One resolution serves the prompt and the sidecar of this dispatch.
 	inherited := inheritedOwned(briefRaw, workerCwd, cwd, sd, agent, send, priorPointer, ownedHeadings(ctx, env), env)
+	if inherited.unread && inherited.found && gittree.InheritsPrevious(briefRaw, ownedHeadings(ctx, env)...) {
+		core.Warn("dispatch: --resend could not read the record of an earlier send of this task; the inherited Owned files may include files of a later amendment; list the paths in the brief to be sure", frictionLogPath, "dispatch")
+	}
 	prompt = dispatchReferencePrompt(prompt, briefRaw, role, sd, report, env)
 	prompt = dispatch.OwnedReadingPrompt(dispatchPreviousPrompt(prompt, briefRaw), briefRaw, inherited.tree, inherited.paths, ctx, env)
 	if port := core.RosterE2EPort(cols); port != "" {
@@ -4015,6 +4018,12 @@ func emitDispatchResultW(agent, role, kind, composed, report, taskReport, status
 	}
 }
 
+// ownedFilesOnly leaves out the items of a recorded list that are no path, as
+// "new tests": the record marks them with a NUL, which no path can hold.
+func ownedFilesOnly(items []string) []string {
+	return slices.DeleteFunc(slices.Clone(items), func(item string) bool { return strings.HasPrefix(item, "\x00") })
+}
+
 func warnOwnedOverlap(brief, role, agent, sd string, ctx *core.Config, env platform.Env, cwd, workerCwd string, sends ...ownedSend) {
 	aliases, _ := dispatch.ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
 	body, _ := platform.ReadTextFile(brief)
@@ -4027,6 +4036,7 @@ func warnOwnedOverlap(brief, role, agent, sd string, ctx *core.Config, env platf
 		}
 		mine = append(mine, inheritedOwned(body, workerCwd, cwd, sd, agent, send, taskreport.ReadTaskReportPointer(sd, agent), aliases["Owned files"], env).paths...)
 	}
+	mine = ownedFilesOnly(mine)
 	if len(mine) == 0 {
 		return
 	}
@@ -4064,6 +4074,7 @@ func warnOwnedOverlap(brief, role, agent, sd string, ctx *core.Config, env platf
 				theirs = resolved
 			}
 		}
+		theirs = ownedFilesOnly(theirs)
 		for i, q := range theirs {
 			theirs[i] = ownedPathForOverlap(q, mineTree, goos)
 		}

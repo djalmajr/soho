@@ -111,6 +111,24 @@ func TestSoh991AmendmentWithoutTheSection(t *testing.T) {
 	soh991Agree(t, f, prompt, report, "other/z.go", "dir/b.go", "dir/a.go")
 }
 
+// F1.1: a bare name is inherited as the path that it was for the task that
+// listed it, also when that file moved since.
+func TestSoh991BareNameKeepsItsPath(t *testing.T) {
+	f := soh961Fixture(t)
+	_, report, _ := soh961Dispatch(t, f, soh961Brief(f, "- z.go"))
+	soh961Settle(t, f, report, "## Files changed\nNone.\n")
+	headGit(t, f.env, f.root, "mv", "other/z.go", "dir/z.go")
+	headGit(t, f.env, f.root, "commit", "-m", "move")
+	prompt, report, _ := soh961Dispatch(t, f, soh961Brief(f, soh991Inherit+"- dir/b.go"))
+	if got := soh991Recorded(t, f, report); !reflect.DeepEqual(got, []any{"other/z.go"}) {
+		t.Fatalf("record = %v, want the path of the first task", got)
+	}
+	if err := os.MkdirAll(filepath.Join(f.root, "other"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	soh991Agree(t, f, prompt, report, "dir/b.go", "other/z.go")
+}
+
 func TestSoh991CorrectionOfACorrection(t *testing.T) {
 	f := soh961Fixture(t)
 	_, report := soh991Chain(t, f)
@@ -165,7 +183,7 @@ func TestSoh991ResendKeepsTheFirstList(t *testing.T) {
 		body := soh961Brief(f, soh991Inherit+"- dir/b.go")
 		soh961Dispatch(t, f, body)
 		_, report, stderr := soh961Dispatch(t, f, body, "--resend")
-		if got := soh991Recorded(t, f, report); got != nil || !strings.Contains(stderr, "no previous task") {
+		if got := soh991Recorded(t, f, report); got != nil || !strings.Contains(stderr, "no previous task in this worktree; list the paths in the brief\n") {
 			t.Fatalf("record = %v stderr=%s", got, stderr)
 		}
 	})
@@ -179,6 +197,94 @@ func TestSoh991ResendKeepsTheFirstList(t *testing.T) {
 			t.Fatalf("record = %v, first send = %v", got, want)
 		}
 		soh991Agree(t, f, prompt, report, "other/z.go", "dir/b.go", "dir/a.go")
+	})
+}
+
+// F1.3: an amendment with the bytes of the brief is another send.
+func TestSoh991ResendTellsTheFormApart(t *testing.T) {
+	f := soh961Fixture(t)
+	soh991Chain(t, f)
+	body := soh961Brief(f, soh991Inherit+"- dir/b.go")
+	_, amended, _ := soh961Dispatch(t, f, body, "--amend")
+	_, report, _ := soh961Dispatch(t, f, body, "--resend")
+	if got := soh991Recorded(t, f, amended); !reflect.DeepEqual(got, []any{"dir/b.go", "dir/a.go"}) {
+		t.Fatalf("amendment record = %v", got)
+	}
+	if got := soh991Recorded(t, f, report); !reflect.DeepEqual(got, []any{"dir/a.go"}) {
+		t.Fatalf("record = %v, want the one of the first plain send", got)
+	}
+}
+
+// F2.1: without the record of the first send the list is the one of the open
+// task: the send goes on, and says it once.
+func TestSoh991ResendWarnsAboutAnUnreadableRecord(t *testing.T) {
+	const warning = "soho: warning: dispatch: --resend could not read the record of an earlier send of this task; the inherited Owned files may include files of a later amendment; list the paths in the brief to be sure\n"
+	amendment := "# Owned files\n" + soh991Inherit + "- other/z.go\n"
+	resend := func(t *testing.T, f *dispatchArrivalFixture, owned string, warns int) (prompt, report string) {
+		t.Helper()
+		prompt, report, stderr := soh961Dispatch(t, f, soh961Brief(f, owned), "--resend")
+		if strings.Count(stderr, warning) != warns || strings.Count(stderr, "--resend could not") != warns {
+			t.Fatalf("want %d warnings: %s", warns, stderr)
+		}
+		return prompt, report
+	}
+	record := func(f *dispatchArrivalFixture, report string) string {
+		return dispatch.DispatchSidecar(filepath.Join(f.root, "state", "ws", "briefs", filepath.Base(report)))
+	}
+	for name, content := range map[string]string{"missing": "", "cut": "{", "not an object": `["../../x"]`, "without the digest": `{"git_previous_owned":["../../x"]}`} {
+		t.Run(name, func(t *testing.T) {
+			f := soh961Fixture(t)
+			_, first := soh991Chain(t, f)
+			soh961Dispatch(t, f, amendment, "--amend")
+			if err := os.Remove(record(f, first)); err != nil {
+				t.Fatal(err)
+			}
+			if content != "" {
+				reopenDispatchWrite(t, record(f, first), content)
+			}
+			prompt, report := resend(t, f, soh991Inherit+"- dir/b.go", 1)
+			soh991Agree(t, f, prompt, report, "dir/b.go", "other/z.go", "dir/a.go")
+		})
+	}
+	t.Run("two unreadable members", func(t *testing.T) {
+		f := soh961Fixture(t)
+		_, first := soh991Chain(t, f)
+		_, second, _ := soh961Dispatch(t, f, amendment, "--amend")
+		soh961Dispatch(t, f, "# Owned files\n"+soh991Inherit+"- dir/a_test.go\n", "--amend")
+		reopenDispatchWrite(t, record(f, first), "{")
+		reopenDispatchWrite(t, record(f, second), "{")
+		resend(t, f, soh991Inherit+"- dir/b.go", 1)
+	})
+	t.Run("nothing is inherited", func(t *testing.T) {
+		f := soh961Fixture(t)
+		_, first := soh991Chain(t, f)
+		if err := os.Remove(record(f, first)); err != nil {
+			t.Fatal(err)
+		}
+		// The lint says that there is no previous task; that is the one warning.
+		prompt, report := resend(t, f, soh991Inherit+"- dir/b.go", 0)
+		soh991Agree(t, f, prompt, report, "dir/b.go")
+	})
+	t.Run("the first send is readable", func(t *testing.T) {
+		f := soh961Fixture(t)
+		soh991Chain(t, f)
+		_, amended, _ := soh961Dispatch(t, f, amendment, "--amend")
+		reopenDispatchWrite(t, record(f, amended), "{")
+		prompt, report := resend(t, f, soh991Inherit+"- dir/b.go", 0)
+		soh991Agree(t, f, prompt, report, "dir/b.go", "dir/a.go")
+	})
+	t.Run("an edited brief", func(t *testing.T) {
+		f := soh961Fixture(t)
+		soh991Chain(t, f)
+		soh961Dispatch(t, f, amendment, "--amend")
+		resend(t, f, soh991Inherit+"- dir/a_test.go", 0)
+	})
+	t.Run("a brief that does not inherit", func(t *testing.T) {
+		f := soh961Fixture(t)
+		_, first := soh991Chain(t, f)
+		soh961Dispatch(t, f, amendment, "--amend")
+		reopenDispatchWrite(t, record(f, first), "{")
+		resend(t, f, "- dir/b.go", 0)
 	})
 }
 
@@ -277,6 +383,31 @@ func TestSoh991NothingToInherit(t *testing.T) {
 	}
 }
 
+// soh991Peer adds a worker 'peer' that is still editing the owned items, with
+// the inherited list that its dispatch recorded.
+func soh991Peer(t *testing.T, f *dispatchArrivalFixture, owned string, inherited ...string) {
+	t.Helper()
+	sd := filepath.Join(f.root, "state", "ws")
+	raw, err := os.ReadFile(filepath.Join(sd, "agents.tsv"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, row := range strings.Split(string(raw), "\n") {
+		if cols := strings.Split(row, "\t"); cols[0] == "worker" {
+			cols[0], cols[1] = "peer", "w0test:p0b"
+			reopenDispatchWrite(t, filepath.Join(sd, "agents.tsv"), strings.TrimRight(string(raw), "\n")+"\n"+strings.Join(cols, "\t")+"\n")
+		}
+	}
+	record, err := json.Marshal(map[string]any{"git_tree": f.root, "git_previous_owned": inherited})
+	if err != nil {
+		t.Fatal(err)
+	}
+	composed := filepath.Join(sd, "briefs", "peer-1.md")
+	reopenDispatchWrite(t, composed, "# Brief\n\n"+soh961Brief(f, owned)+"\n# Report contract\n")
+	reopenDispatchWrite(t, dispatch.DispatchSidecar(composed), string(record))
+	reopenDispatchWrite(t, core.LastReportPath(sd, "peer"), filepath.Join(sd, "reports", "peer-1.md")+"\n")
+}
+
 // The overlap warning reads the same list, under a configured heading too.
 func TestSoh991OverlapReadsTheWholeList(t *testing.T) {
 	for _, heading := range []string{"# Owned files", "# My paths"} {
@@ -285,25 +416,57 @@ func TestSoh991OverlapReadsTheWholeList(t *testing.T) {
 			f.env["SOHO_BRIEF_LINT_ALIASES"] = "Owned files=My paths"
 			_, report := soh991Chain(t, f)
 			soh961Settle(t, f, report, "## Files changed\nNone.\n")
-			sd := filepath.Join(f.root, "state", "ws")
-			raw, err := os.ReadFile(filepath.Join(sd, "agents.tsv"))
-			if err != nil {
-				t.Fatal(err)
-			}
-			for _, row := range strings.Split(string(raw), "\n") {
-				if cols := strings.Split(row, "\t"); cols[0] == "worker" {
-					cols[0], cols[1] = "peer", "w0test:p0b"
-					reopenDispatchWrite(t, filepath.Join(sd, "agents.tsv"), strings.TrimRight(string(raw), "\n")+"\n"+strings.Join(cols, "\t")+"\n")
-				}
-			}
-			reopenDispatchWrite(t, filepath.Join(sd, "briefs", "peer-1.md"), "# Brief\n\n"+soh961Brief(f, "- dir/a.go")+"\n# Report contract\n")
-			reopenDispatchWrite(t, core.LastReportPath(sd, "peer"), filepath.Join(sd, "reports", "peer-1.md")+"\n")
+			soh991Peer(t, f, "- dir/a.go")
 			body := strings.Replace(soh961Brief(f, soh991Inherit+"- other/z.go"), "# Owned files", heading, 1)
 			prompt, report, stderr := soh961Dispatch(t, f, body)
 			if !strings.Contains(stderr, "owns files that 'peer' is still editing: dir/a.go") {
 				t.Fatalf("no overlap for the inherited dir/a.go: %s", stderr)
 			}
 			soh991Agree(t, f, prompt, report, "other/z.go", "dir/b.go", "dir/a.go")
+		})
+	}
+}
+
+// F1.2: the overlap of a second send reads the list of the first one, without
+// the file that an amendment added.
+func TestSoh991ResendOverlapReadsTheFirstList(t *testing.T) {
+	for owned, warns := range map[string]bool{"- other/z.go": false, "- dir/a.go": true} {
+		t.Run(owned, func(t *testing.T) {
+			f := soh961Fixture(t)
+			soh991Chain(t, f)
+			soh961Dispatch(t, f, "# Owned files\n"+soh991Inherit+"- other/z.go\n", "--amend")
+			soh991Peer(t, f, owned)
+			_, _, stderr := soh961Dispatch(t, f, soh961Brief(f, soh991Inherit+"- dir/b.go"), "--resend")
+			if strings.Contains(stderr, "is still editing") != warns {
+				t.Fatalf("overlap = %t, want %t: %s", !warns, warns, stderr)
+			}
+		})
+	}
+}
+
+// F3.1: "new tests" is no file, so it crosses nothing; a real file still does.
+func TestSoh991OverlapSkipsNewTests(t *testing.T) {
+	const newTests = "\x00new tests"
+	for _, tc := range []struct {
+		name, first, mine, peer string
+		peerInherits            []string
+		want                    string
+	}{
+		{"nothing else in common", "- dir/a.go\n- new tests", "- dir/b.go", soh991Inherit + "- other/z.go", []string{newTests}, ""},
+		{"a file in common besides it", "- dir/a.go\n- new tests", "- dir/b.go", soh991Inherit + "- other/z.go", []string{newTests, "dir/a.go"}, "dir/a.go"},
+		{"the peer owns a glob", "- new tests", "- dir/b.go", "- *", nil, ""},
+		{"this brief owns a glob", "- dir/a.go", "- *", soh991Inherit + "- other/z.go", []string{newTests}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := soh961Fixture(t)
+			_, report, _ := soh961Dispatch(t, f, soh961Brief(f, tc.first))
+			soh961Settle(t, f, report, "## Files changed\nNone.\n")
+			soh991Peer(t, f, tc.peer, tc.peerInherits...)
+			_, _, stderr := soh961Dispatch(t, f, soh961Brief(f, soh991Inherit+tc.mine))
+			_, got, _ := strings.Cut(stderr, "owns files that 'peer' is still editing: ")
+			if got, _, _ = strings.Cut(got, "\n"); got != tc.want {
+				t.Fatalf("overlap = %q, want %q", got, tc.want)
+			}
 		})
 	}
 }
