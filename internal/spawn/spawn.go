@@ -757,7 +757,7 @@ func FindReusableMcp(role, kind, workerCwd, name, wantModel, wantApprovals, want
 			return "", "", false
 		}
 	}
-	row, unavailable, blocked := findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wantMcp, wantEffort, policy, ctx, env, cwd, core.StateDirPath(ctx, env, cwd), newAccountRequest(&spawnOptions{mcp: wantMcp}, kind, env))
+	row, unavailable, blocked := findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wantMcp, wantEffort, policy, ctx, env, cwd, core.StateDirPath(ctx, env, cwd), newAccountRequest(&spawnOptions{mcp: wantMcp}, env))
 	selected, _, _ := strings.Cut(row, "\t")
 	return selected, unavailable, blocked
 }
@@ -1210,6 +1210,7 @@ type spawnOptions struct {
 	launchProfile      kinds.LaunchProfile
 	nativeArgsSnapshot string
 	loginShell         string
+	coreAccount        *coreAccountAnswer     // one answer of Core for the copies of one spawn (SOH-997)
 	loginShellSetting  core.LoginShellSetting // the login_shell key that decided loginShell
 	// hooksOff is the resolved worker.hooks_off value (SOH-633), "" when
 	// absent or invalid; the fresh start wraps it as SOHO_HOOKS_OFF.
@@ -1759,7 +1760,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	catalogEnv := codexSpawnModelEnv(&o, kind, env)
 	request := newLaneReuseRequest(o, res, reuseDir, native, ctx, env, cwd)
 	request.catalogEnv = catalogEnv
-	request.account = newAccountRequest(&o, kind, env)
+	request.account = newAccountRequest(&o, env)
 	request.ompLegacy = svc.Legacy
 	modelSpec, modelChoice := modelForRequest(flagModel, res)
 	request.model, _ = kinds.ResolveModel(kind, modelSpec, o.effort, catalogEnv, func(string) {})
@@ -2287,6 +2288,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			armFxMcpHome(&o, sd)
 			warnFxGatewayKeyAbsent(&o, ctx, env, agentArgs) // SOH-785 stage b: warn before the launch, never refuse.
 		}
+		// SOH-997: ask Core before the terminal exists, so the row is not late.
+		accountRowMarker(&o, kind, env)
 		startHC(ctx, &o, kind, env, agentArgs)
 		if o.blockedAtStartup {
 			blocked = true

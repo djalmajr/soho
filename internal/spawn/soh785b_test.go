@@ -111,7 +111,7 @@ func fxAssertReadsAndProbe(t *testing.T, bin string, calls []fakecli.Call) {
 		switch c.Argv[0] {
 		case "get", "ls", "kill", "rm", "read":
 		case "exec":
-			if !hcKeyProbeCall(c.Argv) {
+			if !hcKeyProbeCall(c.Argv) && !hcAccountProbeCall(c.Argv) {
 				t.Fatalf("hc exec outside the Core key probe shape: %q", c.Argv)
 			}
 		default:
@@ -132,7 +132,7 @@ func fxProbeCalls(t *testing.T, bin string) int {
 	t.Helper()
 	n := 0
 	for _, c := range hcCallLog(t, bin) {
-		if len(c.Argv) > 0 && c.Argv[0] == "exec" {
+		if len(c.Argv) > 0 && c.Argv[0] == "exec" && !hcAccountProbeCall(c.Argv) {
 			n++
 		}
 	}

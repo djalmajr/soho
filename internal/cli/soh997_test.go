@@ -266,7 +266,7 @@ func TestSoh997ReleaseOpenCodeOfTheWorkerAccount(t *testing.T) {
 func TestSoh997ReleaseOpenCodeOfAnUnknownAccountDeletesNothing(t *testing.T) {
 	for field, cause := range map[string]string{
 		"account:v9:":                   "the account of the worker is not known",
-		"account:v1:XDG_STATE_HOME?":    "XDG_STATE_HOME was set to a value that is not an absolute path",
+		"account:v1:XDG_STATE_HOME?":    "XDG_STATE_HOME was set to a value that the roster does not keep",
 		"account:v1:HOME-,USERPROFILE-": "opened without a home variable",
 	} {
 		t.Run(field, func(t *testing.T) {
@@ -316,6 +316,40 @@ func TestSoh997ReleaseOpenCodeTwoAccountsInOneFolder(t *testing.T) {
 	}
 }
 
+// Core has XDG_DATA_HOME and XDG_STATE_HOME, and so do its worker and the
+// caller. The row holds the folders of Core, as the spawn writes it
+// (TestSoh997CoreAnswerThatIsNotWhole), and the release cleans that account
+// and leaves the default one, from this shell and from one without them.
+func TestSoh997ReleaseOpenCodeOfTheAccountOfCore(t *testing.T) {
+	for _, callerHas := range []bool{true, false} {
+		of := newOpenCodeReleaseFixture(t, false)
+		root, home := t.TempDir(), t.TempDir()
+		worker, _, workerTabs, homes := openCodeAccounts(t, of.f.env, of.f.fakeDir, root, of.f.cwd)
+		of.f.env["HOME"] = home
+		of.f.env["XDG_DATA_HOME"], of.f.env["XDG_STATE_HOME"] = filepath.Join(worker, "data"), filepath.Join(worker, "state")
+		if !callerHas {
+			delete(of.f.env, "XDG_DATA_HOME")
+			delete(of.f.env, "XDG_STATE_HOME")
+		}
+		defaultTabs := filepath.Join(home, ".local", "state", "opencode", "latest", "tui", "tabs.json")
+		writeCLIFile(t, defaultTabs, opencodeTabsFixture(of.f.cwd))
+		recordWorkerAccount(t, filepath.Join(of.f.state, "agents.tsv"), strings.Replace(openCodeAccountField(worker), "account:v1:", "account:v1:XDG_CONFIG_HOME-,", 1))
+		r := of.f.run(t, "worker", "--close", "--keep-procs")
+		if r.code != 0 || r.stderr != "" {
+			t.Fatalf("callerHas=%v: code=%d stdout=%q stderr=%q", callerHas, r.code, r.stdout, r.stderr)
+		}
+		assertTabsFiltered(t, workerTabs, of.f.cwd)
+		if got := readTabsBytes(t, defaultTabs); got != opencodeTabsFixture(of.f.cwd) {
+			t.Fatalf("callerHas=%v: the tabs of the default account changed: %s", callerHas, got)
+		}
+		for _, data := range homes() {
+			if data != filepath.Join(worker, "data") {
+				t.Fatalf("callerHas=%v: opencode ran in %q", callerHas, data)
+			}
+		}
+	}
+}
+
 func TestSoh997DispatchRecordsTheOpenCodeSessionOfTheWorkerAccount(t *testing.T) {
 	for _, known := range []bool{true, false} {
 		f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
@@ -330,6 +364,10 @@ func TestSoh997DispatchRecordsTheOpenCodeSessionOfTheWorkerAccount(t *testing.T)
 			field = "account:v9:"
 		}
 		recordWorkerAccount(t, filepath.Join(sd, "agents.tsv"), field)
+		// The session of an earlier worker of the same name never stays.
+		if err := opencodestate.RecordSession(sd, "worker", core.NowStamp(time.Now().Add(-48*time.Hour)), "ses_earlier"); err != nil {
+			t.Fatal(err)
+		}
 		code, out, stderr := f.run(t, "worker", f.brief, "--no-wait")
 		record, found, err := opencodestate.ReadSessionRecord(sd, "worker")
 		if code != 0 || err != nil || found != known || known && record.ID != "ses_worker" {
@@ -387,8 +425,10 @@ func TestSoh997ReopenKeepsTheAccount(t *testing.T) {
 	}
 	field := strings.ReplaceAll(accountField("CLAUDE_CONFIG_DIR", account), "ã", "%C3%A3")
 	for _, tc := range []struct {
-		name, field, caller, workerEnv, sent, want string
+		name, field, caller, workerEnv, core, sent, want string
 	}{
+		{name: "the recorded folder, and Core has another", field: field, core: now, sent: account, want: field},
+		{name: "a row of v0.8.11, and Core has the folder", caller: now, core: account, want: field},
 		{name: "the recorded folder", field: field, sent: account, want: field},
 		{name: "over another folder in worker.env now", field: field, workerEnv: now, sent: account, want: field},
 		{name: "the default account over worker.env now", field: "account:v1:CLAUDE_CONFIG_DIR-", workerEnv: now, want: "account:v1:CLAUDE_CONFIG_DIR-"},
@@ -401,6 +441,11 @@ func TestSoh997ReopenKeepsTheAccount(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newReopenHcFixture(t)
 			reopenAccountRow(t, f, tc.field)
+			answer := "soho-account-1\x00CLAUDE_CONFIG_DIR"
+			if tc.core != "" {
+				answer += "=" + tc.core
+			}
+			writeLifecycleRules(t, f.bin, append([]fakecli.Rule{{Argv: []string{"exec", "--timeout", "5", "sh", "-c"}, ArgvPrefix: true, Stdout: answer + "\x00end\x00"}}, f.rules(t)...))
 			if tc.caller != "" {
 				f.env["CLAUDE_CONFIG_DIR"] = tc.caller
 			}
@@ -427,14 +472,21 @@ func TestSoh997ReopenKeepsTheAccount(t *testing.T) {
 
 func TestSoh997ReopenRefusesBeforeClosing(t *testing.T) {
 	gone := filepath.Join(t.TempDir(), "gone-folder")
-	for _, tc := range []struct{ name, field, want string }{
-		{"the folder is gone", accountField("CLAUDE_CONFIG_DIR", gone), "reopen: 'worker' was opened with CLAUDE_CONFIG_DIR set to a folder that no longer exists"},
-		{"the value was not kept", "account:v1:CLAUDE_CONFIG_DIR?", "reopen: 'worker' was opened with CLAUDE_CONFIG_DIR set to a value that is not an absolute path"},
-		{"the field cannot be read", "account:v9:", "reopen: invalid stored worker account"},
+	now, file := t.TempDir(), filepath.Join(t.TempDir(), "a-file")
+	writeCLIFile(t, file, "x")
+	for _, tc := range []struct{ name, field, want, workerEnv string }{
+		{"the folder is gone", accountField("CLAUDE_CONFIG_DIR", gone), "reopen: 'worker' was opened with CLAUDE_CONFIG_DIR set to a folder that no longer exists", ""},
+		{"a file in the place of the folder", accountField("CLAUDE_CONFIG_DIR", file), "reopen: 'worker' was opened with CLAUDE_CONFIG_DIR set to a folder that no longer exists", ""},
+		{"the value was not kept", "account:v1:CLAUDE_CONFIG_DIR?", "reopen: 'worker' was opened with CLAUDE_CONFIG_DIR set to a value that the roster does not keep", ""},
+		{"the value was not kept, and worker.env has a folder now", "account:v1:CLAUDE_CONFIG_DIR?", "reopen: 'worker' was opened with CLAUDE_CONFIG_DIR set to a value that the roster does not keep", now},
+		{"the field cannot be read", "account:v9:", "reopen: invalid stored worker account", ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			f := newReopenHcFixture(t)
 			reopenAccountRow(t, f, tc.field)
+			if tc.workerEnv != "" {
+				f.env["SOHO_WORKER_ENV_CLAUDE_CONFIG_DIR"] = tc.workerEnv
+			}
 			before := core.RosterLine(f.sd, "worker")
 			code, out, stderr := f.run(t, "reopen", "worker")
 			if code != 2 || out != "" || !strings.Contains(stderr, tc.want) || strings.Contains(stderr, "gone-folder") {
