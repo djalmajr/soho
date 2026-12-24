@@ -9,6 +9,7 @@ import (
 	"os"
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -246,6 +247,18 @@ func TestSoh991ResendWarnsAboutAnUnreadableRecord(t *testing.T) {
 			soh991Agree(t, f, prompt, report, "dir/b.go", "other/z.go", "dir/a.go")
 		})
 	}
+	t.Run("without permission", func(t *testing.T) {
+		if runtime.GOOS == "windows" || os.Geteuid() == 0 {
+			t.Skip("the mode does not stop this reader")
+		}
+		f := soh961Fixture(t)
+		_, first := soh991Chain(t, f)
+		soh961Dispatch(t, f, amendment, "--amend")
+		if err := os.Chmod(record(f, first), 0); err != nil {
+			t.Fatal(err)
+		}
+		resend(t, f, soh991Inherit+"- dir/b.go", 1)
+	})
 	t.Run("two unreadable members", func(t *testing.T) {
 		f := soh961Fixture(t)
 		_, first := soh991Chain(t, f)
