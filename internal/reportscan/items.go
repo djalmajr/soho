@@ -32,7 +32,7 @@ func Items(text string) []Item {
 		return []Item{}
 	}
 	items := []Item{}
-	walker := sectionWalker{}
+	walker := newSectionWalker(text)
 	for index, raw := range strings.Split(text, "\n") {
 		section, content := walker.advance(raw)
 		if !content || section != sectionOutside {

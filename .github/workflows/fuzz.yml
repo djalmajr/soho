@@ -36,7 +36,8 @@ jobs:
     name: Fuzz search
     runs-on: ubuntu-24.04
     # 22 targets of 20 seconds, four at a time, are two minutes of search plus
-    # the builds. The bound also kills a search that does not end.
+    # the builds. The command stops a search that does not end; this bound is
+    # for the builds.
     timeout-minutes: 10
     env:
       GOTOOLCHAIN: auto

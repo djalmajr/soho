@@ -51,7 +51,7 @@ var (
 // still counts. Follow-ups stays on its baseline behavior here.
 func BlockedByScope(text string) []string {
 	var result []string
-	walker := sectionWalker{}
+	walker := newSectionWalker(text)
 	for _, line := range strings.Split(text, "\n") {
 		section, content := walker.advance(line)
 		if !content || section == sectionRuledOut {
@@ -177,7 +177,7 @@ func blockedScopeEscaped(line string, i int) bool {
 // file; `none:<line>` names a file called none and does yield it.
 func BlockedByScopeFiles(text string) []string {
 	var result []string
-	walker := sectionWalker{}
+	walker := newSectionWalker(text)
 	for _, line := range strings.Split(text, "\n") {
 		section, content := walker.advance(line)
 		if !content || section == sectionRuledOut {
@@ -341,11 +341,16 @@ type sectionWalker struct {
 	inFence    bool
 	fenceChar  byte
 	fenceLen   int
-	inComment  bool
+	comments   commentReader
 	inListItem bool
 	section    reportSection
 	hiddenLine bool
 	scanLine   string
+}
+
+// newSectionWalker starts a walk over text: advance takes its lines in order.
+func newSectionWalker(text string) sectionWalker {
+	return sectionWalker{comments: newCommentReader(text)}
 }
 
 func (w *sectionWalker) advance(raw string) (reportSection, bool) {
@@ -354,29 +359,28 @@ func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 	// The HTML comment state is tracked before fences (SOH-491): a fence
 	// opener inside a comment that later closes hides nothing, so no fence
 	// opens while a comment is open.
-	if w.inComment {
+	if w.comments.inComment {
 		w.hiddenLine = true
 		// The comment hides only its own span: what follows its close on
-		// this line is visible again, and the line stays hidden when the
-		// comment runs past it.
-		// One span transition gives both the masked line and the comment
-		// state after it (SOH-816 review round 3 F1): a later "<!--" on the
-		// closing line can open a new comment.
-		w.scanLine, w.inComment = commentSpan(raw, true)
+		// this line is visible again, and a later opening on the line can
+		// start a new comment (SOH-816 review round 3 F1).
+		w.scanLine = w.comments.mask(raw)
 		return w.section, true
 	}
 	if open := fenceOpen.FindStringSubmatch(raw); !w.inFence && open != nil {
 		w.inFence, w.fenceChar, w.fenceLen = true, open[1][0], len(open[1])
+		w.comments.skip(raw)
 		return w.section, false
 	}
 	if w.inFence {
 		if close := fenceClose.FindStringSubmatch(raw); close != nil && close[1][0] == w.fenceChar && len(close[1]) >= w.fenceLen {
 			w.inFence = false
 		}
+		w.comments.skip(raw)
 		return w.section, false
 	}
 	line := strings.TrimRight(raw, "\r")
-	w.scanLine, w.inComment = commentSpan(line, false)
+	w.scanLine = w.comments.mask(raw)
 	if strings.TrimSpace(line) == "" {
 		w.inListItem = false
 		return w.section, true
@@ -415,69 +419,13 @@ func (w *sectionWalker) advance(raw string) (reportSection, bool) {
 	return w.section, true
 }
 
-// commentMaskedLine returns line with every HTML comment span replaced by
-// behaviorHidden, following every transition in order: a comment that opens
-// and closes on one line hides only its own delimiters and text, several
-// comments on one line each hide their own span, and a comment that opens
-// without closing hides the rest of the line. inComment reports a comment
-// that was already open when the line started, so the text up to its close
-// is hidden too. A stray "-->" with no open comment is literal text, and so
-// is a "<!--" the fence rules never reach: the walker's own comment rule.
-func commentMaskedLine(line string, inComment bool) string {
-	masked, _ := commentSpan(line, inComment)
-	return masked
-}
-
-// commentSpan is commentMaskedLine plus the comment state at the end of the
-// line: true when a comment is still open, which an empty line does not
-// change. Every hidden span, including the
-// carried prefix up to its close, is replaced by behaviorHidden, so text
-// after a carried close never starts the scanned line (SOH-816 review round
-// 3 F1).
-func commentSpan(line string, inComment bool) (string, bool) {
-	if !inComment && !strings.Contains(line, "<!--") {
-		return line, false
-	}
-	var out strings.Builder
-	out.Grow(len(line))
-	hidden, i := inComment, 0
-	for i < len(line) {
-		if hidden {
-			end := strings.Index(line[i:], "-->")
-			if end < 0 {
-				out.WriteString(strings.Repeat(string(rune(behaviorHidden)), len(line)-i))
-				return out.String(), true
-			}
-			out.WriteString(strings.Repeat(string(rune(behaviorHidden)), end+3))
-			i += end + 3
-			hidden = false
-			continue
-		}
-		open := strings.Index(line[i:], "<!--")
-		if open < 0 {
-			out.WriteString(line[i:])
-			return out.String(), false
-		}
-		open += i
-		out.WriteString(line[i:open])
-		close := strings.Index(line[open+4:], "-->")
-		if close < 0 {
-			out.WriteString(strings.Repeat(string(rune(behaviorHidden)), len(line)-open))
-			return out.String(), true
-		}
-		i = open + 4 + close + 3
-		out.WriteString(strings.Repeat(string(rune(behaviorHidden)), i-open))
-	}
-	return out.String(), hidden
-}
-
 // OutsideRuledOutFlags reports, for each line of strings.Split(text, "\n"),
 // whether the shared section walker places that line outside Ruled out.
 // Callers that keep their own line grammar can use the flags without
 // changing their fence or marker rules.
 func OutsideRuledOutFlags(text string) []bool {
 	flags := make([]bool, strings.Count(text, "\n")+1)
-	walker := sectionWalker{}
+	walker := newSectionWalker(text)
 	for index, line := range strings.Split(text, "\n") {
 		section, _ := walker.advance(line)
 		flags[index] = section != sectionRuledOut
@@ -491,7 +439,7 @@ func OutsideRuledOutFlags(text string) []bool {
 // Indented evidence and lines hidden inside an HTML comment do not count.
 func RuledOutCount(text string) int {
 	count := 0
-	walker := sectionWalker{}
+	walker := newSectionWalker(text)
 	for _, line := range strings.Split(text, "\n") {
 		section, content := walker.advance(line)
 		if section == sectionRuledOut && content && !walker.hiddenLine && ruledOutBulletRE.MatchString(line) {
@@ -505,7 +453,7 @@ func limitCounts(text string) (partial, env, decision int) {
 	if text == "" {
 		return
 	}
-	walker := sectionWalker{}
+	walker := newSectionWalker(text)
 	for _, line := range strings.Split(text, "\n") {
 		section, content := walker.advance(line)
 		if !content || section != sectionOutside {
@@ -868,7 +816,10 @@ func ValidationLine(text string) (string, bool) {
 // headerLines returns the report's first two non-empty lines, trimmed, after
 // any HTML comments that open the report (a project's own report marker such
 // as "<!-- security-review:report sha=… -->", on one line or several): the
-// review header and the validation line are read after them (SOH-325).
+// review header and the validation line are read after them (SOH-325). It keeps
+// its own comment rule: nothing is quoted before the first line of a report, so
+// an opening there always starts a comment, and a project marker that repeats
+// the opening inside itself does not cost the report its header.
 func headerLines(text string) []string {
 	out := []string{}
 	inComment, leading := false, true

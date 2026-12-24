@@ -4,11 +4,15 @@ import (
 	"bytes"
 	"os"
 	"path/filepath"
+	"regexp"
 	"slices"
 	"strings"
 	"testing"
 	"time"
 )
+
+// all takes every target.
+var all = regexp.MustCompile("")
 
 // writeModule creates a module with no dependency; files maps a path to its
 // content.
@@ -28,6 +32,7 @@ func writeModule(t *testing.T, files map[string]string) string {
 	return root
 }
 
+// fuzzFile is a test file with one target; body runs for every input s.
 func fuzzFile(name, body string) string {
 	return "package p\n\nimport \"testing\"\n\nfunc " + name + "(f *testing.F) {\n\tf.Fuzz(func(t *testing.T, s string) {" + body + "})\n}\n"
 }
@@ -35,13 +40,14 @@ func fuzzFile(name, body string) string {
 // TestListReadsTheCode adds a target to a listed package and a target in a new
 // package: both enter the list with no other edit.
 func TestListReadsTheCode(t *testing.T) {
+	t.Parallel()
 	files := map[string]string{
 		"a/a_test.go":    fuzzFile("FuzzOne", ""),
 		"none/x_test.go": "package none\n",
 	}
 	list := func() []string {
 		var out bytes.Buffer
-		if err := run(writeModule(t, files), []string{"a"}, true, time.Second, 1, "", &out); err != nil {
+		if err := run(t.Context(), writeModule(t, files), options{guarded: []string{"a"}, list: true, each: time.Second, jobs: 1, only: all}, &out); err != nil {
 			t.Fatal(err)
 		}
 		return strings.Split(strings.TrimSpace(out.String()), "\n")
@@ -60,6 +66,7 @@ func TestListReadsTheCode(t *testing.T) {
 // TestListFailsWithoutTargets removes the targets of a guarded package, in
 // the ways that can happen: the functions, the files and the package.
 func TestListFailsWithoutTargets(t *testing.T) {
+	t.Parallel()
 	for name, files := range map[string]map[string]string{
 		"functions": {"a/a_test.go": "package p\n", "b/b_test.go": fuzzFile("FuzzB", "")},
 		"files":     {"a/a.go": "package p\n", "b/b_test.go": fuzzFile("FuzzB", "")},
@@ -67,7 +74,7 @@ func TestListFailsWithoutTargets(t *testing.T) {
 	} {
 		t.Run(name, func(t *testing.T) {
 			var out bytes.Buffer
-			err := run(writeModule(t, files), []string{"a"}, true, time.Second, 1, "", &out)
+			err := run(t.Context(), writeModule(t, files), options{guarded: []string{"a"}, list: true, each: time.Second, jobs: 1, only: all}, &out)
 			if err == nil || !strings.Contains(err.Error(), "a has no fuzz target") {
 				t.Errorf("run = %v with output %q, want a failure that names the package", err, out.String())
 			}
@@ -78,12 +85,13 @@ func TestListFailsWithoutTargets(t *testing.T) {
 // TestSearchPrintsTheFailingInput searches a target that fails for every
 // input but the empty one, next to one that never fails.
 func TestSearchPrintsTheFailingInput(t *testing.T) {
+	t.Parallel()
 	root := writeModule(t, map[string]string{
 		"a/a_test.go": fuzzFile("FuzzBad", " if len(s) > 0 { t.Fatal(\"found\") } "),
 		"b/b_test.go": fuzzFile("FuzzGood", ""),
 	})
 	var out bytes.Buffer
-	err := run(root, nil, false, 5*time.Second, 2, "", &out)
+	err := run(t.Context(), root, options{each: 5 * time.Second, grace: endGrace, jobs: 2, only: all}, &out)
 	if err == nil || !strings.Contains(err.Error(), "1 of 2 targets failed: FuzzBad") {
 		t.Fatalf("run = %v, want only FuzzBad to fail\n%s", err, out.String())
 	}
@@ -99,5 +107,72 @@ func TestSearchPrintsTheFailingInput(t *testing.T) {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the output does not hold %q:\n%s", want, out.String())
 		}
+	}
+}
+
+// TestSearchThatDidNotHappen runs targets that Go passes: one that hangs on
+// its first input, one that hangs later, one that skips and one that never
+// starts to search are failures, and a slow healthy one is not. They run at
+// the same time, for about twice stallLimit.
+func TestSearchThatDidNotHappen(t *testing.T) {
+	t.Parallel()
+	// The loops end on their own, long after the search, in case a failed
+	// test leaves one behind.
+	const hang = "for end := time.Now().Add(2 * time.Minute); time.Now().Before(end); { }"
+	file := func(name, before, body string) string {
+		return "package p\n\nimport (\n\t\"testing\"\n\t\"time\"\n)\n\nvar started = time.Now()\n\nfunc " + name + "(f *testing.F) {\n\t" +
+			before + "\n\tf.Fuzz(func(t *testing.T, s string) { _ = started\n" + body + " })\n}\n"
+	}
+	root := writeModule(t, map[string]string{
+		"first/a_test.go": file("FuzzHangsFirst", "", hang),
+		"later/a_test.go": file("FuzzHangsLater", "f.Add(\"seed\")", "if time.Since(started) > 2*time.Second { "+hang+" }"),
+		"never/a_test.go": file("FuzzNeverStarts", hang, ""),
+		"skip/a_test.go":  file("FuzzSkips", "f.Skip(\"not today\")", ""),
+		"slow/a_test.go":  file("FuzzSlow", "", "time.Sleep(300 * time.Millisecond)"),
+	})
+	var out bytes.Buffer
+	err := run(t.Context(), root, options{each: 10 * time.Second, grace: 10 * time.Second, jobs: 5, only: all}, &out)
+	if err == nil || !strings.Contains(err.Error(), "4 of 5 targets failed: FuzzHangsFirst, FuzzHangsLater, FuzzNeverStarts, FuzzSkips") {
+		t.Errorf("run = %v, want the slow target alone to pass", err)
+	}
+	for _, want := range []string{
+		"FAIL example.com/m/first FuzzHangsFirst: no new input was tried after the first 0",
+		"FAIL example.com/m/later FuzzHangsLater: the search stopped at ",
+		"FAIL example.com/m/never FuzzNeverStarts: did not end 10s after its time",
+		"FAIL example.com/m/skip FuzzSkips: nothing was searched",
+		"ok   example.com/m/slow FuzzSlow",
+	} {
+		if !strings.Contains(out.String(), want) {
+			t.Errorf("the output does not hold %q", want)
+		}
+	}
+	if t.Failed() {
+		t.Log(out.String())
+	}
+}
+
+// TestSearchProblem reads progress lines as Go 1.27 prints them.
+func TestSearchProblem(t *testing.T) {
+	t.Parallel()
+	coverage := "fuzz: elapsed: 0s, gathering baseline coverage: 0/212 completed\nfuzz: elapsed: 1s, gathering baseline coverage: 212/212 completed, now fuzzing with 1 workers\n"
+	line := func(elapsed, execs string) string {
+		return "fuzz: elapsed: " + elapsed + ", execs: " + execs + " (71/sec), new interesting: 0 (total: 212)\n"
+	}
+	for _, tt := range []struct{ name, output, want string }{
+		{"no line", "PASS\n", "nothing was searched"},
+		{"coverage only", coverage + "PASS\n", "nothing was searched"},
+		{"hangs after the coverage", coverage + line("3s", "212") + line("22s", "212"), "no new input was tried after the first 212"},
+		{"hangs without a corpus", line("0s", "0") + line("3s", "0"), "no new input was tried after the first 0"},
+		{"hangs later", coverage + line("57s", "900") + line("1m0s", "900") + line("1m3s", "900"), "stopped at 900 inputs, 6s before its end"},
+		{"ends right after a report", coverage + line("18s", "900") + line("20s", "900"), ""},
+		{"slow inputs", coverage + line("15s", "213") + line("18s", "213") + line("20s", "214"), ""},
+		{"healthy", coverage + line("3s", "4000") + line("20s", "90000"), ""},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			err := searchProblem(tt.output)
+			if (err == nil) != (tt.want == "") || err != nil && !strings.Contains(err.Error(), tt.want) {
+				t.Errorf("searchProblem = %v, want %q", err, tt.want)
+			}
+		})
 	}
 }

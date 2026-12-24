@@ -35,6 +35,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/reportscan"
 	"github.com/djalmajr/soho/internal/text"
 )
 
@@ -223,9 +224,9 @@ var (
 
 // testStrengthSection returns the content lines of the level-2 ATX section
 // whose normalized title equals title, in report order, and whether the
-// section was found. The walk is the shared one the review-reach scan uses
-// (fence lines skipped, HTML comment spans masked with reviewReachMask, a
-// fence opener inside a comment opening none), so a heading, an item or a
+// section was found. The lines come from reportscan.MaskedLines (fence lines
+// empty, HTML comment spans masked, a fence opener inside a comment opening
+// none), so a heading, an item or a
 // blank line hidden in fenced code or a comment never counts. The section
 // closes on the next heading of level 2 or less; a deeper heading inside is
 // structure and its lines still belong to the section, as the files-changed
@@ -234,26 +235,7 @@ var (
 func testStrengthSection(reportText, title string) (out, subheadings []string, found bool) {
 	out = []string{}
 	inSection := false
-	fence := ""
-	inComment := false
-	for _, raw := range strings.Split(reportText, "\n") {
-		var masked string
-		if inComment {
-			masked, inComment = reviewReachMask(raw, true)
-		} else {
-			if fence == "" {
-				if opened := metricsFenceOpen.FindStringSubmatch(raw); opened != nil {
-					fence = opened[1]
-					continue
-				}
-			} else {
-				if closed := metricsFenceClose.FindStringSubmatch(raw); closed != nil && closed[1][0] == fence[0] && len(closed[1]) >= len(fence) {
-					fence = ""
-				}
-				continue
-			}
-			masked, inComment = reviewReachMask(strings.TrimRight(raw, "\r"), false)
-		}
+	for _, masked := range reportscan.MaskedLines(reportText) {
 		// A blank line and a comment-only line (the shared mask leaves its
 		// NUL runs) carry no content.
 		if strings.TrimSpace(strings.Trim(masked, "\x00")) == "" {
@@ -292,7 +274,7 @@ var testStrengthHeadingCloseRE = regexp.MustCompile(`[ \t]+#+$`)
 // but exact: "Obligation mutants" matches, "Obligation mutants notes" and
 // "Obligation mutants###" do not.
 func testStrengthTitle(title string) string {
-	// A trailing comment masks to NULs (reviewReachMask): not title text.
+	// A trailing comment masks to NULs (reportscan.MaskedLines): not title text.
 	title = strings.TrimRight(title, " \t\x00")
 	title = testStrengthHeadingCloseRE.ReplaceAllString(title, "")
 	title = strings.TrimRight(title, " \t")

@@ -71,7 +71,8 @@ func fuzzReader[T any](t *testing.T, data, heading string, hidesComments bool, m
 			t.Errorf("text inside a %s fence was read: %+v", fence, got)
 		}
 	}
-	if hidesComments && !strings.Contains(data, "-->") {
+	// With a marker inside, the wrapped text is not one comment.
+	if hidesComments && !strings.Contains(data, "-->") && !strings.Contains(data, "<!--") {
 		if got, size := read(heading + "<!--\n" + data + "\n-->\n"); size != 0 {
 			t.Errorf("text inside a comment was read: %+v", got)
 		}
@@ -270,8 +271,8 @@ func FuzzFindingMarks(f *testing.F) {
 	})
 }
 
-// The documented limits of the two bounded readers, written here so that a
-// changed limit in the reader fails.
+// The documented limits of the two bounded readers. TestRapidLimits fails when
+// a reader changes its own.
 const (
 	maxChangedValuesWant = 64
 	maxEvidenceWant      = 64
@@ -309,6 +310,8 @@ func (r *report) noise() {
 			r.add(rapid.SampledFrom([]string{
 				"plain words", "ação e reação", "caf\xe9 is not UTF-8", "> quoted words", "`code words`",
 				"an open ` tick", "\ttabbed words", "https://example.com/a?b=c", "日本語",
+				// Openings that are only text, quoted or never closed.
+				"the `<!--` marker", "the ``<!-- ` `` marker", "<!-- never closed", "words <!-- in prose",
 			}).Draw(r.rt, "prose"))
 		case "fence":
 			r.fence(true)
@@ -760,6 +763,33 @@ func TestRapidReviewResponses(t *testing.T) {
 		text := r.text()
 		if got := ReviewResponses(text); !reflect.DeepEqual(got, want) {
 			rt.Fatalf("ReviewResponses(%q)\n got %+v\nwant %+v", text, got, want)
+		}
+	})
+}
+
+// TestRapidLimits writes more entries than each bounded reader takes: it
+// returns exactly the first 64 and says when it left some out.
+func TestRapidLimits(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		n := rapid.IntRange(60, 70).Draw(rt, "entries")
+		values, references := "## Changed values\n", "## Mutations\n"
+		var wantOld []string
+		var wantRefs []EvidenceReference
+		for i := 1; i <= n; i++ {
+			value := "old-" + strconv.Itoa(i)
+			values += "- `" + value + "` → `new`\n"
+			references += "- Mutation reference: `a/b.go:" + strconv.Itoa(i) + "`\n"
+			if i <= 64 {
+				wantOld = append(wantOld, value)
+				wantRefs = append(wantRefs, EvidenceReference{Kind: "mutation", Path: "a/b.go", Line: i, ReportLine: i + 1})
+			}
+		}
+		if got := ChangedValues(values).Old; !slices.Equal(got, wantOld) {
+			rt.Errorf("ChangedValues of %d values returned %d, want the first %d", n, len(got), len(wantOld))
+		}
+		got := EvidenceReferences(references)
+		if !slices.Equal(got.References, wantRefs) || got.Truncated != (n > 64) {
+			rt.Errorf("EvidenceReferences of %d entries returned %d, truncated %v, want the first %d", n, len(got.References), got.Truncated, len(wantRefs))
 		}
 	})
 }
