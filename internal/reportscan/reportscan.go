@@ -429,7 +429,8 @@ func commentMaskedLine(line string, inComment bool) string {
 }
 
 // commentSpan is commentMaskedLine plus the comment state at the end of the
-// line: true when a comment is still open. Every hidden span, including the
+// line: true when a comment is still open, which an empty line does not
+// change. Every hidden span, including the
 // carried prefix up to its close, is replaced by behaviorHidden, so text
 // after a carried close never starts the scanned line (SOH-816 review round
 // 3 F1).
@@ -467,7 +468,7 @@ func commentSpan(line string, inComment bool) (string, bool) {
 		i = open + 4 + close + 3
 		out.WriteString(strings.Repeat(string(rune(behaviorHidden)), i-open))
 	}
-	return out.String(), false
+	return out.String(), hidden
 }
 
 // OutsideRuledOutFlags reports, for each line of strings.Split(text, "\n"),
