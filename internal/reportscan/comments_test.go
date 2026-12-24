@@ -72,6 +72,7 @@ func TestCommentRule(t *testing.T) {
 		{"F1.2 opening inside a fence", "```\n<!-- fenced\n```\n", ""},
 		{"F1.2 opening in indented code", "    <!-- indented\n", ""},
 		{"F1.3 code span that never closes", "An open ` tick and <!-- after it.\n", ""},
+		{"F1.3 comment after an unpaired tick", "An open ` tick, then <!-- a comment\n\n" + hidden + "\n-->\n", ""},
 		{"F1.3 close in backticks inside a comment", "<!-- a comment ends at `-->` here.\n", ""},
 		{"F1.4 empty line", "<!--\n\n" + hidden + "\n-->\n", ""},
 		{"F1.4 fence", "<!--\n```\n" + hidden + "-->\n", ""},

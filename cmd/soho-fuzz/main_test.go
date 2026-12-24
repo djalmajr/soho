@@ -129,11 +129,16 @@ func TestSearchThatDidNotHappen(t *testing.T) {
 		"never/a_test.go": file("FuzzNeverStarts", hang, ""),
 		"skip/a_test.go":  file("FuzzSkips", "f.Skip(\"not today\")", ""),
 		"slow/a_test.go":  file("FuzzSlow", "", "time.Sleep(300 * time.Millisecond)"),
+		// New coverage that only an input of full length keeps: Go tries to
+		// take out each of its bytes, and counts nothing meanwhile.
+		"small/a_test.go": file("FuzzMinimizes", "f.Add(string(make([]byte, 6000)))", `time.Sleep(2 * time.Millisecond)
+	if len(s) < 6000 { return }
+	for i := range len(s) { if s[i] != 0 { started = time.Now(); break } }`),
 	})
 	var out bytes.Buffer
-	err := run(t.Context(), root, options{each: 10 * time.Second, grace: 10 * time.Second, jobs: 5, only: all}, &out)
-	if err == nil || !strings.Contains(err.Error(), "4 of 5 targets failed: FuzzHangsFirst, FuzzHangsLater, FuzzNeverStarts, FuzzSkips") {
-		t.Errorf("run = %v, want the slow target alone to pass", err)
+	err := run(t.Context(), root, options{each: 10 * time.Second, grace: 10 * time.Second, jobs: 6, only: all}, &out)
+	if err == nil || !strings.Contains(err.Error(), "4 of 6 targets failed: FuzzHangsFirst, FuzzHangsLater, FuzzNeverStarts, FuzzSkips") {
+		t.Errorf("run = %v, want the two healthy targets alone to pass", err)
 	}
 	for _, want := range []string{
 		"FAIL example.com/m/first FuzzHangsFirst: no new input was tried after the first 0",
@@ -141,6 +146,7 @@ func TestSearchThatDidNotHappen(t *testing.T) {
 		"FAIL example.com/m/never FuzzNeverStarts: did not end 10s after its time",
 		"FAIL example.com/m/skip FuzzSkips: nothing was searched",
 		"ok   example.com/m/slow FuzzSlow",
+		"ok   example.com/m/small FuzzMinimizes",
 	} {
 		if !strings.Contains(out.String(), want) {
 			t.Errorf("the output does not hold %q", want)

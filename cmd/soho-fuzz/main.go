@@ -213,8 +213,10 @@ func search(ctx context.Context, targets []target, opts options, out io.Writer) 
 		}
 		limited, cancel := context.WithTimeout(ctx, opts.each+opts.grace)
 		defer cancel()
+		// Go counts the inputs of a minimization only when it ends, and by
+		// default it can take 60 seconds: a healthy search would look stopped.
 		output, err = command(limited, t.dir, binary, "-test.run", "^$", "-test.fuzz", "^"+t.name+"$",
-			"-test.fuzztime", opts.each.String(), "-test.parallel", "1",
+			"-test.fuzztime", opts.each.String(), "-test.fuzzminimizetime", "1s", "-test.parallel", "1",
 			"-test.fuzzcachedir", filepath.Join(strings.TrimSpace(string(cache)), "fuzz", filepath.FromSlash(t.pkg))).CombinedOutput()
 		switch {
 		case ctx.Err() != nil:
