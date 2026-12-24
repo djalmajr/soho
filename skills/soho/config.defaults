@@ -432,6 +432,7 @@ caller_check=refuse
 # refused as a dialog (exit 17). An invalid value counts as block. Codex only.
 hooks_review=trust
 # Codex gets a session-only root override; Claude gets projects[<root>].hasTrustDialogAccepted=true in .claude.json.
+# Agy gets one Enter on its folder question, when it names the worker's folder.
 trust_cwd=on
 
 # Worker-to-worker messages: off (default) | policy. With policy, named
