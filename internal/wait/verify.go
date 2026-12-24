@@ -271,6 +271,9 @@ func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, first
 	for n, v := range verifies {
 		items = append(items, runVerifyItem(dir, logDir, agent, first+n, v, timeout, child))
 	}
+	if child != nil {
+		child.removeTaken()
+	}
 	return items, logDir
 }
 
@@ -488,11 +491,11 @@ func runVerifyItemGate(dir, logDir string, n int, v briefverify.Verify, timeout 
 func compareGateOutcome(v briefverify.Verify, res gateResult, prefix string) *jsonjs.Object {
 	switch {
 	case res.ContextExpired:
-		return verifyItem(v, "not-run", "timeout")
+		return verifyItem(v, "not-run", verifyTimeoutReason)
 	case res.StartError != "":
 		return verifyItem(v, "not-run", verifyStartReason+res.StartError)
 	case res.Signal != "":
-		return verifyItem(v, "not-run", "killed by signal "+res.Signal)
+		return verifyItem(v, "not-run", verifySignalReason+res.Signal)
 	case res.WaitError != "":
 		return verifyItem(v, "not-run", "wait failed: "+res.WaitError)
 	}
@@ -698,6 +701,8 @@ const (
 	verifyShellSyntaxReason = "shell syntax is not run ("
 	verifyWorktreeReason    = "Worktree line is not an absolute path"
 	verifyStartReason       = "start failed: "
+	verifyTimeoutReason     = "timeout"
+	verifySignalReason      = "killed by signal "
 )
 
 // verifyReportSkipReason is the SOH-670 skip: "" when the report changed
