@@ -1876,6 +1876,8 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 						writeWaitFile(sd, agent, marker, report+"\n")
 					}
 				}
+				// SOH-994: the worker's registered copies over copy_warn_mb.
+				warnLargeCopies(sd, agent, report, ctx, env)
 				if core.RoleIsEditReadOnly(role, env, cwd) {
 					// Still-queued registrations are read with the same identity check;
 					// the workspace id is the recorded state dir's last element, never a transport call.

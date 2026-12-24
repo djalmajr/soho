@@ -1,15 +1,21 @@
 package cli
 
 import (
+	"context"
 	"errors"
 	"fmt"
 	"io/fs"
 	"os"
 	"path/filepath"
 	"strings"
+	"time"
 
+	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/hcbackend"
+	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/transport"
 )
 
 var copiesReleaseLock = core.LockCopies
@@ -57,9 +63,28 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 	}
 	caller := env.Get("SOHO_AGENT")
 	orch := core.Cfg(ctx, "orchestrator_name", "orchestrator", env)
-	if caller == "" || caller == orch {
-		_, _ = fmt.Fprintln(platform.Stderr, "copies release: caller must be a copy owner; orchestrators use soho release <agent> or soho gc")
-		return 2, nil
+	// A caller that is no worker owns only the ownerless copies that its own
+	// terminal registered (SOH-994), and the terminal is proved here, before
+	// anything is read or changed.
+	worker := caller != "" && caller != orch
+	var terminal *callerTerminal
+	if !worker {
+		proved, unproved := provedCallerTerminal(ctx, env, cwd)
+		if proved == nil {
+			_, _ = fmt.Fprintln(platform.Stderr, copiesReleaseNotOwner)
+			if unproved != "" {
+				_, _ = fmt.Fprintf(platform.Stderr, "copies release: %s\n", unproved)
+			}
+			return 2, nil
+		}
+		terminal = proved
+	}
+	// owns is the one ownership rule of this command.
+	owns := func(row core.CopyRow) bool {
+		if row.Owner == "" || row.Owner == "-" {
+			return !worker && terminal.registered(row)
+		}
+		return worker && row.Owner == caller
 	}
 	res, err := incorporateCopies(sd, filepath.Base(sd), env, func(row core.CopyRow) (core.CopyRow, string) {
 		resolved, cause := checkCopyPath(row.Path, env, cwd)
@@ -168,10 +193,27 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 			reason = "not an absolute path"
 		case !ok:
 			reason = "not registered"
+		case owns(row):
+		case !worker:
+			unlock()
+			_, _ = fmt.Fprintf(platform.Stderr, "%s; '%s' is not a copy of this terminal, nothing removed\n", copiesReleaseNotOwner, core.PrintableText(typed))
+			return 2, rows
 		case row.Owner == "" || row.Owner == "-":
 			reason = "ownerless copy; use soho gc"
-		case caller != row.Owner:
+		default:
 			reason = "owned by another agent"
+		}
+		if reason == "" && !worker {
+			// Ownerless rows all have the owner "-", so the guard below cannot
+			// tell the copy of another terminal: it is looked for here, by
+			// filesystem identity.
+			canonical, canonicalOK := canonicalCopyPath(path)
+			for _, nested := range rows {
+				if nested.Path != path && nestedCopyInside(path, canonical, canonicalOK, nested.Path) && !owns(nested) {
+					reason = "contains a copy of another owner"
+					break
+				}
+			}
 		}
 		if reason == "" {
 			// Left lexical on purpose: the identity guard below (copyDeletionGuard
@@ -341,8 +383,9 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 		}
 	}
 	unlock()
+	sizer := copySizer{}
 	for _, r := range removals {
-		size := int64(0)
+		size := core.CopySize{}
 		if !r.missing {
 			resolved, parent, cause := checkedCopy(r.discard, env, cwd)
 			if cause != "" {
@@ -386,7 +429,7 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 				_, _ = fmt.Fprintf(platform.Stderr, "%s: kept: %s; the copy stays at %s; %s\n", r.path, cause, r.discard, discardNext(r.discard, env, cwd))
 				continue
 			}
-			size = copyDirSize(resolved)
+			size = sizer.size(resolved)
 			if err := removeCopy(resolved, parent, removalGate{sd: sd, snapshot: rows, env: env, cwd: cwd, owner: byPath[r.path].Owner, remap: remapRenamed(r.path, r.discard)}); err != nil {
 				var nested *nestedKeepError
 				if errors.As(err, &nested) && nested.kind == keptByPath {
@@ -422,7 +465,7 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 		if r.missing {
 			_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s (already gone from disk)\n", r.path, humanSize(0))
 		} else {
-			_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", r.path, humanSize(size))
+			_, _ = fmt.Fprintf(platform.Stdout, "removed %s  %s\n", r.path, size)
 		}
 		for _, child := range r.children {
 			_, _ = fmt.Fprintf(platform.Stdout, "removed %s (with %s)\n", child, r.path)
@@ -432,6 +475,52 @@ func copiesRelease(paths []string, ctx *core.Config, env platform.Env, cwd strin
 		return 4, rows
 	}
 	return 0, rows
+}
+
+const copiesReleaseNotOwner = "copies release: caller must be a copy owner; orchestrators use soho release <agent> or soho gc"
+
+// callerTerminal is the terminal that this process was proved to run in.
+type callerTerminal struct {
+	address   string
+	createdMS int64
+}
+
+// provedCallerTerminal proves the terminal of the caller on native Core: the
+// caller check of the other commands must say "verified" (an unknown answer
+// is enough for them, not for a removal), and a Claude Code background job
+// must hold a binding. nil is not proved, with the reason when the caller
+// names a terminal at all. The legacy transport has no such copies: gc takes
+// every ownerless one there.
+func provedCallerTerminal(ctx *core.Config, env platform.Env, cwd string) (*callerTerminal, string) {
+	if env.Get("SOHO_TRANSPORT") != "hc" || env.Get("HC_TERMINAL_ID") == "" {
+		return nil, ""
+	}
+	check := backend.New(env).Runtime.CheckCaller(context.Background(), transport.Call{})
+	if check.Err != nil || !check.Valid || check.Value.State != string(herdr.CallerVerified) {
+		return nil, "this process is not proved to run in the terminal of HC_TERMINAL_ID (" + core.PrintableText(check.Value.Reason) + ")"
+	}
+	if core.BackgroundJob(env) {
+		if bound, ok := core.BoundTerminal(core.StateRootPath(ctx, env, cwd), env); !ok || bound != check.Value.Pane {
+			return nil, "this background job is not bound to a terminal (soho bind)"
+		}
+	}
+	info, err := hcbackend.Inspect(env, check.Value.Pane)
+	if err != nil || info.State != "live" || info.CreatedMS <= 0 {
+		return nil, "the terminal of HC_TERMINAL_ID could not be read"
+	}
+	return &callerTerminal{address: info.Address, createdMS: info.CreatedMS}, ""
+}
+
+// registered reports whether this terminal registered the row. Core can give
+// the address of a closed terminal to a new one, so the row must also be from
+// this terminal's life: not older than its creation, compared in the whole
+// seconds that the row keeps.
+func (t *callerTerminal) registered(row core.CopyRow) bool {
+	if t == nil || row.Pane != t.address {
+		return false
+	}
+	created, err := time.Parse(copiesTimeLayout, row.Created)
+	return err == nil && created.Unix() >= t.createdMS/1000
 }
 
 // canonicalCopyPath is the registry spelling of a requested path, resolved

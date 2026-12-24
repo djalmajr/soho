@@ -118,7 +118,7 @@ func TestMutationCopyDestWarningUsesCallerConfig(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f := gcEmptyFixture(t)
 			f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
-			source := filepath.Join(f.root, "other source")
+			source := filepath.Join(f.root, "other-source")
 			if err := os.Mkdir(source, 0o700); err != nil {
 				t.Fatal(err)
 			}
@@ -324,6 +324,11 @@ func checkExplicitCopyDiscovery(t *testing.T, f *copiesFixture, source, request,
 	if gcCode != 0 || gcErr != "" {
 		t.Fatalf("gc exit=%d stdout=%q stderr=%q", gcCode, gcOut, gcErr)
 	}
+	// SOH-994: a copy of another project names its owner.
+	wantOwner := ""
+	if strings.HasPrefix(wantOrigin, originOtherProject) {
+		wantOwner = "  source=" + source + "  worker=worker  terminal=p-worker"
+	}
 	wantWarning := ""
 	if scanPath == "" {
 		if strings.Contains(gcOut, gcUnregisteredHeader) {
@@ -331,7 +336,7 @@ func checkExplicitCopyDiscovery(t *testing.T, f *copiesFixture, source, request,
 		}
 		wantWarning = "mutation-copy: gc does not find --dest copies if their registry row is lost (it looks for soho-mutation-* directly under " +
 			strings.Join(roots, ", ") + "); release or remove " + resolved + " yourself, or drop --dest to let soho place it\n"
-	} else if !strings.Contains(gcOut, "\n"+scanPath+"  ") || !strings.Contains(gcOut, wantOrigin+"\n") {
+	} else if !strings.Contains(gcOut, "\n"+scanPath+"  ") || !strings.Contains(gcOut, wantOrigin+wantOwner+"\n") {
 		t.Fatalf("gc missed %q (%s) after registry loss: %s", scanPath, wantOrigin, gcOut)
 	}
 	// SOH-441: exact stderr is the discovery warning (if any) followed by
