@@ -34,8 +34,7 @@ const claudeTrustLoginShellNote = "; login_shell=on: a shell profile that sets "
 
 // claudeSentConfigDir is the config directory the native Core launch itself
 // sends to the worker: worker.env, then --env-from, then the launch profile,
-// then config_dir, unless --env-drop removes it. The caller's own variable is
-// not sent, so it does not count.
+// then config_dir, unless --env-drop removes it.
 func claudeSentConfigDir(o spawnOptions) string {
 	if envDropRemoves(o.envDrop, claudeConfigDirEnv, platform.Current()) {
 		return ""
@@ -44,20 +43,22 @@ func claudeSentConfigDir(o spawnOptions) string {
 }
 
 // claudeTrustDir is the directory of the .claude.json the worker reads, and
-// the note the success line carries when soho cannot be sure of it. The legacy
-// transport reads the variable from workerEnv; native Core reads only what the
-// launch sends and resolves a relative value from the worker's cwd.
+// the note the success line carries when soho cannot be sure of it. workerEnv
+// has the variable as the worker gets it, except with the login shell, where
+// only what the launch sends counts. Native Core resolves a relative value from
+// the worker's cwd.
 func claudeTrustDir(o spawnOptions, env, workerEnv platform.Env) (dir, note string) {
+	dir = workerEnv.Get(claudeConfigDirEnv)
 	if env.Get("SOHO_TRANSPORT") == "hc" {
-		dir = claudeSentConfigDir(o)
+		if o.loginShell != "" {
+			dir = claudeSentConfigDir(o)
+		}
 		if o.loginShell != "" && !envDropRemoves(o.envDrop, claudeConfigDirEnv, platform.Current()) {
 			note = o.loginShellSetting.NameKey(claudeTrustLoginShellNote)
 		}
 		if dir != "" && !filepath.IsAbs(dir) {
 			dir = filepath.Join(o.cwd, dir)
 		}
-	} else {
-		dir = workerEnv.Get(claudeConfigDirEnv)
 	}
 	if dir == "" {
 		dir = workerEnv.Get("HOME")

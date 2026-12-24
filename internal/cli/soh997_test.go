@@ -598,7 +598,7 @@ func TestSoh997FailedReopenSaysTheCommandLacksTheAccount(t *testing.T) {
 // A worker of the login shell that is reopened without it can change accounts:
 // one line says so, only then, and the reopen goes on.
 func TestSoh997ReopenWithoutTheLoginShellWarns(t *testing.T) {
-	const said = "was opened through the login shell"
+	const said = "soho does not know which account"
 	folder := t.TempDir()
 	for _, tc := range []struct {
 		name, field string
@@ -606,8 +606,8 @@ func TestSoh997ReopenWithoutTheLoginShellWarns(t *testing.T) {
 		args        []string
 		want        string
 	}{
-		{"opened with it, off now", "account:v1:", nil, nil, "soho: reopen: 'worker' was opened through the login shell and login_shell is off now, so its claude account can be another one\n"},
-		{"off for the assistant", "account:v1:", map[string]string{"SOHO_LOGIN_SHELL": "on", "SOHO_LOGIN_SHELL_CLAUDE": "off"}, nil, "soho: reopen: 'worker' was opened through the login shell and login_shell.claude is off now, so its claude account can be another one\n"},
+		{"opened with it, off now", "account:v1:", nil, nil, "soho: reopen: soho does not know which account 'worker' was opened with (the login shell chose it, or Herdr Core did not answer), and login_shell is off now, so its claude account can be another one\n"},
+		{"off for the assistant", "account:v1:", map[string]string{"SOHO_LOGIN_SHELL": "on", "SOHO_LOGIN_SHELL_CLAUDE": "off"}, nil, "soho: reopen: soho does not know which account 'worker' was opened with (the login shell chose it, or Herdr Core did not answer), and login_shell.claude is off now, so its claude account can be another one\n"},
 		{"still on", "account:v1:", map[string]string{"SOHO_LOGIN_SHELL": "on", "SHELL": "/bin/sh"}, nil, ""},
 		{"opened without it", "account:v1:CLAUDE_CONFIG_DIR-", nil, nil, ""},
 		{"a recorded folder", accountField("CLAUDE_CONFIG_DIR", folder), nil, nil, ""},
@@ -636,5 +636,60 @@ func TestSoh997ReopenWithoutTheLoginShellWarns(t *testing.T) {
 				t.Fatalf("want %d line %q: exit=%d stderr=%q", want, tc.want, code, stderr)
 			}
 		})
+	}
+}
+
+// With the login shell, a recorded folder goes along like any other: the new
+// worker gets it, the row keeps it, and no line warns.
+func TestSoh997ReopenOfALoginShellWorkerSendsTheFolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("no login shell on Windows")
+	}
+	for _, login := range []string{"on", "off"} {
+		folder := t.TempDir()
+		field := accountField("CLAUDE_CONFIG_DIR", folder)
+		f := newReopenHcFixture(t)
+		reopenAccountRow(t, f, field)
+		f.env["SOHO_LOGIN_SHELL"], f.env["SHELL"] = login, "/bin/sh"
+		code, out, stderr := f.run(t, "reopen", "worker")
+		if code != 0 || strings.Contains(stderr, "does not know which account") {
+			t.Fatalf("login_shell=%s: exit=%d stdout=%q stderr=%q", login, code, out, stderr)
+		}
+		request, err := os.ReadFile(f.rpcRequest)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if !strings.Contains(string(request), `"CLAUDE_CONFIG_DIR"`) || !strings.Contains(string(request), jsonKey(folder)) {
+			t.Errorf("login_shell=%s: the launch does not carry the folder: %s", login, request)
+		}
+		if fields := strings.Split(core.RosterLine(f.sd, "worker"), "\t"); fields[len(fields)-1] != field {
+			t.Errorf("login_shell=%s: the row ends with %q, want %q", login, fields[len(fields)-1], field)
+		}
+	}
+}
+
+// The preflight of a reopen and the replacement share one question to Core.
+func TestSoh997ReopenAsksCoreOnce(t *testing.T) {
+	f := newReopenHcFixture(t)
+	row := []string{"worker", "t7", "codex", "implementer", "openai", "1", f.cwd, "now", "gpt-5", "ask", "implementer", "", "", "", "high", "inherit"}
+	writeCLIFile(t, filepath.Join(f.sd, "agents.tsv"), "# header\n"+strings.Join(row, "\t")+"\n")
+	recordWorkerAccount(t, filepath.Join(f.sd, "agents.tsv"), "account:v1:CODEX_HOME-")
+	if _, err := fakecli.Install(t, f.bin, "codex", []fakecli.Rule{{AnyArgs: true}}); err != nil {
+		t.Fatal(err)
+	}
+	code, out, stderr := f.run(t, "reopen", "worker")
+	calls, err := fakecli.ReadCalls(filepath.Join(f.bin, "hc.calls.jsonl"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	asked := 0
+	for _, call := range calls {
+		if strings.Contains(strings.Join(call.Argv, " "), "soho-account-1") {
+			asked++
+		}
+	}
+	// The start itself is not the subject: the request proves that both halves ran.
+	if _, err := os.Stat(f.rpcRequest); err != nil || asked != 1 {
+		t.Fatalf("Core was asked %d times: exit=%d stdout=%q stderr=%q", asked, code, out, stderr)
 	}
 }

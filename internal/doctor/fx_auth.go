@@ -33,7 +33,7 @@ func doctorFxAuth(ctx *core.Config, env platform.Env, cwd string, used []string,
 	if _, ok := platform.FindExecutable(kindExe("fx"), env, platform.Current()); !ok {
 		return
 	}
-	for _, account := range workerAccounts("fx", ctx, env, cwd) {
+	for _, account := range s.accounts(ctx, env, cwd).ofWorkers("fx") {
 		doctorFxAccountAuth(ctx, env, account, s)
 	}
 }

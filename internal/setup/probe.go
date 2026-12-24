@@ -57,9 +57,9 @@ type Probe struct {
 // probeAccountEnv is the environment a codex probe resolves its model and runs
 // with: the account of the role that it probes. That is the first codex role
 // that asks for the model spec, or the first codex role. Without one, it is the
-// account that a codex worker opened by hand would get. The other kinds keep
-// the caller's environment.
-func probeAccountEnv(ctx *core.Config, k, spec string, env platform.Env, cwd string) platform.Env {
+// account that a codex worker opened by hand would get. accounts asks Core at
+// most once for the whole probe. The other kinds keep the caller's environment.
+func probeAccountEnv(ctx *core.Config, k, spec string, env platform.Env, cwd string, accounts *spawn.ConfiguredAccounts) platform.Env {
 	if k != "codex" {
 		return env
 	}
@@ -84,7 +84,7 @@ func probeAccountEnv(ctx *core.Config, k, spec string, env platform.Env, cwd str
 			break
 		}
 	}
-	return spawn.NewConfiguredAccounts(ctx, env, cwd).Of(k, configDir).Env
+	return accounts.Of(k, configDir).Env
 }
 
 // probeRoles lists the roles a spawn can open: those of the lanes, or every
@@ -115,10 +115,10 @@ func probeRoles(ctx *core.Config, env platform.Env, cwd string) []string {
 	return roles
 }
 
-func probeDefaultModel(ctx *core.Config, k string, env platform.Env, cwd string) string {
+func probeDefaultModel(ctx *core.Config, k string, env platform.Env, cwd string, accounts *spawn.ConfiguredAccounts) string {
 	m := probeModelSpec(ctx, k, env)
 	if m != "" && (k == "codex" || k == "agy" || k == "grok") {
-		resolved, e := kinds.ResolveModel(k, m, "", probeAccountEnv(ctx, k, m, env, cwd), nil)
+		resolved, e := kinds.ResolveModel(k, m, "", probeAccountEnv(ctx, k, m, env, cwd, accounts), nil)
 		if e != nil {
 			return ""
 		}
@@ -224,6 +224,7 @@ func probeOneWithContext(ctx context.Context, k, m, source string, timeout int, 
 }
 
 func CmdProbe(args []string, ctx *core.Config, env platform.Env, cwd string) {
+	accounts := spawn.NewConfiguredAccounts(ctx, env, cwd, "codex")
 	kind, model, spec, to := "", "", "", ""
 	for i := 0; i < len(args); i++ {
 		a := args[i]
@@ -285,7 +286,7 @@ func CmdProbe(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		}
 		if spec = model; model == "" {
 			spec = probeModelSpec(ctx, kind, env)
-			model = probeDefaultModel(ctx, kind, env, cwd)
+			model = probeDefaultModel(ctx, kind, env, cwd, accounts)
 		}
 	}
 	type pair struct{ k, m, s, spec string }
@@ -299,7 +300,7 @@ func CmdProbe(args []string, ctx *core.Config, env platform.Env, cwd string) {
 			if k == "omp" || k == "fx" || k == "crush" {
 				continue
 			}
-			pairs = append(pairs, pair{k, probeDefaultModel(ctx, k, env, cwd), "configured", probeModelSpec(ctx, k, env)})
+			pairs = append(pairs, pair{k, probeDefaultModel(ctx, k, env, cwd, accounts), "configured", probeModelSpec(ctx, k, env)})
 		}
 		for _, k := range []string{"pi", "opencode"} {
 			if _, ok := platform.FindExecutable(k, env, platform.Current()); !ok {
@@ -336,7 +337,7 @@ func CmdProbe(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		if explicitAgySelector {
 			result = probeAgyModel(p.m, p.s, timeout, env, cwd)
 		} else {
-			result = probeOne(ctx, p.k, p.m, p.s, timeout, probeAccountEnv(ctx, p.k, p.spec, env, cwd), cwd)
+			result = probeOne(ctx, p.k, p.m, p.s, timeout, probeAccountEnv(ctx, p.k, p.spec, env, cwd, accounts), cwd)
 		}
 		probes = append(probes, jsonjs.O("kind", result.Kind, "model", result.Model, "status", result.Status, "cause", result.Cause, "source", result.Source))
 	}

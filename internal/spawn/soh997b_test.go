@@ -18,26 +18,44 @@ import (
 // The checks before the start, part 2 of SOH-997: they read the account that
 // the worker will get, --env-drop included.
 
-// startCase is one way a variable reaches a worker, or does not.
+// startCase is one way a variable reaches a worker, or does not. core is what
+// Core has in it: "set", "absent", "empty" or "" for no answer.
 type startCase struct {
 	name                 string
+	core                 string
 	caller, sent, legacy bool
 	drop, login          bool
 	want                 string // which folder the check reads
+	row                  string // what the row keeps: a folder, "-" or "" for nothing
+	asked                int
 }
 
 var startCases = []startCase{
-	{name: "only the caller has it", caller: true, want: "default"},
-	{name: "worker.env sends it", caller: true, sent: true, want: "sent"},
-	{name: "sent and dropped", caller: true, sent: true, drop: true, want: "default"},
-	{name: "legacy transport", caller: true, legacy: true, want: "caller"},
-	{name: "login shell", caller: true, login: true, want: "caller"},
-	{name: "login shell, dropped after the profile", caller: true, login: true, drop: true, want: "default"},
+	{name: "Core has a folder", core: "set", caller: true, want: "core", row: "core", asked: 1},
+	{name: "only Core has a folder", core: "set", want: "core", row: "core", asked: 1},
+	{name: "only the caller has it", core: "absent", caller: true, want: "default", row: "-", asked: 1},
+	{name: "Core has it empty", core: "empty", caller: true, want: "default", row: "-", asked: 1},
+	{name: "Core does not answer", caller: true, want: "caller", asked: 1},
+	{name: "worker.env sends it", core: "set", caller: true, sent: true, want: "sent", row: "sent"},
+	{name: "sent and dropped", core: "set", caller: true, sent: true, drop: true, want: "default", row: "-"},
+	{name: "dropped", core: "set", caller: true, drop: true, want: "default", row: "-"},
+	{name: "legacy transport", core: "set", caller: true, legacy: true, want: "caller"},
+	{name: "login shell", core: "set", caller: true, login: true, want: "caller"},
+	{name: "login shell with a sent folder", core: "set", caller: true, sent: true, login: true, want: "sent", row: "sent"},
+	{name: "login shell, dropped after the profile", core: "set", caller: true, login: true, drop: true, want: "default", row: "-"},
 }
 
-func (c startCase) options(variable string, folder func(string) string, base platform.Env) (*spawnOptions, platform.Env) {
-	env := base.Clone()
-	o := &spawnOptions{name: "w", role: "worker", mcp: "inherit"}
+// options is the request of the case. The stand-in for Core goes first on the
+// PATH of base, and asked counts its questions.
+func (c startCase) options(t *testing.T, variable string, folder func(string) string, base platform.Env) (o *spawnOptions, env platform.Env, asked func() int) {
+	t.Helper()
+	env = base.Clone()
+	vars := map[string]map[string]string{"": nil, "absent": {}, "empty": {variable: ""}, "set": {variable: folder("core")}}[c.core]
+	asked = standInCore(t, env, vars)
+	if path := base["PATH"]; path != "" {
+		env["PATH"] += string(os.PathListSeparator) + path
+	}
+	o = &spawnOptions{name: "w", role: "worker", mcp: "inherit"}
 	if !c.legacy {
 		env["SOHO_TRANSPORT"] = "hc"
 	}
@@ -53,7 +71,48 @@ func (c startCase) options(variable string, folder func(string) string, base pla
 	if c.login {
 		o.loginShell = "/bin/sh"
 	}
-	return o, env
+	return o, env, asked
+}
+
+// One answer of Core gives the environment of the checks and the row, in each
+// line of the table and for each kind, and it is asked once.
+func TestSoh997CheckAndRowUseOneFolder(t *testing.T) {
+	folder := func(name string) string { return "/" + name }
+	for kind, variable := range map[string]string{"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR", "pi": "PI_CODING_AGENT_DIR", "grok": "GROK_HOME", "opencode": "XDG_DATA_HOME"} {
+		for _, tc := range startCases {
+			if tc.legacy || kind == "opencode" && tc.login {
+				continue // the legacy transport writes no row, and opencode has no login shell
+			}
+			t.Run(kind+" "+tc.name, func(t *testing.T) {
+				o, env, asked := tc.options(t, variable, folder, platform.Env{"HOME": "/no-such-home"})
+				check, set := workerLaunchEnv(o, kind, env)[variable]
+				want, wantRow := "/"+tc.want, tc.row
+				if tc.want == "default" {
+					want = ""
+				}
+				if check != want || set != (want != "") {
+					t.Errorf("the checks read %q, want %q", check, want)
+				}
+				item := map[string]string{"": "", "-": variable + "-"}
+				marker, wantItem := accountRowMarker(o, kind, env), item[wantRow]
+				if wantRow != "" && wantRow != "-" {
+					wantItem = variable + "=%2F" + wantRow
+				}
+				items := strings.Split(strings.TrimPrefix(marker, accountPrefix), ",")
+				if wantItem == "" && strings.Contains(marker, variable) || wantItem != "" && !slices.Contains(items, wantItem) {
+					t.Errorf("row %q, want %q in it", marker, wantItem)
+				}
+				workerLaunchEnv(o, kind, env)
+				wantAsked := tc.asked
+				if wantAsked == 0 && !tc.login && (kind == "opencode" || kind == "grok") {
+					wantAsked = 1 // the other variables of the kind
+				}
+				if got := asked(); got != wantAsked {
+					t.Errorf("Core was asked %d times, want %d", got, wantAsked)
+				}
+			})
+		}
+	}
 }
 
 func silentStderr(t *testing.T) *strings.Builder {
@@ -82,11 +141,11 @@ func TestSoh997PiDeclarationsOfTheAccount(t *testing.T) {
 	for _, tc := range startCases {
 		t.Run(tc.name, func(t *testing.T) {
 			silentStderr(t)
-			o, env := tc.options("PI_CODING_AGENT_DIR", folder, base)
+			o, env, _ := tc.options(t, "PI_CODING_AGENT_DIR", folder, base)
 			o.model = "p/m"
 			// Only the folder that must be read declares the model and a key
 			// variable that the worker lacks.
-			for _, name := range []string{"default", "caller", "sent"} {
+			for _, name := range []string{"default", "caller", "sent", "core"} {
 				body := `{"providers":{"p":{"apiKey":"$PRESENT","models":[]}}}`
 				if name == tc.want {
 					body = `{"providers":{"p":{"apiKey":"$ABSENT","models":[{"id":"m","reasoning":true}]}}}`
@@ -171,7 +230,7 @@ func TestSoh997ToolsBeforeTheStartRunInTheAccount(t *testing.T) {
 					want = folder(tc.want)
 				}
 				got := toolFolders(t, tool.kind, tool.variable, tool.verb, tool.rules, func(bin string) {
-					o, env := tc.options(tool.variable, folder, platform.Env{"PATH": bin, "HOME": root, "USERPROFILE": root, "SOHO_FAKECLI_CONFIG": bin, "HC_TERMINAL_ID": "t1", "SOHO_DIR": filepath.Join(root, "state"), "SOHO_NOWRITE": "1"})
+					o, env, _ := tc.options(t, tool.variable, folder, platform.Env{"PATH": bin, "HOME": root, "USERPROFILE": root, "SOHO_FAKECLI_CONFIG": bin, "HC_TERMINAL_ID": "t1", "SOHO_DIR": filepath.Join(root, "state"), "SOHO_NOWRITE": "1"})
 					o.cwd = root
 					tool.check(o, env)
 				})
@@ -212,11 +271,11 @@ func TestSoh997GrokHooksOfTheAccount(t *testing.T) {
 	}
 	for _, tc := range startCases {
 		t.Run(tc.name, func(t *testing.T) {
-			for _, off := range []string{"default", "caller", "sent"} {
-				for _, name := range []string{"default", "caller", "sent"} {
+			for _, off := range []string{"default", "caller", "sent", "core"} {
+				for _, name := range []string{"default", "caller", "sent", "core"} {
 					writeAccountFile(t, filepath.Join(folder(name), "config.toml"), "[compat.claude]\nhooks = "+map[bool]string{true: "false", false: "true"}[name == off]+"\n")
 				}
-				o, env := tc.options("GROK_HOME", folder, base)
+				o, env, _ := tc.options(t, "GROK_HOME", folder, base)
 				if got := warns(t, o, env); got != (off != tc.want) {
 					t.Errorf("hooks off in %s: warned=%v, want the folder %s", off, got, tc.want)
 				}
@@ -227,9 +286,13 @@ func TestSoh997GrokHooksOfTheAccount(t *testing.T) {
 	for name, value := range map[string]string{"GROK_CLAUDE_HOOKS_ENABLED": "0", "GROK_CONFIG": "x", "GROK_CONFIG_PATH": "/x"} {
 		for _, tc := range startCases {
 			t.Run(name+" "+tc.name, func(t *testing.T) {
-				o, env := tc.options(name, func(string) string { return value }, base)
-				if got := warns(t, o, env); got != (tc.want == "default") {
-					t.Errorf("warned=%v", got)
+				o, env, _ := tc.options(t, name, func(string) string { return value }, base)
+				want := tc.want == "default"
+				if name == "GROK_CLAUDE_HOOKS_ENABLED" && tc.core == "empty" {
+					want = false // set to no Boolean: soho cannot tell, and says nothing
+				}
+				if got := warns(t, o, env); got != want {
+					t.Errorf("warned=%v want %v", got, want)
 				}
 			})
 		}
@@ -301,7 +364,8 @@ func TestSoh997LaunchEnvironmentWindowsNames(t *testing.T) {
 		{"two names on Unix", "linux", "codex_home", "", platform.Env{"KEEP": "1", "codex_home": "sent", "Codex_Home": `C:\caller`}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			o := &spawnOptions{}
+			// Core has none of it.
+			o := &spawnOptions{coreAccount: &coreAccountAnswer{asked: true, names: []string{"CODEX_HOME"}, values: map[string]string{}}}
 			if tc.sent != "" {
 				o.workerEnv = map[string]string{tc.sent: "sent"}
 			}
@@ -404,9 +468,9 @@ func TestTrustClaudeWithoutHome(t *testing.T) {
 	}
 }
 
-// A row says that the worker came through the login shell only when a variable
-// that the assistant reads was left open.
-func TestSoh997RowOfALoginShellWorker(t *testing.T) {
+// A row says that soho does not know the account only when a variable that the
+// assistant reads was left open: by the login shell, or by a silent Core.
+func TestSoh997RowWithAnOpenAccount(t *testing.T) {
 	for _, tc := range []struct {
 		name, field, kind, mcp string
 		want                   bool
@@ -425,9 +489,141 @@ func TestSoh997RowOfALoginShellWorker(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
-			if got := account.FromLoginShell(tc.kind, tc.mcp); got != tc.want {
-				t.Fatalf("FromLoginShell=%v want %v", got, tc.want)
+			if got := account.LeftOpen(tc.kind, tc.mcp); got != tc.want {
+				t.Fatalf("LeftOpen=%v want %v", got, tc.want)
 			}
 		})
+	}
+}
+
+// A whole codex spawn in each line of the table: the catalog decides the
+// recorded effort, the row keeps the same folder, and Core is asked once.
+func TestSoh997SpawnReadsAndRecordsOneFolder(t *testing.T) {
+	levels := map[string]string{"default": "xhigh", "caller": "high", "core": "medium", "sent": "low"}
+	for _, tc := range startCases {
+		if tc.legacy || tc.login {
+			continue // TestSpawnLoginShellCodexAccount has the login shell
+		}
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.drop && runtime.GOOS == "windows" {
+				t.Skip("--env-drop requires native Core on macOS or Linux")
+			}
+			cwd, bin, state, env, ctx := hcSpawnFixture(t, "reviewer", "codex")
+			root := t.TempDir()
+			folders := map[string]string{"default": filepath.Join(env["HOME"], ".codex")}
+			for _, name := range []string{"caller", "core", "sent"} {
+				folders[name] = filepath.Join(root, name)
+			}
+			for name, level := range levels {
+				writeCodexCatalog(t, folders[name], "gpt-shared", level)
+			}
+			answer := coreAccountRule(map[string]string{"set": "CODEX_HOME=" + folders["core"], "absent": "CODEX_HOME", "empty": "CODEX_HOME="}[tc.core])
+			if tc.core == "" {
+				answer.Code = 1
+			}
+			if _, err := fakecli.Install(t, bin, "hc", append(hcFixtureRules(), answer, fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "codex", "idle")})); err != nil {
+				t.Fatal(err)
+			}
+			args := []string{"reviewer", "--fresh", "--model", "gpt-shared", "--effort", "max"}
+			if tc.caller {
+				env["CODEX_HOME"] = folders["caller"]
+			}
+			if tc.sent {
+				setWorkerEnv(ctx, "CODEX_HOME", folders["sent"])
+			}
+			if tc.drop {
+				args = append(args, "--env-drop", "CODEX_HOME")
+			}
+			conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunSuccess + "\n")
+			seedWorkerExitReceipt(t, conn)
+			out, stderr, calls := spawnHcWithConn(t, bin, args, ctx, env, cwd, conn)
+			if !spawnJSONHasField(t, out.String(), `"effort": "`+levels[tc.want]+`"`) {
+				t.Errorf("want the catalog of %s: %s", tc.want, out)
+			}
+			want := "account:v1:"
+			switch tc.row {
+			case "":
+			case "-":
+				want += "CODEX_HOME-"
+			default:
+				want += "CODEX_HOME=" + urlFolder(folders[tc.row])
+			}
+			if row := strings.Split(coreRosterLine(t, state, "reviewer"), "\t"); row[len(row)-1] != want {
+				t.Errorf("row ends with %q, want %q", row[len(row)-1], want)
+			}
+			if got := countExec(calls); got != tc.asked {
+				t.Errorf("Core was asked %d times, want %d", got, tc.asked)
+			}
+			if strings.Contains(stderr.String(), "Core") {
+				t.Errorf("a line about Core: %s", stderr)
+			}
+		})
+	}
+}
+
+// The trust file of Claude follows the same answer.
+func TestTrustClaudeFollowsCore(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		core func(f *hcClaudeTrustFixture) fakecli.Rule
+		want func(f *hcClaudeTrustFixture) string
+	}{
+		{"Core has a folder", func(f *hcClaudeTrustFixture) fakecli.Rule { return coreAccountRule("CLAUDE_CONFIG_DIR=" + f.workerDir) }, func(f *hcClaudeTrustFixture) string { return f.workerFile }},
+		{"Core has none", func(f *hcClaudeTrustFixture) fakecli.Rule { return coreAccountRule("CLAUDE_CONFIG_DIR") }, func(f *hcClaudeTrustFixture) string { return f.homeFile }},
+		{"no answer", func(f *hcClaudeTrustFixture) fakecli.Rule {
+			rule := coreAccountRule("CLAUDE_CONFIG_DIR")
+			rule.Code = 1
+			return rule
+		}, func(f *hcClaudeTrustFixture) string { return f.callerFile }},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newHcClaudeTrustFixture(t)
+			f.env["CLAUDE_CONFIG_DIR"] = f.callerDir
+			f.core = tc.core(f)
+			_, stderr, _ := f.run(t)
+			soh980AssertOnlyTarget(t, f, tc.want(f))
+			soh980AssertLine(t, stderr, f.root, tc.want(f), "")
+		})
+	}
+}
+
+// Doctor and the probe of setup ask once for all their kinds, and only when a
+// worker without a choice needs the answer.
+func TestSoh997ConfiguredAccountsAskOnce(t *testing.T) {
+	env := platform.Env{"HOME": "/no-such-home", "SOHO_TRANSPORT": "hc", "CODEX_HOME": "/caller"}
+	asked := standInCore(t, env, map[string]string{"CODEX_HOME": "/core", "PI_CODING_AGENT_DIR": "relative"})
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	accounts := NewConfiguredAccounts(ctx, env, "/", "codex", "pi")
+	if got := accounts.Of("codex", "/chosen"); got.Env["CODEX_HOME"] != "/chosen" || got.Key != "" || asked() != 0 {
+		t.Fatalf("a chosen account: %q %q, asked %d times", got.Env["CODEX_HOME"], got.Key, asked())
+	}
+	for range 2 {
+		if got := accounts.Of("codex", ""); got.Env["CODEX_HOME"] != "/core" || got.Key != "CODEX_HOME of Herdr Core" || got.Unusable != "" {
+			t.Fatalf("codex: %q %+v", got.Env["CODEX_HOME"], got.Key)
+		}
+		if got := accounts.Of("pi", ""); got.Key != "" || got.Unusable != "PI_CODING_AGENT_DIR of Herdr Core" {
+			t.Fatalf("pi: key=%q unusable=%q", got.Key, got.Unusable)
+		}
+		// A kind outside the question: the caller's value never stands for it.
+		if got := accounts.Of("claude", ""); got.Key != "" || got.Env["CLAUDE_CONFIG_DIR"] != "" {
+			t.Fatalf("claude: %+v", got.Key)
+		}
+	}
+	if got := asked(); got != 1 {
+		t.Fatalf("Core was asked %d times", got)
+	}
+}
+
+// A variable that the one question did not have is not known: it is never
+// taken for absent.
+func TestSoh997CoreAnswerOnlyCoversItsQuestion(t *testing.T) {
+	env := platform.Env{"HOME": "/no-such-home", "SOHO_TRANSPORT": "hc"}
+	asked := standInCore(t, env, map[string]string{"CODEX_HOME": "/core", "GROK_HOME": "/core"})
+	o := &spawnOptions{}
+	if value, set, answered := o.coreValue(env, []string{"CODEX_HOME"}, "CODEX_HOME"); value != "/core" || !set || !answered {
+		t.Fatalf("CODEX_HOME: %q set=%v answered=%v", value, set, answered)
+	}
+	if value, set, answered := o.coreValue(env, []string{"GROK_HOME"}, "GROK_HOME"); value != "" || set || answered || asked() != 1 {
+		t.Fatalf("GROK_HOME: %q set=%v answered=%v, asked %d times", value, set, answered, asked())
 	}
 }

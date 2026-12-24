@@ -16,7 +16,7 @@ var DisplayVariables = []string{"DISPLAY", "WAYLAND_DISPLAY", "HYPRLAND_INSTANCE
 
 // doctorCodexRegistryPolicy checks the config.toml of every codex account.
 func doctorCodexRegistryPolicy(ctx *core.Config, env platform.Env, cwd string, s *Say) {
-	accounts, _ := doctorAccounts("codex", ctx, env, cwd)
+	accounts, _ := s.accounts(ctx, env, cwd).list("codex")
 	for _, account := range accounts {
 		doctorCodexAccountPolicy(account, ctx, env, cwd, s)
 	}

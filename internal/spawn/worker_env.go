@@ -13,6 +13,7 @@ package spawn
 
 import (
 	"fmt"
+	"slices"
 	"sort"
 	"strings"
 
@@ -226,33 +227,34 @@ func preSpawnEnvOverrides(o *spawnOptions) map[string]string {
 // tool (SOH-860, SOH-981, SOH-997). The result is a private copy; the caller's
 // environment never changes.
 //
-// Native Core sends nothing of the caller's environment to the worker, so a
-// variable that chooses the account or a settings file and that only the
-// caller has does not count there (unsentVariables), unless the worker starts
-// through the login shell: the shell profile then probably sets it again, and
-// the caller's value is the best evidence of what it sets
-// (callerProfileAccount). The rest of the caller's environment stays, the home
-// included: soho does not know the values of Core. A dropped PATH stays too:
-// soho finds its own tools (git, sqlite3, the assistant's CLI) with it, and it
-// names no account.
+// Native Core sends nothing of the caller's environment to the worker. For a
+// variable that chooses the account or a settings file and that no channel
+// sends or drops, the value is the one of Core, from the same question as the
+// row (coreQuestion). Without an answer the caller's value stays. With the
+// login shell the caller's value stays too: the shell profile then probably
+// sets it again (callerProfileAccount). The rest of the caller's environment
+// stays, the home included: soho does not know the values of Core. A dropped
+// PATH stays too: soho finds its own tools (git, sqlite3, the assistant's CLI)
+// with it, and it names no account.
 func workerLaunchEnv(o *spawnOptions, kind string, env platform.Env) platform.Env {
 	return workerLaunchEnvOn(platform.Current(), o, kind, env)
 }
 
 func workerLaunchEnvOn(goos string, o *spawnOptions, kind string, env platform.Env) platform.Env {
-	channels := *o
-	channels.workerEnv = accountNames(o.workerEnv, goos)
-	channels.envSnapshot = accountNames(o.envSnapshot, goos)
-	sent := configDirOverrides(*o, kind, preSpawnEnvOverrides(&channels))
+	sent := sentVariables(o, kind, goos)
 	out := accountNames(env, goos).Clone()
 	for name, value := range sent {
 		out[name] = value
 	}
-	if env.Get("SOHO_TRANSPORT") == "hc" && o.loginShell == "" {
-		for _, name := range unsentVariables(kind) {
-			if _, isSent := sent[name]; !isSent {
-				delete(out, name)
-			}
+	question := coreQuestion(o, kind, env, goos)
+	for _, name := range question {
+		value, set, answered := o.coreValue(env, question, name)
+		switch {
+		case !answered:
+		case !set || value == "" && slices.Contains(accountVariablesOf(kind), name):
+			delete(out, name)
+		default:
+			out[name] = value
 		}
 	}
 	for name := range out {
@@ -261,22 +263,6 @@ func workerLaunchEnvOn(goos string, o *spawnOptions, kind string, env platform.E
 		}
 	}
 	return out
-}
-
-// unsentVariables names the variables that choose the files that a worker of
-// kind reads and that native Core does not pass on from the caller. The home
-// stays out: the worker has the one of Core, and the caller's stands for it.
-func unsentVariables(kind string) []string {
-	var names []string
-	for _, name := range accountVariablesOf(kind) {
-		if !homeVariable(name) {
-			names = append(names, name)
-		}
-	}
-	if kind == "grok" {
-		names = append(names, "GROK_CONFIG", "GROK_CONFIG_PATH", "GROK_CLAUDE_HOOKS_ENABLED")
-	}
-	return names
 }
 
 // unsentProfileVariable names the profile variable of kind, and reports

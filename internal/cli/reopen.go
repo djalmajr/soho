@@ -194,6 +194,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' was opened with another %s account; the %s worker opens with the account that worker.env chooses now\n", agent, wkind, kind)
 		account = spawn.WorkerAccount{}
 	}
+	account = account.SharingCore() // the preflight and the replacement ask Core once
 	if modelOverride != "" {
 		newModel = modelOverride
 	}
@@ -322,9 +323,10 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		return code
 	}
 
-	if kind == wkind && env.Get("SOHO_TRANSPORT") == "hc" && account.FromLoginShell(wkind, mcp) && !spawn.LoginShellApplies(ctx, kind, env) {
-		// The shell profile may have chosen the account; soho never saw it.
-		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' was opened through the login shell and %s is off now, so its %s account can be another one\n", agent, core.LoginShellFor(ctx, kind, env).Key, kind)
+	if kind == wkind && env.Get("SOHO_TRANSPORT") == "hc" && account.LeftOpen(wkind, mcp) && !spawn.LoginShellApplies(ctx, kind, env) {
+		// The shell profile may have chosen the account; soho never saw it. A
+		// row left open because Core did not answer looks the same.
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: soho does not know which account '%s' was opened with (the login shell chose it, or Herdr Core did not answer), and %s is off now, so its %s account can be another one\n", agent, core.LoginShellFor(ctx, kind, env).Key, kind)
 	}
 
 	// The pressure admission ran once, above, before the release: the spawn

@@ -113,7 +113,7 @@ func doctorPiModelRefs(ctx *core.Config, env platform.Env, cwd string) []piModel
 // condition the config references: the unlisted model and the listed model
 // without reasoning under a requested effort. The same model reached
 // through several keys is named once, by the first key in reference order.
-func doctorPiModelsWarnings(ctx *core.Config, env platform.Env, cwd string) []string {
+func doctorPiModelsWarnings(ctx *core.Config, env platform.Env, cwd string, source *accountSource) []string {
 	var lines []string
 	seen := map[string]bool{}
 	add := func(line, dedup string) {
@@ -123,7 +123,7 @@ func doctorPiModelsWarnings(ctx *core.Config, env platform.Env, cwd string) []st
 		seen[dedup] = true
 		lines = append(lines, line)
 	}
-	accounts := workerAccounts("pi", ctx, env, cwd)
+	accounts := source.ofWorkers("pi")
 	for _, ref := range doctorPiModelRefs(ctx, env, cwd) {
 		for _, account := range accounts {
 			decl := kinds.PiOwnModelDeclaration(account.env, ref.model)
@@ -150,7 +150,7 @@ func doctorPiModelsWarnings(ctx *core.Config, env platform.Env, cwd string) []st
 // caller's account and of every account that a pi worker can use, then the
 // opencode ones of the caller. Whether a worker can read its key is asked only
 // for the accounts of workers.
-func doctorOwnProviders(ctx *core.Config, env platform.Env, cwd string) (declared bool, lines []string) {
+func doctorOwnProviders(ctx *core.Config, env platform.Env, cwd string, source *accountSource) (declared bool, lines []string) {
 	named := func(account doctorAccount, warnings []string) {
 		path := filepath.Join(kinds.PiAgentDir(account.env), "models.json")
 		for _, line := range warnings {
@@ -163,8 +163,8 @@ func doctorOwnProviders(ctx *core.Config, env platform.Env, cwd string) (declare
 			lines = append(lines, line)
 		}
 	}
-	accounts, _ := doctorAccounts("pi", ctx, env, cwd)
-	workers := workerAccounts("pi", ctx, env, cwd)
+	accounts, _ := source.list("pi")
+	workers := source.ofWorkers("pi")
 	for _, worker := range workers {
 		if !slices.ContainsFunc(accounts, func(a doctorAccount) bool { return sameFolder(a.folder, worker.folder) }) {
 			accounts = append(accounts, worker)

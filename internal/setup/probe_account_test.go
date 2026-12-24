@@ -21,6 +21,7 @@ func TestSetupProbeCodexAccountOfTheRole(t *testing.T) {
 		config    map[string]string // ROOT/ starts a folder of the fixture
 		args      []string
 		legacy    bool
+		core      string // the folder of the fixture that Core has, or ""
 		wantModel string
 		wantHome  string
 	}{
@@ -31,7 +32,10 @@ func TestSetupProbeCodexAccountOfTheRole(t *testing.T) {
 		{name: "worker.env", config: map[string]string{"lane_build_kind": "codex", "worker_env_CODEX_HOME": "ROOT/two"}, wantModel: "gpt-2-ja", wantHome: "two"},
 		{name: "a role without a choice", config: map[string]string{"lane_build_kind": "codex"}, wantModel: "gpt-3-ja"},
 		{name: "no codex role", config: map[string]string{"lane_build_kind": "claude", "lane_build_config_dir": "ROOT/one"}, wantModel: "gpt-3-ja"},
-		{name: "legacy transport", legacy: true, config: map[string]string{"lane_build_kind": "codex", "lane_build_config_dir": "ROOT/one"}, wantModel: "gpt-4-ja", wantHome: "caller"},
+		{name: "a role without a choice, and Core has a folder", core: "two", config: map[string]string{"lane_build_kind": "codex"}, wantModel: "gpt-2-ja", wantHome: "two"},
+		{name: "the whole sweep, and Core has a folder", core: "two", args: []string{}, config: map[string]string{"lane_build_kind": "codex"}, wantModel: "gpt-2-ja", wantHome: "two"},
+		{name: "a role with a choice, and Core has a folder", core: "two", config: map[string]string{"lane_build_kind": "codex", "lane_build_config_dir": "ROOT/one"}, wantModel: "gpt-1-ja", wantHome: "one"},
+		{name: "legacy transport", core: "two", legacy: true, config: map[string]string{"lane_build_kind": "codex", "lane_build_config_dir": "ROOT/one"}, wantModel: "gpt-4-ja", wantHome: "caller"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			root, bin := t.TempDir(), t.TempDir()
@@ -55,6 +59,12 @@ func TestSetupProbeCodexAccountOfTheRole(t *testing.T) {
 			}
 			if _, err := fakecli.InstallWithOptions(t, bin, "codex", []fakecli.Rule{{Argv: []string{"exec"}, ArgvPrefix: true, Stdout: "ok\n"}}, fakecli.InstallOptions{CaptureEnv: []string{"CODEX_HOME"}}); err != nil {
 				t.Fatal(err)
+			}
+			if tc.core != "" {
+				answer := "soho-account-1\x00CODEX_HOME=" + filepath.Join(root, tc.core) + "\x00end\x00"
+				if _, err := fakecli.Install(t, bin, "hc", []fakecli.Rule{{AnyArgs: true, Stdout: answer}}); err != nil {
+					t.Fatal(err)
+				}
 			}
 			ctx := &core.Config{Entries: map[string]core.ConfigEntry{
 				"model_codex_worker": {Value: "ja", Source: "project"},
@@ -99,6 +109,13 @@ func TestSetupProbeCodexAccountOfTheRole(t *testing.T) {
 			}
 			if found != 1 || len(calls) != 1 || calls[0].Env["CODEX_HOME"] != want {
 				t.Fatalf("codex rows=%d calls=%+v, want one with CODEX_HOME=%q", found, calls, want)
+			}
+			asked, err := fakecli.ReadCalls(filepath.Join(bin, "hc.calls.jsonl"))
+			if err != nil && !os.IsNotExist(err) {
+				t.Fatal(err)
+			}
+			if want := map[bool]int{true: 1}[tc.core != "" && !tc.legacy && tc.wantHome == tc.core]; len(asked) != want {
+				t.Errorf("Core was asked %d times, want %d", len(asked), want)
 			}
 			if bytes.Contains(out.Bytes(), []byte(root)) {
 				t.Errorf("a folder is in the output: %s", out)

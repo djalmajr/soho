@@ -43,6 +43,7 @@ import (
 type Say struct {
 	Out      io.Writer
 	OK, Warn int
+	source   *accountSource // the accounts of this run
 }
 
 func (s *Say) Ok(v string)      { fmt.Fprintf(s.Out, "ok     %s\n", v); s.OK++ }
@@ -568,7 +569,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	for _, w := range hooksOffWarnings(ctx, env) {
 		s.Warning(w)
 	}
-	declared, warnings := doctorOwnProviders(ctx, env, cwd)
+	declared, warnings := doctorOwnProviders(ctx, env, cwd, s.accounts(ctx, env, cwd))
 	for _, w := range warnings {
 		s.Warning(w)
 	}
@@ -577,7 +578,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	}
 	// SOH-779 stage a: the same two models.json checks for every pi model
 	// the effective config references.
-	for _, w := range doctorPiModelsWarnings(ctx, env, cwd) {
+	for _, w := range doctorPiModelsWarnings(ctx, env, cwd, s.accounts(ctx, env, cwd)) {
 		s.Warning(w)
 	}
 	// A state dir inside the skill is a warn, not a probe: the pure path
@@ -741,7 +742,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	doctorCodexApprovalOverrides(ctx, env, cwd, s)
 	doctorCodexNetwork(ctx, env, cwd, s)
 	doctorAccountFolders(ctx, env, cwd, s)
-	codexAccounts, _ := doctorAccounts("codex", ctx, env, cwd)
+	codexAccounts, _ := s.accounts(ctx, env, cwd).list("codex")
 	for _, account := range codexAccounts {
 		file := ""
 		if !account.only {
@@ -1686,7 +1687,7 @@ func doctorModelRoles(ctx *core.Config, env platform.Env, cwd string) []string {
 }
 
 func doctorModelPairs(ctx *core.Config, env platform.Env, cwd string, s *Say) {
-	configured := spawn.NewConfiguredAccounts(ctx, env, cwd)
+	configured := s.accounts(ctx, env, cwd).configured
 	for _, role := range doctorModelRoles(ctx, env, cwd) {
 		res := core.ResolveRoleSettings(role, ctx, env, cwd, core.RoleFlags{})
 		if res.Kind == "" || res.ModelSpec == "" {
@@ -1696,7 +1697,11 @@ func doctorModelPairs(ctx *core.Config, env platform.Env, cwd string, s *Say) {
 		// The other kinds share one model list per kind.
 		catalogEnv := env
 		if res.Kind == "codex" {
-			catalogEnv = configured.Of(res.Kind, roleConfigDir(res, ctx, env)).Env
+			account := configured.Of(res.Kind, roleConfigDir(res, ctx, env))
+			if account.Unusable != "" {
+				continue // doctorAccountFolders has its line
+			}
+			catalogEnv = account.Env
 		}
 		specs := res.LaneModels
 		if len(specs) == 0 {
@@ -2015,7 +2020,7 @@ func claudeUserSettingsPath(env platform.Env) string {
 // Claude settings, the user ones in every claude account. The user hook is
 // the only place feedback belongs now.
 func doctorFeedbackHookChecks(root string, ctx *core.Config, env platform.Env, cwd string, s *Say, entry string, setupLocal bool) {
-	accounts, _ := doctorAccounts("claude", ctx, env, cwd)
+	accounts, _ := s.accounts(ctx, env, cwd).list("claude")
 	for _, account := range accounts {
 		userFile := claudeUserSettingsPath(account.env)
 		if userFile == "" {

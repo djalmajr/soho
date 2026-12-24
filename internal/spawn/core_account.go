@@ -2,6 +2,7 @@ package spawn
 
 import (
 	"context"
+	"slices"
 	"strings"
 	"time"
 	"unicode"
@@ -15,10 +16,12 @@ import (
 // that no channel sends can still have a value there. soho asks Core, never
 // its own environment.
 
-// coreAccountAnswer is what Core said about the account variables of one
-// spawn. The options of the spawn share one, so Core is asked at most once.
+// coreAccountAnswer is what Core said about the variables of one spawn, or of
+// one reopen with its preflight. The options share one, so Core is asked at
+// most once.
 type coreAccountAnswer struct {
 	asked  bool
+	names  []string          // the variables of the question
 	values map[string]string // the variables Core gave; nil without an answer
 }
 
@@ -29,7 +32,7 @@ const (
 
 // coreAccountScript prints, each ended by a NUL, the start mark, then NAME for
 // an absent variable or NAME=<value> for a set one, then the end mark. The
-// names come from workerAccountVariables; a value is only printed.
+// names come from coreQuestion; a value is only printed.
 func coreAccountScript(names []string) string {
 	var script strings.Builder
 	script.WriteString(`printf '` + coreAccountStart + `\0'; `)
@@ -73,20 +76,81 @@ func askCoreAccount(env platform.Env, names []string) (map[string]string, bool) 
 	return parseCoreAccount(names, result.Stdout)
 }
 
-// coreAccountValue is what Core has in one of names, and whether soho knows
-// it. The first call asks for all the names.
-func (o *spawnOptions) coreAccountValue(env platform.Env, names []string, name string) (string, bool) {
+// grokSettings are the variables that decide the hook settings of Grok beside
+// its folder. They are no account and stay out of the row.
+var grokSettings = []string{"GROK_CONFIG", "GROK_CONFIG_PATH", "GROK_CLAUDE_HOOKS_ENABLED"}
+
+// startVariables are the variables that a check before the start of a worker
+// of kind reads and that native Core does not take from the caller. The home
+// stays out: the worker has the one of Core, and the caller's stands for it.
+func startVariables(kind string) []string {
+	var names []string
+	for _, name := range accountVariablesOf(kind) {
+		if !homeVariable(name) {
+			names = append(names, name)
+		}
+	}
+	if kind == "grok" {
+		names = append(names, grokSettings...)
+	}
+	return names
+}
+
+// sentVariables are the variables that the channels of a request send.
+func sentVariables(o *spawnOptions, kind, goos string) map[string]string {
+	channels := *o
+	channels.workerEnv = accountNames(o.workerEnv, goos)
+	channels.envSnapshot = accountNames(o.envSnapshot, goos)
+	return configDirOverrides(*o, kind, preSpawnEnvOverrides(&channels))
+}
+
+// coreQuestion names what a worker of kind gets from Core with this request:
+// the start variables that no channel sends or drops, on native Core. With the
+// login shell it is empty, because the profile runs after Core. The row, the
+// checks and a reuse share this one question.
+func coreQuestion(o *spawnOptions, kind string, env platform.Env, goos string) []string {
+	if env.Get("SOHO_TRANSPORT") != "hc" || o.loginShell != "" {
+		return nil
+	}
+	sent := sentVariables(o, kind, goos)
+	var names []string
+	for _, name := range startVariables(kind) {
+		_, given := sent[name]
+		if !given && !privateFxHome(o, kind, name) && !jailedProfile(o, name) && !envDropRemoves(o.envDrop, name, goos) {
+			names = append(names, name)
+		}
+	}
+	return names
+}
+
+// privateFxHome is the folder that soho makes for each launch of fx without
+// MCP servers, never a chosen account.
+func privateFxHome(o *spawnOptions, kind, name string) bool {
+	return name == "FX_HOME" && kind == "fx" && o.mcp == "none"
+}
+
+func jailedProfile(o *spawnOptions, name string) bool {
+	return name == claudeConfigDirEnv && o.aiJail != ""
+}
+
+// coreValue is what Core has in name, one of question: whether it is set
+// there, and whether soho knows. The first call asks for the whole question.
+func (o *spawnOptions) coreValue(env platform.Env, question []string, name string) (value string, set, answered bool) {
 	if o.coreAccount == nil {
 		o.coreAccount = &coreAccountAnswer{}
 	}
-	if !o.coreAccount.asked {
-		o.coreAccount.asked = true
-		o.coreAccount.values = nil
-		if values, ok := askCoreAccount(env, names); ok {
-			o.coreAccount.values = values
+	answer := o.coreAccount
+	if !answer.asked {
+		answer.asked, answer.names, answer.values = true, question, nil
+		if values, ok := askCoreAccount(env, question); ok {
+			answer.values = values
 		}
 	}
-	return o.coreAccount.values[name], o.coreAccount.values != nil
+	if answer.values == nil || !slices.Contains(answer.names, name) {
+		return "", false, false
+	}
+	value, set = answer.values[name]
+	return value, set, true
 }
 
 // coreFolderKept reports whether the row keeps a folder that Core has: one

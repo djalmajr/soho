@@ -926,9 +926,10 @@ func TestSoh997OneProbeForTheReuseAndTheRow(t *testing.T) {
 	}
 }
 
-// The profile of a login shell runs after the channels, so a sent folder is
-// not certain. A dropped name is: the drop comes after the profile.
-func TestSoh997LoginShellCanChangeASentFolder(t *testing.T) {
+// With the login shell the row keeps a sent folder, although a profile can
+// still change it: the same request reuses the worker, and readers use the
+// folder.
+func TestSoh997LoginShellKeepsASentFolder(t *testing.T) {
 	folder := t.TempDir()
 	env := platform.Env{"SOHO_TRANSPORT": "hc", "HOME": "/no-such-home", "CODEX_HOME": "/caller"}
 	sent := func(drop ...string) *spawnOptions {
@@ -936,13 +937,13 @@ func TestSoh997LoginShellCanChangeASentFolder(t *testing.T) {
 	}
 	marker := accountRowMarker(sent(), "codex", env)
 	row := accountRow(marker, "w", "t7", "codex")
-	if marker != "account:v1:CODEX_HOME?" {
+	if marker != "account:v1:CODEX_HOME="+urlFolder(folder) {
 		t.Fatalf("marker=%q", marker)
 	}
-	if newAccountRequest(sent(), env).matches(row, "codex") {
-		t.Fatal("an uncertain account was reused")
+	if !newAccountRequest(sent(), env).matches(row, "codex") {
+		t.Fatal("the same request does not reuse the worker")
 	}
-	if got, set := LiveWorkerEnv(env, "codex", row)["CODEX_HOME"]; set {
+	if got, set := LiveWorkerEnv(env, "codex", row)["CODEX_HOME"]; !set || got != folder {
 		t.Fatalf("a reader uses %q", got)
 	}
 	if got := accountRowMarker(sent("CODEX_HOME"), "codex", env); got != "account:v1:CODEX_HOME-" {

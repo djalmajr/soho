@@ -106,15 +106,49 @@ func roleConfigDir(res core.RoleSettings, ctx *core.Config, env platform.Env) st
 	return res.ConfigDir
 }
 
-// doctorAccounts lists the accounts of kind: the caller's own first, then
+// accountSource gives the accounts of one doctor run, so that every check of
+// the run shares one question to Core and one look at worker.env.
+type accountSource struct {
+	ctx        *core.Config
+	env        platform.Env
+	cwd        string
+	configured *spawn.ConfiguredAccounts
+}
+
+// accounts is the source of this run. Core is asked for the variables of the
+// kinds that the roles use, when the first role without a choice needs it.
+func (s *Say) accounts(ctx *core.Config, env platform.Env, cwd string) *accountSource {
+	if s.source == nil {
+		var used []string
+		for _, role := range accountRoles(ctx, env, cwd) {
+			kind := core.ResolveRoleSettings(role, ctx, env, cwd, core.RoleFlags{}).Kind
+			if _, checked := accountFiles[kind]; checked && !slices.Contains(used, kind) {
+				used = append(used, kind)
+			}
+		}
+		s.source = &accountSource{ctx: ctx, env: env, cwd: cwd, configured: spawn.NewConfiguredAccounts(ctx, env, cwd, used...)}
+	}
+	return s.source
+}
+
+// accountRoles lists the roles that can open a worker: with lanes on, one that
+// has a lane, or a kind of its own.
+func accountRoles(ctx *core.Config, env platform.Env, cwd string) []string {
+	return slices.DeleteFunc(doctorModelRoles(ctx, env, cwd), func(role string) bool {
+		return core.LanesEnabled(ctx, env) && core.LaneOfRole(ctx, role, env) == "" && core.Cfg(ctx, "role_"+strings.ReplaceAll(role, "-", "_")+"_kind", "", env) == ""
+	})
+}
+
+// list has the accounts of kind: the caller's own first, then
 // every other one that the worker of a role would use, each folder once. The
 // default account is one of them when a role chooses none and the caller has
 // another one in its variable, also with the login shell: the shell profile may
 // or may not set the variable. There are at most two accounts per role and one
 // more. The only process here is one git call, bounded to 5 s, when a worker.env
-// value has {repo_root}. problems has one line per folder that cannot be used;
+// value has {repo_root}, and one question to Core, also with 5 s. problems has one line per folder that cannot be used;
 // such a folder is not listed.
-func doctorAccounts(kind string, ctx *core.Config, env platform.Env, cwd string) (accounts []doctorAccount, problems []string) {
+func (c *accountSource) list(kind string) (accounts []doctorAccount, problems []string) {
+	ctx, env, cwd := c.ctx, c.env, c.cwd
 	variable := accountFiles[kind].variable
 	defaultEnv := env.Clone()
 	delete(defaultEnv, variable)
@@ -139,7 +173,6 @@ func doctorAccounts(kind string, ctx *core.Config, env platform.Env, cwd string)
 			accounts[at].roles[role] = true
 		}
 	}
-	configured := spawn.NewConfiguredAccounts(ctx, env, cwd)
 	callerKey := ""
 	if env.Get(variable) != "" {
 		callerKey = variable + " of this shell"
@@ -148,11 +181,9 @@ func doctorAccounts(kind string, ctx *core.Config, env platform.Env, cwd string)
 
 	type refusal struct{ dir, problem string }
 	var refusals []refusal
+	unusable := ""
 	refusedKeys := map[string][]string{}
-	for _, role := range doctorModelRoles(ctx, env, cwd) {
-		if core.LanesEnabled(ctx, env) && core.LaneOfRole(ctx, role, env) == "" && core.Cfg(ctx, "role_"+strings.ReplaceAll(role, "-", "_")+"_kind", "", env) == "" {
-			continue // no lane and no kind of its own: nothing opens it
-		}
+	for _, role := range accountRoles(ctx, env, cwd) {
 		res := core.ResolveRoleSettings(role, ctx, env, cwd, core.RoleFlags{})
 		if res.Kind != kind {
 			continue
@@ -172,7 +203,11 @@ func doctorAccounts(kind string, ctx *core.Config, env platform.Env, cwd string)
 				continue
 			}
 		}
-		account := configured.Of(kind, dir)
+		account := c.configured.Of(kind, dir)
+		if account.Unusable != "" {
+			unusable = account.Unusable
+			continue
+		}
 		key := account.Key
 		if dir != "" {
 			key = res.ConfigDirFrom
@@ -184,6 +219,9 @@ func doctorAccounts(kind string, ctx *core.Config, env platform.Env, cwd string)
 	}
 	for _, refused := range refusals {
 		problems = append(problems, fmt.Sprintf("config: %s: the %s account folder %s; the spawn refuses it", strings.Join(refusedKeys[refused.dir], ", "), kind, refused.problem))
+	}
+	if unusable != "" {
+		problems = append(problems, fmt.Sprintf("config: %s: its value cannot be used as a folder, so the %s checks skip the account of the workers that get it", unusable, kind))
 	}
 	return accounts, problems
 }
@@ -200,20 +238,21 @@ func configDirProblem(dir string) string {
 	return ""
 }
 
-// workerAccounts lists only the accounts that a worker of kind can use. When no
-// role uses the kind, it is the one a worker opened by hand would get.
-func workerAccounts(kind string, ctx *core.Config, env platform.Env, cwd string) []doctorAccount {
-	all, _ := doctorAccounts(kind, ctx, env, cwd)
+// ofWorkers lists only the accounts that a worker of kind can use. When no role
+// uses the kind, it is the one a worker opened by hand would get. An account
+// that cannot be used is left out, and nothing stands for it.
+func (c *accountSource) ofWorkers(kind string) []doctorAccount {
+	all, problems := c.list(kind)
 	var used []doctorAccount
 	for _, account := range all {
 		if len(account.roles) > 0 {
 			used = append(used, account)
 		}
 	}
-	if len(used) > 0 {
+	if len(used) > 0 || len(problems) > 0 {
 		return used
 	}
-	configured := spawn.NewConfiguredAccounts(ctx, env, cwd).Of(kind, "")
+	configured := c.configured.Of(kind, "")
 	account := doctorAccount{kind: kind, folder: accountFolder(kind, configured.Env), env: configured.Env}
 	switch {
 	case configured.Key != "":
@@ -230,8 +269,8 @@ func workerAccounts(kind string, ctx *core.Config, env platform.Env, cwd string)
 // doctorAccountFolders reports, once each, the configured account folders the
 // other checks cannot read.
 func doctorAccountFolders(ctx *core.Config, env platform.Env, cwd string, s *Say) {
-	for _, kind := range []string{"claude", "codex"} {
-		_, problems := doctorAccounts(kind, ctx, env, cwd)
+	for _, kind := range []string{"claude", "codex", "pi", "fx"} {
+		_, problems := s.accounts(ctx, env, cwd).list(kind)
 		for _, problem := range problems {
 			s.Warning(problem)
 		}

@@ -80,7 +80,7 @@ func TestWorkerEnvCodexCatalogOfTheAccount(t *testing.T) {
 				args = append(args, "--env-drop", "CODEX_HOME")
 			}
 			before := env.Clone()
-			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "codex", "idle")})
+			rules := append(hcFixtureRules(), coreAccountRule("CODEX_HOME"), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "codex", "idle")})
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
 			}
@@ -114,7 +114,7 @@ func codexUnlistedModelLine(t *testing.T, name, shown string) {
 	writeCodexCatalog(t, filepath.Join(env["HOME"], ".codex"), "gpt-home", "max")
 	root := t.TempDir()
 	dir := writeCodexCatalog(t, filepath.Join(root, name), "gpt-other", "max")
-	rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "codex", "idle")})
+	rules := append(hcFixtureRules(), coreAccountRule("CODEX_HOME"), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "codex", "idle")})
 	if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 		t.Fatal(err)
 	}
@@ -265,6 +265,9 @@ func TestWorkerEnvCodexMcpListOfTheAccount(t *testing.T) {
 	if _, err := fakecli.InstallWithOptions(t, bin, "codex", []fakecli.Rule{{Argv: []string{"mcp", "list", "--json"}, Stdout: "[]\n"}}, fakecli.InstallOptions{CaptureEnv: []string{"CODEX_HOME"}}); err != nil {
 		t.Fatal(err)
 	}
+	if _, err := fakecli.Install(t, bin, "hc", []fakecli.Rule{coreAccountRule("CODEX_HOME")}); err != nil {
+		t.Fatal(err)
+	}
 	stubCodexHelp(t, false)
 	env := platform.Env{"PATH": bin, "HOME": root, "USERPROFILE": root, "SOHO_TRANSPORT": "hc", "SOHO_TRUST_CWD": "off", "SOHO_NOWRITE": "1", "SOHO_FAKECLI_CONFIG": bin, "CODEX_HOME": "/caller"}
 	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
@@ -353,7 +356,7 @@ func TestSpawnLoginShellCodexAccount(t *testing.T) {
 			for _, name := range tc.drop {
 				args = append(args, "--env-drop", name)
 			}
-			rules := append(hcFixtureRules(), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "codex", "idle")})
+			rules := append(hcFixtureRules(), coreAccountRule("CODEX_HOME"), fakecli.Rule{Argv: []string{"get", "t7", "--json"}, Stdout: managedCoreRecord("t7", "reviewer", "codex", "idle")})
 			if _, err := fakecli.Install(t, bin, "hc", rules); err != nil {
 				t.Fatal(err)
 			}

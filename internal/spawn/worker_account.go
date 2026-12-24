@@ -98,6 +98,14 @@ type accountEntry struct {
 type WorkerAccount struct {
 	known   bool
 	entries map[string]accountEntry
+	core    *coreAccountAnswer // shared by the two spawns of a reopen
+}
+
+// SharingCore is the account with one answer of Core for every spawn that gets
+// it: the preflight of a reopen and the replacement.
+func (a WorkerAccount) SharingCore() WorkerAccount {
+	a.core = &coreAccountAnswer{}
+	return a
 }
 
 // Chosen reports whether a channel or Core chose an account folder for the worker.
@@ -203,10 +211,10 @@ func accountNames[M ~map[string]string](values M, goos string) M {
 // absent or empty one as absent. Without an answer the variable stays out, as
 // do HOME and USERPROFILE, which are always the ones of Core.
 //
-// The profile of a login shell runs after Core and the channels and can
-// change every one of them; only a dropped name is certain, because the drop
-// comes after it. There a sent value is not kept, and one that nothing sent
-// stays out.
+// The profile of a login shell runs after Core and the channels and can change
+// every one of them, and soho does not see it. A folder that a channel sent is
+// kept as sent; a variable that nothing sent stays out. A dropped name is
+// absent, because the drop comes after the profile.
 //
 // A variable of another kind is kept only when a channel sent it. On the
 // legacy transport no channel applies and the worker gets the caller's values.
@@ -216,33 +224,20 @@ func openingAccount(o *spawnOptions, kind string, env platform.Env) WorkerAccoun
 	native := env.Get("SOHO_TRANSPORT") == "hc"
 	sent := map[string]string(accountNames(env, goos))
 	if native {
-		channels := *o
-		channels.workerEnv = accountNames(o.workerEnv, goos)
-		channels.envSnapshot = accountNames(o.envSnapshot, goos)
-		sent = configDirOverrides(*o, kind, preSpawnEnvOverrides(&channels))
+		sent = sentVariables(o, kind, goos)
 	}
-	reads := accountVariablesOf(kind)
-	// A private folder that soho makes for each launch, never a chosen account.
-	private := func(name string) bool { return name == "FX_HOME" && kind == "fx" && o.mcp == "none" }
-	jailed := func(name string) bool { return native && name == claudeConfigDirEnv && o.aiJail != "" }
-	var inherited []string // what the worker gets from Core
-	for _, name := range reads {
-		_, given := sent[name]
-		if native && o.loginShell == "" && accountStandard(name, kind) != "." && !given && !private(name) && !jailed(name) && !envDropRemoves(o.envDrop, name, goos) {
-			inherited = append(inherited, name)
-		}
-	}
+	reads, inherited := accountVariablesOf(kind), coreQuestion(o, kind, env, goos)
 	account := WorkerAccount{known: true, entries: map[string]accountEntry{}}
 	for _, variable := range workerAccountVariables {
 		name, value := variable.name, sent[variable.name]
-		if private(name) {
+		if privateFxHome(o, kind, name) {
 			continue
 		}
-		if jailed(name) {
+		if native && jailedProfile(o, name) {
 			value = o.aiJail
 		}
 		if slices.Contains(inherited, name) {
-			core, answered := o.coreAccountValue(env, inherited, name)
+			core, _, answered := o.coreValue(env, inherited, name)
 			switch {
 			case !answered:
 			case core == "":
@@ -260,8 +255,6 @@ func openingAccount(o *spawnOptions, kind string, env platform.Env) WorkerAccoun
 			if read {
 				account.entries[name] = accountEntry{state: accountAbsent}
 			}
-		case native && o.loginShell != "" && value != "":
-			account.entries[name] = accountEntry{state: accountUnrecorded}
 		case accountFolderKept(value):
 			account.entries[name] = accountEntry{accountFolder, value}
 		case value != "":
@@ -466,7 +459,7 @@ func applyReopenAccount(o *spawnOptions, kind string, account WorkerAccount, env
 			// What worker.env says now goes along.
 		case entry.state == accountUnrecorded:
 			if now := values[name]; now == "" || filepath.IsAbs(now) {
-				platform.Die(fmt.Sprintf("reopen: '%s' was opened with %s set to a value that the roster does not keep (not a plain absolute path, or one that the login shell can change), and worker.env does not give the same one for certain; release the worker and spawn a new one", o.name, name), 2)
+				platform.Die(fmt.Sprintf("reopen: '%s' was opened with %s set to a value that the roster does not keep (not a plain absolute path), and worker.env does not give the same one for certain; release the worker and spawn a new one", o.name, name), 2)
 			}
 		default:
 			delete(values, name) // no channel had sent it

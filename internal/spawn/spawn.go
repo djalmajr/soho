@@ -1648,8 +1648,13 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// outside a repository; the legacy transport warns once that the family
 	// is not applied.
 	o.workerEnv = resolveWorkerEnv(ctx, env, o.cwd, warn)
-	// SOH-997: a reopen keeps the account the old worker was opened with.
+	// SOH-997: a reopen keeps the account the old worker was opened with. The
+	// copies of these options share one answer of Core.
+	o.coreAccount = &coreAccountAnswer{}
 	for _, account := range reopened {
+		if account.core != nil {
+			o.coreAccount = account.core
+		}
 		applyReopenAccount(&o, kind, account, env)
 	}
 	var sources laneReuseSources
@@ -1757,12 +1762,15 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	// SOH-981: the model and effort of a codex launch come from the catalog of
 	// the account the worker gets, not from the caller's.
-	catalogEnv := codexSpawnModelEnv(&o, kind, env)
+	modelSpec, modelChoice := modelForRequest(flagModel, res)
+	catalogEnv := env
+	if modelSpec != "" || len(res.LaneModels) > 0 || o.effort != "" || res.Effort != "" {
+		catalogEnv = codexSpawnModelEnv(&o, kind, env)
+	}
 	request := newLaneReuseRequest(o, res, reuseDir, native, ctx, env, cwd)
 	request.catalogEnv = catalogEnv
 	request.account = newAccountRequest(&o, env)
 	request.ompLegacy = svc.Legacy
-	modelSpec, modelChoice := modelForRequest(flagModel, res)
 	request.model, _ = kinds.ResolveModel(kind, modelSpec, o.effort, catalogEnv, func(string) {})
 	var plan laneSpawnPlan
 	var capacity core.WorkerCapacity

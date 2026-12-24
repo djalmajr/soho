@@ -9,6 +9,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 // accountsFixture is a doctor run on native Core whose lanes choose accounts.
@@ -478,5 +479,139 @@ func TestDoctorPiModelsOfTheWorkerAccount(t *testing.T) {
 				t.Log(out)
 			}
 		})
+	}
+}
+
+// coreAnswer installs an hc whose Core has items, NAME or NAME=value, and
+// returns how often doctor asked for the accounts.
+func (f *accountsFixture) coreAnswer(t *testing.T, code int, items ...string) func() int {
+	t.Helper()
+	bin := f.folder(t, "bin-hc")
+	answer := "soho-account-1\x00" + strings.Join(append(items, "end"), "\x00") + "\x00"
+	if _, err := fakecli.Install(t, bin, "hc", []fakecli.Rule{{Argv: []string{"exec", "--timeout", "5", "sh", "-c"}, ArgvPrefix: true, Stdout: answer, Code: code}}); err != nil {
+		t.Fatal(err)
+	}
+	f.env["PATH"], f.env["SOHO_FAKECLI_CONFIG"] = bin, bin
+	return func() int {
+		calls, err := fakecli.ReadCalls(filepath.Join(bin, "hc.calls.jsonl"))
+		if err != nil && !os.IsNotExist(err) {
+			t.Fatal(err)
+		}
+		count := 0
+		for _, call := range calls {
+			if strings.Contains(strings.Join(call.Argv, " "), "soho-account-1") {
+				count++
+			}
+		}
+		return count
+	}
+}
+
+// TestDoctorAccountOfCore: a role without a choice uses the folder that Core
+// has. Doctor asks once, whatever the number of roles and kinds, and names the
+// account of Core and never its folder.
+func TestDoctorAccountOfCore(t *testing.T) {
+	const (
+		ofCaller = missingHook + "settings.json of the account in CLAUDE_CONFIG_DIR of this shell:"
+		ofLane   = missingHook + "settings.json of the account in lane.review.config_dir:"
+		ofCore   = missingHook + "settings.json of the account in CLAUDE_CONFIG_DIR of Herdr Core:"
+		standard = missingHook + "~/.claude/settings.json:"
+		unusable = "config: CLAUDE_CONFIG_DIR of Herdr Core: its value cannot be used as a folder"
+	)
+	for _, tc := range []struct {
+		name  string
+		items []string // CORE is a folder of the fixture
+		code  int
+		set   map[string]string
+		env   map[string]string
+		want  []string
+		asked int
+	}{
+		{name: "one role with a choice and one without", items: []string{"CLAUDE_CONFIG_DIR=CORE"}, want: []string{ofCaller, ofLane, ofCore}, asked: 1},
+		{name: "two roles without a choice", items: []string{"CLAUDE_CONFIG_DIR=CORE"}, set: map[string]string{"lane_build_roles": "implementer,designer"}, want: []string{ofCaller, ofLane, ofCore}, asked: 1},
+		{name: "two kinds, one question", items: []string{"CODEX_HOME", "CLAUDE_CONFIG_DIR=CORE"}, set: map[string]string{"lane_build_roles": "implementer", "lane_docs_roles": "designer", "lane_docs_kind": "claude", "lane_build_kind": "codex"}, want: []string{ofCaller, ofLane, ofCore}, asked: 1},
+		{name: "Core has none", items: []string{"CLAUDE_CONFIG_DIR"}, want: []string{ofCaller, ofLane, standard}, asked: 1},
+		{name: "Core has it empty", items: []string{"CLAUDE_CONFIG_DIR="}, want: []string{ofCaller, ofLane, standard}, asked: 1},
+		{name: "no answer", items: []string{"CLAUDE_CONFIG_DIR=CORE"}, code: 1, want: []string{ofCaller, ofLane, standard}, asked: 1},
+		{name: "a value that is no plain folder", items: []string{"CLAUDE_CONFIG_DIR=hidden-relative/dir"}, want: []string{ofCaller, ofLane, unusable}, asked: 1},
+		{name: "every role has a choice", items: []string{"CLAUDE_CONFIG_DIR=CORE"}, set: map[string]string{"worker_env_CLAUDE_CONFIG_DIR": "SENT"}, want: []string{ofCaller, ofLane, missingHook + "settings.json of the account in worker.env.CLAUDE_CONFIG_DIR:"}},
+		{name: "every role has a config_dir", items: []string{"CLAUDE_CONFIG_DIR=CORE"}, set: map[string]string{"lane_build_config_dir": "SENT"}, want: []string{ofCaller, ofLane, missingHook + "settings.json of the account in lane.build.config_dir:"}},
+		{name: "legacy transport", items: []string{"CLAUDE_CONFIG_DIR=CORE"}, env: map[string]string{"SOHO_TRANSPORT": "herdr"}, want: []string{ofCaller}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAccountsFixture(t, lanesOn("claude"))
+			if err := os.Remove(filepath.Join(f.home, ".claude", "settings.json")); err != nil {
+				t.Fatal(err)
+			}
+			f.write(t, filepath.Join(f.env["SOHO_ROLES"], "designer.md"), "---\n---\nBody\n")
+			f.set("lane_review_roles", "reviewer")
+			f.env["CLAUDE_CONFIG_DIR"] = f.folder(t, "caller-account")
+			f.set("lane_review_config_dir", f.folder(t, "lane-account"))
+			inCore := f.folder(t, "core-account")
+			for key, value := range tc.set {
+				f.set(key, strings.ReplaceAll(value, "SENT", f.folder(t, "sent-account")))
+			}
+			for name, value := range tc.env {
+				f.env[name] = value
+			}
+			var items []string
+			for _, item := range tc.items {
+				items = append(items, strings.ReplaceAll(item, "=CORE", "="+inCore))
+			}
+			asked := f.coreAnswer(t, tc.code, items...)
+			out := f.run(t)
+			for _, want := range tc.want {
+				if countLines(out, want) != 1 {
+					t.Errorf("want one line %q", want)
+				}
+			}
+			if got := countLines(out, missingHook) + countLines(out, unusable); got != len(tc.want) {
+				t.Errorf("lines=%d want %d", got, len(tc.want))
+			}
+			if got := asked(); got != tc.asked {
+				t.Errorf("Core was asked %d times, want %d", got, tc.asked)
+			}
+			for _, hidden := range []string{"core-account", "caller-account", "lane-account", "sent-account", "hidden-relative"} {
+				if strings.Contains(out, hidden) {
+					t.Errorf("the output has %s", hidden)
+				}
+			}
+			if t.Failed() {
+				t.Log(out)
+			}
+		})
+	}
+}
+
+// The codex model and the pi declaration of a role without a choice come from
+// the account of Core too.
+func TestDoctorAccountOfCoreForModels(t *testing.T) {
+	f := newAccountsFixture(t, lanesOn("codex"))
+	f.set("lane_build_kind", "pi")
+	f.set("lane_build_model", "vendor/m")
+	f.set("lane_review_model", "gpt-core")
+	inCore := f.folder(t, "core-account")
+	f.env["CODEX_HOME"], f.env["PI_CODING_AGENT_DIR"] = f.folder(t, "caller-codex"), f.folder(t, "caller-pi")
+	catalog := func(folder, model string) {
+		f.write(t, filepath.Join(folder, "models_cache.json"), `{"models":[{"slug":"`+model+`"}]}`)
+	}
+	declared := func(folder, id string) {
+		f.write(t, filepath.Join(folder, "models.json"), `{"providers":{"vendor":{"models":[{"id":"`+id+`","reasoning":true}]}}}`)
+	}
+	catalog(inCore, "gpt-core")
+	catalog(f.env["CODEX_HOME"], "gpt-caller")
+	catalog(filepath.Join(f.home, ".codex"), "gpt-home")
+	declared(inCore, "other")
+	declared(f.env["PI_CODING_AGENT_DIR"], "m")
+	asked := f.coreAnswer(t, 0, "PI_CODING_AGENT_DIR="+inCore, "CODEX_HOME="+inCore)
+	out := f.run(t)
+	if strings.Contains(out, "'gpt-core' (project) does not resolve") {
+		t.Errorf("the model of the account of Core is not found:\n%s", out)
+	}
+	if countLines(out, "pi model 'vendor/m' referenced by lane.build.model is not in models.json of the account in PI_CODING_AGENT_DIR of Herdr Core;") != 1 {
+		t.Errorf("want one pi line about the account of Core:\n%s", out)
+	}
+	if got := asked(); got != 1 {
+		t.Errorf("Core was asked %d times", got)
 	}
 }

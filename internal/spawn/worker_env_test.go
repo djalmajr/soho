@@ -632,7 +632,7 @@ func TestWorkerEnvGrokCatalogSeesTheFamily(t *testing.T) {
 	seedWorkerExitReceipt(t, conn)
 	_, _, calls := spawnHcWithConn(t, bin, []string{"implementer", "--model", "custom/x", "--effort", "xhigh"}, ctx, env, cwd, conn)
 	for _, call := range calls {
-		if len(call.Argv) > 0 && call.Argv[0] == "exec" {
+		if len(call.Argv) > 0 && call.Argv[0] == "exec" && !hcAccountProbeCall(call.Argv) {
 			if got := call.Env["GROK_HOME"]; got != "/worker-profile" {
 				t.Fatalf("catalog probe environment GROK_HOME=%q, want worker.env value /worker-profile", got)
 			}
