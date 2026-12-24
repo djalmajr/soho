@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime"
+	"sort"
 	"strings"
 	"sync/atomic"
 	"testing"
@@ -47,7 +48,7 @@ func oneLowDisk(t *testing.T, other string) LowDisks {
 		}
 		return "low", true
 	}
-	return LowDisks{"low": true}
+	return LowDisks{"low": "/low"}
 }
 
 func TestCopiesLargestListOrderLimitAndOwners(t *testing.T) {
@@ -64,10 +65,10 @@ func TestCopiesLargestListOrderLimitAndOwners(t *testing.T) {
 	rows := []CopyRow{{Path: registered, Owner: "own-worker", Pane: "t90", Source: "/mine", Created: FrictionISO(now.Add(-3 * time.Hour))}}
 	copies := CopiesOnLowDisks(low, []string{dir}, rows, "/p7/.git", now)
 	parents := func(terminal string) string { return map[string]string{"t7": "t1"}[terminal] }
-	lines := LowDiskReport(context.Background(), CopiesDirSize, low, copies, parents, platform.Env{})
+	lines := LowDiskReport(context.Background(), CopiesDirSize, low, "/low", copies, parents, platform.Env{})
 	at := func(n int) string { return filepath.Join(dir, fmt.Sprintf("soho-mutation-%d", n)) }
 	want := []string{
-		largestCopiesHeader,
+		"largest mutation copies on the low disk (all projects):",
 		"  70 B  " + at(7) + "  this project  age=0m  source=/p7  worker=w7  terminal=t7  parent=t1",
 		"  65 B  " + registered + "  this project  age=3h  source=/mine  worker=own-worker  terminal=t90",
 		"  60 B  " + at(6) + "  other project  age=0m  source=/p6  worker=w6  terminal=t6",
@@ -96,7 +97,7 @@ func TestCopiesOnAnotherDiskAndVanishedCopiesStayOut(t *testing.T) {
 		}
 		return CopiesDirSize(ctx, path)
 	}
-	got := strings.Join(LowDiskReport(context.Background(), measure, disks, copies, noParents, platform.Env{}), "\n")
+	got := strings.Join(LowDiskReport(context.Background(), measure, disks, "/low", copies, noParents, platform.Env{}), "\n")
 	if !strings.Contains(got, "  5 B  "+kept+"  ") {
 		t.Fatalf("the copy of the low disk is missing:\n%s", got)
 	}
@@ -144,7 +145,7 @@ func TestCopiesHostileMarkerTextIsEscaped(t *testing.T) {
 	dir := t.TempDir()
 	path := mkCopyFixture(t, dir, "soho-mutation-h", "project=/p\x1b]0;x\a\nsource=/s\x1b[2J\rok\ncreated=x\nworker=w\u202eevil\nterminal=t\x9b1\t2\n", 1)
 	copies := CopiesOnLowDisks(low, []string{dir}, nil, "", time.Now())
-	got := strings.Join(LowDiskReport(context.Background(), CopiesDirSize, low, copies, noParents, platform.Env{}), "\n")
+	got := strings.Join(LowDiskReport(context.Background(), CopiesDirSize, low, "/low", copies, noParents, platform.Env{}), "\n")
 	for _, r := range got {
 		if r != '\n' && (r < 0x20 || r == 0x7f || r >= 0x80 && r < 0xa0 || r == 0x202e) {
 			t.Fatalf("character %U reached the output: %q", r, got)
@@ -230,7 +231,7 @@ func TestCopiesThousandsAfterTheDeadlineAreAllPartial(t *testing.T) {
 	}
 	ctx, cancel := context.WithCancel(context.Background())
 	cancel()
-	got := strings.Join(LowDiskReport(ctx, CopiesDirSize, low, copies, noParents, platform.Env{}), "\n")
+	got := strings.Join(LowDiskReport(ctx, CopiesDirSize, low, "/low", copies, noParents, platform.Env{}), "\n")
 	if strings.Count(got, "size unknown") != LargestCopiesShown || !strings.Contains(got, "3000 of 3000 sizes are partial") || strings.Contains(got, "0 B") {
 		t.Fatalf("unexpected list:\n%s", got)
 	}
@@ -256,30 +257,177 @@ func TestCopiesUnreadableFolderIsPartial(t *testing.T) {
 }
 
 func TestCopiesGoCacheLine(t *testing.T) {
-	low := oneLowDisk(t, "/elsewhere")
+	cache, elsewhere := t.TempDir(), t.TempDir()
+	resolved, err := filepath.EvalSymlinks(elsewhere)
+	if err != nil {
+		t.Fatal(err)
+	}
+	low := oneLowDisk(t, resolved)
 	size := func(bytes int64, whole bool) func(context.Context, string) (int64, bool) {
 		return func(context.Context, string) (int64, bool) { return bytes, whole }
 	}
 	const limit = int64(10) << 30
+	const tail = "; 'go clean -cache' empties it for every project (soho never runs it)"
 	for _, tc := range []struct {
 		name, cache string
 		bytes       int64
 		whole       bool
 		want        string
 	}{
-		{"at-the-limit", "/cache", limit, true, ""},
-		{"over", "/cache", limit + 1, true, "Go build cache: 10.0 GB in /cache; 'go clean -cache' empties it for every project (soho never runs it)"},
-		{"partial-over", "/cache", 2 * limit, false, "Go build cache: at least 20.0 GB in /cache; 'go clean -cache' empties it for every project (soho never runs it)"},
-		{"partial-under", "/cache", limit - 1, false, ""},
-		{"other-disk", "/elsewhere/cache", 2 * limit, true, ""},
+		{"at-the-limit", cache, limit, true, ""},
+		{"over", cache, limit + 1, true, "Go build cache: 10.0 GB in " + cache + tail},
+		{"partial-over", cache, 2 * limit, false, "Go build cache: at least 20.0 GB in " + cache + tail},
+		{"partial-under", cache, limit - 1, false, ""},
+		{"other-disk", elsewhere, 2 * limit, true, ""},
+		{"no-folder", filepath.Join(cache, "none"), 2 * limit, true, ""},
 		{"off", "off", 2 * limit, true, ""},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			got := strings.Join(LowDiskReport(context.Background(), size(tc.bytes, tc.whole), low, nil, noParents, platform.Env{"GOCACHE": tc.cache}), "\n")
+			got := strings.Join(LowDiskReport(context.Background(), size(tc.bytes, tc.whole), low, "/low", nil, noParents, platform.Env{"GOCACHE": tc.cache}), "\n")
 			if got != tc.want {
 				t.Fatalf("got %q, want %q", got, tc.want)
 			}
 		})
+	}
+}
+
+// The cache is measured where its links lead, and named as Go gives it. A
+// sparse file has the size without using the disk.
+func TestCopiesGoCacheBehindALink(t *testing.T) {
+	low := oneLowDisk(t, "")
+	root := t.TempDir()
+	real := filepath.Join(root, "real")
+	if err := os.MkdirAll(filepath.Join(real, "go-build"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range []string{filepath.Join(real, "data"), filepath.Join(real, "go-build", "data")} {
+		if err := os.WriteFile(path, nil, 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Truncate(path, GoCacheWarnBytes+1); err != nil {
+			t.Skipf("no sparse file here: %v", err)
+		}
+	}
+	link := filepath.Join(root, "link")
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	for name, tc := range map[string]struct{ cache, size string }{
+		"the folder is a link":   {link, "20.0 GB"},
+		"a parent folder is one": {filepath.Join(link, "go-build"), "10.0 GB"},
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := strings.Join(LowDiskReport(context.Background(), CopiesDirSize, low, "/low", nil, noParents, platform.Env{"GOCACHE": tc.cache}), "\n")
+			if !strings.HasPrefix(got, "Go build cache: "+tc.size+" in "+tc.cache+"; ") {
+				t.Fatalf("line = %q", got)
+			}
+		})
+	}
+	// The copies keep the walk that does not follow a link.
+	copies := []ListedCopy{{Path: link}}
+	if got := strings.Join(LowDiskReport(context.Background(), CopiesDirSize, low, "/low", copies, noParents, platform.Env{}), "\n"); !strings.Contains(got, "\n  0 B  "+link+"  ") {
+		t.Fatalf("a linked copy changed: %q", got)
+	}
+}
+
+// The two keys decide the list as the documentation of the pressure warning
+// says: under the percent and under the floor, 0 turns the percent (and with
+// it the list) or the floor off, and an invalid value is the default 15 / 20.
+func TestCopiesLowDisksFollowTheKeys(t *testing.T) {
+	const gib = int64(1) << 30
+	type disk struct{ free, total int64 }
+	low, high := disk{10 * gib, 1000 * gib}, disk{500 * gib, 1000 * gib}
+	for _, tc := range []struct {
+		name, percent, floor string
+		state, copies        disk
+		want                 string
+	}{
+		{"defaults, low", "", "", low, high, "state"},
+		{"defaults, high", "", "", high, high, ""},
+		{"only the disk of the copies", "", "", high, low, "copies"},
+		{"both", "", "", low, low, "copies state"},
+		{"percent 0", "0", "", low, low, ""},
+		{"percent 0 and floor 0", "0", "0", low, low, ""},
+		{"percent over the default", "60", "600", high, disk{700 * gib, 1000 * gib}, "state"},
+		{"percent under the default", "1", "", low, low, ""},
+		{"floor 0", "", "0", disk{100 * gib, 1000 * gib}, high, "state"},
+		{"floor under the free space", "", "9", low, high, ""},
+		{"floor at the free space", "", "10", low, high, ""},
+		{"floor over the free space", "", "11", low, high, "state"},
+		{"invalid percent, low", "x", "", low, high, "state"},
+		{"invalid percent, over the default", "x", "0", disk{150 * gib, 1000 * gib}, high, ""},
+		{"negative percent", "-1", "", low, high, "state"},
+		{"invalid floor, over the default", "", "x", disk{20 * gib, 1000 * gib}, high, ""},
+		{"invalid floor, under the default", "", "x", disk{19 * gib, 1000 * gib}, high, "state"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			state, copies := t.TempDir(), t.TempDir()
+			disks := map[string]disk{state: tc.state, copies: tc.copies}
+			oldDevice, oldFree := platform.DiskDevice, platform.DiskFree
+			t.Cleanup(func() { platform.DiskDevice, platform.DiskFree = oldDevice, oldFree })
+			names := map[string]string{state: "state", copies: "copies"}
+			platform.DiskDevice = func(path string) (string, bool) { return names[path], names[path] != "" }
+			platform.DiskFree = func(path string) (int64, int64, bool) { return disks[path].free, disks[path].total, true }
+			ctx := &Config{Entries: map[string]ConfigEntry{"copies_dir": {Value: copies}}}
+			for key, value := range map[string]string{"pressure_disk_free_percent": tc.percent, "pressure_disk_free_min_gb": tc.floor} {
+				if value != "" {
+					ctx.Entries[key] = ConfigEntry{Value: value}
+				}
+			}
+			got := []string{}
+			for device, folder := range CopiesLowDisks(ctx, platform.Env{}, state) {
+				if names[folder] != device {
+					t.Errorf("disk %s has the folder %s", device, folder)
+				}
+				got = append(got, device)
+			}
+			sort.Strings(got)
+			if strings.Join(got, " ") != tc.want {
+				t.Fatalf("low disks = %q, want %q", got, tc.want)
+			}
+		})
+	}
+}
+
+func TestCopiesListHeaderNamesTheOtherDisk(t *testing.T) {
+	old := platform.DiskDevice
+	t.Cleanup(func() { platform.DiskDevice = old })
+	platform.DiskDevice = func(path string) (string, bool) { return path, true }
+	for _, tc := range []struct {
+		low  LowDisks
+		want string
+	}{
+		{LowDisks{"/state": "/state"}, "largest mutation copies on the low disk (all projects):"},
+		{LowDisks{"/copies": "/copies"}, "largest mutation copies on the low disk of /copies (all projects):"},
+		{LowDisks{"/state": "/state", "/copies": "/copies"}, "largest mutation copies on the low disks, with the one of /copies (all projects):"},
+	} {
+		if got := tc.low.header("/state"); got != tc.want {
+			t.Errorf("header = %q, want %q", got, tc.want)
+		}
+	}
+}
+
+func TestCopiesMarkerValueIsOneField(t *testing.T) {
+	head := "project=/p/.git\nsource=/s  worker=alice  terminal=t1\ncreated=x\n"
+	path := mkCopyFixture(t, t.TempDir(), "soho-mutation-a", head+"worker=bob\nterminal=t2\n", 1)
+	if got, want := ReadCopyOwner(path, nil).Fields(), `source="/s  worker=alice  terminal=t1"  worker=bob  terminal=t2  project=/p/.git`; got != want {
+		t.Fatalf("fields = %s, want %s", got, want)
+	}
+	for value, want := range map[string]string{
+		"/a/b":        "/a/b",
+		"/a b":        `"/a b"`,
+		`a"b`:         `"a\"b"`,
+		"a \x1b[2J\r": `"a \x1b[2J\r"`,
+		"a \u202eb":   `"a \u202eb"`,
+	} {
+		if got := MarkerField(value); got != want {
+			t.Errorf("field %q = %s, want %s", value, got, want)
+		}
+	}
+	// An empty value makes the whole marker invalid: nothing is known.
+	path = mkCopyFixture(t, t.TempDir(), "soho-mutation-b", "project=/p/.git\nsource=/s\ncreated=x\nworker=\n", 1)
+	if got := ReadCopyOwner(path, nil).Fields(); got != "source=unknown  worker=unknown  terminal=unknown" {
+		t.Fatalf("fields of an empty value = %q", got)
 	}
 }
 

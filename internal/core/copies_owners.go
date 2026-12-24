@@ -22,7 +22,7 @@ const LargestCopiesShown = 5
 const GoCacheWarnBytes = int64(10) << 30
 
 const (
-	largestCopiesHeader = "largest mutation copies on the low disk (all projects):"
+	largestCopiesHeader = "largest mutation copies on the low disk%s (all projects):"
 	largestCopiesFooter = "soho does not remove a copy of another project: ask its owner, or check it and remove it by hand"
 )
 
@@ -39,6 +39,15 @@ func PrintableText(value string) string {
 		out.WriteString(quoted[1 : len(quoted)-1])
 	}
 	return out.String()
+}
+
+// MarkerField is PrintableText for a value that shares its line with others:
+// one with a space or a quote is quoted, so that it cannot look like two.
+func MarkerField(value string) string {
+	if strings.ContainsAny(value, ` "`) {
+		return strconv.Quote(value)
+	}
+	return PrintableText(value)
 }
 
 // CopyReleaseCommand is the command that releases the copy at path, ready to
@@ -98,7 +107,7 @@ func (o CopyOwner) Fields() string {
 		if value == "" {
 			return "unknown"
 		}
-		return PrintableText(value)
+		return MarkerField(value)
 	}
 	text := fmt.Sprintf("source=%s  worker=%s  terminal=%s", show(o.Source), show(o.Worker), show(o.Terminal))
 	if o.Parent != "" {
@@ -135,13 +144,35 @@ func CopyParents(env platform.Env, svc transport.Services) func(string) string {
 }
 
 // LowDisks is the devices, among the ones of the state folder and of the
-// copies folder, that are under the warning limit of disk space.
-type LowDisks map[string]bool
+// copies folder, that are under the warning limit of disk space, each with
+// that folder.
+type LowDisks map[string]string
 
 // Holds reports whether path is on one of the devices.
 func (d LowDisks) Holds(path string) bool {
 	device, ok := platform.DiskDevice(path)
-	return ok && d[device]
+	return ok && d[device] != ""
+}
+
+// header is the first line of the list. It names every low disk but the one
+// of pressureFolder, which the pressure line of the same command names.
+func (d LowDisks) header(pressureFolder string) string {
+	pressureDevice, _ := CopiesDevice(pressureFolder)
+	folders := []string{}
+	for device, folder := range d {
+		if device != pressureDevice {
+			folders = append(folders, PrintableText(folder))
+		}
+	}
+	sort.Strings(folders)
+	named := ""
+	if len(folders) > 0 {
+		named = " of " + strings.Join(folders, " and of ")
+		if len(folders) < len(d) {
+			named = "s, with the one" + named
+		}
+	}
+	return fmt.Sprintf(largestCopiesHeader, named)
 }
 
 // CopiesLowDisks applies the limits of the pressure warning. It prints
@@ -170,7 +201,7 @@ func CopiesLowDisks(ctx *Config, env platform.Env, stateDir string) LowDisks {
 		}
 		sampled[device] = true
 		if free, total, ok := platform.DiskFree(folder); ok && total > 0 && DiskUnderPressure(free, free*100/total, limit, floor) {
-			low[device] = true
+			low[device] = folder
 		}
 	}
 	return low
@@ -240,14 +271,18 @@ func SameCopyProject(marker, current string) bool {
 // LowDiskReport measures the copies and the Go build cache together, under
 // the deadline of ctx, and returns the lines to print. The sizes are left in
 // copies. No copy gives no list; a cache on another disk, not over the limit,
-// or not proved over it, gives no line.
-func LowDiskReport(ctx context.Context, measure func(context.Context, string) (int64, bool), low LowDisks, copies []ListedCopy, parents func(string) string, env platform.Env) []string {
+// or not proved over it, gives no line. pressureFolder is the folder whose
+// disk the pressure line of the command names.
+func LowDiskReport(ctx context.Context, measure func(context.Context, string) (int64, bool), low LowDisks, pressureFolder string, copies []ListedCopy, parents func(string) string, env platform.Env) []string {
 	cache := GoCacheDir(env)
-	if cache != "" && !low.Holds(cache) {
-		cache = ""
+	// The walk does not follow a link at its root, so it gets the folder that
+	// a linked cache leads to.
+	resolved, err := filepath.EvalSymlinks(cache)
+	if cache == "" || err != nil || !low.Holds(resolved) {
+		resolved = ""
 	}
 	// The cache goes first, so that many copies do not take its time.
-	paths := []string{cache}
+	paths := []string{resolved}
 	for _, entry := range copies {
 		paths = append(paths, entry.Path)
 	}
@@ -259,14 +294,14 @@ func LowDiskReport(ctx context.Context, measure func(context.Context, string) (i
 		}
 		copies[i-1].Size = size
 	})
-	lines := largestCopiesLines(copies, parents)
+	lines := largestCopiesLines(low.header(pressureFolder), copies, parents)
 	if cacheSize.Bytes > GoCacheWarnBytes {
 		lines = append(lines, fmt.Sprintf("Go build cache: %s in %s; 'go clean -cache' empties it for every project (soho never runs it)", cacheSize, PrintableText(cache)))
 	}
 	return lines
 }
 
-func largestCopiesLines(copies []ListedCopy, parents func(string) string) []string {
+func largestCopiesLines(header string, copies []ListedCopy, parents func(string) string) []string {
 	present := make([]ListedCopy, 0, len(copies))
 	partial := 0
 	for _, entry := range copies {
@@ -292,7 +327,7 @@ func largestCopiesLines(copies []ListedCopy, parents func(string) string) []stri
 		}
 		return a.Path < b.Path
 	})
-	lines := []string{largestCopiesHeader}
+	lines := []string{header}
 	for _, entry := range present[:min(LargestCopiesShown, len(present))] {
 		label := "other project"
 		owner := ReadCopyOwner(entry.Path, entry.Row)

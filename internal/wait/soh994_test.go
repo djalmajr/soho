@@ -168,3 +168,17 @@ func TestSoh994QueuedCopyWarns(t *testing.T) {
 		t.Fatalf("stderr=%q; want one warning for the queued copy", stderr)
 	}
 }
+
+// A wait that warned about nothing keeps no marker: a copy that grew past the
+// limit is still named by the next wait on the same report.
+func TestSoh994NoWarningLeavesNoMarker(t *testing.T) {
+	sizes := map[string]soh994Size{"c": {soh994Limit, true}}
+	m, _ := soh994Fixture(t, sizes, map[string]string{"c": "worker"})
+	if _, stderr, _ := m.run(t); len(soh994Lines(stderr)) != 0 {
+		t.Fatalf("a copy at the limit warned: %q", stderr)
+	}
+	sizes["c"] = soh994Size{soh994Limit + 1, true}
+	if _, stderr, _ := m.run(t); len(soh994Lines(stderr)) != 1 {
+		t.Fatalf("the grown copy was not named: %q", stderr)
+	}
+}

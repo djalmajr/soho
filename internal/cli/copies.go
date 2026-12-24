@@ -18,6 +18,7 @@ import (
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/doctor"
+	"github.com/djalmajr/soho/internal/hcbackend"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
@@ -1633,6 +1634,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 	candidates := []gcCandidate{}
 	unverifiedCopies := []gcCandidate{}
 	ownedLines := []string{}
+	holders := gcTerminals{env: env, known: map[string]*callerTerminal{}}
 	inUseCount := 0
 	for _, row := range rows {
 		rowState, ownerState := copyRowOwnerState(row, sd, env, listed)
@@ -1660,7 +1662,7 @@ func cmdGc(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
 				// No size measure.
 				inUseCount++
 			} else if row.Owner == "-" {
-				ownedLines = append(ownedLines, fmt.Sprintf("kept %s (its terminal %s is live; from that terminal: %s)", core.PrintableText(row.Path), core.PrintableText(row.Pane), core.CopyReleaseCommand(row.Path)))
+				ownedLines = append(ownedLines, gcOwnedLine(row, holders.terminal(row.Pane)))
 			}
 		}
 		// the other owned lines are never touched
@@ -2468,7 +2470,7 @@ func copyOrigin(copyPath, current string) string {
 	if current != "" && sameOriginProject(project, current) {
 		return originThisProject
 	}
-	return originOtherProject + core.PrintableText(source)
+	return originOtherProject + core.MarkerField(source)
 }
 
 func sameOriginProject(marker, current string) bool {
@@ -2579,7 +2581,7 @@ func markerTerminalHolds(terminal string, env platform.Env, svc transport.Servic
 		return ""
 	}
 	state := terminalOwnership(svc, terminal)
-	terminal = core.PrintableText(terminal)
+	terminal = core.MarkerField(terminal)
 	switch state {
 	case terminalLive:
 		return "; its terminal " + terminal + " is live"
@@ -2798,6 +2800,42 @@ func (m *gcMeasure) copies(paths []string, consume func(int, core.CopySize)) {
 	})
 }
 
+// gcTerminals reads each terminal that a line names once.
+type gcTerminals struct {
+	env   platform.Env
+	known map[string]*callerTerminal
+}
+
+// terminal is the address with its creation time, or nil when it cannot be
+// read.
+func (g gcTerminals) terminal(address string) *callerTerminal {
+	if read, ok := g.known[address]; ok {
+		return read
+	}
+	var read *callerTerminal
+	if info, err := hcbackend.Inspect(g.env, address); err == nil && info.CreatedMS > 0 {
+		read = &callerTerminal{address: info.Address, createdMS: info.CreatedMS}
+	}
+	g.known[address] = read
+	return read
+}
+
+// gcOwnedLine is the line of a copy without a worker whose terminal address
+// is live. The release command is for the terminal that registered the copy,
+// by the rule of copies release itself: when that rule refuses the live
+// terminal, the line gives no command. A terminal whose creation cannot be
+// read proves nothing against the copy, and the command checks it again.
+func gcOwnedLine(row core.CopyRow, holder *callerTerminal) string {
+	path, address := core.PrintableText(row.Path), core.PrintableText(row.Pane)
+	if holder == nil || holder.registered(row) {
+		return fmt.Sprintf("kept %s (its terminal %s is live; from that terminal: %s)", path, address, core.CopyReleaseCommand(row.Path))
+	}
+	if _, err := time.Parse(copiesTimeLayout, row.Created); err != nil {
+		return fmt.Sprintf("kept %s (its terminal %s is live, but its line has no valid date, so soho cannot tell whether that terminal made it)", path, address)
+	}
+	return fmt.Sprintf("kept %s (its terminal address %s now belongs to a newer terminal)", path, address)
+}
+
 // gcLowDiskLines is what gc adds while a disk of the state folder or of the
 // copies is under the warning limit: the largest copies of all projects with
 // their owners, and the Go build cache. It removes nothing.
@@ -2808,7 +2846,7 @@ func gcLowDiskLines(ctx *core.Config, sd string, rows []core.CopyRow, env platfo
 	}
 	project, _ := gitCommonDirResolved(cwd, env)
 	copies := core.CopiesOnLowDisks(low, mutationCopyScanDirs(env, cwd), rows, project, now)
-	lines := core.LowDiskReport(sizes.deadline(), copyMeasure, low, copies, parents, env)
+	lines := core.LowDiskReport(sizes.deadline(), copyMeasure, low, sd, copies, parents, env)
 	for _, entry := range copies {
 		sizes.known[entry.Path] = entry.Size
 	}

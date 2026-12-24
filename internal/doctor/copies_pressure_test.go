@@ -221,7 +221,11 @@ func TestDoctorCopiesGoCacheOnlyUnderPressure(t *testing.T) {
 	for _, free := range []int64{1, 50} {
 		t.Run(fmt.Sprintf("free=%d", free), func(t *testing.T) {
 			env, cwd := paneContextFixture(t, doctorFootprintRules())
-			parent, cache := t.TempDir(), t.TempDir()
+			parent := t.TempDir()
+			cache, err := filepath.EvalSymlinks(t.TempDir())
+			if err != nil {
+				t.Fatal(err)
+			}
 			env["TMPDIR"], env["SOHO_COPIES_DIR"], env["HERDR_WORKSPACE_ID"] = parent, parent, "ws"
 			env["SOHO_PRESSURE_DISK_FREE_MIN_GB"] = "0"
 			env["GOCACHE"] = cache
@@ -257,6 +261,40 @@ func TestDoctorCopiesGoCacheOnlyUnderPressure(t *testing.T) {
 				if !strings.Contains(got, want) {
 					t.Errorf("%q is missing in:\n%s", want, got)
 				}
+			}
+		})
+	}
+}
+
+// SOH-994: a size that was not read to its end counts as a copy, never in the
+// total, with and without pressure.
+func TestDoctorCopiesPartialSizeStaysOutOfTheTotal(t *testing.T) {
+	for _, free := range []int64{1, 50} {
+		t.Run(fmt.Sprintf("free=%d", free), func(t *testing.T) {
+			env, cwd := paneContextFixture(t, doctorFootprintRules())
+			parent := t.TempDir()
+			env["TMPDIR"], env["SOHO_COPIES_DIR"], env["HERDR_WORKSPACE_ID"] = parent, parent, "ws"
+			env["SOHO_PRESSURE_DISK_FREE_MIN_GB"], env["GOCACHE"] = "0", "off"
+			for _, name := range []string{"soho-mutation-whole", "soho-mutation-partial"} {
+				if err := os.Mkdir(filepath.Join(parent, name), 0700); err != nil {
+					t.Fatal(err)
+				}
+			}
+			oldDisk, oldDevice, oldSize := platform.DiskFree, platform.DiskDevice, doctorCopiesSize
+			t.Cleanup(func() { platform.DiskFree, platform.DiskDevice, doctorCopiesSize = oldDisk, oldDevice, oldSize })
+			platform.DiskFree = func(string) (int64, int64, bool) { return free, 100, true }
+			platform.DiskDevice = func(string) (string, bool) { return "copy", true }
+			doctorCopiesSize = func(_ context.Context, path string) (int64, bool) {
+				if filepath.Base(path) == "soho-mutation-partial" {
+					return 5 << 30, false
+				}
+				return 2 << 30, true
+			}
+			cfg := core.LoadConfig(env, cwd)
+			var out bytes.Buffer
+			doctorCopiesPressure(&cfg, env, cwd, &Say{Out: &out})
+			if !strings.Contains(out.String(), "  2 unregistered mutation copies, 2 GB total") {
+				t.Fatalf("the total is not the whole sizes only:\n%s", out.String())
 			}
 		})
 	}

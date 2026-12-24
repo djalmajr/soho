@@ -44,7 +44,7 @@ func doctorCopiesPressure(ctx *core.Config, env platform.Env, cwd string, s *Say
 	measured := map[string]core.CopySize{}
 	if low := core.CopiesLowDisks(ctx, env, stateDir); len(low) > 0 {
 		copies := core.CopiesOnLowDisks(low, dirs, rows, doctorCopiesProject(env, cwd), now)
-		for _, line := range core.LowDiskReport(deadline, doctorCopiesSize, low, copies, core.CopyParents(env, svc), env) {
+		for _, line := range core.LowDiskReport(deadline, doctorCopiesSize, low, parent, copies, core.CopyParents(env, svc), env) {
 			fmt.Fprintf(s.Out, "  %s\n", line)
 		}
 		for _, entry := range copies {

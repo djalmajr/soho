@@ -33,7 +33,7 @@ func soh994Marker(t *testing.T, copyPath, project, source, worker, terminal stri
 	}
 }
 
-func TestGcLowDiskListsLargestCopiesWithOwners(t *testing.T) {
+func TestSoh994GcLowDiskListsLargestCopiesWithOwners(t *testing.T) {
 	for _, argv := range [][]string{{"gc"}, {"gc", "--yes"}} {
 		t.Run(strings.Join(argv, " "), func(t *testing.T) {
 			f := gcEmptyFixture(t)
@@ -73,7 +73,7 @@ func TestGcLowDiskListsLargestCopiesWithOwners(t *testing.T) {
 }
 
 // Without pressure nothing is added, even with a large Go cache.
-func TestGcWithoutPressurePrintsNoListAndNoGoCache(t *testing.T) {
+func TestSoh994GcWithoutPressurePrintsNoListAndNoGoCache(t *testing.T) {
 	f := gcEmptyFixture(t)
 	other := mkOldUnregCopy(t, f.tmp, "soho-mutation-other", 40)
 	soh994Marker(t, other, "/other/.git", "/other", "bob", "t7")
@@ -93,7 +93,7 @@ func TestGcWithoutPressurePrintsNoListAndNoGoCache(t *testing.T) {
 	}
 }
 
-func TestGcLowDiskNamesTheGoCache(t *testing.T) {
+func TestSoh994GcLowDiskNamesTheGoCache(t *testing.T) {
 	f := gcEmptyFixture(t)
 	soh994LowDisk(t, f)
 	f.env["GOCACHE"] = f.home
@@ -107,7 +107,7 @@ func TestGcLowDiskNamesTheGoCache(t *testing.T) {
 
 // All the walks of one gc share one deadline, and what they did not read is
 // said to be partial everywhere: the list, the line and the total.
-func TestGcOneDeadlineAndPartialSizes(t *testing.T) {
+func TestSoh994GcOneDeadlineAndPartialSizes(t *testing.T) {
 	f, paths := gcStreamFixture(t, 6, 0)
 	soh994LowDisk(t, f)
 	oldMeasure, oldTimeout := copyMeasure, copySizeTimeout
@@ -151,7 +151,7 @@ func TestGcOneDeadlineAndPartialSizes(t *testing.T) {
 	}
 }
 
-func TestCopiesSizerTimeIsSharedByTheCommand(t *testing.T) {
+func TestSoh994CopiesSizerTimeIsSharedByTheCommand(t *testing.T) {
 	oldMeasure, oldTimeout := copyMeasure, copySizeTimeout
 	copySizeTimeout = 50 * time.Millisecond
 	copyMeasure = func(ctx context.Context, _ string) (int64, bool) {
@@ -168,7 +168,7 @@ func TestCopiesSizerTimeIsSharedByTheCommand(t *testing.T) {
 	}
 }
 
-func TestGcVerboseEscapesMarkerText(t *testing.T) {
+func TestSoh994GcVerboseEscapesMarkerText(t *testing.T) {
 	f := gcEmptyFixture(t)
 	other := mkOldUnregCopy(t, f.tmp, "soho-mutation-other", 40)
 	soh994Marker(t, other, "/other/.git", "/o\x1b[2J", "b\rob", "t\a7")
@@ -199,7 +199,7 @@ func soh994Terminal(t *testing.T, f *copiesFixture, pid int, createdMS int64) {
 // soh994Boot is close to the start of this test process.
 var soh994Boot = time.Now().UnixMilli()
 
-func TestCopiesReleaseByTheTerminalOfTheOrchestrator(t *testing.T) {
+func TestSoh994CopiesReleaseByTheTerminalOfTheOrchestrator(t *testing.T) {
 	created := soh994Boot - 2000
 	const today = "copies release: caller must be a copy owner; orchestrators use soho release <agent> or soho gc"
 	for _, tc := range []struct {
@@ -269,6 +269,43 @@ func TestCopiesReleaseByTheTerminalOfTheOrchestrator(t *testing.T) {
 			}
 			if code != 2 || out != "" || !strings.Contains(errOut, tc.want) || err != nil || len(f.copiesRows(t)) != before {
 				t.Fatalf("code=%d out=%q err=%q stat=%v rows=%v; want a refusal with %q", code, out, errOut, err, f.copiesRows(t), tc.want)
+			}
+		})
+	}
+}
+
+// gc gives the release command only when the live terminal can be the one
+// that registered the copy, by the rule of the release itself.
+func TestSoh994GcOwnedLineFollowsTheReleaseRule(t *testing.T) {
+	created := soh994Boot - 2000
+	const newer, undated, command = "now belongs to a newer terminal)", "has no valid date", "from that terminal: soho copies release "
+	for _, tc := range []struct{ name, created, want string }{
+		{"in the second of the creation", core.FrictionISO(time.UnixMilli(created)), command},
+		{"one second older", core.FrictionISO(time.UnixMilli(created - 1000)), newer},
+		{"without a date", "-", undated},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := gcEmptyFixture(t)
+			soh994Terminal(t, f, os.Getpid(), created)
+			f.env["SOHO_REGISTRY_DIR"] = f.stateDir(t)
+			rows := []core.CopyRow{}
+			for _, name := range []string{"one", "two"} {
+				path := filepath.Join(f.tmp, name)
+				writeFileAt(t, filepath.Join(path, "data"), "payload", platform.Now())
+				rows = append(rows, core.CopyRow{Path: path, Owner: "-", Pane: "p-worker", Created: tc.created, Source: "-", Origin: "add"})
+			}
+			f.writeCopies(t, rows)
+			code, out, errOut := f.run(t, f.env, "gc")
+			if code != 0 || errOut != "" || strings.Count(out, tc.want) != 2 || strings.Contains(out, command) != (tc.want == command) {
+				t.Fatalf("code=%d err=%q out=%q; want %q for both copies", code, errOut, out, tc.want)
+			}
+			// The release agrees with the line.
+			wantCode := 2
+			if tc.want == command {
+				wantCode = 0
+			}
+			if code, _, errOut := f.run(t, f.env, "copies", "release", rows[0].Path); code != wantCode {
+				t.Fatalf("release: code=%d err=%q; want %d", code, errOut, wantCode)
 			}
 		})
 	}

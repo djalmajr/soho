@@ -118,7 +118,7 @@ func TestMutationCopyDestWarningUsesCallerConfig(t *testing.T) {
 		t.Run(mode, func(t *testing.T) {
 			f := gcEmptyFixture(t)
 			f.writeRoster(t, copiesRosterRow("worker", "p-worker"))
-			source := filepath.Join(f.root, "other source")
+			source := filepath.Join(f.root, "other-source")
 			if err := os.Mkdir(source, 0o700); err != nil {
 				t.Fatal(err)
 			}
