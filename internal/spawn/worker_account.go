@@ -33,7 +33,7 @@ const (
 // assistant uses without the variable. Claude has none here: it keeps its
 // account file beside ~/.claude without the variable and inside the folder
 // with it, so ~/.claude given in full is another account. The one of fx is not
-// known to soho.
+// known to soho. omp has its own folder (accountStandard).
 var workerAccountVariables = []struct {
 	name     string
 	kinds    []string
@@ -52,6 +52,20 @@ var workerAccountVariables = []struct {
 	{"USERPROFILE", nil, "."},
 }
 
+// accountStandard is the folder below the home that kind uses without the
+// variable, or "" when soho does not know it.
+func accountStandard(name, kind string) string {
+	if kind == "omp" && name == "PI_CODING_AGENT_DIR" {
+		return ".omp/agent"
+	}
+	for _, variable := range workerAccountVariables {
+		if variable.name == name {
+			return variable.standard
+		}
+	}
+	return ""
+}
+
 // accountVariablesOf names the variables that a worker of kind reads.
 func accountVariablesOf(kind string) []string {
 	var names []string
@@ -66,12 +80,12 @@ func accountVariablesOf(kind string) []string {
 type accountState int
 
 const (
-	// accountOpen: no channel sent the variable and soho does not know what the
-	// worker got. The login shell may set it, and HOME is the one of Core.
+	// accountOpen: soho does not know what the worker got. The login shell may
+	// set it, Core did not answer, or it is HOME, which is the one of Core.
 	accountOpen       accountState = iota
-	accountFolder                  // a channel sent the recorded folder
+	accountFolder                  // a channel or Core gave the recorded folder
 	accountAbsent                  // nothing sent it, or --env-drop removed it
-	accountUnrecorded              // a channel sent a value the row does not keep
+	accountUnrecorded              // it got a value the row does not keep
 )
 
 type accountEntry struct {
@@ -86,7 +100,7 @@ type WorkerAccount struct {
 	entries map[string]accountEntry
 }
 
-// Chosen reports whether a channel chose an account folder for the worker.
+// Chosen reports whether a channel or Core chose an account folder for the worker.
 func (a WorkerAccount) Chosen() bool {
 	for _, entry := range a.entries {
 		if entry.state != accountAbsent {
@@ -179,17 +193,23 @@ func accountNames[M ~map[string]string](values M, goos string) M {
 	return out
 }
 
-// openingAccount is what a worker of kind gets from this request. It compares
-// with a start that no channel touches, never with the caller: native Core
-// starts the worker from its own environment and passes nothing of the
-// caller's, so a variable that only the caller has does not reach the worker.
+// openingAccount is what a worker of kind gets from this request, never what
+// the caller has: native Core starts the worker from its own environment and
+// passes nothing of the caller's.
 //
 // A channel is config_dir, the jail, --env-from, worker.env or the launch
-// profile. Without one, a variable that kind reads is absent, except where
-// soho cannot know: the login shell may set it, and HOME and USERPROFILE are
-// the ones Core has. A variable of another kind is kept only when a channel
-// sent it. On the legacy transport no channel applies and the worker gets the
-// caller's values.
+// profile. For the variables that kind reads and no channel sent or dropped,
+// soho asks Core: a folder there counts as one that a channel sent, and an
+// absent or empty one as absent. Without an answer the variable stays out, as
+// do HOME and USERPROFILE, which are always the ones of Core.
+//
+// The profile of a login shell runs after Core and the channels and can
+// change every one of them; only a dropped name is certain, because the drop
+// comes after it. There a sent value is not kept, and one that nothing sent
+// stays out.
+//
+// A variable of another kind is kept only when a channel sent it. On the
+// legacy transport no channel applies and the worker gets the caller's values.
 func openingAccount(o *spawnOptions, kind string, env platform.Env) WorkerAccount {
 	goos := platform.Current()
 	caller := accountNames(env, goos)
@@ -202,15 +222,36 @@ func openingAccount(o *spawnOptions, kind string, env platform.Env) WorkerAccoun
 		sent = configDirOverrides(*o, kind, preSpawnEnvOverrides(&channels))
 	}
 	reads := accountVariablesOf(kind)
+	// A private folder that soho makes for each launch, never a chosen account.
+	private := func(name string) bool { return name == "FX_HOME" && kind == "fx" && o.mcp == "none" }
+	jailed := func(name string) bool { return native && name == claudeConfigDirEnv && o.aiJail != "" }
+	var inherited []string // what the worker gets from Core
+	for _, name := range reads {
+		_, given := sent[name]
+		if native && o.loginShell == "" && accountStandard(name, kind) != "." && !given && !private(name) && !jailed(name) && !envDropRemoves(o.envDrop, name, goos) {
+			inherited = append(inherited, name)
+		}
+	}
 	account := WorkerAccount{known: true, entries: map[string]accountEntry{}}
 	for _, variable := range workerAccountVariables {
 		name, value := variable.name, sent[variable.name]
-		if native && name == claudeConfigDirEnv && o.aiJail != "" {
+		if private(name) {
+			continue
+		}
+		if jailed(name) {
 			value = o.aiJail
 		}
-		if name == "FX_HOME" && kind == "fx" && o.mcp == "none" {
-			// A private folder that soho makes for each launch, never a
-			// chosen account.
+		if slices.Contains(inherited, name) {
+			core, answered := o.coreAccountValue(env, inherited, name)
+			switch {
+			case !answered:
+			case core == "":
+				account.entries[name] = accountEntry{state: accountAbsent}
+			case coreFolderKept(core):
+				account.entries[name] = accountEntry{accountFolder, core}
+			default:
+				account.entries[name] = accountEntry{state: accountUnrecorded}
+			}
 			continue
 		}
 		read, home := slices.Contains(reads, name), variable.standard == "."
@@ -219,6 +260,8 @@ func openingAccount(o *spawnOptions, kind string, env platform.Env) WorkerAccoun
 			if read {
 				account.entries[name] = accountEntry{state: accountAbsent}
 			}
+		case native && o.loginShell != "" && value != "":
+			account.entries[name] = accountEntry{state: accountUnrecorded}
 		case accountFolderKept(value):
 			account.entries[name] = accountEntry{accountFolder, value}
 		case value != "":
@@ -240,27 +283,32 @@ func accountRowMarker(o *spawnOptions, kind string, env platform.Env) string {
 	return openingAccount(o, kind, env).encode()
 }
 
-// accountRequest is the account that a request opens with, and the home that
-// stands for the one of Core.
+// accountRequest is the request whose account a reuse compares, and the home
+// that stands for the one of Core. The account is worked out for the first
+// row that has one, so a request without such a row does not ask Core.
 type accountRequest struct {
-	account WorkerAccount
+	options spawnOptions
+	env     platform.Env
 	home    string
 }
 
-func newAccountRequest(o *spawnOptions, kind string, env platform.Env) accountRequest {
+func newAccountRequest(o *spawnOptions, env platform.Env) accountRequest {
 	caller := accountNames(env, platform.Current())
 	home := caller.Get("HOME")
 	if home == "" {
 		home = caller.Get("USERPROFILE")
 	}
-	return accountRequest{account: openingAccount(o, kind, env), home: home}
+	if o.coreAccount == nil {
+		o.coreAccount = &coreAccountAnswer{} // the row uses the same answer
+	}
+	return accountRequest{options: *o, env: env, home: home}
 }
 
 // matches reports whether the worker of a row has the account the request
 // asks for, in the variables its kind reads. A row without the field matches,
 // as before the field existed. A field that cannot be read, or a value the row
-// does not keep, proves no account and does not match. Two sides that no
-// channel touched match, also through the login shell, where soho cannot know.
+// does not keep, proves no account and does not match. Two sides without a
+// folder match, also where soho does not know what the worker got.
 func (r accountRequest) matches(fields []string, kind string) bool {
 	held, err := RosterWorkerAccount(fields)
 	if err != nil {
@@ -269,16 +317,17 @@ func (r accountRequest) matches(fields []string, kind string) bool {
 	if !held.known {
 		return true
 	}
+	asked := openingAccount(&r.options, kind, r.env)
 	for _, name := range accountVariablesOf(kind) {
-		have, want := held.entries[name], r.account.entries[name]
+		have, want := held.entries[name], asked.entries[name]
 		if have.state == accountUnrecorded || want.state == accountUnrecorded {
 			return false
 		}
 		if have.state != accountFolder && want.state != accountFolder {
 			continue
 		}
-		left := held.folderOf(name, r.home)
-		if left == "" || left != r.account.folderOf(name, r.home) {
+		left := held.folderOf(name, kind, r.home)
+		if left == "" || left != asked.folderOf(name, kind, r.home) {
 			return false
 		}
 	}
@@ -288,31 +337,26 @@ func (r accountRequest) matches(fields []string, kind string) bool {
 // folderOf is the folder that an account uses for one variable, in one
 // spelling: the recorded folder, or the standard one below its home. It is ""
 // when soho does not know the folder.
-func (a WorkerAccount) folderOf(name, coreHome string) string {
+func (a WorkerAccount) folderOf(name, kind, coreHome string) string {
 	entry := a.entries[name]
 	if entry.state == accountFolder {
 		return accountSpelling(entry.folder)
 	}
-	for _, variable := range workerAccountVariables {
-		if variable.name != name || variable.standard == "" {
-			continue
+	standard, home := accountStandard(name, kind), coreHome
+	if standard != "." {
+		if standard == "" || entry.state != accountAbsent {
+			return "" // unknown: no standard folder, a login shell or no answer
 		}
-		home := coreHome
-		if variable.standard != "." {
-			if entry.state != accountAbsent {
-				return "" // the login shell decides
+		for _, homeName := range []string{"USERPROFILE", "HOME"} {
+			if own := a.entries[homeName]; own.state == accountFolder {
+				home = own.folder
 			}
-			for _, homeName := range []string{"USERPROFILE", "HOME"} {
-				if own := a.entries[homeName]; own.state == accountFolder {
-					home = own.folder
-				}
-			}
-		}
-		if home != "" {
-			return accountSpelling(filepath.Join(home, filepath.FromSlash(variable.standard)))
 		}
 	}
-	return ""
+	if home == "" {
+		return ""
+	}
+	return accountSpelling(filepath.Join(home, filepath.FromSlash(standard)))
 }
 
 // accountSpelling is one spelling of a folder: clean, and with its links
@@ -357,7 +401,7 @@ func LiveWorkerAccount(env platform.Env, kind string, fields []string) (platform
 	hasConfigDir = hasConfigDir && configErr == nil && configDir != ""
 	for _, name := range accountVariablesOf(kind) {
 		if account.entries[name].state == accountUnrecorded && !(hasConfigDir && name == configVariable) {
-			return nil, fmt.Errorf("%s was set to a value that is not an absolute path", name)
+			return nil, fmt.Errorf("%s was set to a value that the roster does not keep", name)
 		}
 	}
 	if hasConfigDir {
@@ -422,7 +466,7 @@ func applyReopenAccount(o *spawnOptions, kind string, account WorkerAccount, env
 			// What worker.env says now goes along.
 		case entry.state == accountUnrecorded:
 			if now := values[name]; now == "" || filepath.IsAbs(now) {
-				platform.Die(fmt.Sprintf("reopen: '%s' was opened with %s set to a value that is not an absolute path, so the roster does not keep it and worker.env no longer has it; release the worker and spawn a new one", o.name, name), 2)
+				platform.Die(fmt.Sprintf("reopen: '%s' was opened with %s set to a value that the roster does not keep (not a plain absolute path, or one that the login shell can change), and worker.env does not give the same one for certain; release the worker and spawn a new one", o.name, name), 2)
 			}
 		default:
 			delete(values, name) // no channel had sent it

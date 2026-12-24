@@ -294,7 +294,7 @@ func TestEnvDropCLIReuse(t *testing.T) {
 					t.Fatalf("bare seed spawn: code=%d stdout=%q stderr=%q", code, out, stderr)
 				}
 				line := core.RosterLine(f.sd, "worker")
-				if shape := strings.Split(line, "\t"); len(shape) != 24 || strings.Join(shape[16:], "") != "account:v1:CLAUDE_CONFIG_DIR-" {
+				if shape := strings.Split(line, "\t"); len(shape) != 24 || strings.Join(shape[16:], "") != "account:v1:" {
 					t.Fatalf("ordinary spawn changed the historical row shape: %q", line)
 				}
 				if marked {
@@ -442,6 +442,10 @@ func envDropCLIVerbs(t *testing.T, f *reopenHcFixture) []string {
 	}
 	var verbs []string
 	for _, call := range calls {
+		// The question for the account (SOH-997) only reads Core.
+		if len(call.Argv) == 6 && call.Argv[0] == "exec" && strings.HasPrefix(call.Argv[5], `printf 'soho-account-1\0'; if test -n "${`) {
+			continue
+		}
 		if len(call.Argv) > 0 {
 			verbs = append(verbs, call.Argv[0])
 		}

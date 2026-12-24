@@ -438,7 +438,7 @@ func readoptSettingsFailure(o spawnOptions, row core.ReleasedPane, fields []stri
 	if storedKind != liveKind {
 		return fmt.Sprintf("kind differs (%s vs %s)", storedKind, liveKind)
 	}
-	if !newAccountRequest(&o, storedKind, env).matches(fields, storedKind) {
+	if !newAccountRequest(&o, env).matches(fields, storedKind) {
 		return "account differs"
 	}
 	if len(o.native) > 0 {
