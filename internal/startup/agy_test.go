@@ -388,3 +388,112 @@ func TestAgyTrustStatusWrapAnyWidth(t *testing.T) {
 		t.Fatalf("a status text over the rune bound must not block: %+v", got)
 	}
 }
+
+// TestReadAgyTrust is SOH-955: what the complete block says besides its fixed
+// text. The folder is compared piece by piece at any wrap, and never by its
+// text without spaces.
+func TestReadAgyTrust(t *testing.T) {
+	fixture := readSOH811Fixture(t, "agy-folder-trust.txt")
+	const long = "/work/a folder with spaces/and-a-very-long-directory-name/repo"
+	on := func(shown string) string { return strings.Replace(fixture, "/work/project", shown, 1) }
+	wrap := func(cols int) string {
+		runes, parts := []rune(long), []string{}
+		for len(runes) > cols {
+			// The reader drops the spaces at the end of a line.
+			parts, runes = append(parts, strings.TrimRight(string(runes[:cols]), " ")), runes[cols:]
+		}
+		return strings.Join(append(parts, string(runes)), "\n")
+	}
+	for cols := 6; cols < len(long); cols++ {
+		if block, ok := ReadAgyTrust(on(wrap(cols))); !ok || !block.Names(long) || !block.YesSelected || !block.OwnsFrame(false) {
+			t.Fatalf("wrapped at %d: ok=%t block=%+v", cols, ok, block)
+		}
+	}
+	for _, tc := range []struct {
+		name, screen, folder string
+		names, yes, owns     bool
+	}{
+		{"recorded", fixture, "/work/project", true, true, true},
+		{"wrapped header and question", strings.NewReplacer("Accessing workspace:", "Accessing\nworkspace:", "contents of this", "contents\nof this").Replace(fixture), "/work/project", true, true, true},
+		{"parent", fixture, "/work", false, true, true},
+		{"child", fixture, "/work/project/sub", false, true, true},
+		{"other case", fixture, "/work/Project", false, true, true},
+		{"spaces removed", on("/work/ab"), "/work/a b", false, true, true},
+		{"no folder", strings.Replace(fixture, "Accessing workspace:\n\n/work/project\n", "", 1), "/work/project", false, true, true},
+		{"No selected", strings.NewReplacer("> Yes,", "  Yes,", "  No, exit", "> No, exit").Replace(fixture), "/work/project", true, false, true},
+		{"none selected", strings.Replace(fixture, "> Yes,", "  Yes,", 1), "/work/project", true, false, true},
+		{"composer above", "❯ cat file\n\n" + fixture, "/work/project", true, true, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			block, ok := ReadAgyTrust(tc.screen)
+			if !ok || block.Names(tc.folder) != tc.names || block.YesSelected != tc.yes || block.OwnsFrame(false) != tc.owns {
+				t.Fatalf("ok=%t names=%t yes=%t owns=%t block=%+v", ok, block.Names(tc.folder), block.YesSelected, block.OwnsFrame(false), block)
+			}
+		})
+	}
+	for above, owns := range map[string]bool{
+		"$ agy --mode auto\n": true,
+		"motd\n\nme@host ~ % /opt/bin/agy --mode auto --eff\nort high\n": true,
+		"❯ describe a task\n":                false,
+		"$ agy --mode auto\n\nsome output\n": false,
+		"$ cat legacy.txt\n":                 false,
+	} {
+		if block, ok := ReadAgyTrust(above + fixture); !ok || block.OwnsFrame(true) != owns || block.OwnsFrame(false) {
+			t.Fatalf("above %q: ok=%t owns=%t, want %t only for a shell pane", above, ok, block.OwnsFrame(true), owns)
+		}
+	}
+}
+
+// TestAgyTrustPartial: a piece of the block at the bottom of the frame.
+func TestAgyTrustPartial(t *testing.T) {
+	fixture := readSOH811Fixture(t, "agy-folder-trust.txt")
+	const question = "Do you trust the contents of this project?"
+	clipped := fixture[strings.Index(fixture, question)+len(question):]
+	for _, tc := range []struct {
+		name, screen string
+		want         bool
+	}{
+		{"question only", question + "\n", true},
+		{"drawn to the first option", fixture[:strings.Index(fixture, "  No, exit")], true},
+		{"top clipped", clipped, true},
+		{"option missing", strings.Replace(fixture, "  No, exit\n", "", 1), true},
+		{"unknown line inside", strings.Replace(fixture, "> Yes,", "This is new.\n> Yes,", 1), true},
+		{"complete", fixture, false},
+		{"complete, box rule below", fixture + "────\n", false},
+		{"complete, empty composer below", fixture + "❯\n", false},
+		{"question over a composer", question + "\n\n❯\n", false},
+		{"option missing, over a composer", strings.Replace(fixture, "  No, exit\n", "", 1) + "❯ describe a task\n", false},
+		{"another menu", "Pick a theme\n> Dark\n  Light\n\n  ↑/↓ Navigate · enter Confirm\n", false},
+		{"composer", "❯ describe a task\n", false},
+		{"empty", "", false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AgyTrustPartial(tc.screen); got != tc.want {
+				t.Fatalf("AgyTrustPartial(%q) = %t, want %t", tc.screen, got, tc.want)
+			}
+		})
+	}
+}
+
+func TestAgySigningIn(t *testing.T) {
+	const frame = "Welcome to the Antigravity CLI. You are currently not signed in. Signing in..."
+	for _, tc := range []struct {
+		name, screen string
+		read, want   bool
+	}{
+		{"frame", frame + "\n", true, true},
+		{"wrapped", strings.Replace(frame, "Signing in", "Signing\nin", 1) + "\n", true, true},
+		{"ellipsis and status row", strings.Replace(frame, "...", "…", 1) + "\n   auto · Gemini Hydrogen · medium\n", true, true},
+		{"over a composer", frame + "\n\n❯ describe a task\n", true, false},
+		{"typed in the composer", "❯ signing in...\n", true, false},
+		{"another word", "Designing in...\n", true, false},
+		{"selector", "Welcome to the Antigravity CLI. You are currently not signed in.\nSelect login method:\n> 1. Google OAuth\n", true, false},
+		{"failed reading", frame, false, false},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if got := AgySigningIn(tc.screen, tc.read); got != tc.want {
+				t.Fatalf("AgySigningIn(%q) = %t, want %t", tc.screen, got, tc.want)
+			}
+		})
+	}
+}

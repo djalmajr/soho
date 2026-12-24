@@ -218,7 +218,9 @@ func TestSoh811HcAgyTrustBlocked(t *testing.T) {
 	if !spawnJSONHasField(t, out.String(), `"reason": "workspace-trust"`) {
 		t.Fatalf("missing workspace-trust reason: %s", out)
 	}
-	want := "agy is asking to trust " + cwd + "; open agy once in that folder and accept, then spawn again"
+	// SOH-955: the fixture folder is no repository, so the safe-root rule
+	// refuses it and the next step is the operator's own Enter.
+	want := "agy is asking to trust " + cwd + "; cannot resolve repository common directory, no input was sent; check it with 'hc read t7', accept it with 'hc keys t7 enter', then dispatch"
 	if !strings.Contains(stderr.String(), want) {
 		t.Fatalf("missing next-step line %q: %s", want, stderr)
 	}
