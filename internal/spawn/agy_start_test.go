@@ -1,12 +1,14 @@
 package spawn
 
 import (
+	"cmp"
 	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -21,11 +23,33 @@ import (
 // sequence of screens, and counts the keys that reached a terminal.
 
 const (
-	agyReadyScreen   = "Antigravity CLI\n\n❯ describe a task\n"
 	agySigningScreen = "Welcome to the Antigravity CLI. You are currently not signed in. Signing in...\n"
 	agyBlockedRecord = `{"address":"t7","state":"live","reported":true,"status":{"state":"blocked","msg":"prompt"}}`
+	agyIdleRecord    = `{"address":"t7","state":"live","reported":true,"status":{"state":"idle","app":"agy"}}`
 	agyGoneRecord    = `{"address":"t7","state":"finished"}`
 )
+
+// agyReadyScreen is agy 1.6.4 at its composer, recorded on native Core. It is
+// read when a test asks: this binary also runs as the fake CLIs, in folders
+// where the file is not there.
+func agyReadyScreen() string { return agyRecorded("agy-1.6.4-ready-model.txt") }
+
+func agyRecorded(name string) string {
+	body, err := os.ReadFile(filepath.Join("..", "startup", "testdata", name))
+	if err != nil {
+		panic(err)
+	}
+	return string(body)
+}
+
+// shortAgyWindow makes the stable-screen window short. A test never depends on
+// a reading that must fall inside it: a slow machine only reads less often.
+func shortAgyWindow(t *testing.T) {
+	t.Helper()
+	old := firstRunReadWindow
+	firstRunReadWindow = 150 * time.Millisecond
+	t.Cleanup(func() { firstRunReadWindow = old })
+}
 
 // agyTrustOn is the recorded block with folder in the place of its path.
 func agyTrustOn(t *testing.T, folder string) string {
@@ -69,6 +93,32 @@ func (r agyRun) inputs() (n int) {
 	return n
 }
 
+// reads counts the screen readings on native Core.
+func (r agyRun) reads() (n int) {
+	for _, call := range r.calls {
+		if call.Argv[0] == "read" {
+			n++
+		}
+	}
+	return n
+}
+
+// startTimeout is the --timeout that "herdr agent start" got.
+func (r agyRun) startTimeout(t *testing.T) int {
+	t.Helper()
+	for _, call := range r.calls {
+		if len(call.Argv) > 1 && call.Argv[0] == "agent" && call.Argv[1] == "start" {
+			if at := slices.Index(call.Argv, "--timeout"); at >= 0 {
+				if ms, err := strconv.Atoi(call.Argv[at+1]); err == nil {
+					return ms
+				}
+			}
+		}
+	}
+	t.Fatalf("no agent start with a timeout: %+v", r.calls)
+	return 0
+}
+
 // agyHcFixture is a native Core session whose worker folder is a repository.
 type agyHcFixture struct {
 	cwd, bin, state string
@@ -78,6 +128,7 @@ type agyHcFixture struct {
 
 func newAgyHcFixture(t *testing.T) agyHcFixture {
 	t.Helper()
+	shortAgyWindow(t)
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "reviewer", "agy")
 	agyRepo(t, cwd, bin)
 	return agyHcFixture{cwd: cwd, bin: bin, state: state, env: env, ctx: ctx}
@@ -189,7 +240,7 @@ func TestAgyTrustAcceptedOnce(t *testing.T) {
 			f := newAgyHcFixture(t)
 			question := agyTrustOn(t, f.cwd)
 			// The working start spends one reading in the readiness poll.
-			run := f.spawn(t, []string{question, question, question, agyReadyScreen}, tc.records)
+			run := f.spawn(t, []string{question, question, question, agyReadyScreen()}, tc.records)
 			run.want(t, 0, "ready", 1, 1)
 			if run.entersTo("t7") != 1 {
 				t.Fatalf("the Enter went to another terminal: %+v", run.calls)
@@ -271,7 +322,7 @@ func TestAgyTrustStaysAfterEnter(t *testing.T) {
 func TestAgyTrustNeedsTwoEqualReadings(t *testing.T) {
 	t.Run("the question leaves before the key", func(t *testing.T) {
 		f := newAgyHcFixture(t)
-		f.spawn(t, []string{agyTrustOn(t, f.cwd), agyReadyScreen}, nil).want(t, 0, "ready", 0, 1)
+		f.spawn(t, []string{agyTrustOn(t, f.cwd), agyReadyScreen()}, nil).want(t, 0, "ready", 0, 1)
 	})
 	t.Run("a failed second reading", func(t *testing.T) {
 		f := newAgyHcFixture(t)
@@ -281,10 +332,10 @@ func TestAgyTrustNeedsTwoEqualReadings(t *testing.T) {
 	t.Run("the key follows the reading at once", func(t *testing.T) {
 		f := newAgyHcFixture(t)
 		question := agyTrustOn(t, f.cwd)
-		run := f.spawn(t, []string{question, question, agyReadyScreen}, nil)
+		run := f.spawn(t, []string{question, question, agyReadyScreen()}, nil)
 		run.want(t, 0, "ready", 1, 1)
 		at := slices.IndexFunc(run.calls, func(c fakecli.Call) bool { return c.Argv[0] == "keys" })
-		if at < 2 || run.calls[at-1].Argv[0] != "read" || run.calls[at-2].Argv[0] != "read" {
+		if at < 1 || run.calls[at-1].Argv[0] != "read" || (agyRun{calls: run.calls[:at]}).reads() != 2 {
 			t.Fatalf("calls before the key: %+v", run.calls[:at+1])
 		}
 	})
@@ -295,13 +346,13 @@ func TestAgySigningIn(t *testing.T) {
 	idle := managedCoreRecord("t7", "reviewer", "agy", "idle")
 	t.Run("then ready", func(t *testing.T) {
 		f := newAgyHcFixture(t)
-		run := f.spawn(t, []string{agySigningScreen, agySigningScreen, agyReadyScreen}, []string{agyBlockedRecord, agyBlockedRecord, idle})
+		run := f.spawn(t, []string{agySigningScreen, agySigningScreen, agyReadyScreen()}, []string{agyBlockedRecord, agyBlockedRecord, idle})
 		run.want(t, 0, "ready", 0, 1)
 	})
 	t.Run("then the folder question", func(t *testing.T) {
 		f := newAgyHcFixture(t)
 		question := agyTrustOn(t, f.cwd)
-		f.spawn(t, []string{agySigningScreen, question, question, agySigningScreen, agyReadyScreen}, nil).want(t, 0, "ready", 1, 1)
+		f.spawn(t, []string{agySigningScreen, question, question, agySigningScreen, agyReadyScreen()}, nil).want(t, 0, "ready", 1, 1)
 	})
 	t.Run("until the end", func(t *testing.T) {
 		f := newAgyHcFixture(t)
@@ -315,13 +366,7 @@ func TestAgySigningIn(t *testing.T) {
 		f := newAgyHcFixture(t)
 		run := f.spawn(t, []string{agySignInScreen}, nil, "--timeout", "20000")
 		run.want(t, 7, "blocked_at_startup", 0, 1)
-		reads := 0
-		for _, call := range run.calls {
-			if call.Argv[0] == "read" {
-				reads++
-			}
-		}
-		if reads != 1 {
+		if reads := run.reads(); reads != 1 {
 			t.Fatalf("the selector took %d readings, want 1", reads)
 		}
 	})
@@ -331,8 +376,169 @@ func TestAgySigningIn(t *testing.T) {
 func TestAgyExitAfterEnterLeavesNoRow(t *testing.T) {
 	f := newAgyHcFixture(t)
 	question := agyTrustOn(t, f.cwd)
-	run := f.spawn(t, []string{question, question, "bye\n"}, []string{managedCoreRecord("t7", "reviewer", "agy", "idle"), agyGoneRecord})
+	run := f.spawn(t, []string{question, question, "bye\n"}, []string{agyIdleRecord, agyIdleRecord, agyGoneRecord})
 	run.want(t, 4, "", 1, 0)
+}
+
+// [lifetime] Neither does one that exits before any key, or at the last moment.
+func TestAgyExitLeavesNoRow(t *testing.T) {
+	for _, tc := range []struct {
+		name    string
+		screen  string
+		records []string
+	}{
+		{"at a screen that looks ready", agyReadyScreen(), []string{agyIdleRecord, agyGoneRecord}},
+		{"while it signs in", agySigningScreen, []string{agyBlockedRecord, agyBlockedRecord, agyBlockedRecord, agyGoneRecord}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			newAgyHcFixture(t).spawn(t, []string{tc.screen}, tc.records).want(t, 4, "", 0, 0)
+		})
+	}
+}
+
+// [E5] The recorded screens: the question gets the Enter with Core's own
+// states, and each ready screen ends the start.
+func TestAgyRecordedScreens(t *testing.T) {
+	for _, name := range []string{"early", "model", "placeholder"} {
+		t.Run(name, func(t *testing.T) {
+			f := newAgyHcFixture(t)
+			question := strings.Replace(agyRecorded("agy-1.6.4-trust.txt"), "/work/app", f.cwd, 1)
+			run := f.spawn(t, []string{question, question, question, agyRecorded("agy-1.6.4-ready-" + name + ".txt")}, []string{agyBlockedRecord, agyBlockedRecord, agyIdleRecord})
+			run.want(t, 0, "ready", 1, 1)
+		})
+	}
+}
+
+const agyUpdateScreen = "A new version is available. Update now?\n> Yes\n  No\n"
+
+// [E1] F1: Core or Herdr said not ready, so an unknown screen is not ready,
+// whatever the state says next, and the screen is printed.
+func TestAgyNotReadyUnknownScreenStaysBlocked(t *testing.T) {
+	check := func(t *testing.T, run agyRun, screen string) {
+		t.Helper()
+		run.want(t, 7, "blocked_at_startup", 0, 1)
+		if !strings.Contains(run.out, screen) || !strings.Contains(run.stderr, "its screen does not show a ready agy; no input was sent") {
+			t.Fatalf("the screen or the line is missing: %s\n%s", run.out, run.stderr)
+		}
+	}
+	for name, screen := range map[string]string{"update prompt": agyUpdateScreen, "loading": "Loading workspace...\n"} {
+		for _, state := range []string{"unknown", "idle", "blocked"} {
+			t.Run("legacy, "+name+", "+state, func(t *testing.T) {
+				check(t, agyLegacySpawn(t, agyLegacyCase{start: agyNotReady, state: state, screens: func(string) []string { return []string{screen} }}), screen)
+			})
+		}
+		t.Run("Core, "+name+", then idle", func(t *testing.T) {
+			check(t, newAgyHcFixture(t).spawn(t, []string{screen}, []string{agyBlockedRecord, agyIdleRecord}), screen)
+		})
+	}
+	t.Run("legacy, composer", func(t *testing.T) {
+		agyLegacySpawn(t, agyLegacyCase{start: agyNotReady, state: "idle", screens: func(string) []string { return []string{agyReadyScreen()} }}).want(t, 0, "ready", 0, 1)
+	})
+}
+
+// [E1] F5: after the Enter, a screen that moves is not ready, however long.
+func TestAgyAfterEnterNeedsAStableScreen(t *testing.T) {
+	loading := func(question string, last ...string) []string {
+		screens := []string{question, question}
+		for i := range 12 {
+			screens = append(screens, fmt.Sprintf("Loading workspace %d%%\n", i*8))
+		}
+		return append(screens, last...)
+	}
+	t.Run("moving, then the composer", func(t *testing.T) {
+		f := newAgyHcFixture(t)
+		run := f.spawn(t, loading(agyTrustOn(t, f.cwd), agyReadyScreen()), nil)
+		run.want(t, 0, "ready", 1, 1)
+		if n := run.reads(); n != 15 {
+			t.Fatalf("%d readings, want 15: the composer is the evidence", n)
+		}
+	})
+	t.Run("moving, then the login", func(t *testing.T) {
+		f := newAgyHcFixture(t)
+		run := f.spawn(t, loading(agyTrustOn(t, f.cwd), agySignInScreen), nil)
+		run.want(t, 7, "blocked_at_startup", 1, 1)
+	})
+	t.Run("shorter than the window, then the login", func(t *testing.T) {
+		f := newAgyHcFixture(t)
+		question := agyTrustOn(t, f.cwd)
+		f.spawn(t, []string{question, question, "Almost ready\n", agySignInScreen}, nil).want(t, 7, "blocked_at_startup", 1, 1)
+	})
+	t.Run("stable for the window", func(t *testing.T) {
+		f := newAgyHcFixture(t)
+		question := agyTrustOn(t, f.cwd)
+		f.spawn(t, []string{question, question, "Welcome\n"}, nil).want(t, 0, "ready", 1, 1)
+	})
+	t.Run("empty until the end", func(t *testing.T) {
+		f := newAgyHcFixture(t)
+		question := agyTrustOn(t, f.cwd)
+		f.spawn(t, []string{question, question, ""}, nil, "--timeout", "2500").want(t, 7, "blocked_at_startup", 1, 1)
+	})
+}
+
+// [E4] F4: after an Enter no line says that nothing was sent.
+func TestAgyLineSaysThatTheEnterWasSent(t *testing.T) {
+	for _, tc := range []struct{ name, last, says string }{
+		{"login", agySignInScreen, "agy requires Google OAuth sign-in; one Enter was sent"},
+		{"unknown screen", agyUpdateScreen, "its screen does not show a ready agy; one Enter was sent"},
+		{"signing in", agySigningScreen, `agy is still showing "Signing in..."; one Enter was sent`},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newAgyHcFixture(t)
+			question := agyTrustOn(t, f.cwd)
+			run := f.spawn(t, []string{question, question, tc.last}, []string{agyBlockedRecord, agyBlockedRecord, agyIdleRecord}, "--timeout", "2500")
+			run.want(t, 7, "blocked_at_startup", 1, 1)
+			if !strings.Contains(run.stderr, tc.says) || strings.Contains(run.stderr, "no input was sent") {
+				t.Fatalf("the line does not say %q: %s", tc.says, run.stderr)
+			}
+		})
+	}
+}
+
+// [E2] F2: "herdr agent start" can hold a start on the question until its own
+// time ends. The Enter still has time, inside the same --timeout.
+func TestAgyLegacyStartLeavesTimeForTheEnter(t *testing.T) {
+	const total, part = 6000, 3000
+	accepted := func(q string) []string { return []string{q, q, agyReadyScreen()} }
+	for name, delay := range map[string]int{"near its end": part - 200, "at its end": part} {
+		t.Run(name, func(t *testing.T) {
+			start := agyNotReady
+			start.Delay = delay
+			run := agyLegacySpawn(t, agyLegacyCase{start: start, timeout: total, screens: accepted})
+			run.want(t, 0, "ready", 1, 1)
+			// The fake cannot read its own timeout, so check what it was given.
+			if given := run.startTimeout(t); given > part || given < part-500 {
+				t.Fatalf("agent start got %d ms of %d, want about %d", given, total, part)
+			}
+		})
+	}
+	t.Run("still opening at its end", func(t *testing.T) {
+		start := agyNotReady
+		start.Delay = 2000
+		agyLegacySpawn(t, agyLegacyCase{start: start, timeout: 4000, state: "unknown", screens: func(string) []string {
+			return []string{"", "Loading\n", "Loading\n", "Loading\n", "Loading\n", "Loading\n", agyReadyScreen()}
+		}}).want(t, 0, "ready", 0, 1)
+	})
+	for total, part := range map[time.Duration]time.Duration{
+		time.Minute: 45 * time.Second, 20 * time.Second: 15 * time.Second, 12 * time.Second: 7 * time.Second, 4 * time.Second: 2 * time.Second,
+	} {
+		if got := total - agyLoopShare(total); got != part {
+			t.Fatalf("agent start gets %v of %v, want %v", got, total, part)
+		}
+	}
+}
+
+// The check of the root takes no more than the time that is left.
+func TestAgyRootCheckIsBounded(t *testing.T) {
+	release := make(chan struct{})
+	defer close(release)
+	gate := &agyTrustGate{on: true, cwd: "/work/project", check: func() (string, string) { <-release; return "/work/project", "" }}
+	start := time.Now()
+	if got := gate.refusal(agyTrustOn(t, "/work/project"), 50*time.Millisecond); got != agyTrustSlow {
+		t.Fatalf("refusal=%q, want %q", got, agyTrustSlow)
+	}
+	if took := time.Since(start); took > 5*time.Second {
+		t.Fatalf("the check took %v", took)
+	}
 }
 
 // [E5]
@@ -358,11 +564,7 @@ func TestAgyBlockedWorkerIsNotDuplicated(t *testing.T) {
 		if screen == "question" {
 			screen = agyTrustOn(t, f.cwd)
 		}
-		f.install(t, []string{agyReadyScreen}, nil,
-			fakecli.Rule{Argv: []string{"read", "t5", "--lines", "0", "--json"}, Stdout: hcScreens(screen)[0]},
-			fakecli.Rule{Argv: []string{"get", "t5", "--json"}, Stdout: record},
-			fakecli.Rule{Argv: []string{"get", "existing", "--json"}, Stdout: record})
-		return f.run(t, append([]string{"--effort", "low", "--timeout", "60000"}, args...)...)
+		return f.beside(t, hcScreens(screen)[0], record, args...)
 	}
 	for _, tc := range []struct{ name, screen, record, want string }{
 		{"folder question, Core blocked", "question", blocked, "accept it with 'hc keys t5 enter', then dispatch"},
@@ -382,7 +584,7 @@ func TestAgyBlockedWorkerIsNotDuplicated(t *testing.T) {
 		f := newAgyHcFixture(t)
 		f.env["SOHO_LANES"], f.env["SOHO_LANE_REVIEW_PANES"] = "on", "1"
 		f.seedRow(t, "existing", "reviewer", "t5", f.cwd)
-		f.install(t, []string{agyReadyScreen}, nil,
+		f.install(t, []string{agyReadyScreen()}, nil,
 			fakecli.Rule{Argv: []string{"read", "t5", "--lines", "0", "--json"}, Stdout: hcScreens(agyTrustOn(t, f.cwd))[0]},
 			fakecli.Rule{Argv: []string{"get", "t5", "--json"}, Stdout: blocked},
 			fakecli.Rule{Argv: []string{"get", "existing", "--json"}, Stdout: blocked})
@@ -394,9 +596,40 @@ func TestAgyBlockedWorkerIsNotDuplicated(t *testing.T) {
 	t.Run("another role opens its own", func(t *testing.T) {
 		beside(t, "implementer", "question", blocked).want(t, 0, "ready", 0, 2)
 	})
-	t.Run("a worker past its start does not refuse", func(t *testing.T) {
-		beside(t, "reviewer", agyReadyScreen, idle).want(t, 0, "ready", 0, 2)
+	t.Run("another folder", func(t *testing.T) {
+		f := newAgyHcFixture(t)
+		f.seedRow(t, "existing", "reviewer", "t5", filepath.Dir(f.cwd))
+		f.beside(t, hcScreens(agyUpdateScreen)[0], blocked).want(t, 0, "ready", 0, 2)
 	})
+	t.Run("a worker in the middle of a task", func(t *testing.T) {
+		f := newAgyHcFixture(t)
+		f.seedRow(t, "existing", "reviewer", "t5", f.cwd)
+		if err := os.WriteFile(core.LastReportPath(filepath.Join(f.state, "sX"), "existing"), []byte(filepath.Join(f.state, "r.md")+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		f.beside(t, hcScreens("Allow this command?\n")[0], blocked).want(t, 0, "ready", 0, 2)
+	})
+	t.Run("the legacy TUI", func(t *testing.T) {
+		run := agyLegacySpawn(t, agyLegacyCase{start: agyReadyStart, seed: true, screens: func(string) []string { return []string{agyReadyScreen()} }})
+		run.want(t, 7, "blocked_at_startup", 0, 1)
+		if !strings.Contains(run.stderr, "accept it with 'herdr agent send-keys existing enter'") {
+			t.Fatalf("the line does not name the worker and the step: %s", run.stderr)
+		}
+	})
+	t.Run("a worker past its start does not refuse", func(t *testing.T) {
+		beside(t, "reviewer", agyReadyScreen(), idle).want(t, 0, "ready", 0, 2)
+	})
+}
+
+// beside runs a spawn that would open on t7 while a worker sits on t5. The
+// effort differs, so the request cannot reuse that worker's row.
+func (f agyHcFixture) beside(t *testing.T, screen, record string, args ...string) agyRun {
+	t.Helper()
+	f.install(t, []string{agyReadyScreen()}, nil,
+		fakecli.Rule{Argv: []string{"read", "t5", "--lines", "0", "--json"}, Stdout: screen},
+		fakecli.Rule{Argv: []string{"get", "t5", "--json"}, Stdout: record},
+		fakecli.Rule{Argv: []string{"get", "existing", "--json"}, Stdout: record})
+	return f.run(t, append([]string{"--effort", "low", "--timeout", "60000"}, args...)...)
 }
 
 func (f agyHcFixture) seedRow(t *testing.T, name, role, pane, cwd string) {
@@ -429,19 +662,19 @@ func TestAgyReuseReadsTheScreen(t *testing.T) {
 		return run
 	}
 	t.Run("question accepted", func(t *testing.T) {
-		reuse(t, "on", "question", "question", agyReadyScreen).want(t, 0, "ready", 1, 1)
+		reuse(t, "on", "question", "question", agyReadyScreen()).want(t, 0, "ready", 1, 1)
 	})
 	t.Run("question refused", func(t *testing.T) {
 		reuse(t, "off", "question").want(t, 7, "blocked_at_startup", 0, 1)
 	})
 	t.Run("signing in, then ready", func(t *testing.T) {
-		reuse(t, "on", agySigningScreen, agyReadyScreen).want(t, 0, "ready", 0, 1)
+		reuse(t, "on", agySigningScreen, agyReadyScreen()).want(t, 0, "ready", 0, 1)
 	})
 	t.Run("signing in until the end", func(t *testing.T) {
 		reuse(t, "on", agySigningScreen).want(t, 7, "blocked_at_startup", 0, 1)
 	})
 	t.Run("composer", func(t *testing.T) {
-		reuse(t, "on", agyReadyScreen).want(t, 0, "ready", 0, 1)
+		reuse(t, "on", agyReadyScreen()).want(t, 0, "ready", 0, 1)
 	})
 }
 
@@ -455,43 +688,69 @@ func TestAgyScreenControlsAreEscaped(t *testing.T) {
 	}
 }
 
+var (
+	agyReadyStart = fakecli.Rule{Argv: []string{"agent", "start"}, ArgvPrefix: true, Stdout: `{"result":{"started":true}}`}
+	agyNotReady   = fakecli.Rule{Argv: []string{"agent", "start"}, ArgvPrefix: true, Code: 1, Stdout: `{"error":{"code":"agent_not_ready"}}`}
+)
+
+type agyLegacyCase struct {
+	start fakecli.Rule
+	// trust is trust_cwd, "" for on; state is what agent get says, "" for idle.
+	trust, state string
+	// timeout is in milliseconds, 0 for 6000.
+	timeout int
+	// seed puts an agy worker "existing" of the role on the question.
+	seed    bool
+	screens func(question string) []string
+	args    []string
+}
+
+func agyLegacySpawn(t *testing.T, c agyLegacyCase) agyRun {
+	t.Helper()
+	shortAgyWindow(t)
+	f := newSpawnFixture(t, nil)
+	configureSpawnFixture(t, &f)
+	agyRepo(t, f.cwd, f.bin)
+	if _, err := fakecli.Install(t, f.bin, "agy", nil); err != nil {
+		t.Fatal(err)
+	}
+	question := agyTrustOn(t, f.cwd)
+	state := strings.Replace(agyIdleState, "idle", cmp.Or(c.state, "idle"), 1)
+	rules := []fakecli.Rule{c.start, {Argv: []string{"pane", "send-keys"}, ArgvPrefix: true}, {Argv: []string{"pane", "send-text"}, ArgvPrefix: true}, {Argv: []string{"agent", "get", "worker"}, Stdout: state}}
+	for _, pane := range []string{"p-new", "p-given"} {
+		rules = append(rules, agySequence([]string{"pane", "read", pane, "--source", "visible"}, c.screens(question)...)...)
+	}
+	if c.seed {
+		f.roster(t, strings.Join([]string{"existing", "p-existing", "agy", "worker", "google", "1", f.cwd, "now", "", "auto", "worker", "", "", "", "low"}, "\t"))
+		rules = append(rules,
+			fakecli.Rule{Argv: []string{"agent", "get", "existing"}, Stdout: strings.Replace(agyIdleState, "idle", "blocked", 1)},
+			fakecli.Rule{Argv: []string{"agent", "read", "existing", "--source", "visible"}, Stdout: question})
+	}
+	// The screens name the folder, which exists only now.
+	old, err := filepath.Glob(filepath.Join(f.bin, "herdr*"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, path := range old {
+		if err := os.Remove(path); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if _, err := fakecli.Install(t, f.bin, "herdr", append(rules, freshSpawnRules()...)); err != nil {
+		t.Fatal(err)
+	}
+	f.env["SOHO_TRUST_CWD"] = cmp.Or(c.trust, "on")
+	args := append([]string{"worker", "--kind", "agy", "--timeout", strconv.Itoa(cmp.Or(c.timeout, 6000))}, c.args...)
+	code, out, stderr, calls := runCmdSpawn(t, f, args)
+	return agyRun{code: code, out: out, stderr: stderr, calls: calls, roster: core.RosterRows(filepath.Join(f.state, "ws"))}
+}
+
 // The legacy TUI: the pane that this spawn opened gets the key.
 func TestAgyLegacyStart(t *testing.T) {
 	const launch = "❯ agy --mode auto --effort high\n"
-	run := func(t *testing.T, start fakecli.Rule, trust string, screens func(question string) []string, args ...string) agyRun {
-		t.Helper()
-		f := newSpawnFixture(t, nil)
-		configureSpawnFixture(t, &f)
-		agyRepo(t, f.cwd, f.bin)
-		if _, err := fakecli.Install(t, f.bin, "agy", nil); err != nil {
-			t.Fatal(err)
-		}
-		rules := []fakecli.Rule{start, {Argv: []string{"pane", "send-keys"}, ArgvPrefix: true}, {Argv: []string{"pane", "send-text"}, ArgvPrefix: true}, {Argv: []string{"agent", "get", "worker"}, Stdout: agyIdleState}}
-		for _, pane := range []string{"p-new", "p-given"} {
-			rules = append(rules, agySequence([]string{"pane", "read", pane, "--source", "visible"}, screens(agyTrustOn(t, f.cwd))...)...)
-		}
-		// The screens name the folder, which exists only now.
-		old, err := filepath.Glob(filepath.Join(f.bin, "herdr*"))
-		if err != nil {
-			t.Fatal(err)
-		}
-		for _, path := range old {
-			if err := os.Remove(path); err != nil {
-				t.Fatal(err)
-			}
-		}
-		if _, err := fakecli.Install(t, f.bin, "herdr", append(rules, freshSpawnRules()...)); err != nil {
-			t.Fatal(err)
-		}
-		f.env["SOHO_TRUST_CWD"] = trust
-		code, out, stderr, calls := runCmdSpawn(t, f, append([]string{"worker", "--kind", "agy", "--timeout", "2500"}, args...))
-		return agyRun{code: code, out: out, stderr: stderr, calls: calls, roster: core.RosterRows(filepath.Join(f.state, "ws"))}
-	}
-	ready := fakecli.Rule{Argv: []string{"agent", "start"}, ArgvPrefix: true, Stdout: `{"result":{"started":true}}`}
-	notReady := fakecli.Rule{Argv: []string{"agent", "start"}, ArgvPrefix: true, Code: 1, Stdout: `{"error":{"code":"agent_not_ready"}}`}
-	for name, start := range map[string]fakecli.Rule{"start says ready": ready, "start says not ready": notReady} {
+	for name, start := range map[string]fakecli.Rule{"start says ready": agyReadyStart, "start says not ready": agyNotReady} {
 		t.Run(name, func(t *testing.T) {
-			got := run(t, start, "on", func(q string) []string { return []string{launch + q, launch + q, launch + agyReadyScreen} })
+			got := agyLegacySpawn(t, agyLegacyCase{start: start, screens: func(q string) []string { return []string{launch + q, launch + q, launch + agyReadyScreen()} }})
 			got.want(t, 0, "ready", 1, 1)
 			if got.entersTo("p-new") != 1 {
 				t.Fatalf("the Enter did not go to the pane of this start: %+v", got.calls)
@@ -499,25 +758,24 @@ func TestAgyLegacyStart(t *testing.T) {
 		})
 	}
 	t.Run("trust_cwd off", func(t *testing.T) {
-		got := run(t, notReady, "off", func(q string) []string { return []string{q} })
+		got := agyLegacySpawn(t, agyLegacyCase{start: agyNotReady, trust: "off", screens: func(q string) []string { return []string{q} }})
 		got.want(t, 7, "blocked_at_startup", 0, 1)
 		if !strings.Contains(got.stderr, "accept it with 'herdr agent send-keys worker enter', then dispatch") {
 			t.Fatalf("the line lacks the legacy command: %s", got.stderr)
 		}
 	})
 	t.Run("a composer over the block", func(t *testing.T) {
-		got := run(t, ready, "on", func(q string) []string { return []string{"❯ show the file\n\n" + q} })
+		got := agyLegacySpawn(t, agyLegacyCase{start: agyReadyStart, screens: func(q string) []string { return []string{"❯ show the file\n\n" + q} }})
 		got.want(t, 7, "blocked_at_startup", 0, 1)
 	})
 	t.Run("a shell launch line in a given pane is not ours", func(t *testing.T) {
-		got := run(t, ready, "on", func(q string) []string { return []string{launch + q} }, "--pane", "p-given")
+		got := agyLegacySpawn(t, agyLegacyCase{start: agyReadyStart, screens: func(q string) []string { return []string{launch + q} }, args: []string{"--pane", "p-given"}})
 		if got.code != 7 || got.entersTo("p-given") != 0 {
 			t.Fatalf("exit=%d calls=%+v", got.code, got.calls)
 		}
 	})
 	t.Run("signing in, then ready", func(t *testing.T) {
-		got := run(t, notReady, "on", func(string) []string { return []string{agySigningScreen, agyReadyScreen} })
-		got.want(t, 0, "ready", 0, 1)
+		agyLegacySpawn(t, agyLegacyCase{start: agyNotReady, screens: func(string) []string { return []string{agySigningScreen, agyReadyScreen()} }}).want(t, 0, "ready", 0, 1)
 	})
 }
 
@@ -555,7 +813,7 @@ func TestAgyTrustFolderVariants(t *testing.T) {
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			gate := &agyTrustGate{on: true, cwd: tc.cwd, env: f.env}
-			got := gate.refusal(agyTrustOn(t, tc.shown))
+			got := gate.refusal(agyTrustOn(t, tc.shown), time.Minute)
 			if (got == "") != (tc.enters == 1) {
 				t.Fatalf("refusal=%q for %s", got, fmt.Sprintf("cwd %q shown %q", tc.cwd, tc.shown))
 			}
@@ -563,6 +821,6 @@ func TestAgyTrustFolderVariants(t *testing.T) {
 	}
 	t.Run("through spawn", func(t *testing.T) {
 		q := agyTrustOn(t, wrapped)
-		f.spawn(t, []string{q, q, agyReadyScreen}, nil, "--cwd", linked).want(t, 0, "ready", 1, 1)
+		f.spawn(t, []string{q, q, agyReadyScreen()}, nil, "--cwd", linked).want(t, 0, "ready", 1, 1)
 	})
 }

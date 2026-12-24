@@ -38,15 +38,16 @@ import (
 
 var busyRetryDelay = time.Second
 
+// firstRunReadWindow is how long after its first screen read each hc
+// SOH-811b first-run gate re-reads before deciding (F5): the second
+// read is the decision, and the first read is the fallback only when
+// the second read fails. The piThinkingReadWindow pattern, one second
+// instead of pi's two.
+var firstRunReadWindow = time.Second
+
 const (
 	herdrStartTimeout = 30 * time.Second
 	startPollWindow   = 5 * time.Second
-	// firstRunReadWindow is how long after its first screen read each hc
-	// SOH-811b first-run gate re-reads before deciding (F5): the second
-	// read is the decision, and the first read is the fallback only when
-	// the second read fails. The piThinkingReadWindow pattern, one second
-	// instead of pi's two.
-	firstRunReadWindow = time.Second
 	// mcpCodexListTimeoutMs caps the `codex mcp list --json` run the
 	// per-server MCP-off translation needs (DJA-392 fatia 2 R2).
 	mcpCodexListTimeoutMs = 10000
@@ -2284,7 +2285,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 		}
 	}
 	if kind == "agy" && env.Get("SOHO_TRANSPORT") != "hc" {
-		o.agyStart = settleFreshAgy(&o, agyTerminal{rt: svc.Runtime, id: o.pane, pane: true}, !blocked, launchAt, created, ctx, env)
+		o.agyStart = settleFreshAgy(&o, agyTerminal{rt: svc.Runtime, id: o.pane, pane: true}, !blocked, blocked && agyStartSpent(launchAt, o.timeout), launchAt, created, ctx, env)
 		if o.agyStart.state != "" {
 			lastState = o.agyStart.state
 		}
@@ -2717,6 +2718,10 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			screen = o.outputText(lastScreen)
 		} else if startupGate && o.agyStart != nil {
 			screen = o.outputText(agyScreen)
+		} else if o.agyStart != nil && o.agyStart.verdict == agyUnready && o.agyStart.screen != "" {
+			// The screen that decided, not a later one.
+			screen = o.outputText(agyPrintable(o.agyStart.screen))
+			showAgyBanner = env.Get("SOHO_TRANSPORT") == "hc" && isAgyPromoBanner(o.agyStart.screen)
 		} else if piLoginScreen != "" {
 			screen = piLoginScreen
 		} else if claudeFirstRunScreen != "" {
@@ -2737,12 +2742,12 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 				if kind == "agy" {
 					screen = agyPrintable(screen)
 				}
-				if kind == "agy" && o.pane != "" && isAgyPromoBanner(reply.Value) {
-					showAgyBanner = true
-				}
 			}
 		} else {
 			screen = agentReadText(svc.Runtime, o.name, "visible", lines)
+		}
+		if hooksBlocked == "" && o.agyStart != nil && o.agyStart.verdict == agyUnready {
+			hooksBlocked = agyBlockedLine(o.name, o.pane, o.cwd, *o.agyStart, o.clearLineSentAt(), env)
 		}
 		// Claude's hooks can report the hc state blocked while its trust
 		// dialog is up, so the backend returns blocked before the
@@ -2984,7 +2989,11 @@ func startAgent(o spawnOptions, kind string, env platform.Env, created bool, arg
 		return startConfiguredSpawn(svc, o, kind, created, args)
 	}
 	rt := svc.Terminal
+	startAt, timeout := time.Now(), o.timeout
 	for tries := 0; ; tries++ {
+		if kind == "agy" {
+			o.timeout = agyLegacyStartTimeout(startAt, timeout)
+		}
 		if kind != "omp" && startup.CurrentPlatform() != "win32" && (!created || tries > 0) {
 			// Send the raw character as text: a key event can still be
 			// encoded by a departing agent's kitty keyboard mode.
@@ -3239,7 +3248,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 		startAt := time.Now()
 		rep := rt.Start(context.Background(), start, transport.Call{Timeout: time.Duration(startWrapperTimeoutMs(o.timeout)) * time.Millisecond})
 		if kind == "agy" && rep.Value != "" && (rep.Err == nil || rep.Err.Kind == transport.FailureBlocked) {
-			o.agyStart = settleFreshAgy(o, agyTerminal{rt: svc.Runtime, id: rep.Value, native: true}, rep.Err == nil, startAt, false, ctx, env)
+			o.agyStart = settleFreshAgy(o, agyTerminal{rt: svc.Runtime, id: rep.Value, native: true}, rep.Err == nil, false, startAt, false, ctx, env)
 			switch o.agyStart.verdict {
 			case agyReady:
 				rep.Err = nil

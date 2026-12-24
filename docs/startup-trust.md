@@ -43,7 +43,14 @@ With `trust_cwd=on` (the default), `spawn` sends one Enter when all of these are
 
 The screen can still change between that second reading and the key; soho does not lock the terminal. After the Enter, `spawn` waits for a ready screen inside the same start time, and never sends another key. If the question is still there at the end, the start is blocked.
 
-In every other case, and with `trust_cwd=off`, `spawn` sends nothing. It exits 7 with `blocked_at_startup`, keeps the terminal, and prints one line with the worker, the reason, and the command that accepts the question: `hc keys <terminal> enter`, or `herdr agent send-keys <name> enter` on the legacy transport.
+What makes a start ready depends on what the transport said first:
+
+- When Herdr or the Core said that the worker is not ready, only agy's composer makes it ready: the line that starts with `>` between two horizontal rules at the bottom of the screen. Any other screen that soho does not know, such as an update prompt, ends with exit 7, and `spawn` prints it.
+- When it said ready, the composer after the Enter or after "Signing in..." is enough. Without a composer, the same text must stay on the screen for one second.
+
+On the legacy transport, `herdr agent start` can hold a start that waits on the question until its own time ends. For agy it gets only a part of `--timeout`: `spawn` keeps a quarter, at least 5 seconds and at most half, for the question. The total does not change.
+
+In every other case, and with `trust_cwd=off`, `spawn` sends nothing. It exits 7 with `blocked_at_startup`, keeps the terminal, and prints one line with the worker, the reason, what was sent, and the command that accepts the question: `hc keys <terminal> enter`, or `herdr agent send-keys <name> enter` on the legacy transport.
 
 "Signing in..." is not a block: `spawn` goes on reading until the start time ends, and only then exits 7 with that reason. The login selector ("Select login method:") blocks at once.
 

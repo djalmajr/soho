@@ -307,3 +307,58 @@ func agyStatusTail(tail []string) bool {
 	}
 	return agyStatusTailShape.MatchString(joined)
 }
+
+// agyRuleMin is the least length of a rule of agy's composer, its wrapped
+// pieces together.
+const agyRuleMin = 10
+
+func agyRule(line string) bool { return line != "" && strings.Trim(line, "─━") == "" }
+
+func agyInputRow(line string) bool {
+	return strings.HasPrefix(line, ">") || strings.HasPrefix(line, "❯")
+}
+
+// AgyComposer reports whether agy's composer is at the bottom of the frame: a
+// line that starts with ">" between two horizontal rules, with no more than
+// the footer below. The text after ">" can be a hint and can wrap, as the
+// rules can. The option of the folder question is not a composer.
+func AgyComposer(screen string) bool {
+	var lines []string
+	for _, line := range strings.Split(screen, "\n") {
+		if line = strings.TrimSpace(line); line != "" {
+			lines = append(lines, line)
+		}
+	}
+	// rule returns the first line of the rule that ends at i, or -1.
+	rule := func(i int) int {
+		length := 0
+		for ; i >= 0 && agyRule(lines[i]); i-- {
+			length += utf8.RuneCountInString(lines[i])
+		}
+		if length < agyRuleMin {
+			return -1
+		}
+		return i + 1
+	}
+	const footerLines, inputLines = 3, 6
+	end := len(lines) - 1
+	for ; end >= 0 && !agyRule(lines[end]); end-- {
+		if len(lines)-end > footerLines || agyInputRow(lines[end]) {
+			return false
+		}
+	}
+	lower := rule(end)
+	if lower < 0 {
+		return false
+	}
+	row := lower - 1
+	for ; row >= 0 && !agyInputRow(lines[row]); row-- {
+		if lower-row >= inputLines || agyRule(lines[row]) {
+			return false
+		}
+	}
+	if row < 0 || !strings.HasPrefix(lines[row], ">") || strings.HasPrefix(stripWhitespace(text.ASCIILower(lines[row])), ">yes,itrustthisfolder") {
+		return false
+	}
+	return rule(row-1) >= 0
+}

@@ -4,6 +4,7 @@ import (
 	"context"
 	"fmt"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"time"
 
@@ -23,6 +24,12 @@ import (
 
 // agyReadCap bounds one transport call of the loop.
 const agyReadCap = 5 * time.Second
+
+// agyLastRead bounds the one call that can end after the deadline.
+const agyLastRead = 500 * time.Millisecond
+
+// agyLoopMin is the time that the loop keeps from a legacy start.
+const agyLoopMin = 5 * time.Second
 
 // agyTerminal addresses the one terminal of this start. On native Core id is
 // the address that the start answered (or the roster recorded from it). On the
@@ -82,8 +89,38 @@ type agyTrustGate struct {
 	// that this spawn opened on the legacy transport.
 	shellLine bool
 
+	// check is the safe-root rule; nil is trustRootEnv on cwd and env.
+	check        func() (root, unsafe string)
 	resolved     bool
 	root, unsafe string
+}
+
+// resolve runs the safe-root rule once. Its Git calls have their own limits,
+// longer than a start can have left, so a late answer counts as a refusal.
+func (g *agyTrustGate) resolve(limit time.Duration) {
+	if g.resolved {
+		return
+	}
+	g.resolved = true
+	check := g.check
+	if check == nil {
+		cwd, env := g.cwd, g.env
+		check = func() (string, string) { return trustRootEnv(cwd, env, trustOwned) }
+	}
+	type answer struct{ root, unsafe string }
+	done := make(chan answer, 1)
+	go func() {
+		root, unsafe := check()
+		done <- answer{root, unsafe}
+	}()
+	timer := time.NewTimer(limit)
+	defer timer.Stop()
+	select {
+	case got := <-done:
+		g.root, g.unsafe = got.root, got.unsafe
+	case <-timer.C:
+		g.unsafe = agyTrustSlow
+	}
 }
 
 const (
@@ -93,10 +130,12 @@ const (
 	agyTrustQuoted   = "there is other text over the question"
 	agyTrustIncomple = "the question on the screen is not complete"
 	agyTrustMoving   = "the start time ended before two equal readings of the question"
+	agyTrustSlow     = "the start time ended before the check of the repository root"
 )
 
-// refusal returns why the question must not be answered, or "".
-func (g *agyTrustGate) refusal(screen string) string {
+// refusal returns why the question must not be answered, or "", in no more
+// time than limit.
+func (g *agyTrustGate) refusal(screen string, limit time.Duration) string {
 	block, ok := startup.ReadAgyTrust(screen)
 	switch {
 	case !ok:
@@ -108,10 +147,7 @@ func (g *agyTrustGate) refusal(screen string) string {
 	case !block.OwnsFrame(g.shellLine):
 		return agyTrustQuoted
 	}
-	if !g.resolved {
-		g.resolved = true
-		g.root, g.unsafe = trustRootEnv(g.cwd, g.env, trustOwned)
-	}
+	g.resolve(limit)
 	if g.unsafe != "" {
 		return g.unsafe
 	}
@@ -163,6 +199,7 @@ const (
 	agyScreenTrust
 	agyScreenPartial
 	agyScreenSigningIn
+	agyScreenComposer
 )
 
 func classifyAgyScreen(screen string, ok bool) agyScreen {
@@ -177,6 +214,8 @@ func classifyAgyScreen(screen string, ok bool) agyScreen {
 		return agyScreenPartial
 	case startup.AgySigningIn(screen, true):
 		return agyScreenSigningIn
+	case startup.AgyComposer(screen):
+		return agyScreenComposer
 	}
 	return agyScreenOther
 }
@@ -188,6 +227,11 @@ type agySettle struct {
 	gate     *agyTrustGate
 	// started says that the transport already reported the worker ready.
 	started bool
+	// reuse says that the worker was already open: its state was just read.
+	reuse bool
+	// patient says that the transport's start ended because its own time did,
+	// so agy can still be opening: an unknown screen waits for the deadline.
+	patient bool
 	// window is how long a screen must stay before it decides (F5 of
 	// SOH-811b); zero for a reuse, whose worker is not drawing a start.
 	window   time.Duration
@@ -195,10 +239,13 @@ type agySettle struct {
 	deadline time.Time
 }
 
+// limit bounds one transport call. The first reading of a start that already
+// used its whole budget still gets agyLastRead.
 func (s agySettle) limit() time.Duration {
-	// A start that used its whole budget still gets one short reading.
-	return min(max(time.Until(s.deadline), time.Second), agyReadCap)
+	return min(max(time.Until(s.deadline), agyLastRead), agyReadCap)
 }
+
+func (s agySettle) expired() bool { return time.Until(s.deadline) <= 0 }
 
 func (s agySettle) sleep(d time.Duration) {
 	if d = min(d, time.Until(s.deadline)); d > 0 {
@@ -206,15 +253,21 @@ func (s agySettle) sleep(d time.Duration) {
 	}
 }
 
-// settleAgyStart reads the screen until it decides, never past the deadline:
+// settleAgyStart reads the screen until it decides or the deadline ends it:
 //   - the login selector blocks at once;
 //   - the folder question gets one Enter when the gate allows it and a second
 //     reading, right before the key, is equal to the first; a refused or
 //     partial question that stays for the window blocks;
 //   - "Signing in..." and the question after the Enter are progress until the
 //     deadline, and a block there;
-//   - any other screen that stays for the window is ready when the transport
-//     says so. After progress it must also have text on it.
+//   - when the transport said that the worker is not ready, only the composer
+//     makes it ready, with the transport at rest;
+//   - when it said ready, the composer after progress decides at once, and any
+//     other text only when it is equal for the whole window; without progress
+//     the transport's answer stands after the window.
+//
+// After the deadline there is one more state reading, of agyLastRead at most,
+// so that a worker that exited is never registered.
 func settleAgyStart(s agySettle) agyOutcome {
 	out := agyOutcome{}
 	trust := startup.Evaluation{Verdict: startup.VerdictBlocked, Reason: startup.ReasonWorkspaceTrust, Source: startup.SourceVisible}
@@ -223,106 +276,130 @@ func settleAgyStart(s agySettle) agyOutcome {
 		out.verdict, out.ev = agyBlocked, ev
 		return out
 	}
+	end := func(verdict agyVerdict) agyOutcome {
+		out.verdict = verdict
+		return out
+	}
 	progress := false
-	held, heldScreen := agyScreenUnread, ""
-	var heldSince time.Time
-	for {
+	// seen is the last screen that a reading showed; heldText stays since
+	// heldSince.
+	seen, heldText, heldSince := agyScreenUnread, "", time.Time{}
+	hold := func(text string) time.Duration {
+		if heldSince.IsZero() || text != heldText {
+			heldText, heldSince = text, time.Now()
+		}
+		return time.Since(heldSince)
+	}
+	for first := true; ; first = false {
+		if !first && s.expired() {
+			if state, _ := s.terminal.state(s.name, agyLastRead); state == "gone" {
+				return end(agyGone)
+			}
+			switch {
+			case seen == agyScreenSigningIn:
+				out.signingIn = true
+				return block(signIn)
+			case seen == agyScreenTrust || seen == agyScreenPartial:
+				if out.why == "" {
+					out.why = agyTrustMoving
+				}
+				return block(trust)
+			case s.started && !progress:
+				return end(agyReady)
+			}
+			return end(agyUnready)
+		}
 		screen, ok := s.terminal.read(s.limit())
 		kind := classifyAgyScreen(screen, ok)
-		stale := kind == agyScreenUnread && !progress && !heldSince.IsZero()
-		if stale {
+		if ok {
+			seen, out.screen = kind, screen
+		} else if !progress && !first {
 			// A failed reading shows nothing new: the last one stands, and
 			// never allows the key.
-			kind, screen = held, heldScreen
+			kind, screen = seen, out.screen
 		}
-		window := s.window
-		if progress {
-			window = firstRunReadWindow
-		}
-		out.screen = screen
-		if progress || !s.started {
-			state, atRest := s.terminal.state(s.name, s.limit())
-			out.state = state
-			if state == "gone" {
-				out.verdict = agyGone
-				return out
-			}
-			if kind == agyScreenOther && !atRest || kind == agyScreenUnread {
-				// Not ready, and no block that the screen names.
-				if !progress && !heldSince.IsZero() && time.Since(heldSince) >= window || time.Until(s.deadline) <= 0 {
-					out.verdict = agyUnready
-					return out
-				}
-			}
-			if kind == agyScreenOther && (!atRest || strings.TrimSpace(screen) == "") {
-				kind = agyScreenUnread
+		atRest := false
+		if !s.reuse || progress {
+			out.state, atRest = s.terminal.state(s.name, s.limit())
+			if out.state == "gone" {
+				return end(agyGone)
 			}
 		}
-		expired := time.Until(s.deadline) <= 0
 		switch kind {
 		case agyScreenLogin:
 			return block(signIn)
 		case agyScreenSigningIn:
 			progress = true
-			if expired {
-				out.signingIn = true
-				return block(signIn)
-			}
 			heldSince = time.Time{}
 			s.sleep(s.poll)
 			continue
 		case agyScreenTrust, agyScreenPartial:
 			if out.entered {
-				if expired {
-					return block(trust)
-				}
-				heldSince = time.Time{}
 				s.sleep(s.poll)
 				continue
 			}
-			if out.why = s.gate.refusal(screen); out.why == "" {
-				again, readAgain := "", false
-				if !stale {
-					again, readAgain = s.terminal.read(s.limit())
+			if out.why = s.gate.refusal(screen, s.limit()); out.why != "" {
+				if left := s.window - hold(screen); left > 0 {
+					s.sleep(left)
+					continue
 				}
-				if time.Until(s.deadline) <= 0 {
-					out.why = agyTrustMoving
-					return block(trust)
-				}
-				if readAgain && again == screen {
+				return block(trust)
+			}
+			if ok && !s.expired() {
+				again, readAgain := s.terminal.read(s.limit())
+				if readAgain && again == screen && !s.expired() {
 					out.entered, progress = true, true
+					heldSince = time.Time{}
 					s.terminal.pressEnter(s.limit())
 				}
-				held, heldScreen, heldSince = kind, screen, time.Now()
-				s.sleep(s.poll)
-				continue
+			}
+			s.sleep(s.poll)
+			continue
+		case agyScreenComposer:
+			if atRest && (progress || !s.started) {
+				return end(agyReady)
 			}
 		}
-		if kind != held || heldSince.IsZero() || (kind == agyScreenTrust || kind == agyScreenPartial) && screen != heldScreen {
-			held, heldScreen, heldSince = kind, screen, time.Now()
-		}
-		if left := window - time.Since(heldSince); left > 0 && !expired {
-			s.sleep(left)
+		if !progress {
+			// Only the time counts here, not the text: a first screen can move.
+			left := s.window - hold("")
+			switch {
+			case left > 0:
+				s.sleep(left)
+			case s.started:
+				return end(agyReady)
+			case s.patient && out.state != "blocked":
+				s.sleep(s.poll)
+			default:
+				return end(agyUnready)
+			}
 			continue
 		}
-		switch kind {
-		case agyScreenTrust, agyScreenPartial:
-			return block(trust)
-		case agyScreenOther:
-			out.verdict = agyReady
-			return out
+		if s.started && kind == agyScreenOther && atRest && strings.TrimSpace(screen) != "" {
+			if left := firstRunReadWindow - hold(screen); left > 0 {
+				s.sleep(min(left, s.poll))
+				continue
+			}
+			return end(agyReady)
 		}
-		if s.started && !progress {
-			// No reading worked: the transport's own answer decides.
-			out.verdict = agyReady
-			return out
-		}
-		if expired {
-			out.verdict = agyUnready
-			return out
-		}
+		heldSince = time.Time{}
 		s.sleep(s.poll)
 	}
+}
+
+func agyLoopShare(total time.Duration) time.Duration {
+	return min(max(total/4, agyLoopMin), total/2)
+}
+
+// agyLegacyStartTimeout is the part of --timeout, in milliseconds, that
+// "herdr agent start" gets for agy, with the time since startAt taken off: it
+// can hold a start that waits on the folder question until its time ends, and
+// the loop needs the rest for the Enter. The loop keeps a quarter, at least
+// agyLoopMin, and never more than half.
+func agyLegacyStartTimeout(startAt time.Time, timeout string) string {
+	total := agyStartDeadline(startAt, timeout).Sub(startAt)
+	part := total - agyLoopShare(total)
+	return strconv.FormatInt(max(part-time.Since(startAt), time.Millisecond).Milliseconds(), 10)
 }
 
 // agyStartDeadline is the end of the start budget: --timeout or
@@ -335,11 +412,20 @@ func agyStartDeadline(startAt time.Time, timeout string) time.Time {
 	return startAt.Add(time.Duration(ms) * time.Millisecond)
 }
 
+// agyStartSpent reports whether a legacy start took the whole part that
+// agyLegacyStartTimeout gave it, less a tenth for the way back: it then ended
+// on its own time, and not on a screen that Herdr knows.
+func agyStartSpent(startAt time.Time, timeout string) bool {
+	total := agyStartDeadline(startAt, timeout).Sub(startAt)
+	part := total - agyLoopShare(total)
+	return time.Since(startAt) >= part-part/10
+}
+
 // settleFreshAgy settles a fresh start on the terminal that it opened.
-func settleFreshAgy(o *spawnOptions, terminal agyTerminal, started bool, startAt time.Time, shellLine bool, ctx *core.Config, env platform.Env) *agyOutcome {
+func settleFreshAgy(o *spawnOptions, terminal agyTerminal, started, patient bool, startAt time.Time, shellLine bool, ctx *core.Config, env platform.Env) *agyOutcome {
 	gate := &agyTrustGate{on: core.TrustCwdMode(ctx, env) == "on", cwd: o.cwd, env: workerLaunchEnv(o, "agy", env), shellLine: shellLine}
 	out := settleAgyStart(agySettle{
-		name: o.name, terminal: terminal, gate: gate, started: started,
+		name: o.name, terminal: terminal, gate: gate, started: started, patient: patient,
 		window: firstRunReadWindow, poll: pollMillis(env), deadline: agyStartDeadline(startAt, o.timeout),
 	})
 	noteAgyTrusted(o.name, o.cwd, out)
@@ -350,7 +436,7 @@ func settleFreshAgy(o *spawnOptions, terminal agyTerminal, started bool, startAt
 // one of agy's own screens is up: the loop spends what is left of the budget.
 func agyStartupDialog(_ context.Context, _, screen string) transport.StartupDialogAction {
 	switch classifyAgyScreen(screen, true) {
-	case agyScreenOther:
+	case agyScreenOther, agyScreenComposer:
 		return transport.StartupDialogContinue
 	}
 	return transport.StartupDialogBlocked
@@ -381,18 +467,15 @@ func agyBlockedLine(name, terminal, cwd string, out agyOutcome, clearLineSent bo
 	if clearLineSent {
 		input = "a clear-line character (Ctrl-U) was sent before the assistant started and nothing was typed into the dialog"
 	}
+	if out.entered {
+		input = "one Enter was sent to trust the folder"
+	}
 	head := fmt.Sprintf("agent '%s' (agy) startup is blocked: ", name)
 	const open = "; the worker's terminal is left open for you"
 	switch {
 	case out.verdict == agyUnready:
-		if out.entered {
-			input = "one Enter was sent to trust the folder"
-		}
-		return head + "its screen does not show a ready agy; " + input + "; look at it with '" + read + "', then dispatch" + open
+		return head + "its screen does not show a ready agy; " + input + "; look at it with '" + read + "' and ask the user before you answer it, then dispatch" + open
 	case out.signingIn:
-		if out.entered {
-			input = "one Enter was sent to trust the folder"
-		}
 		return head + "agy is still showing \"Signing in...\"; " + input + "; wait for the sign-in to end ('" + read + "'), then dispatch" + open
 	case out.ev.Reason == startup.ReasonSignInRequired:
 		return head + "agy requires Google OAuth sign-in; " + input + "; complete the sign-in in that terminal, then dispatch" + open
@@ -446,7 +529,7 @@ func gateAgyReuse(svc transport.Services, name, role, sd, line, timeout string, 
 	out := settleAgyStart(agySettle{
 		name: name, terminal: agyTerminal{rt: svc.Runtime, id: id, native: native},
 		gate:    &agyTrustGate{on: core.TrustCwdMode(ctx, env) == "on", cwd: cwd, env: env},
-		started: true, poll: pollMillis(env), deadline: agyStartDeadline(time.Now(), timeout),
+		started: true, reuse: true, poll: pollMillis(env), deadline: agyStartDeadline(time.Now(), timeout),
 	})
 	noteAgyTrusted(name, cwd, out)
 	switch out.verdict {

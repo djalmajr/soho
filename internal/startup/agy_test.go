@@ -497,3 +497,48 @@ func TestAgySigningIn(t *testing.T) {
 		})
 	}
 }
+
+// TestAgyComposer uses the screens recorded on agy 1.6.4 (native Core).
+func TestAgyComposer(t *testing.T) {
+	const rule = "────────────────────"
+	wrap := func(screen string, cols int) string {
+		var out []string
+		for _, line := range strings.Split(screen, "\n") {
+			runes := []rune(line)
+			for len(runes) > cols {
+				out, runes = append(out, strings.TrimRight(string(runes[:cols]), " ")), runes[cols:]
+			}
+			out = append(out, string(runes))
+		}
+		return strings.Join(out, "\n")
+	}
+	for _, name := range []string{"early", "model", "placeholder"} {
+		screen := readSOH811Fixture(t, "agy-1.6.4-ready-"+name+".txt")
+		for _, cols := range []int{500, 80, 41, 24} {
+			if !AgyComposer(wrap(screen, cols)) {
+				t.Errorf("%s at %d columns is not a composer:\n%s", name, cols, wrap(screen, cols))
+			}
+		}
+	}
+	question := readSOH811Fixture(t, "agy-1.6.4-trust.txt")
+	if !EvaluateAgyTrust(question, true).Refuses() {
+		t.Error("the recorded question is not recognized")
+	}
+	for name, screen := range map[string]string{
+		"recorded question":          question,
+		"question's option in rules": rule + "\n> Yes, I trust this folder\n  No, exit\n" + rule + "\n",
+		"no rules":                   "> hello\n",
+		"no upper rule":              "> hello\n" + rule + "\n",
+		"no lower rule":              rule + "\n> hello\n? for shortcuts\n",
+		"short rules":                "───\n> hello\n───\n",
+		"no input row":               rule + "\nLoading\n" + rule + "\n",
+		"a menu below":               rule + "\n>\n" + rule + "\nUpdate now?\n> Yes\n",
+		"output below":               rule + "\n>\n" + rule + "\none\ntwo\nthree\nfour\n",
+		"question under a composer":  rule + "\n>\n" + rule + "\n" + question,
+		"empty":                      "",
+	} {
+		if AgyComposer(screen) {
+			t.Errorf("%s is a composer:\n%s", name, screen)
+		}
+	}
+}
