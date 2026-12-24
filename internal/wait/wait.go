@@ -1774,6 +1774,15 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				if len(hard.Failed) > 0 && WaitRank(HardVerifyExit) > WaitRank(rc) {
 					rc = HardVerifyExit
 				}
+				// SOH-838: the cited files of the worker's own mutation copies
+				// are kept beside the report before release removes the copy.
+				evidenceKept, evidenceWarnings := 0, []ReportWarning{}
+				if readErr == nil {
+					evidenceKept, evidenceWarnings = settleCopyEvidence(sd, agent, report, text, env)
+				}
+				if evidenceKept > 0 {
+					line.Set("evidence_kept", evidenceKept)
+				}
 				// SOH-537: a read-only advisory over this settlement's accepted
 				// dispatch evidence. It adds one field and one warning only when
 				// removed guards, or disabled or removed tests (SOH-945), are
@@ -1857,8 +1866,9 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 					sendWarning(warning.Message)
 				}
 				// SOH-430: evidence cited inside the worker's own registered
-				// mutation copy does not survive release; warn once per report.
-				for _, warning := range SettledCopyEvidenceWarnings(agent, text, sd) {
+				// mutation copy does not survive release; what was not kept
+				// above is named, once per report.
+				for _, warning := range evidenceWarnings {
 					marker := warning.Kind + "-warned"
 					prev, _ := readWaitFile(sd, agent, marker)
 					if prev != report {
@@ -2505,6 +2515,13 @@ func mirrorReport(sd, agent, report string, ctx *core.Config, env platform.Env, 
 	if err != nil {
 		sendWarning("mirror: could not use the state reports dir: " + err.Error())
 		return
+	}
+	// SOH-838: the evidence folder goes with its report.
+	if scratchReports, err := os.OpenRoot(dir); err == nil {
+		if err := mirrorEvidence(scratchReports, reports, report); err != nil {
+			sendWarning("mirror: could not copy " + core.ReportEvidenceName(filepath.Base(report)) + " of '" + agent + "' to the state dir: " + err.Error())
+		}
+		_ = scratchReports.Close()
 	}
 	dirs := map[string]*os.Root{"reports": reports}
 	defer func() {

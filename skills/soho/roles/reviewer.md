@@ -81,7 +81,7 @@ When a command changed a file outside your task, stop and report the path first.
 </critical>
 
 <report>
-Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it.
+Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it. As a safety net, `wait` keeps each file that the report cites inside your own mutation copy in `<report name without .md>.evidence/` beside the report, up to 5 MiB for each file and 20 files or 20 MiB in all.
 
 Use [env] only when an item cannot execute in this environment because of a named sandbox or platform limit (process identity, local ports, network, native OS or browser); give the reason and the exact command the host must run. An empty [env] reason counts as [partial]. Any gap you could close, failing check or unverified behavior claim stays [partial]. An [env] item alone does not make a review verdict fail. Environment limitations are counted separately, require other proof before commit, push or release, and do not turn verdict_effective into fail.
 

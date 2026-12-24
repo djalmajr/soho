@@ -39,7 +39,7 @@ When a command changed a file outside your task, stop and report the path first.
 </critical>
 
 <report>
-Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it.
+Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it. As a safety net, `wait` keeps each file that the report cites inside your own mutation copy in `<report name without .md>.evidence/` beside the report, up to 5 MiB for each file and 20 files or 20 MiB in all.
 
 Work temporaries you create (logs, gate output, probe scripts, scratch files) go beside the report, named `<report name without .md>.<name>`, wherever dispatch placed the report; never elsewhere in the system temp directory (`/tmp`, `$TMPDIR`) unless the report names a concrete reason, such as a short Unix socket path. A registered mutation copy is the exception: it may live under `TMPDIR`, because `release` or `gc` removes it. This holds whatever the brief says or omits about temporaries.
 
