@@ -325,6 +325,15 @@ func TestVerifyOnlyAConflictLaunchesAgain(t *testing.T) {
 	if status, reason := verifyItemFields(t, item); status != "verified" || len(c.runs) != 1 {
 		t.Fatalf("unknown outcome: %s %q, launches %v", status, reason, c.launched())
 	}
+	// After a conflict, the unknown outcome of the second launch is polled
+	// like that of a first one.
+	c = installRetryCore(t)
+	c.unknown = true
+	c.terminals = append(c.terminals, &retryTerminal{name: "verify-worker-1", parent: "t1", address: "old"})
+	item = runVerifyItem(t.TempDir(), t.TempDir(), "worker", 1, v, time.Second, verifyCorePath(verifyCoreCtx(), verifyCoreEnv()))
+	if status, reason := verifyItemFields(t, item); status != "verified" || len(c.runs) != 2 {
+		t.Fatalf("unknown outcome after a conflict: %s %q, launches %v", status, reason, c.launched())
+	}
 	other := &fakeVerifyRunner{noResult: true, runErr: &transport.Failure{Kind: transport.FailureUnavailable, Message: "down"}}
 	installVerifyCoreServices(t, other)
 	item = runVerifyItem(t.TempDir(), t.TempDir(), "worker", 1, v, time.Second, verifyCorePath(verifyCoreCtx(), verifyCoreEnv()))

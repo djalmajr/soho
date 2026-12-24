@@ -478,6 +478,9 @@ func TestHardVerifyAmendOfAReadOnlyWorkerWarns(t *testing.T) {
 			t.Fatalf("amend %v: stderr=%q, want one warning", args, stderr)
 		}
 	}
+	if stderr := amend("--role", "inspector"); strings.Count(stderr, "they do not run for role 'inspector', which cannot edit") != 1 {
+		t.Fatalf("another read-only role: stderr=%q, want one warning", stderr)
+	}
 	// In an edit role the kept line runs, and from there the change back is
 	// a lost check again.
 	if stderr := amend("--role", "implementer"); strings.Contains(stderr, "do not run for role") {
