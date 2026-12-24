@@ -218,12 +218,13 @@ jobs:
         if: ${{ matrix.suite == 'race' && !contains(needs.push-decision.outputs.passed, format('{0}/{1}/{2}', matrix.os, matrix.suite, matrix.shard)) }}
         shell: pwsh
         # The documented local gate keeps the 60-minute package watchdog, and
-        # so does every hosted runner except Windows, where it is 120 minutes:
+        # so does the hosted Linux runner. On Windows it is 120 minutes:
         # there internal/cli passed 60 minutes under the race detector on
         # 2026-12-12 (run 49003829145: 1954 of its 2007 top-level tests
-        # finished in 3596s, none over 68s; SOH-724).
+        # finished in 3596s, none over 68s; SOH-724). The hosted macOS runner
+        # took 3506s on 2026-12-23, so it has 90 minutes there.
         run: |
-          $timeout = if ($IsWindows) { '120m' } else { '60m' }
+          $timeout = if ($IsWindows) { '120m' } elseif ($IsMacOS) { '90m' } else { '60m' }
           if ('${{ matrix.shard }}' -eq 'cli') {
             $packages = @('./internal/cli/...')
           } else {

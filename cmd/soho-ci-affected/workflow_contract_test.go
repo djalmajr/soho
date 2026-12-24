@@ -226,7 +226,7 @@ func TestSoh282WorkflowShardContract(t *testing.T) {
           } else {
             $packages = @(go run ./cmd/soho-ci-affected rest-packages)`
 	native := "          $timeout = if ($IsWindows) { '90m' } elseif ($IsMacOS) { '45m' } else { '30m' }\n" + shardSelect
-	race := "          $timeout = if ($IsWindows) { '120m' } else { '60m' }\n" + shardSelect
+	race := "          $timeout = if ($IsWindows) { '120m' } elseif ($IsMacOS) { '90m' } else { '60m' }\n" + shardSelect
 	for _, want := range []string{
 		native,
 		race,
