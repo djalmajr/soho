@@ -2036,7 +2036,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 			t.Fatalf("the fresh JSON leaks profile environment: %s", out.String())
 		}
 		f := rosterRow(t, state, "sX")
-		if len(f) != 24 || f[23] != "account:v1:" || f[0] != "writer" || f[1] != "t7" || f[2] != "opencode" || f[8] != opencodePrimaryModel {
+		if len(f) != 24 || f[23] != "account:v1:XDG_CONFIG_HOME-,XDG_DATA_HOME-,XDG_STATE_HOME-" || f[0] != "writer" || f[1] != "t7" || f[2] != "opencode" || f[8] != opencodePrimaryModel {
 			t.Fatalf("roster row %v, want the 24-column writer/t7/opencode row", f)
 		}
 		if data, err := os.ReadFile(filepath.Join(state, "sX", "agents.tsv")); err == nil && strings.Contains(string(data), "OPENCODE") {
@@ -2354,7 +2354,7 @@ func TestSpawnOpenCodePrimary(t *testing.T) {
 		if strings.Contains(out.String(), `"launch_profile"`) {
 			t.Fatalf("the legacy JSON discloses a launch profile: %s", out.String())
 		}
-		if f := rosterRow(t, state, "sX"); len(f) != 24 || strings.Join(f[16:], "") != "account:v1:" {
+		if f := rosterRow(t, state, "sX"); len(f) != 24 || strings.Join(f[16:], "") != "account:v1:PI_CODING_AGENT_DIR-" {
 			t.Fatalf("roster row %v, want only the account after the 16 legacy columns", f)
 		}
 	})

@@ -452,7 +452,7 @@ func TestReopenReleasedWorkerKeepsItsSettings(t *testing.T) {
 	if kills := callsTo(calls, "kill", "t7", "--json"); len(kills) != 1 {
 		t.Fatalf("kill calls=%v, want the old terminal closed once", kills)
 	}
-	if rows := core.RosterRows(f.sd); len(rows) != 1 || !strings.HasPrefix(rows[0], "worker\tt7\tclaude\timplementer\t") || !strings.HasSuffix(rows[0], "\thigh\tnone\t\t\t\t\t\t\t\taccount:v1:") {
+	if rows := core.RosterRows(f.sd); len(rows) != 1 || !strings.HasPrefix(rows[0], "worker\tt7\tclaude\timplementer\t") || !strings.HasSuffix(rows[0], "\thigh\tnone\t\t\t\t\t\t\t\taccount:v1:CLAUDE_CONFIG_DIR-") {
 		t.Fatalf("roster rows=%q", rows)
 	}
 	if registry, err := os.ReadFile(filepath.Join(f.sd, "released-panes.tsv")); err != nil || strings.Contains(string(registry), "worker") {

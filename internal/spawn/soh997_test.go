@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"reflect"
 	"runtime"
+	"slices"
 	"strings"
 	"testing"
 
@@ -45,15 +46,15 @@ func TestSoh997ReuseFollowsTheAccount(t *testing.T) {
 	}{
 		{"same account", "account:v1:CODEX_HOME=A", "A", true},
 		{"another account", "account:v1:CODEX_HOME=A", "B", false},
-		{"the default account for a request of B", "account:v1:", "B", false},
+		{"the default account for a request of B", "account:v1:CODEX_HOME-", "B", false},
 		{"account A for a request of the default one", "account:v1:CODEX_HOME=A", "", false},
-		{"the default account twice", "account:v1:", "", true},
+		{"the default account twice", "account:v1:CODEX_HOME-", "", true},
 		{"a row of v0.8.11", "", "B", true},
 		{"a variable that codex does not read", "account:v1:CLAUDE_CONFIG_DIR=A,CODEX_HOME=A,XDG_DATA_HOME=A", "A", true},
 		{"a value the row does not keep", "account:v1:CODEX_HOME?", "A", false},
 		{"a value the row does not keep, for the default account", "account:v1:CODEX_HOME?", "", false},
 		{"a field that cannot be read", "account:v9:CODEX_HOME=A", "A", false},
-		{"another home", "account:v1:HOME=A", "", false},
+		{"another home", "account:v1:CODEX_HOME-,HOME=A", "", false},
 	} {
 		for _, lanes := range []string{"off", "on"} {
 			t.Run(tc.name+", lanes "+lanes, func(t *testing.T) {
@@ -138,17 +139,17 @@ func TestSoh997SpawnRecordsTheAccountFolders(t *testing.T) {
 		args      []string
 		want      string
 	}{
-		{name: "nothing chosen", want: "account:v1:"},
+		{name: "nothing chosen", want: "account:v1:CODEX_HOME-"},
 		{name: "a plain folder", workerEnv: map[string]string{"CODEX_HOME": plain}, want: "account:v1:CODEX_HOME=" + urlFolder(plain)},
 		{name: "a folder with a tab, a line break and a letter outside ASCII", workerEnv: map[string]string{"CODEX_HOME": odd}, want: "account:v1:CODEX_HOME=" + urlFolder(odd)},
 		{name: "two variables, in the order of the list", workerEnv: map[string]string{"XDG_DATA_HOME": plain, "CODEX_HOME": plain}, want: "account:v1:CODEX_HOME=" + urlFolder(plain) + ",XDG_DATA_HOME=" + urlFolder(plain)},
-		{name: "the value of the caller", caller: map[string]string{"CODEX_HOME": plain}, workerEnv: map[string]string{"CODEX_HOME": plain}, want: "account:v1:"},
-		{name: "a relative path", workerEnv: map[string]string{"XDG_DATA_HOME": "relative-secret/dir"}, want: "account:v1:XDG_DATA_HOME?"},
-		{name: "a tilde", workerEnv: map[string]string{"XDG_DATA_HOME": "~/tilde-secret"}, want: "account:v1:XDG_DATA_HOME?"},
-		{name: "an empty value", workerEnv: map[string]string{"XDG_DATA_HOME": ""}, want: "account:v1:"},
+		{name: "the value of the caller", caller: map[string]string{"CODEX_HOME": plain}, workerEnv: map[string]string{"CODEX_HOME": plain}, want: "account:v1:CODEX_HOME=" + urlFolder(plain)},
+		{name: "a relative path", workerEnv: map[string]string{"XDG_DATA_HOME": "relative-secret/dir"}, want: "account:v1:CODEX_HOME-,XDG_DATA_HOME?"},
+		{name: "a tilde", workerEnv: map[string]string{"XDG_DATA_HOME": "~/tilde-secret"}, want: "account:v1:CODEX_HOME-,XDG_DATA_HOME?"},
+		{name: "an empty value", workerEnv: map[string]string{"XDG_DATA_HOME": ""}, want: "account:v1:CODEX_HOME-"},
 		{name: "the caller's profile is not sent", caller: map[string]string{"CODEX_HOME": plain}, want: "account:v1:CODEX_HOME-"},
-		{name: "HOME dropped", args: []string{"--env-drop", "HOME"}, want: "account:v1:HOME-"},
-		{name: "HOME dropped, with USERPROFILE", caller: map[string]string{"USERPROFILE": plain}, args: []string{"--env-drop", "HOME"}, want: "account:v1:HOME-"},
+		{name: "HOME dropped", args: []string{"--env-drop", "HOME"}, want: "account:v1:CODEX_HOME-,HOME-"},
+		{name: "HOME dropped, with USERPROFILE", caller: map[string]string{"USERPROFILE": plain}, args: []string{"--env-drop", "HOME"}, want: "account:v1:CODEX_HOME-,HOME-"},
 		{name: "config_dir", args: []string{"--config-dir", plain}, want: "account:v1:CODEX_HOME=" + urlFolder(plain)},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
@@ -223,8 +224,8 @@ func TestSoh997EnvFromWinsOverWorkerEnv(t *testing.T) {
 		t.Fatalf("worker.env alone: %q want %q", got, want)
 	}
 	o.envSnapshot = map[string]string{"PI_CODING_AGENT_DIR": caller}
-	if got := accountRowMarker(&o, "pi", env); got != "account:v1:" {
-		t.Fatalf("--env-from brings the caller's folder back: %q", got)
+	if got, want := accountRowMarker(&o, "pi", env), "account:v1:PI_CODING_AGENT_DIR="+urlFolder(caller); got != want {
+		t.Fatalf("--env-from sent the caller's folder: %q want %q", got, want)
 	}
 	env["SOHO_TRANSPORT"] = "herdr"
 	if got := accountRowMarker(&o, "pi", env); got != "" {
@@ -256,7 +257,7 @@ func TestSoh997LiveWorkerEnvironment(t *testing.T) {
 		unknown            bool
 	}{
 		{name: "a row of v0.8.11", kind: "opencode"},
-		{name: "nothing differs", kind: "opencode", marker: "account:v1:"},
+		{name: "nothing is known", kind: "opencode", marker: "account:v1:"},
 		{name: "a folder", kind: "opencode", marker: "account:v1:XDG_DATA_HOME=" + urlFolder(folder), change: map[string]string{"XDG_DATA_HOME": folder}},
 		{name: "a drop", kind: "copilot", marker: "account:v1:COPILOT_HOME-", change: map[string]string{"COPILOT_HOME": ""}},
 		{name: "a value not kept of another kind", kind: "opencode", marker: "account:v1:CODEX_HOME?"},
@@ -355,5 +356,196 @@ func TestSoh997EffortWritersKeepTheAccount(t *testing.T) {
 	fields := strings.Split(core.RosterLine(dir, "worker"), "\t")
 	if len(fields) != 24 || fields[22] != "max" || fields[23] != "account:v1:HOME-" || fields[1] != "t9" || fields[3] != "reviewer" || fields[8] != "m" {
 		t.Fatalf("fields=%q", fields)
+	}
+}
+
+// accountCase is one shell and its configuration: what the caller has in the
+// variable, what worker.env sends, and the login shell.
+type accountCase struct{ caller, workerEnv, login string }
+
+func (c accountCase) options(name, kind string) (*spawnOptions, platform.Env) {
+	env := platform.Env{"SOHO_TRANSPORT": "hc", "HOME": "/no-such-home"}
+	if c.caller != "" {
+		env[name] = c.caller
+	}
+	o := &spawnOptions{name: "w", loginShell: c.login}
+	if c.workerEnv != "" {
+		o.workerEnv = map[string]string{name: c.workerEnv}
+	}
+	return o, env
+}
+
+// The account of a worker does not depend on the shell that asks: the field
+// says what the worker got, for every variable that its kind reads.
+func TestSoh997AnotherShellKeepsTheAccount(t *testing.T) {
+	folder, shell := t.TempDir(), t.TempDir()
+	variables := map[string]string{
+		"CLAUDE_CONFIG_DIR": "claude", "CODEX_HOME": "codex", "PI_CODING_AGENT_DIR": "pi", "COPILOT_HOME": "copilot", "GROK_HOME": "grok",
+		"XDG_CONFIG_HOME": "opencode", "XDG_DATA_HOME": "opencode", "XDG_STATE_HOME": "opencode",
+	}
+	for name, kind := range variables {
+		for _, tc := range []struct {
+			name      string
+			open, ask accountCase
+			item      string // what the field holds for the variable
+			live      string // what a reader in the asking shell uses
+			reused    bool
+			sent      string // what reopen sends
+		}{
+			{"opened without, asked from a shell with it", accountCase{}, accountCase{caller: shell}, name + "-", "", true, ""},
+			{"opened from a shell with it, asked without", accountCase{caller: shell}, accountCase{}, name + "-", "", true, ""},
+			{"in the shell and in worker.env, asked without the first", accountCase{caller: folder, workerEnv: folder}, accountCase{workerEnv: folder}, name + "=" + urlFolder(folder), folder, true, folder},
+			{"in worker.env, asked from another shell without it", accountCase{workerEnv: folder}, accountCase{caller: shell}, name + "=" + urlFolder(folder), folder, false, folder},
+			{"login shell on both sides", accountCase{caller: shell, login: "/bin/zsh"}, accountCase{caller: folder, login: "/bin/zsh"}, "", folder, true, ""},
+			{"login shell when opened", accountCase{login: "/bin/zsh"}, accountCase{caller: shell}, "", shell, true, ""},
+			{"login shell when asked", accountCase{}, accountCase{caller: shell, login: "/bin/zsh"}, name + "-", "", true, ""},
+			{"login shell when opened, a folder asked for", accountCase{login: "/bin/zsh"}, accountCase{workerEnv: folder}, "", "", false, ""},
+		} {
+			t.Run(name+", "+tc.name, func(t *testing.T) {
+				o, env := tc.open.options(name, kind)
+				row := accountRow(accountRowMarker(o, kind, env), "w", "t7", kind)
+				items := strings.Split(strings.TrimPrefix(row[23], "account:v1:"), ",")
+				if found := slices.Contains(items, tc.item); found != true && tc.item != "" || tc.item == "" && strings.Contains(row[23], name) {
+					t.Fatalf("field %q, want the item %q", row[23], tc.item)
+				}
+				ask, askEnv := tc.ask.options(name, kind)
+				if live := LiveWorkerEnv(askEnv, kind, row).Get(name); live != tc.live {
+					t.Fatalf("a reader uses %q, want %q", live, tc.live)
+				}
+				if got := newAccountRequest(ask, kind, askEnv).matches(row, kind); got != tc.reused {
+					t.Fatalf("reused=%v want %v", got, tc.reused)
+				}
+				account, err := RosterWorkerAccount(row)
+				if err != nil {
+					t.Fatal(err)
+				}
+				applyReopenAccount(ask, kind, account, askEnv)
+				if got := ask.workerEnv[name]; got != tc.sent {
+					t.Fatalf("reopen sends %q, want %q", got, tc.sent)
+				}
+			})
+		}
+	}
+}
+
+// The whole spawn, with the same default account in both shells.
+func TestSoh997ReuseFromAnotherShell(t *testing.T) {
+	const model = "gpt-9-shared"
+	for _, tc := range []struct {
+		name, marker      string
+		caller, workerEnv string // A, B or none
+	}{
+		{"opened without, asked with", "account:v1:CODEX_HOME-", "B", ""},
+		{"opened and asked without", "account:v1:CODEX_HOME-", "", ""},
+		{"worker.env, asked with another folder in the shell", "account:v1:CODEX_HOME=A", "B", "A"},
+		{"login shell when opened", "account:v1:", "B", ""},
+	} {
+		for _, lanes := range []string{"off", "on"} {
+			t.Run(tc.name+", lanes "+lanes, func(t *testing.T) {
+				cwd, bin, state, env, ctx := hcSpawnFixture(t, "reviewer", "codex")
+				env["SOHO_LANES"], env["SOHO_LANE_REVIEW_PANES"] = lanes, "2"
+				folders := map[string]string{"A": t.TempDir(), "B": t.TempDir()}
+				for _, dir := range []string{filepath.Join(env["HOME"], ".codex"), folders["A"], folders["B"]} {
+					writeCodexCatalog(t, dir, model, "high")
+				}
+				if tc.caller != "" {
+					env["CODEX_HOME"] = folders[tc.caller]
+				}
+				if tc.workerEnv != "" {
+					setWorkerEnv(ctx, "CODEX_HOME", folders[tc.workerEnv])
+				}
+				row := accountRow(strings.ReplaceAll(tc.marker, "=A", "="+urlFolder(folders["A"])), "old", "t7", "codex", "reviewer", "openai", "0", cwd, "now", model, "full", "reviewer", "review", "", "", "high", "inherit")
+				writeAccountFile(t, filepath.Join(state, "sX", "agents.tsv"), strings.Join(row, "\t")+"\n")
+				if _, err := fakecli.Install(t, bin, "hc", []fakecli.Rule{
+					{Argv: []string{"get", "t1", "--json"}, Stdout: hcCallerTerminal},
+					{Argv: []string{"get", "old", "--json"}, Stdout: `{"address":"t7","state":"live","status":{"state":"idle","app":"codex"}}`},
+					{Argv: []string{"get", "t8", "--json"}, Stdout: managedCoreRecord("t8", "reviewer", "codex", "idle")},
+					{Argv: []string{"ls", "--label", "soho.session=sX", "--json"}, Stdout: `{"terminals":[{"address":"t7","name":"old","state":"live","status":{"state":"idle","app":"codex"}}]}`},
+				}); err != nil {
+					t.Fatal(err)
+				}
+				conn := newFakeSpawnRPCConn(rpcHelloSuccess + "\n" + rpcRunNewWorker + "\n")
+				seedWorkerExitReceiptAt(t, conn, "t8")
+				exit, out, stderr, _ := spawnHcExitWithConn(t, bin, []string{"reviewer", "--reuse", "--model", model, "--effort", "high", "--approvals", "full"}, ctx, env, cwd, conn)
+				if exit != nil || !spawnJSONHasField(t, out.String(), `"reused": true`) || conn.getConnectCount() != 0 {
+					t.Fatalf("exit=%+v out=%s stderr=%s", exit, out, stderr)
+				}
+			})
+		}
+	}
+}
+
+// Two spellings of one folder are one account; the row keeps the text given.
+func TestSoh997OneFolderInTwoSpellings(t *testing.T) {
+	home := t.TempDir()
+	real := filepath.Join(home, ".codex")
+	link := filepath.Join(t.TempDir(), "link")
+	if err := os.MkdirAll(filepath.Join(real, "sub"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(real, link); err != nil {
+		t.Skipf("no links here: %v", err)
+	}
+	slash := string(filepath.Separator)
+	missing := filepath.Join(home, "missing")
+	for _, tc := range []struct {
+		name, kind, variable, open, ask string
+		reused                          bool
+	}{
+		{"a final slash", "codex", "CODEX_HOME", real, real + slash, true},
+		{"a link", "codex", "CODEX_HOME", real, link, true},
+		{"a link when opened", "codex", "CODEX_HOME", link, real, true},
+		{"a missing folder with a final slash", "codex", "CODEX_HOME", missing + slash, missing, true},
+		{"two missing folders", "codex", "CODEX_HOME", missing, missing + "2", false},
+		{"a folder inside", "codex", "CODEX_HOME", real, filepath.Join(real, "sub"), false},
+		{"the default folder in full, asked", "codex", "CODEX_HOME", "", real, true},
+		{"the default folder in full, opened", "codex", "CODEX_HOME", real, "", true},
+		{"the default folder of XDG_DATA_HOME", "opencode", "XDG_DATA_HOME", "", filepath.Join(home, ".local", "share"), true},
+		{"~/.claude in full is another account", "claude", "CLAUDE_CONFIG_DIR", "", filepath.Join(home, ".claude"), false},
+		{"the home in full", "codex", "HOME", "", home + slash, true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			env := platform.Env{"SOHO_TRANSPORT": "hc", "HOME": home}
+			options := func(folder string) *spawnOptions {
+				if folder == "" {
+					return &spawnOptions{}
+				}
+				return &spawnOptions{workerEnv: map[string]string{tc.variable: folder}}
+			}
+			marker := accountRowMarker(options(tc.open), tc.kind, env)
+			if tc.open != "" && !strings.Contains(marker, tc.variable+"="+urlFolder(tc.open)) {
+				t.Fatalf("the row changed the text: %q", marker)
+			}
+			if got := newAccountRequest(options(tc.ask), tc.kind, env).matches(accountRow(marker, "w", "t7", tc.kind), tc.kind); got != tc.reused {
+				t.Fatalf("reused=%v want %v", got, tc.reused)
+			}
+		})
+	}
+}
+
+// A variable of another kind is recorded only when a channel sent it, and
+// never decides about reuse.
+func TestSoh997OtherKindsVariablesAreNotRecordedAsAbsent(t *testing.T) {
+	env := platform.Env{"SOHO_TRANSPORT": "hc", "HOME": "/no-such-home", "GROK_HOME": "/shell"}
+	marker := accountRowMarker(&spawnOptions{}, "codex", env)
+	if marker != "account:v1:CODEX_HOME-" {
+		t.Fatalf("marker=%q", marker)
+	}
+	other := &spawnOptions{workerEnv: map[string]string{"GROK_HOME": "/other"}}
+	if !newAccountRequest(other, "codex", env).matches(accountRow(marker, "w", "t7", "codex"), "codex") {
+		t.Fatal("a variable of grok kept a codex worker from reuse")
+	}
+}
+
+// The jail delivers its session folder as the Claude profile.
+func TestSoh997JailFolderIsTheAccount(t *testing.T) {
+	jail := t.TempDir()
+	env := platform.Env{"SOHO_TRANSPORT": "hc", "HOME": "/no-such-home", "CLAUDE_CONFIG_DIR": "/shell"}
+	marker := accountRowMarker(&spawnOptions{aiJail: jail}, "claude", env)
+	if want := "account:v1:CLAUDE_CONFIG_DIR=" + urlFolder(jail); marker != want {
+		t.Fatalf("marker=%q want %q", marker, want)
+	}
+	if got := LiveWorkerEnv(env, "claude", accountRow(marker, "w", "t7", "claude")).Get("CLAUDE_CONFIG_DIR"); got != jail {
+		t.Fatalf("a reader uses %q", got)
 	}
 }

@@ -61,6 +61,7 @@ func TestSoh997DispatchCodexReadersUseTheWorkerAccount(t *testing.T) {
 		warn        bool
 	}{
 		{"the worker's account", "worker", true},
+		{"the default account, not the one of the shell", "account:v1:CODEX_HOME-", true},
 		{"a field that cannot be read takes no account", "account:v9:", false},
 		{"a value that is not kept takes no account", "account:v1:CODEX_HOME?", false},
 	} {
@@ -72,6 +73,10 @@ func TestSoh997DispatchCodexReadersUseTheWorkerAccount(t *testing.T) {
 			callerPolicy, field := drops, tc.field
 			if field == "worker" {
 				callerPolicy, field = admits, accountField("CODEX_HOME", worker)
+			}
+			if tc.field == "account:v1:CODEX_HOME-" {
+				callerPolicy = admits
+				writeCLIFile(t, filepath.Join(f.env["HOME"], ".codex", "config.toml"), drops)
 			}
 			writeCLIFile(t, filepath.Join(caller, "config.toml"), callerPolicy)
 			writeCLIFile(t, filepath.Join(worker, "config.toml"), drops)
@@ -286,21 +291,27 @@ func TestSoh997ReleaseOpenCodeOfAnUnknownAccountDeletesNothing(t *testing.T) {
 func TestSoh997ReleaseOpenCodeTwoAccountsInOneFolder(t *testing.T) {
 	of := newOpenCodeReleaseFixture(t, false)
 	worker, callerTabs, workerTabs, homes := openCodeAccounts(t, of.f.env, of.f.fakeDir, t.TempDir(), of.f.cwd)
-	recordWorkerAccount(t, filepath.Join(of.f.state, "agents.tsv"), "account:v1:")
+	// The first worker has the default account: the folders of the home, not
+	// the ones that only the shell has.
+	home := t.TempDir()
+	of.f.env["HOME"] = home
+	defaultTabs := filepath.Join(home, ".local", "state", "opencode", "latest", "tui", "tabs.json")
+	writeCLIFile(t, defaultTabs, opencodeTabsFixture(of.f.cwd))
+	recordWorkerAccount(t, filepath.Join(of.f.state, "agents.tsv"), "account:v1:XDG_CONFIG_HOME-,XDG_DATA_HOME-,XDG_STATE_HOME-")
 	other := strings.Split(core.RosterLine(of.f.state, "worker"), "\t")
 	other[0], other[1], other[23] = "other", "p-other", openCodeAccountField(worker)
 	core.RosterAppend(of.f.state, other)
 	if r := of.f.run(t, "worker", "--close", "--keep-procs"); r.code != 0 || r.stderr != "" {
 		t.Fatalf("code=%d stderr=%q", r.code, r.stderr)
 	}
-	assertTabsFiltered(t, callerTabs, of.f.cwd)
-	if got := readTabsBytes(t, workerTabs); got != opencodeTabsFixture(of.f.cwd) {
-		t.Fatalf("the tabs of the other account changed: %s", got)
-	}
-	for _, home := range homes() {
-		if home != of.f.env["XDG_DATA_HOME"] {
-			t.Fatalf("opencode ran in %q", home)
+	assertTabsFiltered(t, defaultTabs, of.f.cwd)
+	for _, tabs := range []string{workerTabs, callerTabs} {
+		if got := readTabsBytes(t, tabs); got != opencodeTabsFixture(of.f.cwd) {
+			t.Fatalf("the tabs of another account changed: %s", got)
 		}
+	}
+	if got := homes(); len(got) != 2 || got[0] != "" || got[1] != "" {
+		t.Fatalf("opencode ran with XDG_DATA_HOME=%q, want it unset", got)
 	}
 }
 
@@ -331,19 +342,31 @@ func TestSoh997DispatchRecordsTheOpenCodeSessionOfTheWorkerAccount(t *testing.T)
 
 // A dispatch takes a released worker back with its account.
 func TestSoh997DispatchReleasedWorkerKeepsTheAccount(t *testing.T) {
-	f := newAdoptFixture(t)
-	fields := strings.Split(f.row, "\t")
-	for len(fields) < 23 {
-		fields = append(fields, "")
+	folder := t.TempDir()
+	for field, want := range map[string]string{accountField("CODEX_HOME", folder): folder, "account:v1:CODEX_HOME-": ""} {
+		f := newAdoptFixture(t)
+		fields := strings.Split(f.row, "\t")
+		for len(fields) < 23 {
+			fields = append(fields, "")
+		}
+		fields[13] = "" // without --no-daemon, dispatch asks the codex of the account
+		f.row = strings.Join(append(fields, field), "\t")
+		f.writeRoster(t, f.row)
+		f.release(t)
+		f.env["CODEX_HOME"] = t.TempDir() // another shell
+		asked := []string{}
+		old := dispatchCodexSupportsNoDaemon
+		dispatchCodexSupportsNoDaemon = func(env platform.Env, _ string) bool {
+			asked = append(asked, env.Get("CODEX_HOME"))
+			return false
+		}
+		code, out, stderr := runCommandOutput(t, []string{"dispatch", "worker", f.brief, "--no-wait"}, f.env)
+		dispatchCodexSupportsNoDaemon = old
+		if code != 0 || len(asked) != 1 || asked[0] != want {
+			t.Fatalf("dispatch: code=%d asked=%q want %q out=%q stderr=%q", code, asked, want, out, stderr)
+		}
+		f.assertAdopted(t)
 	}
-	f.row = strings.Join(append(fields, accountField("CODEX_HOME", t.TempDir())), "\t")
-	f.writeRoster(t, f.row)
-	f.release(t)
-	code, out, stderr := runCommandOutput(t, []string{"dispatch", "worker", f.brief, "--no-wait"}, f.env)
-	if code != 0 {
-		t.Fatalf("dispatch: code=%d out=%q stderr=%q", code, out, stderr)
-	}
-	f.assertAdopted(t)
 }
 
 // reopenAccountRow is a claude worker of the fixture opened with field.
@@ -367,8 +390,10 @@ func TestSoh997ReopenKeepsTheAccount(t *testing.T) {
 	}{
 		{name: "the recorded folder", field: field, sent: account, want: field},
 		{name: "over another folder in worker.env now", field: field, workerEnv: now, sent: account, want: field},
-		{name: "the default account over worker.env now", field: "account:v1:", workerEnv: now, want: "account:v1:"},
-		{name: "the account the caller has too", field: "account:v1:", caller: account, sent: account, want: "account:v1:"},
+		{name: "the default account over worker.env now", field: "account:v1:CLAUDE_CONFIG_DIR-", workerEnv: now, want: "account:v1:CLAUDE_CONFIG_DIR-"},
+		{name: "the default account from a shell with another", field: "account:v1:CLAUDE_CONFIG_DIR-", caller: now, want: "account:v1:CLAUDE_CONFIG_DIR-"},
+		{name: "the recorded folder from a shell with another", field: field, caller: now, sent: account, want: field},
+		{name: "opened through the login shell", field: "account:v1:", caller: now, workerEnv: now, want: "account:v1:CLAUDE_CONFIG_DIR-"},
 		{name: "a dropped profile", field: "account:v1:CLAUDE_CONFIG_DIR-", caller: account, workerEnv: now, want: "account:v1:CLAUDE_CONFIG_DIR-"},
 		{name: "a row of v0.8.11 follows worker.env", workerEnv: account, sent: account, want: field},
 	} {
@@ -446,6 +471,73 @@ func TestSoh997RosterAndStatusHideTheFolders(t *testing.T) {
 		_, out, stderr := f.run(t, args...)
 		if text := out + stderr; !strings.Contains(text, "worker") || strings.Contains(text, "hidden-folder") || strings.Contains(text, "account:v1") {
 			t.Fatalf("soho %s: %s", strings.Join(args, " "), text)
+		}
+	}
+}
+
+// Only a variable that the assistant reads can keep a worker from reopening.
+func TestSoh997ReopenCarriesTheFoldersOfOtherKindsUnchecked(t *testing.T) {
+	never := filepath.Join(t.TempDir(), "never-created")
+	for _, field := range []string{accountField("XDG_STATE_HOME", never), "account:v1:XDG_STATE_HOME?"} {
+		f := newReopenHcFixture(t)
+		reopenAccountRow(t, f, strings.Replace(field, "account:v1:", "account:v1:CLAUDE_CONFIG_DIR-,", 1))
+		f.env["SOHO_WORKER_ENV_XDG_STATE_HOME"] = never
+		code, out, stderr := f.run(t, "reopen", "worker")
+		request, err := os.ReadFile(f.rpcRequest)
+		if code != 0 || err != nil || !strings.Contains(string(request), jsonKey(never)) {
+			t.Fatalf("%s: exit=%d err=%v stdout=%q stderr=%q request=%s", field, code, err, out, stderr, request)
+		}
+	}
+}
+
+// The legacy transport cannot deliver a chosen account, and opens a worker of
+// the default one.
+func TestSoh997ReopenOnTheLegacyTransport(t *testing.T) {
+	for _, chosen := range []bool{true, false} {
+		f := newReopenFixture(t, "idle")
+		reopenMcpRow(t, f, "pi", "inherit")
+		field := "account:v1:PI_CODING_AGENT_DIR-"
+		if chosen {
+			field = accountField("PI_CODING_AGENT_DIR", t.TempDir())
+		}
+		recordWorkerAccount(t, filepath.Join(f.state, "agents.tsv"), field)
+		reopenWithReport(t, f)
+		setReopenPiMcpRules(t, f)
+		if _, err := fakecli.Install(t, f.fakeDir, "pi", nil); err != nil {
+			t.Fatal(err)
+		}
+		before := core.RosterLine(f.state, "worker")
+		run := f.reopen(t, "worker")
+		if !chosen {
+			if run.code != 0 {
+				t.Fatalf("default account: exit=%d stdout=%q stderr=%q", run.code, run.stdout, run.stderr)
+			}
+			continue
+		}
+		if run.code != 2 || !strings.Contains(run.stderr, "'worker' was opened with another account, and only native Core can open it with that account again; use transport=hc") || core.RosterLine(f.state, "worker") != before {
+			t.Fatalf("exit=%d stdout=%q stderr=%q row=%q", run.code, run.stdout, run.stderr, core.RosterLine(f.state, "worker"))
+		}
+	}
+}
+
+// A reopen that fails after the close says that its command does not carry a
+// chosen account, without the folder.
+func TestSoh997FailedReopenSaysTheCommandLacksTheAccount(t *testing.T) {
+	const line = "soho: reopen: 'worker' was opened with another account, which that command does not carry: set worker.env to the same account before you run it\n"
+	for _, chosen := range []bool{true, false} {
+		f := newReopenHcFixture(t)
+		field, account := "account:v1:CLAUDE_CONFIG_DIR-", filepath.Join(t.TempDir(), "hidden-folder")
+		if chosen {
+			if err := os.MkdirAll(account, 0o700); err != nil {
+				t.Fatal(err)
+			}
+			field = accountField("CLAUDE_CONFIG_DIR", account)
+		}
+		reopenAccountRow(t, f, field)
+		f.env["SOHO_REOPEN_RPC_FRAME"] = `{"jsonrpc":"2.0","id":2,"error":{"code":-32000,"message":"no terminal"}}`
+		code, out, stderr := f.run(t, "reopen", "worker")
+		if code == 0 || !strings.Contains(stderr, "to recover, run: soho spawn") || strings.Contains(stderr, line) != chosen || strings.Contains(out+stderr, "hidden-folder") {
+			t.Fatalf("chosen=%v: exit=%d stdout=%q stderr=%q", chosen, code, out, stderr)
 		}
 	}
 }

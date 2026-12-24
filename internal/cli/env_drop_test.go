@@ -294,7 +294,7 @@ func TestEnvDropCLIReuse(t *testing.T) {
 					t.Fatalf("bare seed spawn: code=%d stdout=%q stderr=%q", code, out, stderr)
 				}
 				line := core.RosterLine(f.sd, "worker")
-				if shape := strings.Split(line, "\t"); len(shape) != 24 || strings.Join(shape[16:], "") != "account:v1:" {
+				if shape := strings.Split(line, "\t"); len(shape) != 24 || strings.Join(shape[16:], "") != "account:v1:CLAUDE_CONFIG_DIR-" {
 					t.Fatalf("ordinary spawn changed the historical row shape: %q", line)
 				}
 				if marked {

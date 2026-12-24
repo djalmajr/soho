@@ -189,7 +189,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' was a %s worker; its native args are not passed to %s\n", agent, wkind, kind)
 		native = ""
 	}
-	if kind != wkind && account.Differs() {
+	if kind != wkind && account.Chosen() {
 		// The folders are the ones the old assistant reads.
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' was opened with another %s account; the %s worker opens with the account that worker.env chooses now\n", agent, wkind, kind)
 		account = spawn.WorkerAccount{}
@@ -438,7 +438,7 @@ func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnAr
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: warning: reopen already closed '%s' (pane %s); no replacement was spawned and no brief was redispatched: %s\n", agent, pane, exit.Msg)
 		recovery := reopenRecoveryCommand(agent, spawnArgs)
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: to recover, run: %s\n", recovery)
-		if account.Differs() {
+		if account.Chosen() {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' was opened with another account, which that command does not carry: set worker.env to the same account before you run it\n", agent)
 		}
 		if redispatch && briefPath != "" {

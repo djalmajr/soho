@@ -368,7 +368,7 @@ func TestConfigDirControlWithoutConfigDir(t *testing.T) {
 		t.Fatalf("control JSON carries config_dir: %s", out.String())
 	}
 	f := rosterRow(t, state, "sX")
-	if len(f) != 24 || f[configDirColumn] != "" || f[23] != "account:v1:" {
+	if len(f) != 24 || f[configDirColumn] != "" || f[23] != "account:v1:CODEX_HOME-" {
 		t.Fatalf("control roster row has %d columns, want no config_dir and the account in the last one: %q", len(f), f)
 	}
 }

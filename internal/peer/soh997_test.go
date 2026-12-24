@@ -24,7 +24,12 @@ func soh997Roster(t *testing.T, f *fixture, kind, field string) {
 	if err := os.MkdirAll(sd, 0o700); err != nil {
 		t.Fatal(err)
 	}
-	if err := os.WriteFile(filepath.Join(sd, "agents.tsv"), []byte(strings.Join(append(row, field), "\t")+"\n"), 0o600); err != nil {
+	// Another worker of the same kind, with an account of its own, comes first.
+	other := append([]string{}, row...)
+	other[0], other[1] = "other", "w0test:p0b"
+	otherField := "account:v1:" + map[string]string{"codex": "CODEX_HOME", "claude": "CLAUDE_CONFIG_DIR"}[kind] + "=%2Fanother-account"
+	roster := strings.Join(append(other, otherField), "\t") + "\n" + strings.Join(append(row, field), "\t") + "\n"
+	if err := os.WriteFile(filepath.Join(sd, "agents.tsv"), []byte(roster), 0o600); err != nil {
 		t.Fatal(err)
 	}
 }
@@ -58,7 +63,7 @@ func TestSoh997SendCodexReceiptOfTheWorkerAccount(t *testing.T) {
 			f.env["CODEX_HOME"] = worker
 			path := dja651Journal(t, f, baseline)
 			f.env["CODEX_HOME"] = caller
-			field := "account:v1:"
+			field := "account:v1:CODEX_HOME-"
 			if recorded {
 				field = soh997Field("CODEX_HOME", worker)
 			}
@@ -91,7 +96,7 @@ func TestSoh997SendClaudeReceiptOfTheWorkerAccount(t *testing.T) {
 			writeClaudeTranscript(t, claudeTranscriptPath(t, caller, cwd), earlier)
 			path := claudeTranscriptPath(t, worker, cwd)
 			writeClaudeTranscript(t, path, earlier)
-			field := "account:v1:"
+			field := "account:v1:CLAUDE_CONFIG_DIR-"
 			if recorded {
 				field = soh997Field("CLAUDE_CONFIG_DIR", worker)
 			}
