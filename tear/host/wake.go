@@ -1404,6 +1404,10 @@ func checkWake(f wakeFacts) (name, message string, expected, observed any) {
 // parse proves nothing, and an agent the wake does not watch never counts — a
 // gone line for another caller's worker is not this child's end. An unreadable
 // output proves nothing and answers empty: the failure stands.
+//
+// A child that starts slowly can read the roster only after the release took
+// the row away. It then ends at once and names the agent in one stderr line,
+// which is read by its whole start and never by a part of it.
 func wakeGoneObservations(coreDir string, w wakeRec) map[string]bool {
 	data, err := os.ReadFile(filepath.Join(coreDir, "terminals", w.Name+".out"))
 	if err != nil {
@@ -1412,6 +1416,13 @@ func wakeGoneObservations(coreDir string, w wakeRec) map[string]bool {
 	gone := map[string]bool{}
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
+		if rest, late := strings.CutPrefix(line, "soho: agent '"); late {
+			agent, _, late := strings.Cut(rest, "' is not in the roster (state dir: ")
+			if late && slices.Contains(w.Agents, agent) {
+				gone[agent] = true
+			}
+			continue
+		}
 		if !strings.HasPrefix(line, "{") {
 			continue
 		}
