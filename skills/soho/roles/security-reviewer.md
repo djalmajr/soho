@@ -20,6 +20,7 @@ When an explicit Active collaboration is present, review its immutable inputs an
    - **New external provider calls must capture or propagate failure.** Check that failures reach the caller or the project's failure handler. Verify the project's existing telemetry where it captures provider failures.
    - **Read the expected value before a preservation operation.** When exercising security-relevant state with fixtures, capture the expected value before the operation and compare it with what the operation preserves.
    - **Exercise the symmetric variant of a race.** When a finding depends on concurrency, test the opposite interleaving in a registered throwaway copy and record the result or the limit that prevented verification.
+   - **Denials.** For each new or changed denial, check that a test pins the order of the checks and that the reason does not reveal, to a caller who cannot see the resource, that it exists. The [risk tables](../references/risk-tables.md) list more cases.
 4. Prefer confirmed reachable paths over theoretical ones; label confidence honestly.
 </procedure>
 
@@ -39,7 +40,7 @@ When a command changed a file outside your task, stop and report the path first.
 </critical>
 
 <report>
-Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it.
+Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it. As a safety net, `wait` keeps each file that the report cites inside your own mutation copy in `<report name without .md>.evidence/` beside the report, up to 5 MiB for each file and 20 files or 20 MiB in all.
 
 Work temporaries you create (logs, gate output, probe scripts, scratch files) go beside the report, named `<report name without .md>.<name>`, wherever dispatch placed the report; never elsewhere in the system temp directory (`/tmp`, `$TMPDIR`) unless the report names a concrete reason, such as a short Unix socket path. A registered mutation copy is the exception: it may live under `TMPDIR`, because `release` or `gc` removes it. This holds whatever the brief says or omits about temporaries.
 

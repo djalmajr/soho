@@ -13,6 +13,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/transport"
@@ -82,7 +83,7 @@ const (
 // deleting, so a root replaced or changed after the scan is kept.
 type gcWorkerExitRoot struct {
 	path string
-	size int64
+	size core.CopySize
 	age  time.Duration
 	rule string
 	// info is the directory's FileInfo at classification; the removal

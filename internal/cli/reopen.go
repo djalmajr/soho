@@ -64,10 +64,18 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if core.RosterLine(sd, agent) == "" {
 		refuseReleasedSelf("reopen", agent, ctx, env, cwd)
 	}
+	spawning := false
 	if !redispatch {
 		// Release retired the task, so --redispatch has no brief to send and
 		// keeps the refusal below; the plain reopen takes the worker back.
-		spawn.AdoptReleasedWorker("reopen", "nothing was closed", backend.New(env), sd, agent, ctx, env, cwd)
+		overCap := spawn.AdoptReleasedWorker("reopen", "nothing was closed", backend.New(env), sd, agent, ctx, env, cwd)
+		defer func() {
+			// The spawn half warns about the model that it opens. A reopen that
+			// stops before it leaves the worker back in the team, over the cap.
+			if overCap != "" && !spawning {
+				core.Warn(overCap, frictionLogPath, "reopen")
+			}
+		}()
 	}
 	line := core.RosterLine(sd, agent)
 	if line == "" {
@@ -203,12 +211,12 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	}
 	// The last brief is recorded with the dispatch that opened the current
 	// task. Read it before the release half retires the task pointer.
-	var briefBody, briefPath string
+	var briefBody, briefPath, briefReport string
 	if redispatch {
 		if amendmentBrief, amendmentPath := reopenAmendmentPaths(sd, agent); amendmentBrief != "" && amendmentPath != "" {
 			core.DieFriction(fmt.Sprintf("reopen: the last task of '%s' was an amendment; after reopening, run: soho dispatch %s %s and then soho dispatch %s %s --amend", agent, agent, amendmentBrief, agent, amendmentPath), 2, frictionLogPath, "reopen")
 		}
-		briefPath = reopenLastBriefPath(sd, agent)
+		briefPath, briefReport = reopenLastBriefPath(sd, agent), reopenLastReport(sd, agent)
 		briefBody = reopenLastBriefBody(sd, agent)
 		if briefBody == "" {
 			core.DieFriction(fmt.Sprintf("reopen: '%s' has no brief to redispatch", agent), 2, frictionLogPath, "reopen")
@@ -334,11 +342,12 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	// refuse the new pane once the old worker is gone. A spawn refusal cannot
 	// leave a redispatch behind; the warning names what release already
 	// closed before re-panicking with the spawn's own code.
+	spawning = true
 	spawnReopenedWorker(agent, pane, briefPath, redispatch, spawnArgs, kindOverride != "", account, ctx, env, cwd)
 	if !redispatch {
 		return 0
 	}
-	return reopenRedispatch(agent, briefBody, ctx, env, cwd)
+	return reopenRedispatch(agent, briefBody, briefReport, ctx, env, cwd)
 }
 
 // reopenAmendmentPaths finds the composed prompts dispatch recorded for an
@@ -500,9 +509,8 @@ func reopenShellQuote(value string) string {
 	return value
 }
 
-// reopenLastBriefPath resolves the composed brief the agent's last dispatch
-// recorded, the same file reopenLastBriefBody reads.
-func reopenLastBriefPath(sd, agent string) string {
+// reopenLastReport is the report path of the agent's last dispatch.
+func reopenLastReport(sd, agent string) string {
 	report := core.LastReport(sd, agent)
 	if pointer := taskreport.ReadTaskReportPointer(sd, agent); pointer != nil {
 		if current, ok := pointer.Get("current"); ok {
@@ -511,6 +519,13 @@ func reopenLastBriefPath(sd, agent string) string {
 			}
 		}
 	}
+	return report
+}
+
+// reopenLastBriefPath resolves the composed brief the agent's last dispatch
+// recorded, the same file reopenLastBriefBody reads.
+func reopenLastBriefPath(sd, agent string) string {
+	report := reopenLastReport(sd, agent)
 	if report == "" {
 		return ""
 	}
@@ -544,7 +559,7 @@ func reopenLastBriefBody(sd, agent string) string {
 	return body
 }
 
-func reopenRedispatch(agent, body string, ctx *core.Config, env platform.Env, cwd string) (code int) {
+func reopenRedispatch(agent, body, firstSend string, ctx *core.Config, env platform.Env, cwd string) (code int) {
 	dir := filepath.Join(core.StateDirPath(ctx, env, cwd), "briefs")
 	if err := os.MkdirAll(dir, 0o700); err != nil {
 		core.DieFriction("reopen: could not record the redispatched brief: "+err.Error(), 4, frictionLogPath, "reopen")
@@ -572,7 +587,7 @@ func reopenRedispatch(agent, body string, ctx *core.Config, env platform.Env, cw
 			panic(value)
 		}
 	}()
-	code = cmdDispatchWithOptions([]string{agent, path, "--no-wait"}, ctx, env, cwd, dispatchOptions{noResend: true})
+	code = cmdDispatchWithOptions([]string{agent, path, "--no-wait"}, ctx, env, cwd, dispatchOptions{noResend: true, firstSend: firstSend})
 	if code != 0 {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: warning: reopen replaced '%s' but its brief was not redispatched (dispatch exit %d)\n", agent, code)
 	}

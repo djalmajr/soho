@@ -1,0 +1,103 @@
+name: Fuzz
+
+# A short search of every fuzz target with new inputs. check.yml only replays
+# the seeds. The targets are read from the code by cmd/soho-fuzz, which also runs
+# locally (VALIDATION.md, "Test layers"), so a new target needs no edit here.
+# Conventions follow tear.yml: the exact SHA is checked out by hand, Go comes
+# from the runner toolcache and no third-party action is used.
+on:
+  pull_request:
+    types: [opened, synchronize, reopened, ready_for_review]
+    paths:
+      - 'internal/**'
+      - 'cmd/soho-fuzz/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/fuzz.yml'
+  push:
+    branches: [main]
+    paths:
+      - 'internal/**'
+      - 'cmd/soho-fuzz/**'
+      - 'go.mod'
+      - 'go.sum'
+      - '.github/workflows/fuzz.yml'
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: fuzz-${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+jobs:
+  fuzz:
+    name: Fuzz search
+    runs-on: ubuntu-24.04
+    # 22 targets of 20 seconds, four at a time, are two minutes of search plus
+    # the builds. The command stops a search that does not end; this bound is
+    # for the builds.
+    timeout-minutes: 10
+    env:
+      GOTOOLCHAIN: auto
+    steps:
+      - name: Check out the exact commit
+        shell: bash
+        run: |
+          set -euo pipefail
+          git init -q .
+          git config core.autocrlf false
+          git remote add origin "https://github.com/${{ github.repository }}.git"
+          git fetch --depth 1 origin "${{ github.sha }}"
+          git checkout -q --detach "${{ github.sha }}"
+      - name: Resolve the native Go toolchain
+        shell: bash
+        run: |
+          set -euo pipefail
+          if command -v go >/dev/null 2>&1; then
+            exit 0
+          fi
+          toolcache="${RUNNER_TOOL_CACHE:-}"
+          if [[ -z "$toolcache" ]]; then
+            toolcache="${AGENT_TOOLSDIRECTORY:-}"
+          fi
+          if [[ -z "$toolcache" ]]; then
+            echo "Go is not on PATH and the runner toolcache is unset" >&2
+            exit 1
+          fi
+          arch="$(uname -m)"
+          case "$arch" in
+            x86_64) arch=x64 ;;
+            aarch64) arch=arm64 ;;
+            *)
+              echo "unsupported runner architecture: $arch" >&2
+              exit 1
+              ;;
+          esac
+          bin=""
+          while IFS= read -r version; do
+            candidate="$toolcache/go/$version/$arch/bin"
+            if [[ -x "$candidate/go" ]]; then
+              bin="$candidate"
+              break
+            fi
+          done < <(ls -1 "$toolcache/go" 2>/dev/null | grep -E '^1\.25\.[0-9]+$' | sort -Vr)
+          if [[ -z "$bin" ]]; then
+            echo "Go is not on PATH and a native Go 1.25 toolcache entry was not found" >&2
+            exit 1
+          fi
+          echo "$bin" >> "$GITHUB_PATH"
+      # A package that lost its targets fails here, before the search.
+      - name: List the targets
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./cmd/soho-fuzz -list
+      # One target per core. A failure prints the input file that Go wrote, to
+      # commit as a seed.
+      - name: Search each target for 20 seconds
+        shell: bash
+        run: |
+          set -euo pipefail
+          go run ./cmd/soho-fuzz -time 20s

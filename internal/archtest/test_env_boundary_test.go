@@ -31,9 +31,11 @@ type testEnvException struct {
 // Every exception is a single file/function/symbol with a reviewed reason.
 var testEnvExceptions = []testEnvException{
 	{"cmd/soho-release/main_test.go", "runSlowGoHelper", "Getenv", "Re-executed fake Go tool reads the SIGNAL_TEST_PIDFILE explicitly supplied by the signal fixture."},
+	{"cmd/soho/main_test.go", "TestCoverageOfTheBuiltProgram", "Getenv", "Read only COVERAGE_DIR, where a measured run collects the commands the tests used (SOH-1003)."},
 	{"container/dockerfetch_test.go", "skipUnlessCurlAvailable", "Getenv", "CI is an explicit runner prerequisite policy: missing curl fails CI and skips local runs; no agent identity or state is consumed."},
 	{"internal/cli/commands_state_test.go", "TestMain", "Getenv", "Dispatch only the four enumerated re-exec helper roles before suite isolation; parent fixtures supply these role keys."},
 	{"internal/cli/commands_state_test.go", "TestMain", "LookupEnv", "Keep an inherited GOCACHE before suite isolation replaces XDG_CACHE_HOME; only its presence is read, never another key (SOH-661)."},
+	{"internal/cli/coverage_recorder_test.go", "installCoverageRecorder", "Getenv", "Read only COVERAGE_DIR, where a measured run collects the commands the tests used (SOH-1003)."},
 	{"internal/cli/dispatch_compact_phase_test.go", "TestCompactPhaseLivenessChild", "Getenv", "Read the duration supplied by compactPhaseLivenessChild to this re-executed sleeper."},
 	{"internal/cli/dispatch_compact_phase_test.go", "TestF11CompactPhaseChild", "Getenv", "Read the scratch root explicitly supplied by the parent dispatch interruption fixture."},
 	{"internal/cli/dispatch_compact_phase_test.go", "TestDispatchCompactSigKILLKeepsTheInterruptedMarker", "Getenv", "Detect the explicit F11 child role to avoid recursive execution; the child environment is built with CleanEnv."},

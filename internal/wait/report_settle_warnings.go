@@ -696,47 +696,22 @@ func BlockedOwnedWarnings(agent, text string, owned []string) []ReportWarning {
 // report cites an absolute path inside a mutation copy registered to the
 // same agent, the cited evidence (a log, a probe, a receipt) would vanish
 // when release removes the copy. The first such cited path, in report
-// order, is named. A copy registered to another agent, an ownerless row
-// or a relative registry path never warns. Cited paths are only cleaned
-// lexically (filepath.Clean resolves `..` without touching the file
-// system), so a `..` that escapes the copy never matches and no symlink
-// is ever followed.
+// order, is named. The root of the copy is not evidence (SOH-838), and a
+// copy registered to another agent, an ownerless row or a relative registry
+// path never warns. Cited paths are only cleaned lexically (filepath.Clean
+// resolves `..` without touching the file system), so a `..` that escapes
+// the copy never matches and no symlink is ever followed. This is the
+// warning of a settle that keeps nothing (SOHO_NOWRITE=1); one that keeps
+// the files names what it did not keep (settleCopyEvidence).
 func CopyEvidenceWarnings(agent, text string, rows []core.CopyRow) []ReportWarning {
-	own := []string{}
-	seen := map[string]bool{}
-	for _, row := range rows {
-		if row.Owner != agent || !DeclaredPathAbs(row.Path) {
-			continue
-		}
-		clean := filepath.Clean(row.Path)
-		if !seen[clean] {
-			seen[clean] = true
-			own = append(own, clean)
-		}
-	}
-	if len(own) == 0 {
-		return []ReportWarning{}
-	}
-	for _, cited := range citedAbsolutePaths(text) {
-		for _, cp := range own {
-			if citedPathInside(cited, cp) {
-				return []ReportWarning{{WarningCopyEvidence, fmt.Sprintf("report of '%s' cites '%s', inside a mutation copy registered to '%s' that is removed at release: keep the cited evidence beside the report, never only inside the copy", agent, cited, agent)}}
-			}
-		}
-	}
-	return []ReportWarning{}
+	return copyEvidenceWarning(agent, ownCopyCitations(agent, text, rows, nil))
 }
 
-// SettledCopyEvidenceWarnings reads the copy registry of the state dir
-// bounded and without following symlinks (core.ReadCopiesLimited) and
-// builds the copy-evidence warning. An unreadable, symlinked, oversize or
-// malformed registry abstains silently, like the other settle-time reads.
-func SettledCopyEvidenceWarnings(agent, text, stateDir string) []ReportWarning {
-	rows, err := core.ReadCopiesLimited(stateDir, 1<<20)
-	if err != nil {
+func copyEvidenceWarning(agent string, citations []evidenceCitation) []ReportWarning {
+	if len(citations) == 0 {
 		return []ReportWarning{}
 	}
-	return CopyEvidenceWarnings(agent, text, rows)
+	return []ReportWarning{{WarningCopyEvidence, fmt.Sprintf("report of '%s' cites '%s', inside a mutation copy registered to '%s' that is removed at release: keep the cited evidence beside the report, never only inside the copy", agent, citations[0].cited, agent)}}
 }
 
 // citedAbsolutePaths extracts, in order and without duplicates, the

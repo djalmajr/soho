@@ -67,7 +67,7 @@ func TestMutationWorkerStateProcess(t *testing.T) {
 			}
 			cmd := exec.Command(self, "mutation-copy", "--source", f.source, "--dest", dest)
 			cmd.Dir = f.source
-			cmd.Env = workerEnv.List()
+			cmd.Env = withCoverage(workerEnv.List())
 			var out, stderr bytes.Buffer
 			cmd.Stdout = &out
 			cmd.Stderr = &stderr

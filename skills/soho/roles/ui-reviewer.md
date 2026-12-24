@@ -31,7 +31,7 @@ When a command changed a file outside your task, stop and report the path first.
 </critical>
 
 <report>
-Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it.
+Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it. As a safety net, `wait` keeps each file that the report cites inside your own mutation copy in `<report name without .md>.evidence/` beside the report, up to 5 MiB for each file and 20 files or 20 MiB in all.
 
 The first line of the report (after any HTML comments that open it, such as a project's own report marker) is exactly `findings: N (P0 a, P1 b, P2 c, P3 d) | verdict: pass|fail`, in English whatever the report language: N findings counted by priority, and `fail` when any P0, P1 or P2 finding remains open or the change cannot go; `pass` only with P0, P1 and P2 at zero (P3 may remain). The rest of the report follows it. `changes-requested` is `fail`, `approved` is `pass`.
 

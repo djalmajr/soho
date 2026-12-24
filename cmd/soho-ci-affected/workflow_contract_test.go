@@ -275,6 +275,73 @@ func TestSoh978ScopedJobVetsOtherPlatforms(t *testing.T) {
 	}
 }
 
+// TestSoh834FuzzWorkflowContract pins the search of the fuzz targets: when it
+// runs, its bound, and that the targets come from the code. A package with a
+// target must also be one whose change starts the workflow.
+func TestSoh834FuzzWorkflowContract(t *testing.T) {
+	root := filepath.Join("..", "..")
+	fuzz := readWorkflow(t, root, "fuzz.yml")
+	for want, times := range map[string]int{
+		"  pull_request:\n    types: [opened, synchronize, reopened, ready_for_review]\n    paths:\n": 1,
+		"  push:\n    branches: [main]\n    paths:\n":                                                 1,
+		"  workflow_dispatch:\n":                             1,
+		"      - 'internal/**'\n":                            2,
+		"      - 'cmd/soho-fuzz/**'\n":                       2,
+		"    runs-on: ubuntu-24.04\n":                        1,
+		"    timeout-minutes: 10\n":                          1,
+		"git fetch --depth 1 origin \"${{ github.sha }}\"\n": 1,
+		"          go run ./cmd/soho-fuzz -list\n":           1,
+		"          go run ./cmd/soho-fuzz -time 20s\n":       1,
+		"uses:":             0,
+		"continue-on-error": 0,
+		"|| true":           0,
+	} {
+		if got := countOf(fuzz, want); got != times {
+			t.Errorf("fuzz.yml: want %d of %q, got %d", times, want, got)
+		}
+	}
+	targets := 0
+	err := filepath.WalkDir(root, func(path string, entry os.DirEntry, err error) error {
+		if err != nil {
+			return err
+		}
+		if entry.IsDir() {
+			if name := entry.Name(); path != root && (strings.HasPrefix(name, ".") || name == "node_modules" || name == "testdata") {
+				return filepath.SkipDir
+			}
+			return nil
+		}
+		if !strings.HasSuffix(path, "_test.go") {
+			return nil
+		}
+		source, err := os.ReadFile(path)
+		if err != nil {
+			return err
+		}
+		for _, line := range strings.Split(string(source), "\n") {
+			after, found := strings.CutPrefix(line, "func Fuzz")
+			if !found {
+				continue
+			}
+			targets++
+			name, _, _ := strings.Cut("Fuzz"+after, "(")
+			if strings.Contains(fuzz, name) {
+				t.Errorf("fuzz.yml names the target %s: the targets come from the code", name)
+			}
+			if relative, _ := filepath.Rel(root, path); !strings.HasPrefix(filepath.ToSlash(relative), "internal/") {
+				t.Errorf("%s holds %s, and a change to it does not start fuzz.yml", relative, name)
+			}
+		}
+		return nil
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if targets == 0 {
+		t.Error("found no fuzz target in the repository")
+	}
+}
+
 func readWorkflow(t *testing.T, root, name string) string {
 	t.Helper()
 	data, err := os.ReadFile(filepath.Join(root, ".github", "workflows", name))

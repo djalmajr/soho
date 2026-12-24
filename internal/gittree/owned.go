@@ -1013,15 +1013,8 @@ func OwnedReading(body, tree string, headings, previous []string, env platform.E
 			break
 		}
 	}
-	seen := map[string]bool{}
-	out := []string{}
-	for _, p := range paths {
-		if !seen[p] {
-			seen[p] = true
-			out = append(out, p)
-		}
-	}
-	return out, len(out) > 0
+	paths = ownedOnce(paths)
+	return paths, len(paths) > 0
 }
 
 const (

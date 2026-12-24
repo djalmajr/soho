@@ -19,11 +19,12 @@ type adoptUnit struct {
 	cwd, sd string
 	env     platform.Env
 	ctx     *core.Config
+	overCap string // what the last adopt returned
 }
 
 // newAdoptUnit lists worker at t7 and other at t8, both idle children of the
 // caller, with worker released and other in the roster.
-func newAdoptUnit(t *testing.T, worker, other []string) adoptUnit {
+func newAdoptUnit(t *testing.T, worker, other []string) *adoptUnit {
 	t.Helper()
 	cwd, bin, state, env, ctx := hcSpawnFixture(t, "worker", "")
 	sd := filepath.Join(state, "sX")
@@ -46,14 +47,14 @@ func newAdoptUnit(t *testing.T, worker, other []string) adoptUnit {
 	if err := os.WriteFile(filepath.Join(sd, "released-panes.tsv"), []byte(releasedRegistryLine("build-2", "t7", "grok", strings.Join(worker, "\t"))+"\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	return adoptUnit{cwd: cwd, sd: sd, env: env, ctx: ctx}
+	return &adoptUnit{cwd: cwd, sd: sd, env: env, ctx: ctx}
 }
 
 func adoptUnitRow(name, pane, role, mark string) []string {
 	return []string{name, pane, "grok", role, "xai", "1", "/tmp/work", "20261223T100000", "grok-model", "auto", role, "", mark, "", "high", "none"}
 }
 
-func (u adoptUnit) adopt(t *testing.T) (code int, stderr string) {
+func (u *adoptUnit) adopt(t *testing.T) (code int, stderr string) {
 	t.Helper()
 	old := platform.Stderr
 	var out bytes.Buffer
@@ -69,8 +70,38 @@ func (u adoptUnit) adopt(t *testing.T) (code int, stderr string) {
 			code, stderr = exit.Code, stderr+exit.Msg
 		}
 	}()
-	AdoptReleasedWorker("dispatch", "nothing was sent", backend.New(u.env), u.sd, "build-2", u.ctx, u.env, u.cwd)
+	u.overCap = AdoptReleasedWorker("dispatch", "nothing was sent", backend.New(u.env), u.sd, "build-2", u.ctx, u.env, u.cwd)
 	return 0, ""
+}
+
+// SOH-992: the warning counts the other live workers on the model, and the
+// worker comes back in every case.
+func TestAdoptWarnsAboutTheModelCap(t *testing.T) {
+	model := func(row []string, model string) []string {
+		row[8] = model
+		return row
+	}
+	const over = "dispatch: model 'grok-model' already has 1 live workers (model_cap 1)"
+	for _, tc := range []struct{ name, limit, mine, other, want string }{
+		{"another worker on the model", "1", "grok-model", "grok-model", over},
+		{"the only worker on the model", "1", "grok-model", "other-model", ""},
+		{"one more fits", "2", "grok-model", "grok-model", ""},
+		{"off", "off", "grok-model", "grok-model", ""},
+		{"no model in the row", "1", "", "", ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			worker := model(adoptUnitRow("build-2", "t7", "worker", ""), tc.mine)
+			u := newAdoptUnit(t, worker, model(adoptUnitRow("other", "t8", "worker", ""), tc.other))
+			u.env["SOHO_MODEL_CAP"] = tc.limit
+			code, stderr := u.adopt(t)
+			if code != 0 || u.overCap != tc.want {
+				t.Fatalf("code=%d stderr=%q warning=%q want %q", code, stderr, u.overCap, tc.want)
+			}
+			if row := core.RosterLine(u.sd, "build-2"); row != strings.Join(worker, "\t") {
+				t.Fatalf("roster row=%q", row)
+			}
+		})
+	}
 }
 
 // Another command wrote the roster row, and stopped before it dropped the

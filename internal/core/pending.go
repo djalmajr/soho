@@ -187,6 +187,20 @@ type PendingResult struct {
 // as they were (a registry already written keeps its lines in the queue
 // too, and the next incorporation upserts them again).
 func IncorporatePendingCopies(stateDir, workspaceID string, env platform.Env, check func(CopyRow) (CopyRow, string)) (PendingResult, error) {
+	return incorporatePendingCopies(stateDir, workspaceID, env, nil, check)
+}
+
+// IncorporatePendingCopiesOf is IncorporatePendingCopies for the rows of one
+// owner (SOH-838): a line of another worker and a malformed one stay in the
+// queue as they are, for the command that acts on all of them.
+func IncorporatePendingCopiesOf(stateDir, workspaceID, owner string, env platform.Env, check func(CopyRow) (CopyRow, string)) (PendingResult, error) {
+	return incorporatePendingCopies(stateDir, workspaceID, env, func(fields []string) bool {
+		row, ok := parsePendingCopy(fields)
+		return ok && row.Owner == owner
+	}, check)
+}
+
+func incorporatePendingCopies(stateDir, workspaceID string, env platform.Env, only func([]string) bool, check func(CopyRow) (CopyRow, string)) (PendingResult, error) {
 	queue := PendingCopiesFile(env, workspaceID)
 	if _, err := pendingQueueDir(env, workspaceID, ScratchFix); err != nil {
 		if errors.Is(err, os.ErrNotExist) {
@@ -194,7 +208,7 @@ func IncorporatePendingCopies(stateDir, workspaceID string, env platform.Env, ch
 		}
 		return PendingResult{Queue: queue}, err
 	}
-	return incorporatePending(stateDir, queue, pendingCopiesHeader, "copies queue", LockCopies, func(mine [][]string) (int, []PendingDrop, error) {
+	return incorporatePending(stateDir, queue, pendingCopiesHeader, "copies queue", LockCopies, only, func(mine [][]string) (int, []PendingDrop, error) {
 		accepted := []CopyRow{}
 		dropped := []PendingDrop{}
 		for _, fields := range mine {
@@ -248,7 +262,7 @@ func IncorporatePendingProcs(stateDir, workspaceID string, env platform.Env) (Pe
 		}
 		return PendingResult{Queue: queue}, err
 	}
-	return incorporatePending(stateDir, queue, pendingProcsHeader, "procs queue", LockProcs, func(mine [][]string) (int, []PendingDrop, error) {
+	return incorporatePending(stateDir, queue, pendingProcsHeader, "procs queue", LockProcs, nil, func(mine [][]string) (int, []PendingDrop, error) {
 		accepted := []ProcRow{}
 		dropped := []PendingDrop{}
 		for _, fields := range mine {
@@ -285,7 +299,10 @@ func IncorporatePendingProcs(stateDir, workspaceID string, env platform.Env) (Pe
 	})
 }
 
-func incorporatePending(stateDir, queue, header, kind string, lockRegistryOf func(string) (func(), error), apply func([][]string) (int, []PendingDrop, error)) (PendingResult, error) {
+// incorporatePending takes the lines for stateDir out of a queue. With only,
+// it takes just the lines whose fields only accepts and leaves every other
+// line, a malformed one included.
+func incorporatePending(stateDir, queue, header, kind string, lockRegistryOf func(string) (func(), error), only func([]string) bool, apply func([][]string) (int, []PendingDrop, error)) (PendingResult, error) {
 	result := PendingResult{Queue: queue}
 	// A first read without any lock: with nothing for this state dir (no
 	// queue, or only other state dirs' lines), no lock is taken and
@@ -299,8 +316,8 @@ func incorporatePending(stateDir, queue, header, kind string, lockRegistryOf fun
 	}
 	due := false
 	for _, line := range lines {
-		target, _, ok := pendingTarget(line)
-		if !ok || sameStateDir(target, stateDir) {
+		target, fields, ok := pendingTarget(line)
+		if !ok && only == nil || ok && (only == nil || only(fields)) && sameStateDir(target, stateDir) {
 			due = true
 			break
 		}
@@ -336,6 +353,8 @@ func incorporatePending(stateDir, queue, header, kind string, lockRegistryOf fun
 	for _, line := range lines {
 		target, fields, ok := pendingTarget(line)
 		switch {
+		case only != nil && (!ok || !only(fields)):
+			others = append(others, line)
 		case !ok:
 			result.Dropped = append(result.Dropped, PendingDrop{What: line, Cause: "malformed line", Malformed: true})
 		case sameStateDir(target, stateDir):

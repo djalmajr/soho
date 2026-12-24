@@ -49,8 +49,11 @@ The repository gates run on the frozen head; `.github/workflows/check.yml` runs 
 - e2e: manual: the Procedure of this document, with the candidate binary built from the exact pull request head
 - tear: manual: the `Tear model tests` job of `.github/workflows/tear.yml` runs the roster, wake, settle, system and reopen models over the real binary on every pull request that touches the code, the skill or `tear/`; the commands are in [tear/README.md](tear/README.md)
 - panel: `node --test plugin/herdr-app/soho-team/tests/*.test.mjs` — the tests of the `soho-team` panel outside Herdr, over stubs; `.github/workflows/panel.yml` runs them on every pull request that touches `plugin/herdr-app/`
+- fuzz: `go run ./cmd/soho-fuzz` — searches every fuzz target of the module for 20 seconds with new inputs, one target per core; `-list` prints the targets, `-target <regexp>` selects some, `-time 60s` and `-jobs 2` change the time and the load. A search that did not happen fails too: a skipped target, or an input that hangs it. A failure prints the input file that Go wrote under `testdata/fuzz` of the package: fix the reader and commit the file as a seed. `.github/workflows/fuzz.yml` runs it on every pull request that touches `internal/`, and the unit layer replays only the seeds
 - desktop: manual: the `e2e/` suite runs on a macOS desktop only, by hand, when the panel (`plugin/herdr-app/soho-team/`) or `e2e/` changed since the last release; see [e2e/README.md](e2e/README.md)
 - mutation: n/a: manual today — a temporary change in a throwaway copy made with `soho mutation-copy` (guarded by `soho mutation-guard`) to see a test fail; the mutation tool will be chosen in a separate slice
+
+The [usage coverage](docs/usage-coverage.md) says which commands and exit codes the tests exercise. It is not a layer and gates nothing.
 
 ## Build provenance
 

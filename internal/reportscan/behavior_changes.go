@@ -46,17 +46,18 @@ var behaviorAttemptBulletRE = regexp.MustCompile(`^ {0,3}[-*+][ \t]+`)
 const maxBehaviorChangeEntries = 128
 
 // behaviorHidden marks a byte of a masked line that belongs to an HTML comment
-// outside an inline code span.
+// (commentReader).
 const behaviorHidden byte = 0
 
 // behaviorLineWalker tracks the fenced code block, indented code and HTML
-// comment state of a report while the Behavior changes section is read. It is
-// local to this reader so the shared section walker keeps its behavior.
+// comment state of a report while the Behavior changes section is read. The
+// comment rule is the shared commentReader; the walker is local because only
+// this reader knows no Follow-ups or Ruled out section and skips indented code.
 type behaviorLineWalker struct {
 	inFence   bool
 	fenceChar byte
 	fenceLen  int
-	inComment bool
+	comments  commentReader
 }
 
 // behaviorSpan is a half-open byte range of a report line.
@@ -65,98 +66,37 @@ type behaviorSpan struct {
 	end   int
 }
 
-// advance updates the walker for one report line (without its line ending) and
-// reports whether the line starts visible together with the line where every
-// HTML comment outside a complete inline code span is masked by behaviorHidden.
-// Comment delimiters inside a code span stay literal, and a backtick run
-// without an equal-length closing run stays literal too.
-func (w *behaviorLineWalker) advance(line string) (bool, string) {
+// advance updates the walker for one report line and reports whether the line
+// starts visible together with the line as commentReader masks it. Indented
+// code opens no comment.
+func (w *behaviorLineWalker) advance(raw string) (bool, string) {
+	line := strings.TrimSuffix(raw, "\r")
 	if w.inFence {
 		if close := fenceClose.FindStringSubmatch(line); close != nil && close[1][0] == w.fenceChar && len(close[1]) >= w.fenceLen {
 			w.inFence = false
 		}
+		w.comments.skip(raw)
 		return false, ""
 	}
-	startsHidden := w.inComment
+	startsHidden := w.comments.inComment
 	if !startsHidden {
 		if behaviorIndentedCode(line) {
+			w.comments.skip(raw)
 			return false, ""
 		}
 		if open := fenceOpen.FindStringSubmatch(line); open != nil {
 			w.inFence, w.fenceChar, w.fenceLen = true, open[1][0], len(open[1])
+			w.comments.skip(raw)
 			return false, ""
 		}
 	}
-	return !startsHidden, w.maskComments(line)
+	return !startsHidden, w.comments.mask(raw)
 }
 
 // behaviorBacktickRun is one maximal backtick run of a line.
 type behaviorBacktickRun struct {
 	start  int
 	length int
-}
-
-// maskComments replaces every HTML comment on the line outside a complete
-// inline code span with behaviorHidden and follows every transition in order,
-// so consecutive "--><!--" sequences leave the walker in the second comment. A
-// run of n backticks opens a span only when a later run of exactly n backticks
-// closes it; the next equal run of each length is precomputed, so the scan
-// stays linear in the line length even with many unmatched runs.
-func (w *behaviorLineWalker) maskComments(line string) string {
-	runs := behaviorBacktickRuns(line)
-	closing := behaviorEqualRunClosers(runs)
-	hiddenFrom := -1
-	if w.inComment {
-		hiddenFrom = 0
-	}
-	var hidden []behaviorSpan
-	run := 0
-	for i := 0; i < len(line); {
-		if w.inComment {
-			end := strings.Index(line[i:], "-->")
-			if end < 0 {
-				break
-			}
-			w.inComment = false
-			i += end + 3
-			hidden = append(hidden, behaviorSpan{hiddenFrom, i})
-			hiddenFrom = -1
-			continue
-		}
-		for run < len(runs) && runs[run].start < i {
-			run++
-		}
-		if run < len(runs) && runs[run].start == i {
-			if close := closing[run]; close >= 0 {
-				i = runs[close].start + runs[close].length
-				run = close + 1
-			} else {
-				i += runs[run].length
-				run++
-			}
-			continue
-		}
-		if strings.HasPrefix(line[i:], "<!--") {
-			w.inComment = true
-			hiddenFrom = i
-			i += 4
-			continue
-		}
-		i++
-	}
-	if w.inComment && hiddenFrom >= 0 {
-		hidden = append(hidden, behaviorSpan{hiddenFrom, len(line)})
-	}
-	if len(hidden) == 0 {
-		return line
-	}
-	masked := []byte(line)
-	for _, span := range hidden {
-		for i := span.start; i < span.end; i++ {
-			masked[i] = behaviorHidden
-		}
-	}
-	return string(masked)
 }
 
 // behaviorBacktickRuns lists the maximal backtick runs of a line in order.
@@ -233,7 +173,7 @@ func BehaviorChangeCitations(text string) BehaviorChangeCitationsResult {
 	if text == "" {
 		return out
 	}
-	walker := behaviorLineWalker{}
+	walker := behaviorLineWalker{comments: newCommentReader(text)}
 	inSection := false
 	attempts := 0
 	seen := map[struct {
@@ -242,7 +182,7 @@ func BehaviorChangeCitations(text string) BehaviorChangeCitationsResult {
 	}]bool{}
 	for _, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSuffix(raw, "\r")
-		visible, masked := walker.advance(line)
+		visible, masked := walker.advance(raw)
 		if !visible {
 			continue
 		}

@@ -350,7 +350,8 @@ func TestHcGcUnrosteredCallerCopy(t *testing.T) {
 			}
 			switch expect {
 			case "terminal-live":
-				if out != pressure+"nothing to remove\n" {
+				// SOH-994: the kept copy has a line with the command that releases it.
+				if out != pressure+"nothing to remove\nkept "+dir+" (its terminal p-worker is live; from that terminal: soho copies release "+dir+")\n" {
 					t.Fatalf("gc dry run = %q; the live caller's copy is not offered", out)
 				}
 			case "terminal-unverifiable":
