@@ -41,7 +41,10 @@
 //     core's child tracking and exit note (the fake cannot type into a
 //     terminal, so the note is a file under the core directory). A name the
 //     fake core still reports live answers hc's name_taken error (data.kind
-//     "name_taken"), which the client maps to its conflict failure.
+//     "name_taken"), which the client maps to its conflict failure. With
+//     FAKEHC_RUN_CHILDREN set (the verify model's knob) a run that ends with
+//     the caller and notifies nobody, the shape of one Hard verify: line,
+//     starts in the same way; without it that run gets an address only.
 //   - get <addr> --json: the recorded terminal when the fake core holds one —
 //     a started wake child (live or finished), or a fictional worker while it
 //     lives (the fictional record shape below); a killed fictional worker
@@ -118,6 +121,7 @@ import (
 	"strings"
 	"time"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -287,9 +291,13 @@ type record struct {
 	// while the kernel still reads that very identity at that pid (SOH-874
 	// review follow-up — a reused pid reads another identity and is never
 	// signalled).
-	StartID   string `json:"startid,omitempty"`
-	Turn      int    `json:"turn"`
-	Fictional bool   `json:"fictional,omitempty"`
+	StartID string `json:"startid,omitempty"`
+	// CreatedMS is the terminal's creation time, set only on a record the
+	// Tear host writes for its orchestrator's terminal: soho proves the caller
+	// of a removal from it and from Pid.
+	CreatedMS int64 `json:"created_ms,omitempty"`
+	Turn      int   `json:"turn"`
+	Fictional bool  `json:"fictional,omitempty"`
 }
 
 func recordPath(dir, name string) string  { return filepath.Join(dir, "terminals", name+".json") }
@@ -876,12 +884,24 @@ func terminalRun(id json.Number, params map[string]any) string {
 		bumpSpawnCount(dir, name)
 		return address()
 	}
-	if p.NoNotify || p.Env["SOHO_STATE_DIR"] == "" {
+	// A child that ends with its caller and notifies nobody is one line of a
+	// brief's Hard verify: check. It really runs only for the verify model
+	// (FAKEHC_RUN_CHILDREN); every other model keeps the stateless answer.
+	if os.Getenv("FAKEHC_RUN_CHILDREN") == "" && (p.NoNotify || p.Env["SOHO_STATE_DIR"] == "") {
 		return address()
 	}
 	dir := coreDir()
 	if dir == "" {
 		return rpcError(-32603, "fakehc has no FAKECORE_DIR; a wake-shaped terminal.run needs one", "fakehc-no-core-dir")
+	}
+	if os.Getenv("FAKEHC_RUN_CHILDREN") != "" {
+		// Two waits may ask for one name at the same moment: the core gives it
+		// to one of them, so the look and the record below are one step.
+		release, err := core.LockPath(filepath.Join(dir, "allocate.lock"))
+		if err != nil {
+			return rpcError(-32603, "fakehc cannot allocate a name: "+err.Error(), "fakehc-launch")
+		}
+		defer release()
 	}
 	if rec, ok := readRecord(dir, name); ok && rec.State == "live" {
 		return rpcError(-32000, "terminal name '"+name+"' is taken by a live terminal", "name_taken")

@@ -58,7 +58,7 @@ import (
 		}
 	}
 	var output bytes.Buffer
-	cmd := exec.Command(binary, "-time", "60s", "-target", "^FuzzHangs$")
+	cmd := exec.Command(binary, "-time", "5m", "-target", "^FuzzHangs$")
 	cmd.Dir, cmd.Stdout, cmd.Stderr = root, &output, &output
 	if err := cmd.Start(); err != nil {
 		t.Fatal(err)
@@ -69,7 +69,14 @@ import (
 		found, _ := filepath.Glob(filepath.Join(pids, "*.hangs"))
 		return len(found) > 0
 	}
-	for deadline := time.Now().Add(50 * time.Second); !hangs(); time.Sleep(20 * time.Millisecond) {
+	// The first build of a search compiles the standard library again: on a
+	// loaded runner that took more than 50 seconds.
+	for deadline := time.Now().Add(4 * time.Minute); !hangs(); time.Sleep(20 * time.Millisecond) {
+		select {
+		case err := <-ended:
+			t.Fatalf("the command ended before the target ran: %v\n%s", err, output.String())
+		default:
+		}
 		if time.Now().After(deadline) {
 			_ = cmd.Process.Kill()
 			t.Fatal("the target never started to hang")
