@@ -1,8 +1,8 @@
 name: Tear
 
-# The five Tear model tests (roster, wake, settle, system, reopen) over the real
-# soho binary — the four each plain run and each planted-bug run, the reopen
-# run with its declared known bug (SOH-857) masked — plus the
+# The six Tear model tests (roster, wake, settle, system, reopen, comeback)
+# over the real soho binary — each plain run and each planted-bug run, the
+# reopen run with its declared known bug (SOH-857) masked — plus the
 # dependency gate that keeps every tear/ package out of the product
 # binary (internal/archtest/tear_boundary_test.go). Conventions follow
 # check.yml: the exact SHA is checked out by hand, Go 1.25 comes from
@@ -44,10 +44,9 @@ jobs:
   tear:
     name: Tear model tests
     runs-on: ubuntu-24.04
-    # Nine Tear runs took 13 minutes wall on a fast local arm64 machine
-    # (the plain runs ~8, the four planted ~6); a hosted runner is
-    # slower, so the bound leaves it room and is still the job's lifetime
-    # guarantee — no step can outlive it.
+    # The job took 12 minutes on the hosted runner before the comeback
+    # runs joined it; the bound leaves it room and is still the job's
+    # lifetime guarantee — no step can outlive it.
     timeout-minutes: 60
     env:
       GOTOOLCHAIN: auto
@@ -205,6 +204,20 @@ jobs:
               exit 1
               ;;
           esac
+      - name: Comeback (30 runs)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npm run test:comeback || rc=$?
+          case "$rc" in
+            0) ;;
+            *)
+              echo "comeback run exited $rc (want 0; 2 is inconclusive, 3 an infrastructure error)" >&2
+              exit 1
+              ;;
+          esac
       # The planted bugs: the check must still bite. Each --plant-bug
       # run fails with exit 1 and prints its tpbt1_… token (streamed
       # above); any other exit code — 0 (the bug vanished), 2
@@ -262,6 +275,20 @@ jobs:
             1) ;;
             *)
               echo "planted system run exited $rc (want 1: the planted bug must be found)" >&2
+              exit 1
+              ;;
+          esac
+      - name: Planted bug — comeback fails (exit 1)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npx tear test comeback --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug || rc=$?
+          case "$rc" in
+            1) ;;
+            *)
+              echo "planted comeback run exited $rc (want 1: the planted bug must be found)" >&2
               exit 1
               ;;
           esac

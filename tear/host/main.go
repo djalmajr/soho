@@ -124,6 +124,8 @@ type host struct {
 	piBin   string // the fake pi assistant
 	trial   *trial
 	trialN  int
+	// comebackReach counts the comeback actions this host ran, per form.
+	comebackReach map[string]int
 }
 
 // trial is one open..close span: a fresh state directory and the model's own
@@ -136,7 +138,7 @@ type trial struct {
 	homeDir  string   // HOME: <trial>/home
 	tmpHome  string   // TMPDIR: <trial>/tmp
 	projDir  string   // the worker cwd: <trial>/proj
-	kind     string   // "roster", "wake", "settle" or "system": the test open selected
+	kind     string   // "roster", "wake", "settle", "system", "reopen" or "comeback": the test open selected
 	bug      string   // "" or the test's planted bug, from open
 	live     []string // names the roster must hold now (spawn order)
 	released []string // names released with --close, in order
@@ -147,15 +149,17 @@ type trial struct {
 	systemLook *wakeSnap    // the system observe's last answer, bug included
 	// preAction is the roster as it stood before the current step's act:
 	// what the stale-roster bug reports instead of the live roster.
-	preAction  []string
-	lastLook   []string     // the observe's last answer, bug included
-	wake       *wakeModel   // the wake model's record (wake trials only)
-	wakeLook   *wakeSnap    // the wake observe's last answer, bug included
-	settle     *settleModel // the settle model's record (settle trials only)
-	settleLook *settleSnap  // the settle observe's last answer, bug included
-	reopen     *reopenModel // the reopen model's record (reopen trials only)
-	reopenLook []string     // the reopen observe's last roster snapshot
-	procs      []*liveProc  // every process this trial started, by identity
+	preAction    []string
+	lastLook     []string          // the observe's last answer, bug included
+	wake         *wakeModel        // the wake model's record (wake trials only)
+	wakeLook     *wakeSnap         // the wake observe's last answer, bug included
+	settle       *settleModel      // the settle model's record (settle trials only)
+	settleLook   *settleSnap       // the settle observe's last answer, bug included
+	reopen       *reopenModel      // the reopen model's record (reopen trials only)
+	reopenLook   []string          // the reopen observe's last roster snapshot
+	comeback     *comebackModel    // the comeback model's record (comeback trials only)
+	comebackLook []comebackSnapRow // the comeback observe's last answer, bug included
+	procs        []*liveProc       // every process this trial started, by identity
 }
 
 // liveProc is one process the host started, held by identity — the exec.Cmd
@@ -330,6 +334,13 @@ func (h *host) handle(req Request) (*Reply, error) {
 					"maxSteps":    reopenMaxSteps,
 					"hosts":       []string{nodeName},
 				},
+				map[string]any{
+					"id":          comebackTestID,
+					"description": "a worker released without --close: dispatch and reopen bring it back, it never acts on itself, and a closed one stays closed",
+					"maxSteps":    comebackMaxSteps,
+					"bug":         comebackBugName,
+					"hosts":       []string{nodeName},
+				},
 			},
 		}), nil
 	case "open":
@@ -341,7 +352,7 @@ func (h *host) handle(req Request) (*Reply, error) {
 		if kind == "" {
 			kind = testID
 		}
-		if kind != testID && kind != wakeTestID && kind != settleTestID && kind != systemTestID && kind != reopenTestID {
+		if kind != testID && kind != wakeTestID && kind != settleTestID && kind != systemTestID && kind != reopenTestID && kind != comebackTestID {
 			return newReply(req.ID, nil).failDefect("open names a test this host does not serve: " + kind), nil
 		}
 		if kind == reopenTestID && bug != "" {
@@ -355,6 +366,9 @@ func (h *host) handle(req Request) (*Reply, error) {
 		}
 		if kind == systemTestID && bug != "" && bug != systemBugName {
 			return newReply(req.ID, nil).failDefect("the system test plants " + systemBugName + ", not " + bug), nil
+		}
+		if kind == comebackTestID && bug != "" && bug != comebackBugName {
+			return newReply(req.ID, nil).failDefect("the comeback test plants " + comebackBugName + ", not " + bug), nil
 		}
 		h.trialN++
 		// An exclusive random-suffix directory (os.MkdirTemp) keeps every
@@ -410,6 +424,11 @@ func (h *host) handle(req Request) (*Reply, error) {
 		if kind == reopenTestID {
 			h.trial.reopen = newReopenModel()
 		}
+		if kind == comebackTestID {
+			if err := h.trial.openComeback(); err != nil {
+				return newReply(req.ID, nil).failDefect(err.Error()), nil
+			}
+		}
 		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
 	case "choices":
 		if h.trial == nil {
@@ -429,6 +448,8 @@ func (h *host) handle(req Request) (*Reply, error) {
 		case reopenTestID:
 			choices = h.trial.reopen.choices(h.trial.live)
 			h.trial.logTrialEvent("choices", map[string]any{"choices": choices, "live": h.trial.live})
+		case comebackTestID:
+			choices = h.trial.comeback.choices()
 		default:
 			for _, n := range names {
 				choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "spawn", "name": n}})
@@ -508,6 +529,13 @@ func (h *host) act(req Request) (*Reply, error) {
 			return newReply(req.ID, nil).failDefect("action names a worker outside the pool: " + action.Name), nil
 		}
 		return t.reopenAct(req.ID, action)
+	}
+	if t.kind == comebackTestID {
+		var action comebackAction
+		if err := json.Unmarshal(req.Raw["action"], &action); err != nil {
+			return newReply(req.ID, nil).failDefect("act carries no readable action: " + err.Error()), nil
+		}
+		return t.comebackAct(req.ID, action)
 	}
 	var action struct {
 		Op   string `json:"op"`
@@ -685,6 +713,14 @@ func (h *host) settle(req Request) (*Reply, error) {
 		t.reopenLook = stringList(look["names"])
 		return newReply(req.ID, []string{nodeName}).okResult(look), nil
 	}
+	if t.kind == comebackTestID {
+		look, err := t.comebackObserve()
+		if err != nil {
+			return newReply(req.ID, nil).failDefect(err.Error()), nil
+		}
+		t.comebackLook = look
+		return newReply(req.ID, []string{nodeName}).okResult(map[string]any{"rows": look}), nil
+	}
 	look, err := t.observe()
 	if err != nil {
 		return newReply(req.ID, nil).failDefect(err.Error()), nil
@@ -783,6 +819,15 @@ func (h *host) check(req Request) (*Reply, error) {
 				return newReply(req.ID, []string{nodeName}).failKnownBug(name, message, issue, expected, observedAny), nil
 			}
 			return newReply(req.ID, []string{nodeName}).failAssert(name, message, expected, observedAny), nil
+		}
+		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
+	}
+	if t.kind == comebackTestID {
+		if t.comebackLook == nil {
+			return newReply(req.ID, nil).failDefect("check before settle"), nil
+		}
+		if name, message, expected, observed := checkComeback(t.comebackLook, t.comeback.events); name != "" {
+			return newReply(req.ID, []string{nodeName}).failAssert(name, message, expected, observed), nil
 		}
 		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
 	}
@@ -893,6 +938,9 @@ func (h *host) closeTrial() []leftover {
 		leftovers = append(leftovers, signalLiveRecord(t.coreDir, rec.Name, pid, supPid)...)
 	}
 	h.trial = nil
+	if t.kind == comebackTestID {
+		h.closeComeback(t)
+	}
 	if len(leftovers) > 0 {
 		parts := make([]string, 0, len(leftovers))
 		for _, l := range leftovers {
