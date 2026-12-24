@@ -532,6 +532,12 @@ func TestWakeInvariantChildEndsWhenSettled(t *testing.T) {
 	b.wake("wake-w0", "w0")
 	b.child(t, "wake-w0", "finished", callerTerminal, []string{"w0"}, true)
 	assertWakeFails(t, b, "child-ends-when-settled")
+	// Nor does a child that did not find its live agent in the roster: this
+	// trial releases nobody, so the child read a wrong state directory.
+	if err := os.WriteFile(filepath.Join(b.facts.CoreDir, "terminals", "wake-w0.out"), []byte("soho: agent 'w0' is not in the roster (state dir: /wrong)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertWakeFails(t, b, "child-ends-when-settled")
 	// The settled wake ended with its note: held.
 	b = newWakeFacts(t)
 	b.wake("wake-w0", "w0")

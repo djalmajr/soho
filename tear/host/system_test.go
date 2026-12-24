@@ -1543,7 +1543,7 @@ func TestWakeGoneObservationsOfALateChild(t *testing.T) {
 		if err := os.WriteFile(filepath.Join(dir, "terminals", "wake-w0.out"), []byte(tc.line+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
-		if got := wakeGoneObservations(dir, wakeRec{Name: "wake-w0", Agents: []string{"w0"}})["w0"]; got != tc.want {
+		if got := wakeGoneObservations(dir, wakeRec{Name: "wake-w0", Agents: []string{"w0"}}, true)["w0"]; got != tc.want {
 			t.Errorf("%s: gone=%v, want %v", tc.line, got, tc.want)
 		}
 	}
@@ -1579,7 +1579,7 @@ func TestSystemClosedReleaseEndsWatchers(t *testing.T) {
 	if len(m.wake.wakes) != 0 || !m.retired[retiredKey(callerTerminal, wakeName)] {
 		t.Fatalf("the gone-ended wake was not retired: wakes=%+v retired=%v", m.wake.wakes, m.retired)
 	}
-	if len(wakeGoneObservations(h.trial.coreDir, wakeRec{Name: wakeName, Agents: []string{names[0]}})) == 0 {
+	if len(wakeGoneObservations(h.trial.coreDir, wakeRec{Name: wakeName, Agents: []string{names[0]}}, true)) == 0 {
 		t.Fatal("the child's output carries no gone observation")
 	}
 	if reply, err := h.handle(Request{ID: 13, Op: "settle", Raw: map[string]json.RawMessage{}}); err != nil || !reply.OK {
