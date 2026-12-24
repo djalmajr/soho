@@ -124,8 +124,10 @@ func appendCoverageLine(path string, line []byte) error {
 
 // withCoverage gives COVERAGE_DIR to a child that runs a command with an
 // environment of its own. Without the variable, env is returned as it is.
-func withCoverage(env []string) []string {
-	if coverageDir == "" {
+func withCoverage(env []string) []string { return addCoverageDir(env, coverageDir) }
+
+func addCoverageDir(env []string, dir string) []string {
+	if dir == "" {
 		return env
 	}
 	out := make([]string, 0, len(env)+1)
@@ -134,5 +136,5 @@ func withCoverage(env []string) []string {
 			out = append(out, entry)
 		}
 	}
-	return append(out, coverageDirEnv+"="+coverageDir)
+	return append(out, coverageDirEnv+"="+dir)
 }

@@ -192,6 +192,17 @@ func TestCoverageRecorderIsOffWithoutTheVariable(t *testing.T) {
 	}
 }
 
+// A child with an environment of its own gets the folder of the run, once.
+func TestCoverageReachesAChildWithItsOwnEnvironment(t *testing.T) {
+	env := []string{"PATH=/bin", coverageDirEnv + "=/old", "HOME=/h"}
+	if got, want := addCoverageDir(env, "/new"), []string{"PATH=/bin", "HOME=/h", coverageDirEnv + "=/new"}; !slices.Equal(got, want) {
+		t.Errorf("with a folder: %q, want %q", got, want)
+	}
+	if got := addCoverageDir(env, ""); !slices.Equal(got, env) {
+		t.Errorf("without a folder: %q, want no change", got)
+	}
+}
+
 // Several processes, each with parallel writers, leave whole lines only, and
 // every one of them.
 func TestCoverageRecorderKeepsWholeLines(t *testing.T) {

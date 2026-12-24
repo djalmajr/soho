@@ -8,7 +8,7 @@ node tools/coverage/coverage.mjs run --only packages # Go counters of every pack
 node tools/coverage/coverage.mjs report --missing    # what no test used
 ```
 
-It needs Node 22 or later, Go and `sh`. Each source takes the time of a whole test suite; `run --only cli -- -run TestDispatch` measures a part, and runs add up. They stay in `.coverage-runs/`, outside Git, and expire when the Go code changes. `report` exits 3 while anything is not measured.
+It needs Node 22 or later, Go and `sh`. Each source takes the time of a whole test suite; `run --only cli -- -run TestDispatch` measures a part, and runs add up. They stay in `.coverage-runs/`, outside Git, and expire when a Go file of the program changes. A change in a test does not expire them: after you change or remove one, delete `.coverage-runs/` and measure again. `report` exits 3 while anything is not measured.
 
 - **`used`**: commands that a test ran through `Run` or through the built program. Calling the function of a command directly does not count.
 - **`outcomes`**: pairs of a command and an exit code. That a code happened does not say that the test checked it.

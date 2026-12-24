@@ -23,8 +23,9 @@ var generalCodes = []string{"0", "2"}
 // or a role. The name after each entry says where the others are.
 var documentedCodes = map[string][]string{
 	"accept":          {"0", "2", "3", "4", "9", "16"},                                          // help
+	"clean":           {"0", "2", "4"},                                                          // feature-map.md
 	"collaborate":     {"0", "2", "15"},                                                         // commands.md
-	"collect":         {"0", "2", "3", "4", "16"},                                               // help, commands.md
+	"collect":         {"0", "2", "3", "4", "6", "16"},                                          // help, commands.md, feature-map.md
 	"compact":         {"0", "2", "3", "4", "9"},                                                // help, commands.md
 	"config":          {"0", "2"},                                                               // commands.md
 	"copies":          {"0", "2", "3", "4"},                                                     // help, commands.md
@@ -36,14 +37,14 @@ var documentedCodes = map[string][]string{
 	"gate":            {"0", "2", "124", "125"},                                                 // help; else the code of its program
 	"handoff":         {"0", "2", "3", "4", "6"},                                                // feature-map.md
 	"hook":            {"0", "2", "18"},                                                         // help
-	"init":            {"0", "2"},                                                               // SKILL.md
+	"init":            {"0", "2", "4"},                                                          // SKILL.md, feature-map.md
 	"install":         {"0", "2"},                                                               // help
 	"inventory":       {"0", "2", "4"},                                                          // commands.md
 	"job":             {"0", "2", "3", "4", "7", "9", "11", "14", "19", "20", "21", "22", "24"}, // docs/job-contract.md
 	"lint":            {"0", "2", "3"},                                                          // help, SKILL.md
 	"metrics":         {"0", "2", "4"},                                                          // commands.md
 	"model-set":       {"0", "1", "2", "3", "4", "10"},                                          // help
-	"models":          {"0", "2"},                                                               // SKILL.md
+	"models":          {"0", "1", "2"},                                                          // SKILL.md, kinds.md
 	"mutation-copy":   {"0", "1", "2", "4", "6"},                                                // commands.md, mutation-copies.md
 	"mutation-guard":  {"0", "1", "2"},                                                          // SKILL.md
 	"pressure":        {"0", "2"},                                                               // feature-map.md
@@ -53,16 +54,19 @@ var documentedCodes = map[string][]string{
 	"release":         {"0", "2", "3", "4", "10"},                                               // SKILL.md, commands.md
 	"release-status":  {"0", "1", "2"},                                                          // help
 	"reopen":          {"0", "2", "3", "4", "8", "10", "25"},                                    // SKILL.md, commands.md
+	"report":          {"0", "1", "2"},                                                          // feature-map.md
 	"review-context":  {"0", "2"},                                                               // SKILL.md
 	"review-snapshot": {"0", "2"},                                                               // help
 	// help: it runs spawn and then dispatch, so it has the codes of both.
 	"run":      {"0", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11", "12", "13", "14", "15", "16", "25"},
+	"roster":   {"0", "2", "4"},                                                                        // feature-map.md
 	"send":     {"0", "2", "3", "4", "15", "17", "18"},                                                 // help, commands.md
 	"session":  {"0", "2"},                                                                             // SKILL.md
 	"setup":    {"0", "2"},                                                                             // SKILL.md
 	"spawn":    {"0", "2", "3", "4", "5", "7", "8", "10", "12", "13", "14", "25"},                      // SKILL.md, commands.md
 	"stats":    {"0", "2"},                                                                             // commands.md
-	"status":   {"0", "2", "3", "4", "9", "11", "14"},                                                  // SKILL.md, commands.md
+	"status":   {"0", "2", "3", "4", "9", "11", "14", "15"},                                            // SKILL.md, commands.md, troubleshooting.md
+	"title":    {"0", "2", "4"},                                                                        // feature-map.md
 	"tmp":      {"0", "2"},                                                                             // help
 	"update":   {"0", "1", "2"},                                                                        // help
 	"validate": {"0", "1", "2", "5"},                                                                   // help, commands.md
