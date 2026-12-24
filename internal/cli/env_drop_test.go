@@ -45,7 +45,7 @@ func TestEnvDropCLIFresh(t *testing.T) {
 		t.Fatalf("terminal.run argv=%q", argv)
 	}
 	row := strings.Split(core.RosterLine(f.sd, "worker"), "\t")
-	if len(row) != 19 || row[1] != "t7" || row[16] != "" || row[17] != "" || row[18] != envDropFixtureMarker {
+	if len(row) != 24 || row[1] != "t7" || row[16] != "" || row[17] != "" || row[18] != envDropFixtureMarker {
 		t.Fatalf("roster=%q", row)
 	}
 }
@@ -88,7 +88,7 @@ func TestEnvDropCLIReopen(t *testing.T) {
 				t.Fatalf("reopen skipped ordinary behavior: argv=%q", argv)
 			}
 			current := strings.Split(core.RosterLine(f.sd, "worker"), "\t")
-			if marker != "" && (len(current) != 19 || current[18] != marker) || marker == "" && len(current) != 16 {
+			if marker != "" && (len(current) != 24 || current[18] != marker) || marker == "" && (len(current) != 24 || current[18] != "") {
 				t.Fatalf("reopen roster=%q", current)
 			}
 		})
@@ -294,11 +294,13 @@ func TestEnvDropCLIReuse(t *testing.T) {
 					t.Fatalf("bare seed spawn: code=%d stdout=%q stderr=%q", code, out, stderr)
 				}
 				line := core.RosterLine(f.sd, "worker")
-				if len(strings.Split(line, "\t")) != 16 {
+				if shape := strings.Split(line, "\t"); len(shape) != 24 || strings.Join(shape[16:], "") != "account:v1:" {
 					t.Fatalf("ordinary spawn changed the historical row shape: %q", line)
 				}
 				if marked {
-					line += "\t\t\t" + envDropFixtureMarker
+					fields := strings.Split(line, "\t")
+					fields[18] = envDropFixtureMarker
+					line = strings.Join(fields, "\t")
 					envDropCLIWriteRow(t, f, line)
 				}
 				f.rpcRequest = filepath.Join(f.root, "second-request.json")
@@ -440,6 +442,10 @@ func envDropCLIVerbs(t *testing.T, f *reopenHcFixture) []string {
 	}
 	var verbs []string
 	for _, call := range calls {
+		// The question for the account (SOH-997) only reads Core.
+		if len(call.Argv) == 6 && call.Argv[0] == "exec" && strings.HasPrefix(call.Argv[5], `printf 'soho-account-1\0'; if test -n "${`) {
+			continue
+		}
 		if len(call.Argv) > 0 {
 			verbs = append(verbs, call.Argv[0])
 		}

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"io"
+	"os"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"time"
@@ -15,6 +17,7 @@ import (
 	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
+	"github.com/djalmajr/soho/internal/spawn"
 	"github.com/djalmajr/soho/internal/text"
 )
 
@@ -51,19 +54,85 @@ type Probe struct {
 	Source string `json:"source"`
 }
 
-func probeDefaultModel(ctx *core.Config, k string, env platform.Env, cwd string) string {
-	m := core.Cfg(ctx, "model_"+k+"_worker", "", env)
-	if m == "" {
-		m = core.Cfg(ctx, "model_"+k, "", env)
+// probeAccountEnv is the environment a codex probe resolves its model and runs
+// with: the account of the role that it probes. That is the first codex role
+// that asks for the model spec, or the first codex role. Without one, it is the
+// account that a codex worker opened by hand would get. accounts asks Core at
+// most once for the whole probe. The other kinds keep the caller's environment.
+func probeAccountEnv(ctx *core.Config, k, spec string, env platform.Env, cwd string, accounts *spawn.ConfiguredAccounts) platform.Env {
+	if k != "codex" {
+		return env
 	}
+	if ctx == nil {
+		ctx = &core.Config{}
+	}
+	native := core.TransportMode(ctx, env) == "hc"
+	configDir, found := "", false
+	for _, role := range probeRoles(ctx, env, cwd) {
+		res := core.ResolveRoleSettings(role, ctx, env, cwd, core.RoleFlags{})
+		if res.Kind != k {
+			continue
+		}
+		asks := spec != "" && (res.ModelSpec == spec || slices.Contains(res.LaneModels, spec))
+		if !found || asks {
+			configDir, found = "", true
+			if native {
+				configDir = res.ConfigDir
+			}
+		}
+		if asks {
+			break
+		}
+	}
+	return accounts.Of(k, configDir).Env
+}
+
+// probeRoles lists the roles a spawn can open: those of the lanes, or every
+// role file with lanes=off.
+func probeRoles(ctx *core.Config, env platform.Env, cwd string) []string {
+	var roles []string
+	add := func(role string) {
+		if role = strings.TrimSpace(role); role != "" && role != "planner" && !slices.Contains(roles, role) {
+			roles = append(roles, role)
+		}
+	}
+	if core.LanesEnabled(ctx, env) {
+		for _, lane := range core.LaneNames(ctx, env) {
+			for _, role := range strings.Split(core.LaneRolesCSV(ctx, lane, env), ",") {
+				add(role)
+			}
+		}
+		return roles
+	}
+	for _, dir := range core.RoleDirs(env, cwd) {
+		entries, _ := os.ReadDir(dir)
+		for _, entry := range entries {
+			if role, ok := strings.CutSuffix(entry.Name(), ".md"); ok && !entry.IsDir() && !strings.HasSuffix(role, ".append") {
+				add(role)
+			}
+		}
+	}
+	return roles
+}
+
+func probeDefaultModel(ctx *core.Config, k string, env platform.Env, cwd string, accounts *spawn.ConfiguredAccounts) string {
+	m := probeModelSpec(ctx, k, env)
 	if m != "" && (k == "codex" || k == "agy" || k == "grok") {
-		resolved, e := kinds.ResolveModel(k, m, "", env, nil)
+		resolved, e := kinds.ResolveModel(k, m, "", probeAccountEnv(ctx, k, m, env, cwd, accounts), nil)
 		if e != nil {
 			return ""
 		}
 		m = resolved
 	}
 	return m
+}
+
+// probeModelSpec is the configured default model of kind k, before resolution.
+func probeModelSpec(ctx *core.Config, k string, env platform.Env) string {
+	if m := core.Cfg(ctx, "model_"+k+"_worker", "", env); m != "" {
+		return m
+	}
+	return core.Cfg(ctx, "model_"+k, "", env)
 }
 
 var probeAgySelectorRE = regexp.MustCompile(`^[A-Za-z0-9]+(?:[.-][A-Za-z0-9]+)*$`)
@@ -155,7 +224,8 @@ func probeOneWithContext(ctx context.Context, k, m, source string, timeout int, 
 }
 
 func CmdProbe(args []string, ctx *core.Config, env platform.Env, cwd string) {
-	kind, model, to := "", "", ""
+	accounts := spawn.NewConfiguredAccounts(ctx, env, cwd, "codex")
+	kind, model, spec, to := "", "", "", ""
 	for i := 0; i < len(args); i++ {
 		a := args[i]
 		if a == "--kind" || a == "--model" || a == "--timeout" {
@@ -214,22 +284,23 @@ func CmdProbe(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		if kind == "fx" || kind == "crush" {
 			platform.DieFriction(fmt.Sprintf("setup --probe: kind '%s' does not support provider probing", kind), 2)
 		}
-		if model == "" {
-			model = probeDefaultModel(ctx, kind, env, cwd)
+		if spec = model; model == "" {
+			spec = probeModelSpec(ctx, kind, env)
+			model = probeDefaultModel(ctx, kind, env, cwd, accounts)
 		}
 	}
-	type pair struct{ k, m, s string }
+	type pair struct{ k, m, s, spec string }
 	pairs := []pair{}
 	skipped := []any{}
 	if kind != "" {
-		pairs = append(pairs, pair{kind, model, "configured"})
+		pairs = append(pairs, pair{kind, model, "configured", spec})
 	} else {
 		for _, k := range kinds.KnownKinds {
 			// OMP requires explicit selection; Fx and Crush have no provider probe.
 			if k == "omp" || k == "fx" || k == "crush" {
 				continue
 			}
-			pairs = append(pairs, pair{k, probeDefaultModel(ctx, k, env, cwd), "configured"})
+			pairs = append(pairs, pair{k, probeDefaultModel(ctx, k, env, cwd, accounts), "configured", probeModelSpec(ctx, k, env)})
 		}
 		for _, k := range []string{"pi", "opencode"} {
 			if _, ok := platform.FindExecutable(k, env, platform.Current()); !ok {
@@ -246,7 +317,7 @@ func CmdProbe(args []string, ctx *core.Config, env platform.Env, cwd string) {
 				}
 				n++
 				if n <= 5 {
-					pairs = append(pairs, pair{k, m.ID, "custom"})
+					pairs = append(pairs, pair{k, m.ID, "custom", m.ID})
 				} else {
 					skipped = append(skipped, jsonjs.O("kind", k, "id", m.ID))
 				}
@@ -266,7 +337,7 @@ func CmdProbe(args []string, ctx *core.Config, env platform.Env, cwd string) {
 		if explicitAgySelector {
 			result = probeAgyModel(p.m, p.s, timeout, env, cwd)
 		} else {
-			result = probeOne(ctx, p.k, p.m, p.s, timeout, env, cwd)
+			result = probeOne(ctx, p.k, p.m, p.s, timeout, probeAccountEnv(ctx, p.k, p.spec, env, cwd, accounts), cwd)
 		}
 		probes = append(probes, jsonjs.O("kind", result.Kind, "model", result.Model, "status", result.Status, "cause", result.Cause, "source", result.Source))
 	}

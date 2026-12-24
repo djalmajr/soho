@@ -12,15 +12,15 @@ import (
 	"github.com/djalmajr/soho/internal/transport"
 )
 
-func newCodexReceipt(target resolvedTarget, info agentInfo, closing string, env platform.Env) *transcript.CodexReceipt {
+func newCodexReceipt(target resolvedTarget, info agentInfo, closing string, env, account platform.Env) *transcript.CodexReceipt {
 	if env.Get("SOHO_TRANSPORT") == "hc" || target.Machine != sessionref.LocalMachine || target.Kind != "codex" || !codexBinding(info) || info.PaneID != target.TargetArg {
 		return nil
 	}
-	home := env.Get("CODEX_HOME")
+	home := account.Get("CODEX_HOME")
 	if home == "" {
-		home = env.Get("HOME")
+		home = account.Get("HOME")
 		if home == "" {
-			home = env.Get("USERPROFILE")
+			home = account.Get("USERPROFILE")
 		}
 		if home == "" {
 			return nil

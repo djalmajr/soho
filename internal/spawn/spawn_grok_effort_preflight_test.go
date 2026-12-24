@@ -502,7 +502,7 @@ func TestSpawnHcGrokEffortPreflight(t *testing.T) {
 			}
 			var exec []string
 			for _, call := range calls {
-				if len(call.Argv) > 0 && call.Argv[0] == "exec" {
+				if len(call.Argv) > 0 && call.Argv[0] == "exec" && !hcAccountProbeCall(call.Argv) {
 					exec = call.Argv
 				}
 			}
@@ -650,7 +650,7 @@ func TestSpawnHcGrokEffortPreflightLoginShell(t *testing.T) {
 			}
 			execCalls := 0
 			for _, call := range calls {
-				if len(call.Argv) > 0 && call.Argv[0] == "exec" {
+				if len(call.Argv) > 0 && call.Argv[0] == "exec" && !hcAccountProbeCall(call.Argv) {
 					execCalls++
 				}
 			}
@@ -1924,7 +1924,7 @@ func TestSpawnHcGrokEffortPreflightEnvDrop(t *testing.T) {
 			}
 			var exec []string
 			for _, call := range calls {
-				if len(call.Argv) > 0 && call.Argv[0] == "exec" {
+				if len(call.Argv) > 0 && call.Argv[0] == "exec" && !hcAccountProbeCall(call.Argv) {
 					exec = call.Argv
 				}
 			}
@@ -2203,7 +2203,7 @@ func TestSpawnHcGrokSelectedExecutableVanishesBeforeStart(t *testing.T) {
 			}
 			var exec []string
 			for _, call := range calls {
-				if len(call.Argv) > 0 && call.Argv[0] == "exec" {
+				if len(call.Argv) > 0 && call.Argv[0] == "exec" && !hcAccountProbeCall(call.Argv) {
 					exec = call.Argv
 				}
 			}

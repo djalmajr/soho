@@ -53,6 +53,9 @@ func TestMain(m *testing.M) {
 	fakecli.RunTests(m, func() {
 		restore()
 		homeCleanup()
+		if standInCoreDir != "" {
+			_ = os.RemoveAll(standInCoreDir)
+		}
 	})
 }
 

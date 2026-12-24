@@ -25,7 +25,11 @@ import (
 // arrival. Identity and count are decided by the same call, so no pass can
 // read one session's file after another session took the pane.
 func CopilotReceiptProbe(agent string, env platform.Env, marker, secondMarker, token string, callCtx ...context.Context) int {
-	path := CopilotSessionPath(agent, env, callCtx...)
+	return copilotReceiptProbeOf(agent, env, env, marker, secondMarker, token, callCtx...)
+}
+
+func copilotReceiptProbeOf(agent string, env, account platform.Env, marker, secondMarker, token string, callCtx ...context.Context) int {
+	path := copilotSessionPathOf(agent, env, account, callCtx...)
 	if path == "" {
 		return -1
 	}
@@ -54,6 +58,12 @@ func CopilotReceiptProbe(agent string, env platform.Env, marker, secondMarker, t
 // read (for example a pane running with a private COPILOT_HOME) resolves
 // nothing and leaves the caller's screen-based path standing.
 func CopilotSessionPath(agent string, env platform.Env, callCtx ...context.Context) string {
+	return copilotSessionPathOf(agent, env, env, callCtx...)
+}
+
+// copilotSessionPathOf asks herdr with env and looks for the file in the
+// folders that account names.
+func copilotSessionPathOf(agent string, env, account platform.Env, callCtx ...context.Context) string {
 	r := run([]string{"agent", "get", agent}, env, callCtx...)
 	if !ok(r) {
 		return ""
@@ -67,11 +77,11 @@ func CopilotSessionPath(agent string, env platform.Env, callCtx ...context.Conte
 	if !copilotSessionIDNamesOneDir(value) {
 		return ""
 	}
-	root := env.Get("COPILOT_HOME")
+	root := account.Get("COPILOT_HOME")
 	if root == "" {
-		home := env.Get("HOME")
+		home := account.Get("HOME")
 		if home == "" {
-			home = env.Get("USERPROFILE")
+			home = account.Get("USERPROFILE")
 		}
 		if home == "" {
 			return ""

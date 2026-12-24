@@ -22,34 +22,44 @@ const fxStatusTimeoutMs = 5000
 var fxAuthEnvVarRE = regexp.MustCompile(`^[A-Z][A-Z0-9_]*$`)
 
 // doctorFxAuth warns when fx cannot authenticate for a worker. It runs
-// 'fx status --json' once, bounded, only when fx is a kind in use and its
+// 'fx status --json' once for each fx account in use, bounded, only when fx is a kind in use and its
 // executable is on PATH, and makes no model call. It never prints a
 // credential or any environment value: the only value it reports is the
 // variable name fx itself reports in its auth field.
-func doctorFxAuth(ctx *core.Config, env platform.Env, used []string, s *Say) {
+func doctorFxAuth(ctx *core.Config, env platform.Env, cwd string, used []string, s *Say) {
 	if !slices.Contains(used, "fx") {
 		return
 	}
 	if _, ok := platform.FindExecutable(kindExe("fx"), env, platform.Current()); !ok {
 		return
 	}
-	res := platform.RunCli(kindExe("fx"), []string{"status", "--json"}, platform.RunOptions{Context: context.Background(), Env: env, TimeoutMs: fxStatusTimeoutMs})
+	for _, account := range s.accounts(ctx, env, cwd).ofWorkers("fx") {
+		doctorFxAccountAuth(ctx, env, account, s)
+	}
+}
+
+func doctorFxAccountAuth(ctx *core.Config, env platform.Env, account doctorAccount, s *Say) {
+	about := ""
+	if !account.only {
+		about = " (" + account.name() + ")"
+	}
+	res := platform.RunCli(kindExe("fx"), []string{"status", "--json"}, platform.RunOptions{Context: context.Background(), Env: account.env, TimeoutMs: fxStatusTimeoutMs})
 	if reason, failed := fxStatusFailure(res); failed {
-		s.Warning("fx status failed: " + reason)
+		s.Warning("fx status failed" + about + ": " + reason)
 		return
 	}
 	var status struct {
 		Auth string `json:"auth"`
 	}
 	if err := json.Unmarshal([]byte(res.Stdout), &status); err != nil {
-		s.Warning("fx status failed: invalid JSON")
+		s.Warning("fx status failed" + about + ": invalid JSON")
 		return
 	}
 	switch {
 	case status.Auth == "missing":
-		s.Warning("fx has no gateway credential: run fx login (fx login vercel --api-key for an API key) so fx workers can authenticate")
+		s.Warning("fx has no gateway credential" + about + ": run fx login (fx login vercel --api-key for an API key) so fx workers can authenticate")
 	case fxAuthEnvVarRE.MatchString(status.Auth) && core.TransportMode(ctx, env) == "hc":
-		s.Warning(fmt.Sprintf("fx authenticates through %s from this shell; native Core workers start with the Herdr Core environment and may not see it: run fx login so the credential is stored for fx", status.Auth))
+		s.Warning(fmt.Sprintf("fx authenticates through %s from this shell%s; native Core workers start with the Herdr Core environment and may not see it: run fx login so the credential is stored for fx", status.Auth, about))
 	}
 }
 

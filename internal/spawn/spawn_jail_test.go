@@ -205,7 +205,7 @@ func TestSpawnHcAiJailLaunchesJailedAndPersistsTheChoice(t *testing.T) {
 		t.Fatalf("jailed launch cwd=%q, want %q", got, f.canon(f.cwd))
 	}
 	row := rosterRow(t, f.state, "sX")
-	if len(row) != 21 {
+	if len(row) != 24 {
 		t.Fatalf("roster row = %d columns: %q", len(row), row)
 	}
 	if row[20] != "ai-jail:v1:"+f.session {

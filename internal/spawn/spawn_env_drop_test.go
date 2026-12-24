@@ -68,7 +68,7 @@ func TestEnvDropReuseSelectsLastRosterRow(t *testing.T) {
 				t.Fatal("reuse attempted terminal creation")
 			}
 			for _, call := range calls {
-				if !slices.Contains([]string{"get", "ls"}, call.Argv[0]) {
+				if !slices.Contains([]string{"get", "ls"}, call.Argv[0]) && !hcAccountProbeCall(call.Argv) {
 					t.Fatalf("reuse performed a terminal action: %v", call.Argv)
 				}
 			}

@@ -679,13 +679,14 @@ func RosterRecordEffortEffective(dir, name, effort string) {
 // RosterUpdateEffortEffective refreshes the verified effective effort of one
 // worker in one locked write, only on rows that already carry the column
 // (SOH-784: model-set refreshes a recorded row). A row without the column
-// keeps its width and reads as empty.
+// keeps its width and reads as empty. An empty column only holds the place of
+// the account column after it (SOH-997) and stays empty.
 func RosterUpdateEffortEffective(dir, name, effort string) {
 	WithRosterLock(dir, func() {
 		lines := mustRosterLinesForWrite(dir)
 		for i, line := range lines {
 			f := strings.Split(line, "\t")
-			if f[0] != name || len(f) <= effortEffectiveColumn {
+			if f[0] != name || RosterEffortEffective(f) == "" {
 				continue
 			}
 			f[effortEffectiveColumn] = effort

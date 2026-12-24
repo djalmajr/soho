@@ -21,10 +21,12 @@ import (
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/communication"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/herdr"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/sessionref"
+	"github.com/djalmajr/soho/internal/spawn"
 	"github.com/djalmajr/soho/internal/spawn/codexhooks"
 	"github.com/djalmajr/soho/internal/taskreport"
 	textutil "github.com/djalmajr/soho/internal/text"
@@ -1462,7 +1464,8 @@ func CmdSend(argv []string, ctx *core.Config, env platform.Env, cwd string) int 
 	clean := LiteralPeerText
 	quotedBody := QuotePeerBody(clean(body))
 	endLine := PeerEndLine(id)
-	codexReceipt := newCodexReceipt(t, preGet, endLine, env)
+	account := targetAccount(stateDir, t, env)
+	codexReceipt := newCodexReceipt(t, preGet, endLine, env, account)
 	defer codexReceipt.Close()
 	field := HeaderField
 	sender := PeerSender{Ref: field(senderRef), Name: field(senderName), Kind: field(senderKind), Role: field(senderRole), Model: field(senderModel)}
@@ -1499,7 +1502,7 @@ func CmdSend(argv []string, ctx *core.Config, env platform.Env, cwd string) int 
 	tooLargeBefore := countTooLarge(vScreen)
 	if t.Machine == sessionref.LocalMachine || t.Machine == "" {
 		if t.Kind == "claude" {
-			transcript = transcriptProof{path: svc.Legacy.ClaudeTranscriptPath(context.Background(), transport.Target{ID: t.TargetArg}).Value, count: transcriptpkg.CountClaudeUserClosingLines, queued: claudeQueued}
+			transcript = transcriptProof{path: herdr.WithAccount(svc.Legacy, env, account).ClaudeTranscriptPath(context.Background(), transport.Target{ID: t.TargetArg}).Value, count: transcriptpkg.CountClaudeUserClosingLines, queued: claudeQueued}
 		} else if t.Kind == "pi" && preGet.OK && preGet.SessionKind != "" {
 			transcript = transcriptProof{path: svc.Legacy.PiSessionPath(context.Background(), transport.Target{ID: t.TargetArg}).Value, count: transcriptpkg.CountPiUserClosingLines, queued: steeringQueued}
 		}
@@ -2013,6 +2016,22 @@ func CmdSend(argv []string, ctx *core.Config, env platform.Env, cwd string) int 
 	}
 	exit15(fmt.Sprintf("send: %s did not confirm taking the message (%s); delivery is uncertain; %s for #%s or a reply before sending again", t.RefShown, lostCause, readPaneHint(t), id))
 	return 15
+}
+
+// targetAccount is the environment the session files of the target are looked
+// for with: a worker of the caller's own roster uses the account its row
+// records (SOH-997), and any other target the caller's environment.
+func targetAccount(stateDir string, target resolvedTarget, env platform.Env) platform.Env {
+	if stateDir == "" || target.Machine != sessionref.LocalMachine && target.Machine != "" || target.Workspace != filepath.Base(stateDir) {
+		return env
+	}
+	for _, row := range core.RosterRows(stateDir) {
+		fields := strings.Split(row, "\t")
+		if len(fields) > 2 && fields[1] != "" && fields[1] == target.TargetArg && fields[2] == target.Kind {
+			return spawn.LiveWorkerEnv(env, target.Kind, fields)
+		}
+	}
+	return env
 }
 
 // warnFinishedWorker uses the resolved pane and the caller's local roster;

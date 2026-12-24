@@ -114,6 +114,10 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if configDirErr != nil {
 		platform.Die("reopen: "+configDirErr.Error(), 2)
 	}
+	account, accountErr := spawn.RosterWorkerAccount(fields)
+	if accountErr != nil {
+		platform.Die("reopen: "+accountErr.Error(), 2)
+	}
 	field := func(index int) string {
 		if index < len(fields) {
 			return fields[index]
@@ -193,6 +197,12 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' was a %s worker; its native args are not passed to %s\n", agent, wkind, kind)
 		native = ""
 	}
+	if kind != wkind && account.Chosen() {
+		// The folders are the ones the old assistant reads.
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: the recorded %s account folder of '%s' does not go to the %s worker, which opens with the account of worker.env, or else of Herdr Core\n", wkind, agent, kind)
+		account = spawn.WorkerAccount{}
+	}
+	account = account.SharingCore() // the preflight and the replacement ask Core once
 	if modelOverride != "" {
 		newModel = modelOverride
 	}
@@ -295,7 +305,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	}
 	// Reopen only reuses the recorded name; its spawn half is marked so the
 	// naming advisory for a new explicit --name does not fire here.
-	spawn.PreflightFreshSpawnReopen(spawnArgs, ctx, env, cwd)
+	spawn.PreflightFreshSpawnReopen(spawnArgs, ctx, env, cwd, account)
 
 	releaseArgs := []string{agent, "--close"}
 	if force {
@@ -321,13 +331,19 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		return code
 	}
 
+	if kind == wkind && env.Get("SOHO_TRANSPORT") == "hc" && account.LeftOpen(wkind, mcp) && !spawn.LoginShellApplies(ctx, kind, env) {
+		// The shell profile may have chosen the account; soho never saw it. A
+		// row left open because Core did not answer looks the same.
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: soho does not know which account '%s' was opened with (the login shell chose it, or Herdr Core did not answer), and %s is off now, so its %s account can be another one\n", agent, core.LoginShellFor(ctx, kind, env).Key, kind)
+	}
+
 	// The pressure admission ran once, above, before the release: the spawn
 	// half never measures again, so a pressure rise after the release cannot
 	// refuse the new pane once the old worker is gone. A spawn refusal cannot
 	// leave a redispatch behind; the warning names what release already
 	// closed before re-panicking with the spawn's own code.
 	spawning = true
-	spawnReopenedWorker(agent, pane, briefPath, redispatch, spawnArgs, kindOverride != "", ctx, env, cwd)
+	spawnReopenedWorker(agent, pane, briefPath, redispatch, spawnArgs, kindOverride != "", account, ctx, env, cwd)
 	if !redispatch {
 		return 0
 	}
@@ -425,7 +441,7 @@ func crushReopenCarry(kind, mcp, model, effort string) (string, string) {
 	return model, effort
 }
 
-func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnArgs []string, kindAsked bool, ctx *core.Config, env platform.Env, cwd string) {
+func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnArgs []string, kindAsked bool, account spawn.WorkerAccount, ctx *core.Config, env platform.Env, cwd string) {
 	defer func() {
 		value := recover()
 		if value == nil {
@@ -438,12 +454,15 @@ func spawnReopenedWorker(agent, pane, briefPath string, redispatch bool, spawnAr
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: warning: reopen already closed '%s' (pane %s); no replacement was spawned and no brief was redispatched: %s\n", agent, pane, exit.Msg)
 		recovery := reopenRecoveryCommand(agent, spawnArgs)
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: to recover, run: %s\n", recovery)
+		if account.Chosen() {
+			_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' has a recorded account folder, which that command does not carry: if worker.env or Herdr Core no longer gives that folder, set worker.env before you run it\n", agent)
+		}
 		if redispatch && briefPath != "" {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: then run: soho dispatch %s %s\n", reopenShellQuote(agent), reopenShellQuote(briefPath))
 		}
 		panic(value)
 	}()
-	spawn.CmdSpawnReopen(spawnArgs, ctx, env, cwd, kindAsked)
+	spawn.CmdSpawnReopen(spawnArgs, ctx, env, cwd, kindAsked, account)
 }
 
 // reopenRecoveryCommand rebuilds the spawn the reopen would have run after

@@ -24,7 +24,7 @@ func TestDJA651CodexHomeResolution(t *testing.T) {
 			if e := os.WriteFile(path, []byte(`{"type":"session_meta","payload":{"id":"`+uuid+`"}}`+"\n"), 0600); e != nil {
 				t.Fatal(e)
 			}
-			r := newCodexReceipt(resolvedTarget{Machine: "local", Kind: "codex", TargetArg: "w:p"}, agentInfo{OK: true, Status: "working", PaneID: "w:p", Kind: "codex", SessionAgent: "codex", SessionKind: "id", SessionValue: uuid}, "[/soho:peer:01020304]", platform.Env{key: home})
+			r := newCodexReceipt(resolvedTarget{Machine: "local", Kind: "codex", TargetArg: "w:p"}, agentInfo{OK: true, Status: "working", PaneID: "w:p", Kind: "codex", SessionAgent: "codex", SessionKind: "id", SessionValue: uuid}, "[/soho:peer:01020304]", platform.Env{key: home}, platform.Env{key: home})
 			if r == nil {
 				t.Fatal("configured/default synthetic Codex home did not arm")
 			}

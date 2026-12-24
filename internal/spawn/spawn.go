@@ -758,7 +758,7 @@ func FindReusableMcp(role, kind, workerCwd, name, wantModel, wantApprovals, want
 			return "", "", false
 		}
 	}
-	row, unavailable, blocked := findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wantMcp, wantEffort, policy, ctx, env, cwd, core.StateDirPath(ctx, env, cwd))
+	row, unavailable, blocked := findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wantMcp, wantEffort, policy, ctx, env, cwd, core.StateDirPath(ctx, env, cwd), newAccountRequest(&spawnOptions{mcp: wantMcp}, env))
 	selected, _, _ := strings.Cut(row, "\t")
 	return selected, unavailable, blocked
 }
@@ -781,7 +781,7 @@ func lastRosterRows(rows []string) []string {
 }
 
 // Return the exact row that passed selection, so emission can verify it again.
-func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wantMcp, wantEffort, ompPolicy string, ctx *core.Config, env platform.Env, cwd, sd string) (string, string, bool) {
+func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wantMcp, wantEffort, ompPolicy string, ctx *core.Config, env platform.Env, cwd, sd string, account accountRequest) (string, string, bool) {
 	svc := backend.New(env)
 	multi := core.CfgDefault(ctx, "multi_role", env)
 	blockedName, blockedCause, crossHit := "", "", ""
@@ -800,7 +800,7 @@ func findReusableMcpAt(role, kind, workerCwd, name, wantModel, wantApprovals, wa
 		if nm == "" || name != "" && nm != name || at(2) != kind || at(6) != workerCwd || envDropMarker(f) != "" || configDirMarker(f) != "" {
 			continue
 		}
-		if !effortMatches(f, wantEffort) {
+		if !effortMatches(f, wantEffort) || !account.matches(f, kind) {
 			continue
 		}
 		if kind == "omp" {
@@ -1179,6 +1179,7 @@ type spawnOptions struct {
 	launchProfile      kinds.LaunchProfile
 	nativeArgsSnapshot string
 	loginShell         string
+	coreAccount        *coreAccountAnswer     // one answer of Core for the copies of one spawn (SOH-997)
 	loginShellSetting  core.LoginShellSetting // the login_shell key that decided loginShell
 	// hooksOff is the resolved worker.hooks_off value (SOH-633), "" when
 	// absent or invalid; the fresh start wraps it as SOHO_HOOKS_OFF.
@@ -1376,7 +1377,7 @@ func PreflightFreshSpawn(argv []string, ctx *core.Config, env platform.Env, cwd 
 	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, false, false)
 }
 
-func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd string, startHC func(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string), admissionOnly, reopenName, reopenKindAsked bool) {
+func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd string, startHC func(ctx *core.Config, o *spawnOptions, kind string, env platform.Env, args []string), admissionOnly, reopenName, reopenKindAsked bool, reopened ...WorkerAccount) {
 	callerGatePhase := false
 	if admissionOnly {
 		defer func() {
@@ -1609,6 +1610,15 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	// outside a repository; the legacy transport warns once that the family
 	// is not applied.
 	o.workerEnv = resolveWorkerEnv(ctx, env, o.cwd, warn)
+	// SOH-997: a reopen keeps the account the old worker was opened with. The
+	// copies of these options share one answer of Core.
+	o.coreAccount = &coreAccountAnswer{}
+	for _, account := range reopened {
+		if account.core != nil {
+			o.coreAccount = account.core
+		}
+		applyReopenAccount(&o, kind, account, env)
+	}
 	var sources laneReuseSources
 	kindSetting := sources.changeSetting("kind", o.role, res)
 	if _, ok := platform.FindExecutable(kinds.KindExe(kind), env, platform.Current()); !ok {
@@ -1714,11 +1724,15 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	// SOH-981: the model and effort of a codex launch come from the catalog of
 	// the account the worker gets, not from the caller's.
-	catalogEnv := codexSpawnModelEnv(&o, kind, env)
+	modelSpec, modelChoice := modelForRequest(flagModel, res)
+	catalogEnv := env
+	if modelSpec != "" || len(res.LaneModels) > 0 || o.effort != "" || res.Effort != "" {
+		catalogEnv = codexSpawnModelEnv(&o, kind, env)
+	}
 	request := newLaneReuseRequest(o, res, reuseDir, native, ctx, env, cwd)
 	request.catalogEnv = catalogEnv
+	request.account = newAccountRequest(&o, env)
 	request.ompLegacy = svc.Legacy
-	modelSpec, modelChoice := modelForRequest(flagModel, res)
 	request.model, _ = kinds.ResolveModel(kind, modelSpec, o.effort, catalogEnv, func(string) {})
 	var plan laneSpawnPlan
 	var capacity core.WorkerCapacity
@@ -1732,7 +1746,7 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			plan = request.planLaneSpawn(o, res.LaneModels, svc.Runtime)
 		} else if lane == "" && o.reuse == "on" && o.pane == "" && reuseDir != "" {
 			fixed := request.forModel(request.model)
-			reuseRow, unavailable, _ = findReusableMcpAt(o.role, kind, o.cwd, o.name, fixed.model, o.approvals, o.mcp, fixed.effort, o.ompPolicyPath, ctx, env, cwd, reuseDir)
+			reuseRow, unavailable, _ = findReusableMcpAt(o.role, kind, o.cwd, o.name, fixed.model, o.approvals, o.mcp, fixed.effort, o.ompPolicyPath, ctx, env, cwd, reuseDir, request.account)
 		}
 	}
 	if kind == "agy" && !admissionOnly && !o.fresh && plan.action != "reuse" && reuseRow == "" {
@@ -2248,6 +2262,8 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 			armFxMcpHome(&o, sd)
 			warnFxGatewayKeyAbsent(&o, ctx, env, agentArgs) // SOH-785 stage b: warn before the launch, never refuse.
 		}
+		// SOH-997: ask Core before the terminal exists, so the row is not late.
+		accountRowMarker(&o, kind, env)
 		startHC(ctx, &o, kind, env, agentArgs)
 		if o.blockedAtStartup {
 			blocked = true
@@ -2374,6 +2390,12 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	if marker := configDirRowMarker(o); marker != "" {
 		for len(row) < configDirColumn {
+			row = append(row, "")
+		}
+		row = append(row, marker)
+	}
+	if marker := accountRowMarker(&o, kind, env); marker != "" {
+		for len(row) < accountColumn {
 			row = append(row, "")
 		}
 		row = append(row, marker)
@@ -3066,7 +3088,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	// private state dir, and is attached only to this launch's actual argv.
 	// The persisted roster native args and the user's saved argv never see
 	// the generated -e path.
-	managed, piExcludeTools := piManagedLaunch(ctx, effectivePreSpawnEnv(env, o), kind, o.registryDir, o.cwd)
+	managed, piExcludeTools := piManagedLaunch(ctx, workerLaunchEnv(o, kind, env), kind, o.registryDir, o.cwd)
 	if piExcludeTools {
 		// Like the managed asset, the deny rides only this launch's argv,
 		// never the persisted native args.
@@ -4251,9 +4273,8 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		switch kind {
 		case "pi":
 			// SOH-860 round 2 (F1): the listing runs in the worker's
-			// effective environment — caller, family, snapshot, profile, the
-			// final start's order.
-			present, reason := mcpPiListNames(effectivePreSpawnEnv(env, &o), o.cwd)
+			// effective environment, --env-drop included.
+			present, reason := mcpPiListNames(workerLaunchEnv(&o, kind, env), o.cwd)
 			if reason != "" {
 				warn(fmt.Sprintf("spawn: pi could not list its MCP servers (%s); '%s' keeps the user's MCP servers", reason, o.name), ctx, env, "spawn")
 			} else if !mcpNamePresent(core.McpNames(o.mcp), present) {
@@ -4312,13 +4333,13 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 // CmdSpawnReopen starts the replacement worker. Its recorded name does not
 // need the naming advisory for a new name. argv always carries --kind;
 // kindAsked tells that the user asked for it, not the recorded worker.
-func CmdSpawnReopen(argv []string, ctx *core.Config, env platform.Env, cwd string, kindAsked bool) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, false, true, kindAsked)
+func CmdSpawnReopen(argv []string, ctx *core.Config, env platform.Env, cwd string, kindAsked bool, account ...WorkerAccount) {
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, false, true, kindAsked, account...)
 }
 
 // PreflightFreshSpawnReopen checks the replacement without starting a worker.
-func PreflightFreshSpawnReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) {
-	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, true, false)
+func PreflightFreshSpawnReopen(argv []string, ctx *core.Config, env platform.Env, cwd string, account ...WorkerAccount) {
+	cmdSpawnPrepared(argv, ctx, env, cwd, startHcAgent, true, true, false, account...)
 }
 
 // warnFreshSpawnModelOrigin runs on the fresh-worker path. It states only
