@@ -6,7 +6,6 @@ package main
 import (
 	"encoding/json"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"runtime"
 	"slices"
@@ -210,19 +209,23 @@ func TestCopiesOverTheRealSoho(t *testing.T) {
 		return copiesDriver{openTrialOf(t, &host{tmp: h.tmp, hcBin: h.hcBin}, copiesTestID, bug)}
 	}
 
-	// Alone and first: the gc of this host is shielded from the machine. The
-	// variable that build sets must exist, or the linker sets nothing.
-	t.Run("gc_does_not_look_at_this_machine", func(t *testing.T) {
-		symbols, err := exec.Command("go", "tool", "nm", h.sohoBin).Output()
-		if err != nil || !strings.Contains(string(symbols), "internal/cli.gcWorkerExitRootParent\n") {
-			t.Fatalf("soho has no gcWorkerExitRootParent to set (%v)", err)
+	// Alone and first, and nothing runs after a failure: the gc of this host
+	// is shielded from the machine.
+	if !t.Run("gc_does_not_look_at_this_machine", func(t *testing.T) {
+		name := gcRootVariable
+		defer func() { gcRootVariable = name }()
+		gcRootVariable += "Renamed"
+		if err := (&host{root: root, tmp: t.TempDir()}).build(); err == nil || !strings.Contains(err.Error(), gcRootVariable) {
+			t.Fatalf("build = %v, want it to refuse a soho without %s", err, gcRootVariable)
 		}
 		d := open(t, "")
 		d.clean(gc)
 		if !h.gcShielded {
 			t.Fatal("gc ran before the shield was proved")
 		}
-	})
+	}) {
+		return
+	}
 	t.Run("orders", func(t *testing.T) {
 		t.Run("gc_takes_only_the_copies_of_the_dead", func(t *testing.T) {
 			t.Parallel()
@@ -298,11 +301,43 @@ func TestCopiesOverTheRealSoho(t *testing.T) {
 			t.Parallel()
 			d := open(t, "")
 			d.clean(copiesAction{Op: "foreign"}, ageless)
-			if err := os.RemoveAll(d.h.trial.copies.foreign); err != nil {
+			if err := os.WriteFile(d.h.trial.copies.foreign+originMarker, nil, 0o600); err != nil {
 				t.Fatal(err)
 			}
 			if broken := d.step(gc); !strings.HasPrefix(broken, "foreign-copy-stays") {
-				t.Fatalf("the folder of the other project is gone and the check says %q", broken)
+				t.Fatalf("the marker of the other project is empty and the check says %q", broken)
+			}
+		})
+		// F1.1: whatever is left at the path of a removed copy is reported.
+		for name, files := range map[string]int{"empty_folder_left": 0, "half_of_the_files_left": 1, "all_of_it_left": 2} {
+			t.Run(name, func(t *testing.T) {
+				t.Parallel()
+				d := open(t, "")
+				d.clean(made(""), drop("", "c1"))
+				path := d.h.trial.copies.copies[0].Path
+				if err := os.Mkdir(path, 0o700); err != nil {
+					t.Fatal(err)
+				}
+				for _, file := range []string{"one.txt", "two.txt"}[:files] {
+					if err := os.WriteFile(filepath.Join(path, file), nil, 0o600); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if broken := d.step(gc); !strings.HasPrefix(broken, "no-row-without-reason") {
+					t.Fatalf("the check says %q, want no-row-without-reason", broken)
+				}
+			})
+		}
+		t.Run("a_refusal_keeps_the_marker", func(t *testing.T) {
+			t.Parallel()
+			d := open(t, "")
+			d.clean(made(""))
+			before, _ := d.h.trial.copiesRaw()
+			if err := os.Remove(d.h.trial.copies.copies[0].Path + originMarker); err != nil {
+				t.Fatal(err)
+			}
+			if after, err := d.h.trial.copiesRaw(); err != nil || before == after {
+				t.Fatalf("the marker is gone and the picture is the same (%v)", err)
 			}
 		})
 		t.Run("planted_lost_row", func(t *testing.T) {

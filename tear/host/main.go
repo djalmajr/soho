@@ -124,7 +124,7 @@ type host struct {
 	piBin   string // the fake pi assistant
 	trial   *trial
 	trialN  int
-	// reach counts the actions this host ran, per form (comeback and copies).
+	// reach counts the actions this host ran, per form (comeback, copies and verify).
 	reach map[string]int
 	// gcShielded: soho gc was proved not to look at this machine's leftovers.
 	gcShielded bool
@@ -140,7 +140,7 @@ type trial struct {
 	homeDir  string   // HOME: <trial>/home
 	tmpHome  string   // TMPDIR: <trial>/tmp
 	projDir  string   // the worker cwd: <trial>/proj
-	kind     string   // "roster", "wake", "settle", "system", "reopen", "comeback" or "copies": the test open selected
+	kind     string   // "roster", "wake", "settle", "system", "reopen", "comeback", "copies" or "verify": the test open selected
 	bug      string   // "" or the test's planted bug, from open
 	live     []string // names the roster must hold now (spawn order)
 	released []string // names released with --close, in order
@@ -163,6 +163,8 @@ type trial struct {
 	comebackLook []comebackSnapRow // the comeback observe's last answer, bug included
 	copies       *copiesModel      // the copies model's record (copies trials only)
 	copiesLook   *copiesSnap       // the copies observe's last answer, bug included
+	verify       *verifyModel      // the verify model's record (verify trials only)
+	verifyLook   *verifySnap       // the verify observe's last answer, bug included
 	procs        []*liveProc       // every process this trial started, by identity
 }
 
@@ -255,6 +257,10 @@ func programName(name, goos string) string {
 	return name
 }
 
+// gcRootVariable is the variable of soho that names the folder where gc looks
+// for the leftovers of worker launches.
+var gcRootVariable = "github.com/djalmajr/soho/internal/cli.gcWorkerExitRootParent"
+
 // build prepares the binaries every soho invocation runs: the real soho from
 // this worktree, the fake hc, and the fake pi assistant. The builds use the
 // project's default Go build cache; the outputs live under .tmp/soh823/.
@@ -282,11 +288,20 @@ func (h *host) build() error {
 	// soho gc also collects the leftovers of worker launches of the whole
 	// machine, from a fixed folder (/tmp). This soho looks at an empty name of
 	// this host instead, so no trial removes anything of the user's.
-	shield := "-X 'github.com/djalmajr/soho/internal/cli.gcWorkerExitRootParent=" + filepath.Join(h.tmp, "no-worker-exits") + "'"
+	shield := "-X '" + gcRootVariable + "=" + filepath.Join(h.tmp, "no-worker-exits") + "'"
 	if err := build(h.sohoBin, "./cmd/soho", "-ldflags", shield); err != nil {
 		return err
 	}
+	// The linker ignores -X for a variable that does not exist.
+	if symbols, err := exec.Command("go", "tool", "nm", h.sohoBin).Output(); err != nil {
+		return fmt.Errorf("go tool nm %s: %w", h.sohoBin, err)
+	} else if !strings.Contains(string(symbols), " "+gcRootVariable+"\n") {
+		return fmt.Errorf("soho has no variable %s: its gc would look at the leftovers of this machine", gcRootVariable)
+	}
 	if err := build(h.hcBin, "./tear/host/fakehc"); err != nil {
+		return err
+	}
+	if err := build(filepath.Join(bin, programName("verifyline", runtime.GOOS)), "./tear/host/verifyline"); err != nil {
 		return err
 	}
 	// The fake pi assistant: spawn looks the kind's executable up on PATH and
@@ -356,6 +371,13 @@ func (h *host) handle(req Request) (*Reply, error) {
 					"bug":         copiesBugName,
 					"hosts":       []string{nodeName},
 				},
+				map[string]any{
+					"id":          verifyTestID,
+					"description": "Hard verify: lines: a killed wait, a changed report, two waits at once and accept never pass a line that failed nor reuse an old result",
+					"maxSteps":    verifyMaxSteps,
+					"bug":         verifyBugName,
+					"hosts":       []string{nodeName},
+				},
 			},
 		}), nil
 	case "open":
@@ -367,7 +389,7 @@ func (h *host) handle(req Request) (*Reply, error) {
 		if kind == "" {
 			kind = testID
 		}
-		if kind != testID && kind != wakeTestID && kind != settleTestID && kind != systemTestID && kind != reopenTestID && kind != comebackTestID && kind != copiesTestID {
+		if kind != testID && kind != wakeTestID && kind != settleTestID && kind != systemTestID && kind != reopenTestID && kind != comebackTestID && kind != copiesTestID && kind != verifyTestID {
 			return newReply(req.ID, nil).failDefect("open names a test this host does not serve: " + kind), nil
 		}
 		if kind == reopenTestID && bug != "" {
@@ -387,6 +409,9 @@ func (h *host) handle(req Request) (*Reply, error) {
 		}
 		if kind == copiesTestID && bug != "" && bug != copiesBugName {
 			return newReply(req.ID, nil).failDefect("the copies test plants " + copiesBugName + ", not " + bug), nil
+		}
+		if kind == verifyTestID && bug != "" && bug != verifyBugName {
+			return newReply(req.ID, nil).failDefect("the verify test plants " + verifyBugName + ", not " + bug), nil
 		}
 		h.trialN++
 		// An exclusive random-suffix directory (os.MkdirTemp) keeps every
@@ -452,6 +477,11 @@ func (h *host) handle(req Request) (*Reply, error) {
 				return newReply(req.ID, nil).failDefect(err.Error()), nil
 			}
 		}
+		if kind == verifyTestID {
+			if err := h.trial.openVerify(); err != nil {
+				return newReply(req.ID, nil).failDefect(err.Error()), nil
+			}
+		}
 		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
 	case "choices":
 		if h.trial == nil {
@@ -475,6 +505,8 @@ func (h *host) handle(req Request) (*Reply, error) {
 			choices = h.trial.comeback.choices()
 		case copiesTestID:
 			choices = h.trial.copies.choices()
+		case verifyTestID:
+			choices = h.trial.verify.choices()
 		default:
 			for _, n := range names {
 				choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "spawn", "name": n}})
@@ -568,6 +600,13 @@ func (h *host) act(req Request) (*Reply, error) {
 			return newReply(req.ID, nil).failDefect("act carries no readable action: " + err.Error()), nil
 		}
 		return t.copiesAct(req.ID, action)
+	}
+	if t.kind == verifyTestID {
+		var action verifyAction
+		if err := json.Unmarshal(req.Raw["action"], &action); err != nil {
+			return newReply(req.ID, nil).failDefect("act carries no readable action: " + err.Error()), nil
+		}
+		return t.verifyAct(req.ID, action)
 	}
 	var action struct {
 		Op   string `json:"op"`
@@ -761,6 +800,14 @@ func (h *host) settle(req Request) (*Reply, error) {
 		t.copiesLook = look
 		return newReply(req.ID, []string{nodeName}).okResult(look), nil
 	}
+	if t.kind == verifyTestID {
+		look, err := t.verifyObserve()
+		if err != nil {
+			return newReply(req.ID, nil).failDefect(err.Error()), nil
+		}
+		t.verifyLook = look
+		return newReply(req.ID, []string{nodeName}).okResult(look), nil
+	}
 	look, err := t.observe()
 	if err != nil {
 		return newReply(req.ID, nil).failDefect(err.Error()), nil
@@ -880,6 +927,15 @@ func (h *host) check(req Request) (*Reply, error) {
 		}
 		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
 	}
+	if t.kind == verifyTestID {
+		if t.verifyLook == nil {
+			return newReply(req.ID, nil).failDefect("check before settle"), nil
+		}
+		if name, message, expected, observed := checkVerify(t.verifyLook, t.verify.events); name != "" {
+			return newReply(req.ID, []string{nodeName}).failAssert(name, message, expected, observed), nil
+		}
+		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
+	}
 	observed := t.lastLook
 	want := slices.Clone(t.live)
 	sort.Strings(want)
@@ -931,6 +987,10 @@ func (h *host) closeTrial() []leftover {
 	}
 	if t.kind == copiesTestID {
 		_ = os.Remove(orchestratorRecord(t.coreDir))
+	}
+	if t.verify != nil {
+		// Before the terminals that hold them, so each sees its program end.
+		t.endVerifyRuns()
 	}
 	recs := readCoreRecords(t.coreDir)
 	coreRecordsReadHook()
@@ -989,12 +1049,18 @@ func (h *host) closeTrial() []leftover {
 		// never silently ignored.
 		leftovers = append(leftovers, signalLiveRecord(t.coreDir, rec.Name, pid, supPid)...)
 	}
+	if t.verify != nil {
+		// Again, for a program that a terminal started in the meantime.
+		leftovers = append(leftovers, t.endVerifyRuns()...)
+	}
 	h.trial = nil
 	switch {
 	case t.comeback != nil:
 		h.closeFolder(t, t.comeback.reach)
 	case t.copies != nil:
 		h.closeFolder(t, t.copies.reach)
+	case t.verify != nil:
+		h.closeFolder(t, t.verify.reach)
 	}
 	if len(leftovers) > 0 {
 		parts := make([]string, 0, len(leftovers))

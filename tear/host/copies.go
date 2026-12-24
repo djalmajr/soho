@@ -64,6 +64,9 @@ const (
 	copiesMax = 5
 	// copiesRefusedExit is the documented exit of a refused copies release.
 	copiesRefusedExit = 2
+	// originMarker ends the name of the file beside a copy that says where it
+	// comes from.
+	originMarker = ".soho-origin"
 	// noOwner is the registry's owner of a copy without a worker.
 	noOwner = "-"
 	// workerExitRoots is where soho gc looks for the leftovers of worker
@@ -127,6 +130,7 @@ type copiesModel struct {
 	workers []*copiesWorker
 	copies  []*copiesCopy
 	foreign string // the folder of another project
+	marker  string // what the marker of that folder says
 	events  []copiesEvent
 	reach   map[string]int
 }
@@ -444,8 +448,8 @@ func (t *trial) copiesAct(id int, a copiesAction) (*Reply, error) {
 			return defect(err)
 		}
 		other := filepath.Join(t.dir, "other-project")
-		marker := "project=" + filepath.Join(other, ".git") + "\nsource=" + other + "\ncreated=2026-01-01T00:00:00Z\nworker=-\nterminal=-\nworkspace=-\n"
-		if err := os.WriteFile(m.foreign+".soho-origin", []byte(marker), 0o600); err != nil {
+		m.marker = "project=" + filepath.Join(other, ".git") + "\nsource=" + other + "\ncreated=2026-01-01T00:00:00Z\nworker=-\nterminal=-\nworkspace=-\n"
+		if err := os.WriteFile(m.foreign+originMarker, []byte(m.marker), 0o600); err != nil {
 			return defect(err)
 		}
 		m.reach[key]++
@@ -577,30 +581,52 @@ func (t *trial) copiesAct(id int, a copiesAction) (*Reply, error) {
 
 // sohoTogether starts every command and then waits for all of them, each under
 // the host's bound and held by identity, so a close ends what is left.
-func (t *trial) sohoTogether(commands []*copiesCommand) error {
+func (t *trial) sohoTogether(commands []*copiesCommand) error { return t.sohoWatched(commands, nil) }
+
+// sohoWatched is sohoTogether with a watch, called while the commands run. ended says whether every command has ended by itself.
+func (t *trial) sohoWatched(commands []*copiesCommand, watch func(ended func() bool) error) error {
 	ctx, cancel := context.WithTimeout(context.Background(), sohoTimeout)
 	defer cancel()
 	type running struct {
 		proc      *liveProc
 		out, errs *strings.Builder
+		done      chan struct{}
 	}
 	started := []running{}
 	var failed error
 	for _, c := range commands {
 		cmd := exec.CommandContext(ctx, trialHostOf(t).sohoBin, c.args...)
 		cmd.Dir, cmd.Env = t.projDir, t.envWith(c.env...)
-		r := running{proc: &liveProc{cmd: cmd}, out: &strings.Builder{}, errs: &strings.Builder{}}
+		r := running{proc: &liveProc{cmd: cmd}, out: &strings.Builder{}, errs: &strings.Builder{}, done: make(chan struct{})}
 		cmd.Stdout, cmd.Stderr = r.out, r.errs
 		if err := cmd.Start(); err != nil {
 			failed = fmt.Errorf("start soho %s: %w", c.args[0], err)
-			cancel() // ends the one beside it
 			break
 		}
 		t.procs = append(t.procs, r.proc)
 		started = append(started, r)
+		go func() {
+			_ = cmd.Wait() // the exit code tells
+			close(r.done)
+		}()
+	}
+	if failed == nil && watch != nil {
+		failed = watch(func() bool {
+			for _, r := range started {
+				select {
+				case <-r.done:
+				default:
+					return false
+				}
+			}
+			return true
+		})
+	}
+	if failed != nil {
+		cancel() // ends the ones that run
 	}
 	for i, r := range started {
-		_ = r.proc.cmd.Wait() // the exit code tells
+		<-r.done
 		r.proc.done = true
 		commands[i].out, commands[i].errs = r.out.String(), r.errs.String()
 		commands[i].code = r.proc.cmd.ProcessState.ExitCode()
@@ -731,12 +757,13 @@ func (t *trial) copiesLines() (paths, lines []string, err error) {
 }
 
 // copiesRaw is what a refused release must leave: every line, whichever of the
-// two files holds it, and every copy on the disk.
+// two files holds it, and every copy on the disk with its marker.
 func (t *trial) copiesRaw() (string, error) {
 	_, lines, err := t.copiesLines()
 	for _, c := range t.copies.copies {
 		if c.Path != "" {
-			lines = append(lines, c.ID+" "+strconv.FormatBool(smallFolderThere(c.Path)))
+			marker, _ := os.ReadFile(c.Path + originMarker)
+			lines = append(lines, c.ID+" "+strconv.FormatBool(smallFolderThere(c.Path))+" "+string(marker))
 		}
 	}
 	return strings.Join(lines, "\n"), err
@@ -750,7 +777,9 @@ type copiesSnapCopy struct {
 	ID      string `json:"id"`
 	Removed bool   `json:"removed"` // the record: a command removed it
 	Lines   int    `json:"lines"`
-	OnDisk  bool   `json:"on_disk"`
+	// OnDisk: a copy that must stay has all its files; of a removed one,
+	// something is left at its path.
+	OnDisk bool `json:"on_disk"`
 }
 
 // copiesSnap is the copies trial's observe.
@@ -758,8 +787,8 @@ type copiesSnap struct {
 	Copies []copiesSnapCopy `json:"copies"`
 	// Unknown counts the lines that name no copy of the trial.
 	Unknown int `json:"unknown"`
-	// ForeignGone: the trial made a folder of another project, and it or its
-	// marker is not there.
+	// ForeignGone: the trial made a folder of another project, and it is not
+	// whole, or its marker does not say what it said.
 	ForeignGone bool `json:"foreign_gone"`
 }
 
@@ -779,14 +808,17 @@ func (t *trial) copiesObserve() (*copiesSnap, error) {
 				snap.Unknown--
 			}
 		}
-		if !c.Removed {
+		if c.Removed {
+			_, err := os.Lstat(c.Path)
+			row.OnDisk = !os.IsNotExist(err)
+		} else {
 			last = i
 		}
 		snap.Copies = append(snap.Copies, row)
 	}
 	if m.foreign != "" {
-		_, err := os.Stat(m.foreign + ".soho-origin")
-		snap.ForeignGone = err != nil || !smallFolderThere(m.foreign)
+		marker, err := os.ReadFile(m.foreign + originMarker)
+		snap.ForeignGone = err != nil || string(marker) != m.marker || !smallFolderThere(m.foreign)
 	}
 	if t.bug == copiesBugName && last >= 0 {
 		snap.Copies[last].Lines = 0
@@ -836,7 +868,7 @@ func checkRefusedChangesNothing(_ *copiesSnap, events []copiesEvent) (string, st
 
 func checkForeignStays(snap *copiesSnap, _ []copiesEvent) (string, string, any, any) {
 	if snap.ForeignGone {
-		return "foreign-copy-stays", "the folder of another project, or its marker, is gone", "there", "gone"
+		return "foreign-copy-stays", "the folder of another project, or its marker, is gone or changed", "there", "gone"
 	}
 	return "", "", nil, nil
 }

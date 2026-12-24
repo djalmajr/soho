@@ -1,7 +1,7 @@
 name: Tear
 
-# The seven Tear model tests (roster, wake, settle, system, reopen, comeback,
-# copies) over the real soho binary — each plain run and each planted-bug run, the
+# The eight Tear model tests (roster, wake, settle, system, reopen, comeback,
+# copies, verify) over the real soho binary — each plain run and each planted-bug run, the
 # reopen run with its declared known bug (SOH-857) masked — plus the
 # dependency gate that keeps every tear/ package out of the product
 # binary (internal/archtest/tear_boundary_test.go). Conventions follow
@@ -44,8 +44,8 @@ jobs:
   tear:
     name: Tear model tests
     runs-on: ubuntu-24.04
-    # The job took 12 minutes on the hosted runner before the comeback
-    # and copies runs joined it; the bound leaves it room and is still the job's
+    # The job took 12 minutes on the hosted runner before the comeback,
+    # copies and verify runs joined it; the bound leaves it room and is still the job's
     # lifetime guarantee — no step can outlive it.
     timeout-minutes: 60
     env:
@@ -113,7 +113,7 @@ jobs:
         run: |
           set -euo pipefail
           mkdir -p "$RUNNER_TEMP/warm"
-          go build -o "$RUNNER_TEMP/warm/" ./tear/host ./tear/host/fakehc ./cmd/soho
+          go build -o "$RUNNER_TEMP/warm/" ./tear/host ./tear/host/fakehc ./tear/host/verifyline ./cmd/soho
       - name: Install Tear (project-local)
         shell: bash
         working-directory: tear
@@ -232,6 +232,20 @@ jobs:
               exit 1
               ;;
           esac
+      - name: Verify (30 runs)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npm run test:verify || rc=$?
+          case "$rc" in
+            0) ;;
+            *)
+              echo "verify run exited $rc (want 0; 2 is inconclusive, 3 an infrastructure error)" >&2
+              exit 1
+              ;;
+          esac
       # The planted bugs: the check must still bite. Each --plant-bug
       # run fails with exit 1 and prints its tpbt1_… token (streamed
       # above); any other exit code — 0 (the bug vanished), 2
@@ -344,5 +358,23 @@ jobs:
           esac
           grep -F 'check assertion no-lost-row failed' "$RUNNER_TEMP/planted-copies.log" || {
             echo "planted copies run did not fail on no-lost-row" >&2
+            exit 1
+          }
+      - name: Planted bug — verify fails (exit 1)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npx tear test verify --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug 2>&1 | tee "$RUNNER_TEMP/planted-verify.log" || rc=$?
+          case "$rc" in
+            1) ;;
+            *)
+              echo "planted verify run exited $rc (want 1: the planted bug must be found)" >&2
+              exit 1
+              ;;
+          esac
+          grep -F 'check assertion no-old-result failed' "$RUNNER_TEMP/planted-verify.log" || {
+            echo "planted verify run did not fail on no-old-result" >&2
             exit 1
           }
