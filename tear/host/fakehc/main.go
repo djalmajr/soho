@@ -287,9 +287,13 @@ type record struct {
 	// while the kernel still reads that very identity at that pid (SOH-874
 	// review follow-up — a reused pid reads another identity and is never
 	// signalled).
-	StartID   string `json:"startid,omitempty"`
-	Turn      int    `json:"turn"`
-	Fictional bool   `json:"fictional,omitempty"`
+	StartID string `json:"startid,omitempty"`
+	// CreatedMS is the terminal's creation time, set only on a record the
+	// Tear host writes for its orchestrator's terminal: soho proves the caller
+	// of a removal from it and from Pid.
+	CreatedMS int64 `json:"created_ms,omitempty"`
+	Turn      int   `json:"turn"`
+	Fictional bool  `json:"fictional,omitempty"`
 }
 
 func recordPath(dir, name string) string  { return filepath.Join(dir, "terminals", name+".json") }

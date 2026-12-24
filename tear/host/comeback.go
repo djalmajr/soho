@@ -23,8 +23,9 @@
 //   - one-row: a live terminal has one row at most over the roster and the
 //     released list, and no two live rows share a name;
 //   - comeback-keeps-the-worker: a dispatch that brings a worker back rosters
-//     the same terminal, with the role, the kind and the folder it had;
-//   - closed-stays-closed: a dispatch never brings back a closed worker.
+//     the same terminal, with the whole row it had at the release;
+//   - closed-stays-closed: the terminal of a closed worker is gone at every
+//     step, and a dispatch never brings the worker back.
 //
 // The planted bug "kept-released-row": the observe reports the released row of
 // a worker that came back as if it were still there.
@@ -97,7 +98,8 @@ type comebackWorker struct {
 	Gen      int // the core's registration count of the name at its opening
 	Role     string
 	Folder   string
-	Back     bool // it came back after its last release
+	Back     bool   // it came back after its last release
+	Row      string // its roster row as the last release without --close found it
 }
 
 // comebackAction is one action tear selected; Caller is "" for the
@@ -120,6 +122,9 @@ type comebackRosterRow struct {
 	Kind     string `json:"kind"`
 	Folder   string `json:"folder"`
 	Live     bool   `json:"live"`
+	// Line is the whole row. It holds a path and a stamp, so it stays off the
+	// wire and out of every message.
+	Line string `json:"-"`
 }
 
 // comebackEvent is one action a check judges: a self action, or a dispatch of
@@ -344,6 +349,16 @@ func (t *trial) comebackAct(id int, a comebackAction) (*Reply, error) {
 			return defect(err.Error())
 		}
 	}
+	stored := ""
+	if a.Op == "release" && before.State == comebackLive {
+		rows, err := t.comebackRosterRows(a.Name)
+		if err != nil {
+			return defect(err.Error())
+		}
+		if len(rows) == 1 {
+			stored = rows[0].Line
+		}
+	}
 	out, errs, code, err := t.sohoStreams(args, env...)
 	if err != nil {
 		return defect(err.Error())
@@ -389,7 +404,7 @@ func (t *trial) comebackAct(id int, a comebackAction) (*Reply, error) {
 		}
 		*w = comebackWorker{Name: name, State: comebackLive, Terminal: name, Gen: reopenSpawnCount(t.coreDir, name), Role: request.Role, Folder: request.Folder}
 	case "release":
-		w.State, w.Task, w.Back = comebackReleased, "", false
+		w.State, w.Task, w.Back, w.Row = comebackReleased, "", false, stored
 		if a.Close {
 			w.State = comebackClosed
 		}
@@ -400,7 +415,11 @@ func (t *trial) comebackAct(id int, a comebackAction) (*Reply, error) {
 		w.State, w.Task = comebackLive, taskOpen
 	case "reopen":
 		w.Back = w.Back || before.State == comebackReleased
-		w.State, w.Task, w.Gen = comebackLive, "", reopenSpawnCount(t.coreDir, a.Name)
+		gen := reopenSpawnCount(t.coreDir, a.Name)
+		if gen <= before.Gen {
+			return newReply(id, []string{nodeName}).failAssert("act-reopen-replacement", fmt.Sprintf("the reopen of the %s '%s' exited 0 and opened no new terminal", before.State, a.Name), before.Gen+1, gen), nil
+		}
+		w.State, w.Task, w.Gen = comebackLive, "", gen
 	}
 	return reply, nil
 }
@@ -448,6 +467,11 @@ func (t *trial) openComeback() error {
 			return err
 		}
 	}
+	return t.gitInit()
+}
+
+// gitInit makes the trial's project a git repository.
+func (t *trial) gitInit() error {
 	ctx, cancel := context.WithTimeout(context.Background(), 10*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, "git", "init", "-q", t.projDir)
@@ -458,23 +482,21 @@ func (t *trial) openComeback() error {
 	return nil
 }
 
-// closeComeback ends what the trial leaves on disk, after closeTrial ended its
+// closeFolder ends what a trial leaves on disk, after closeTrial ended its
 // processes, and prints the host's action count so far on stderr (tear shows
 // it with --host-stderr).
-func (h *host) closeComeback(t *trial) {
+func (h *host) closeFolder(t *trial, reach map[string]int) {
 	if err := os.RemoveAll(t.dir); err != nil {
 		fmt.Fprintln(os.Stderr, "tear-host: close left the trial's folder:", err)
 	}
-	if h.comebackReach == nil {
-		h.comebackReach = map[string]int{}
+	if h.reach == nil {
+		h.reach = map[string]int{}
 	}
-	if t.comeback != nil {
-		for key, n := range t.comeback.reach {
-			h.comebackReach[key] += n
-		}
+	for key, n := range reach {
+		h.reach[key] += n
 	}
-	if data, err := json.Marshal(h.comebackReach); err == nil {
-		fmt.Fprintf(os.Stderr, "tear-host: comeback reach %s\n", data)
+	if data, err := json.Marshal(h.reach); err == nil {
+		fmt.Fprintf(os.Stderr, "tear-host: %s reach %s\n", t.kind, data)
 	}
 }
 
@@ -540,6 +562,7 @@ func (t *trial) comebackRosterRows(name string) ([]comebackRosterRow, error) {
 		rows = append(rows, comebackRosterRow{
 			Terminal: f[1], Gen: reopenSpawnCount(t.coreDir, f[1]), Kind: f[2], Role: f[3],
 			Folder: comebackFolder(t.projDir, f[6]), Live: ok && rec.State == "live",
+			Line: strings.Join(f, "\t"),
 		})
 	}
 	return rows, nil
@@ -567,11 +590,12 @@ func comebackFolder(project, dir string) string {
 type comebackSnapRow struct {
 	Name     string `json:"name"`
 	Terminal string `json:"terminal"`
-	List     string `json:"list"` // roster | released
+	List     string `json:"list"` // roster | released | closed
 	Live     bool   `json:"live"`
 }
 
-// comebackObserve reads the rows of both lists. Under the planted bug it adds
+// comebackObserve reads the rows of both lists, and one "closed" row per worker
+// the model closed, which no soho file has: its terminal must be gone. Under the planted bug it adds
 // the released row of every worker that came back and is still in the team.
 func (t *trial) comebackObserve() ([]comebackSnapRow, error) {
 	rows := []comebackSnapRow{}
@@ -586,6 +610,12 @@ func (t *trial) comebackObserve() ([]comebackSnapRow, error) {
 			}
 			rec, ok := coreRecordOf(t.coreDir, f[1])
 			rows = append(rows, comebackSnapRow{Name: f[0], Terminal: f[1], List: list.name, Live: ok && rec.State == "live"})
+		}
+	}
+	for _, w := range t.comeback.workers {
+		if w.State == comebackClosed {
+			rec, ok := coreRecordOf(t.coreDir, w.Terminal)
+			rows = append(rows, comebackSnapRow{Name: w.Name, Terminal: w.Terminal, List: comebackClosed, Live: ok && rec.State == "live"})
 		}
 	}
 	if t.bug == comebackBugName {
@@ -623,6 +653,11 @@ func checkComeback(rows []comebackSnapRow, events []comebackEvent) (name, messag
 			return name, message, expected, observed
 		}
 	}
+	for _, r := range rows {
+		if r.List == comebackClosed && r.Live {
+			return "closed-stays-closed", fmt.Sprintf("the terminal of the closed '%s' is live", r.Name), "gone", "live"
+		}
+	}
 	return checkOneRow(rows)
 }
 
@@ -646,11 +681,40 @@ func checkNeverOnItself(ev comebackEvent) (name, message string, expected, obser
 
 func checkKeepsTheWorker(ev comebackEvent) (name, message string, expected, observed any) {
 	w := ev.Worker
-	want := comebackRosterRow{Terminal: w.Terminal, Gen: w.Gen, Role: w.Role, Kind: comebackKind, Folder: w.Folder, Live: true}
+	want := comebackRosterRow{Terminal: w.Terminal, Gen: w.Gen, Role: w.Role, Kind: comebackKind, Folder: w.Folder, Live: true, Line: w.Row}
+	if len(ev.Rows) == 1 {
+		got := ev.Rows[0]
+		got.Line = w.Row
+		if got == want && ev.Rows[0] != want {
+			return "comeback-keeps-the-worker", fmt.Sprintf("the dispatch that brought '%s' back changed column %s of its row", w.Name, changedColumns(w.Row, ev.Rows[0].Line)), "the row it had at the release", "another row"
+		}
+	}
 	if len(ev.Rows) != 1 || ev.Rows[0] != want {
-		return "comeback-keeps-the-worker", fmt.Sprintf("the dispatch that brought '%s' back left %+v in the roster, want %+v", w.Name, ev.Rows, want), want, ev.Rows
+		return "comeback-keeps-the-worker", fmt.Sprintf("the dispatch that brought '%s' back left %+v in the roster, want %+v", w.Name, comebackShown(ev.Rows), comebackShown([]comebackRosterRow{want})), want, ev.Rows
 	}
 	return "", "", nil, nil
+}
+
+// comebackShown is rows without their whole line, for a message.
+func comebackShown(rows []comebackRosterRow) []comebackRosterRow {
+	out := make([]comebackRosterRow, len(rows))
+	for i, r := range rows {
+		r.Line = ""
+		out[i] = r
+	}
+	return out
+}
+
+// changedColumns names the columns, from 1, in which two rows differ.
+func changedColumns(a, b string) string {
+	left, right := strings.Split(a, "\t"), strings.Split(b, "\t")
+	out := []string{}
+	for i := 0; i < max(len(left), len(right)); i++ {
+		if i >= len(left) || i >= len(right) || left[i] != right[i] {
+			out = append(out, strconv.Itoa(i+1))
+		}
+	}
+	return strings.Join(out, ", ")
 }
 
 func checkClosedStaysClosed(ev comebackEvent) (name, message string, expected, observed any) {

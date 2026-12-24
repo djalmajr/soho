@@ -9,7 +9,8 @@
     "test:system": "tear test system --host \"bash -c 'cd .. && exec go run ./tear/host'\" --runs 30",
     "test:reopen": "tear test reopen --host \"bash -c 'cd .. && exec go run ./tear/host'\" --runs 30",
     "test:comeback": "tear test comeback --host \"bash -c 'cd .. && exec go run ./tear/host'\" --runs 30",
-    "test:all": "npm run test:tear && npm run test:wake && npm run test:settle && npm run test:system && npm run test:reopen && npm run test:comeback"
+    "test:copies": "tear test copies --host \"bash -c 'cd .. && exec go run ./tear/host'\" --runs 30",
+    "test:all": "npm run test:tear && npm run test:wake && npm run test:settle && npm run test:system && npm run test:reopen && npm run test:comeback && npm run test:copies"
   },
   "devDependencies": {
     "@anomaly/tear": "^0.4.0",

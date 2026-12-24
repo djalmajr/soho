@@ -124,8 +124,10 @@ type host struct {
 	piBin   string // the fake pi assistant
 	trial   *trial
 	trialN  int
-	// comebackReach counts the comeback actions this host ran, per form.
-	comebackReach map[string]int
+	// reach counts the actions this host ran, per form (comeback and copies).
+	reach map[string]int
+	// gcShielded: soho gc was proved not to look at this machine's leftovers.
+	gcShielded bool
 }
 
 // trial is one open..close span: a fresh state directory and the model's own
@@ -138,7 +140,7 @@ type trial struct {
 	homeDir  string   // HOME: <trial>/home
 	tmpHome  string   // TMPDIR: <trial>/tmp
 	projDir  string   // the worker cwd: <trial>/proj
-	kind     string   // "roster", "wake", "settle", "system", "reopen" or "comeback": the test open selected
+	kind     string   // "roster", "wake", "settle", "system", "reopen", "comeback" or "copies": the test open selected
 	bug      string   // "" or the test's planted bug, from open
 	live     []string // names the roster must hold now (spawn order)
 	released []string // names released with --close, in order
@@ -159,6 +161,8 @@ type trial struct {
 	reopenLook   []string          // the reopen observe's last roster snapshot
 	comeback     *comebackModel    // the comeback model's record (comeback trials only)
 	comebackLook []comebackSnapRow // the comeback observe's last answer, bug included
+	copies       *copiesModel      // the copies model's record (copies trials only)
+	copiesLook   *copiesSnap       // the copies observe's last answer, bug included
 	procs        []*liveProc       // every process this trial started, by identity
 }
 
@@ -267,15 +271,19 @@ func (h *host) build() error {
 		h.piBin += ".cmd"
 		script = []byte("@exit /b 0\r\n")
 	}
-	build := func(out, pkg string) error {
-		cmd := exec.Command("go", "build", "-o", out, pkg)
+	build := func(out, pkg string, flags ...string) error {
+		cmd := exec.Command("go", append(append([]string{"build"}, flags...), "-o", out, pkg)...)
 		cmd.Dir = h.root
 		if err := cmd.Run(); err != nil {
 			return fmt.Errorf("go build -o %s %s: %w", out, pkg, err)
 		}
 		return nil
 	}
-	if err := build(h.sohoBin, "./cmd/soho"); err != nil {
+	// soho gc also collects the leftovers of worker launches of the whole
+	// machine, from a fixed folder (/tmp). This soho looks at an empty name of
+	// this host instead, so no trial removes anything of the user's.
+	shield := "-X 'github.com/djalmajr/soho/internal/cli.gcWorkerExitRootParent=" + filepath.Join(h.tmp, "no-worker-exits") + "'"
+	if err := build(h.sohoBin, "./cmd/soho", "-ldflags", shield); err != nil {
 		return err
 	}
 	if err := build(h.hcBin, "./tear/host/fakehc"); err != nil {
@@ -341,6 +349,13 @@ func (h *host) handle(req Request) (*Reply, error) {
 					"bug":         comebackBugName,
 					"hosts":       []string{nodeName},
 				},
+				map[string]any{
+					"id":          copiesTestID,
+					"description": "mutation copies: register, copies release, release and gc, alone and two at once, lose no line and take no copy of a live owner",
+					"maxSteps":    copiesMaxSteps,
+					"bug":         copiesBugName,
+					"hosts":       []string{nodeName},
+				},
 			},
 		}), nil
 	case "open":
@@ -352,7 +367,7 @@ func (h *host) handle(req Request) (*Reply, error) {
 		if kind == "" {
 			kind = testID
 		}
-		if kind != testID && kind != wakeTestID && kind != settleTestID && kind != systemTestID && kind != reopenTestID && kind != comebackTestID {
+		if kind != testID && kind != wakeTestID && kind != settleTestID && kind != systemTestID && kind != reopenTestID && kind != comebackTestID && kind != copiesTestID {
 			return newReply(req.ID, nil).failDefect("open names a test this host does not serve: " + kind), nil
 		}
 		if kind == reopenTestID && bug != "" {
@@ -369,6 +384,9 @@ func (h *host) handle(req Request) (*Reply, error) {
 		}
 		if kind == comebackTestID && bug != "" && bug != comebackBugName {
 			return newReply(req.ID, nil).failDefect("the comeback test plants " + comebackBugName + ", not " + bug), nil
+		}
+		if kind == copiesTestID && bug != "" && bug != copiesBugName {
+			return newReply(req.ID, nil).failDefect("the copies test plants " + copiesBugName + ", not " + bug), nil
 		}
 		h.trialN++
 		// An exclusive random-suffix directory (os.MkdirTemp) keeps every
@@ -429,6 +447,11 @@ func (h *host) handle(req Request) (*Reply, error) {
 				return newReply(req.ID, nil).failDefect(err.Error()), nil
 			}
 		}
+		if kind == copiesTestID {
+			if err := h.trial.openCopies(); err != nil {
+				return newReply(req.ID, nil).failDefect(err.Error()), nil
+			}
+		}
 		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
 	case "choices":
 		if h.trial == nil {
@@ -450,6 +473,8 @@ func (h *host) handle(req Request) (*Reply, error) {
 			h.trial.logTrialEvent("choices", map[string]any{"choices": choices, "live": h.trial.live})
 		case comebackTestID:
 			choices = h.trial.comeback.choices()
+		case copiesTestID:
+			choices = h.trial.copies.choices()
 		default:
 			for _, n := range names {
 				choices = append(choices, map[string]any{"weight": 3, "action": map[string]any{"op": "spawn", "name": n}})
@@ -536,6 +561,13 @@ func (h *host) act(req Request) (*Reply, error) {
 			return newReply(req.ID, nil).failDefect("act carries no readable action: " + err.Error()), nil
 		}
 		return t.comebackAct(req.ID, action)
+	}
+	if t.kind == copiesTestID {
+		var action copiesAction
+		if err := json.Unmarshal(req.Raw["action"], &action); err != nil {
+			return newReply(req.ID, nil).failDefect("act carries no readable action: " + err.Error()), nil
+		}
+		return t.copiesAct(req.ID, action)
 	}
 	var action struct {
 		Op   string `json:"op"`
@@ -721,6 +753,14 @@ func (h *host) settle(req Request) (*Reply, error) {
 		t.comebackLook = look
 		return newReply(req.ID, []string{nodeName}).okResult(map[string]any{"rows": look}), nil
 	}
+	if t.kind == copiesTestID {
+		look, err := t.copiesObserve()
+		if err != nil {
+			return newReply(req.ID, nil).failDefect(err.Error()), nil
+		}
+		t.copiesLook = look
+		return newReply(req.ID, []string{nodeName}).okResult(look), nil
+	}
 	look, err := t.observe()
 	if err != nil {
 		return newReply(req.ID, nil).failDefect(err.Error()), nil
@@ -831,6 +871,15 @@ func (h *host) check(req Request) (*Reply, error) {
 		}
 		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
 	}
+	if t.kind == copiesTestID {
+		if t.copiesLook == nil {
+			return newReply(req.ID, nil).failDefect("check before settle"), nil
+		}
+		if name, message, expected, observed := checkCopies(t.copiesLook, t.copies.events); name != "" {
+			return newReply(req.ID, []string{nodeName}).failAssert(name, message, expected, observed), nil
+		}
+		return newReply(req.ID, []string{nodeName}).okResult(nil), nil
+	}
 	observed := t.lastLook
 	want := slices.Clone(t.live)
 	sort.Strings(want)
@@ -879,6 +928,9 @@ func (h *host) closeTrial() []leftover {
 	var leftovers []leftover
 	for _, p := range t.procs {
 		p.stop()
+	}
+	if t.kind == copiesTestID {
+		_ = os.Remove(orchestratorRecord(t.coreDir))
 	}
 	recs := readCoreRecords(t.coreDir)
 	coreRecordsReadHook()
@@ -938,8 +990,11 @@ func (h *host) closeTrial() []leftover {
 		leftovers = append(leftovers, signalLiveRecord(t.coreDir, rec.Name, pid, supPid)...)
 	}
 	h.trial = nil
-	if t.kind == comebackTestID {
-		h.closeComeback(t)
+	switch {
+	case t.comeback != nil:
+		h.closeFolder(t, t.comeback.reach)
+	case t.copies != nil:
+		h.closeFolder(t, t.copies.reach)
 	}
 	if len(leftovers) > 0 {
 		parts := make([]string, 0, len(leftovers))

@@ -69,7 +69,7 @@ func TestComebackOneRow(t *testing.T) {
 }
 
 func TestComebackKeepsTheWorker(t *testing.T) {
-	good := comebackRosterRow{Terminal: "w", Gen: 1, Role: "implementer", Kind: "pi", Folder: "a", Live: true}
+	good := comebackRosterRow{Terminal: "w", Gen: 1, Role: "implementer", Kind: "pi", Folder: "a", Live: true, Line: "w\tw\tpi\timplementer\tgpt"}
 	with := func(change func(*comebackRosterRow)) []comebackRosterRow {
 		row := good
 		change(&row)
@@ -86,6 +86,7 @@ func TestComebackKeepsTheWorker(t *testing.T) {
 		{"other_role", "comeback-keeps-the-worker", 0, with(func(r *comebackRosterRow) { r.Role = "scouter" })},
 		{"other_kind", "comeback-keeps-the-worker", 0, with(func(r *comebackRosterRow) { r.Kind = "claude" })},
 		{"other_folder", "comeback-keeps-the-worker", 0, with(func(r *comebackRosterRow) { r.Folder = "b" })},
+		{"other_setting", "comeback-keeps-the-worker", 0, with(func(r *comebackRosterRow) { r.Line = "w\tw\tpi\timplementer\tother" })},
 		{"terminal_gone", "comeback-keeps-the-worker", 0, with(func(r *comebackRosterRow) { r.Live = false })},
 		{"no_row", "comeback-keeps-the-worker", 0, nil},
 		{"two_rows", "comeback-keeps-the-worker", 0, []comebackRosterRow{good, good}},
@@ -94,7 +95,7 @@ func TestComebackKeepsTheWorker(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			wantComeback(t, tc.want, nil, comebackEvent{
 				Action: comebackAction{Op: "dispatch", Name: "w"},
-				Worker: comebackWorker{Name: "w", State: comebackReleased, Terminal: "w", Gen: 1, Role: "implementer", Folder: "a"},
+				Worker: comebackWorker{Name: "w", State: comebackReleased, Terminal: "w", Gen: 1, Role: "implementer", Folder: "a", Row: good.Line},
 				Exit:   tc.exit, Rows: tc.rows, TerminalLive: true,
 			})
 		})
@@ -119,6 +120,45 @@ func TestComebackClosedStaysClosed(t *testing.T) {
 				Worker: comebackWorker{Name: "w", State: comebackClosed},
 				Exit:   tc.exit, Want: 3, Rows: tc.rows, TerminalLive: tc.live,
 			})
+		})
+	}
+}
+
+// The terminal of a closed worker is looked at without any dispatch.
+func TestComebackClosedTerminalIsGone(t *testing.T) {
+	row := comebackSnapRow{Name: "w", Terminal: "w", List: comebackClosed}
+	wantComeback(t, "", []comebackSnapRow{row})
+	row.Live = true
+	wantComeback(t, "closed-stays-closed", []comebackSnapRow{row})
+}
+
+// TestComebackReopenOpensATerminal holds a reopen that exits 0 and opens
+// nothing, over a stand-in for soho: a live worker and a released one.
+func TestComebackReopenOpensATerminal(t *testing.T) {
+	for _, state := range []string{comebackLive, comebackReleased} {
+		t.Run(state, func(t *testing.T) {
+			h := fakeSohoHost(t, 0)
+			d := openComebackTrial(t, h, "")
+			w := &comebackWorker{Name: "soh998-c0", State: state, Terminal: "soh998-c0", Gen: 1}
+			h.trial.comeback.workers = []*comebackWorker{w}
+			count := filepath.Join(h.trial.coreDir, "spawns", w.Name)
+			if err := os.MkdirAll(filepath.Dir(count), 0o700); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(count, []byte("1\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			reply := d.act("reopen", w.Name, false, "")
+			if reply.OK || reply.Error.Failure == nil || reply.Error.Failure.Name != "act-reopen-replacement" {
+				t.Fatalf("a reopen that opened nothing answered %+v, want act-reopen-replacement", reply)
+			}
+			// The control: the core counted a new terminal.
+			if err := os.WriteFile(count, []byte("2\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			if reply := d.act("reopen", w.Name, false, ""); !reply.OK || w.State != comebackLive || w.Gen != 2 {
+				t.Fatalf("a reopen that opened a terminal answered %+v with %+v", reply, *w)
+			}
 		})
 	}
 }
@@ -205,8 +245,13 @@ type comebackDriver struct {
 
 func openComebackTrial(t *testing.T, h *host, bug string) *comebackDriver {
 	t.Helper()
+	return openTrialOf(t, h, comebackTestID, bug)
+}
+
+func openTrialOf(t *testing.T, h *host, test, bug string) *comebackDriver {
+	t.Helper()
 	d := &comebackDriver{t: t, h: h}
-	raw := map[string]json.RawMessage{"test": json.RawMessage(`"comeback"`)}
+	raw := map[string]json.RawMessage{"test": json.RawMessage(`"` + test + `"`)}
 	if bug != "" {
 		raw["bug"] = json.RawMessage(`"` + bug + `"`)
 	}

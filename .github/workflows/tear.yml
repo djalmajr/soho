@@ -1,7 +1,7 @@
 name: Tear
 
-# The six Tear model tests (roster, wake, settle, system, reopen, comeback)
-# over the real soho binary — each plain run and each planted-bug run, the
+# The seven Tear model tests (roster, wake, settle, system, reopen, comeback,
+# copies) over the real soho binary — each plain run and each planted-bug run, the
 # reopen run with its declared known bug (SOH-857) masked — plus the
 # dependency gate that keeps every tear/ package out of the product
 # binary (internal/archtest/tear_boundary_test.go). Conventions follow
@@ -45,7 +45,7 @@ jobs:
     name: Tear model tests
     runs-on: ubuntu-24.04
     # The job took 12 minutes on the hosted runner before the comeback
-    # runs joined it; the bound leaves it room and is still the job's
+    # and copies runs joined it; the bound leaves it room and is still the job's
     # lifetime guarantee — no step can outlive it.
     timeout-minutes: 60
     env:
@@ -218,17 +218,33 @@ jobs:
               exit 1
               ;;
           esac
+      - name: Copies (30 runs)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npm run test:copies || rc=$?
+          case "$rc" in
+            0) ;;
+            *)
+              echo "copies run exited $rc (want 0; 2 is inconclusive, 3 an infrastructure error)" >&2
+              exit 1
+              ;;
+          esac
       # The planted bugs: the check must still bite. Each --plant-bug
       # run fails with exit 1 and prints its tpbt1_… token (streamed
       # above); any other exit code — 0 (the bug vanished), 2
-      # inconclusive or 3 infrastructure — fails the job.
+      # inconclusive or 3 infrastructure — fails the job. Tear also exits 1
+      # when the host dies in the middle of a run, so the step also wants
+      # the name of the invariant that the bug breaks.
       - name: Planted bug — roster fails (exit 1)
         shell: bash
         working-directory: tear
         run: |
           set -uo pipefail
           rc=0
-          npx tear test roster --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 20 --plant-bug || rc=$?
+          npx tear test roster --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 20 --plant-bug 2>&1 | tee "$RUNNER_TEMP/planted-roster.log" || rc=$?
           case "$rc" in
             1) ;;
             *)
@@ -236,13 +252,17 @@ jobs:
               exit 1
               ;;
           esac
+          grep -F 'check assertion spawned-present failed' "$RUNNER_TEMP/planted-roster.log" || {
+            echo "planted roster run did not fail on spawned-present" >&2
+            exit 1
+          }
       - name: Planted bug — wake fails (exit 1)
         shell: bash
         working-directory: tear
         run: |
           set -uo pipefail
           rc=0
-          npx tear test wake --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug || rc=$?
+          npx tear test wake --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug 2>&1 | tee "$RUNNER_TEMP/planted-wake.log" || rc=$?
           case "$rc" in
             1) ;;
             *)
@@ -250,13 +270,17 @@ jobs:
               exit 1
               ;;
           esac
+          grep -F 'check assertion wake-records-match failed' "$RUNNER_TEMP/planted-wake.log" || {
+            echo "planted wake run did not fail on wake-records-match" >&2
+            exit 1
+          }
       - name: Planted bug — settle fails (exit 1)
         shell: bash
         working-directory: tear
         run: |
           set -uo pipefail
           rc=0
-          npx tear test settle --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug || rc=$?
+          npx tear test settle --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug 2>&1 | tee "$RUNNER_TEMP/planted-settle.log" || rc=$?
           case "$rc" in
             1) ;;
             *)
@@ -264,13 +288,17 @@ jobs:
               exit 1
               ;;
           esac
+          grep -F 'check assertion no-stale-settlement failed' "$RUNNER_TEMP/planted-settle.log" || {
+            echo "planted settle run did not fail on no-stale-settlement" >&2
+            exit 1
+          }
       - name: Planted bug — system fails (exit 1)
         shell: bash
         working-directory: tear
         run: |
           set -uo pipefail
           rc=0
-          npx tear test system --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug || rc=$?
+          npx tear test system --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug 2>&1 | tee "$RUNNER_TEMP/planted-system.log" || rc=$?
           case "$rc" in
             1) ;;
             *)
@@ -278,13 +306,17 @@ jobs:
               exit 1
               ;;
           esac
+          grep -F 'check assertion carried-observe failed' "$RUNNER_TEMP/planted-system.log" || {
+            echo "planted system run did not fail on carried-observe" >&2
+            exit 1
+          }
       - name: Planted bug — comeback fails (exit 1)
         shell: bash
         working-directory: tear
         run: |
           set -uo pipefail
           rc=0
-          npx tear test comeback --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug || rc=$?
+          npx tear test comeback --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug 2>&1 | tee "$RUNNER_TEMP/planted-comeback.log" || rc=$?
           case "$rc" in
             1) ;;
             *)
@@ -292,3 +324,25 @@ jobs:
               exit 1
               ;;
           esac
+          grep -F 'check assertion one-row failed' "$RUNNER_TEMP/planted-comeback.log" || {
+            echo "planted comeback run did not fail on one-row" >&2
+            exit 1
+          }
+      - name: Planted bug — copies fails (exit 1)
+        shell: bash
+        working-directory: tear
+        run: |
+          set -uo pipefail
+          rc=0
+          npx tear test copies --host "bash -c 'cd .. && exec go run ./tear/host'" --runs 30 --plant-bug 2>&1 | tee "$RUNNER_TEMP/planted-copies.log" || rc=$?
+          case "$rc" in
+            1) ;;
+            *)
+              echo "planted copies run exited $rc (want 1: the planted bug must be found)" >&2
+              exit 1
+              ;;
+          esac
+          grep -F 'check assertion no-lost-row failed' "$RUNNER_TEMP/planted-copies.log" || {
+            echo "planted copies run did not fail on no-lost-row" >&2
+            exit 1
+          }
