@@ -438,7 +438,7 @@ func (t *trial) verifyAct(id int, a verifyAction) (*Reply, error) {
 		}
 		for i, c := range commands {
 			// A wait beside an accept that closed the worker may find it gone.
-			if a.Op == "accept" && i == 1 && commands[0].code == 0 && slices.Contains(verifyGoneExits, c.code) {
+			if a.Op == "accept" && i == 1 && commands[0].code == 0 && verifyGone(c.code, c.out) {
 				continue
 			}
 			if c.code != 0 && c.code != hardVerifyExit {
@@ -453,10 +453,12 @@ func (t *trial) verifyAct(id int, a verifyAction) (*Reply, error) {
 	return ok, nil
 }
 
-// verifyGoneExits are the exits taken from a wait whose worker the accept
-// beside it closed: 6 is the documented gone, 3 the name that left the roster,
-// and 16 a defect of soho that the model found and leaves out (see "Left out").
-var verifyGoneExits = []int{3, 6, hardVerifyExit}
+// verifyGone tells whether a wait may end so when the accept beside it closed
+// the worker: 6 is the documented gone, 3 the name that left the roster, and 16
+// a defect of soho that the model leaves out (SOH-1012), with its one reason.
+func verifyGone(code int, out string) bool {
+	return code == 3 || code == 6 || code == hardVerifyExit && strings.Contains(out, `"reason":"worktree  does not exist"`)
+}
 
 // writeNew writes a file and its folder.
 func writeNew(path, body string) error {
@@ -566,7 +568,7 @@ func (t *trial) openVerifyGates() error {
 			return nil
 		}
 	}
-	return nil // nothing-stays reports what is left
+	return nil // nothing-stays reports the programs that are left
 }
 
 // verifyAlive is every run whose program is alive.
@@ -808,6 +810,11 @@ func (t *trial) verifyObserve() (*verifySnap, error) {
 			return nil, err
 		} else {
 			release()
+			// release removes the file. The look must leave what a dead wait
+			// left: the next command has to cope with it.
+			if err := os.WriteFile(lock, nil, 0o600); err != nil {
+				return nil, err
+			}
 		}
 	}
 	return snap, nil

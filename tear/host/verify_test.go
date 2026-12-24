@@ -66,6 +66,23 @@ func TestVerifyExitsFollowTheLines(t *testing.T) {
 	wantVerify(t, "act-wait-exit", verifySnap{}, verifyEvent{Op: "wait", Exit: 0, Want: hardVerifyExit})
 }
 
+// Beside an accept that closed the worker, a wait may end only in the known ways.
+func TestVerifyGoneIsNarrow(t *testing.T) {
+	for _, tc := range []struct {
+		code int
+		out  string
+		want bool
+	}{
+		{3, "", true}, {6, "", true}, {0, "", false}, {1, "", false},
+		{16, `{"reason":"worktree  does not exist","status":"not-run"}`, true},
+		{16, `{"reason":"exit 3","status":"failed"}`, false},
+	} {
+		if got := verifyGone(tc.code, tc.out); got != tc.want {
+			t.Errorf("exit %d with %q: %v, want %v", tc.code, tc.out, got, tc.want)
+		}
+	}
+}
+
 func TestVerifyShownNamesTheLines(t *testing.T) {
 	got := verifyShown(&copiesCommand{code: 16, out: "noise\n" + `{"agent":"` + verifyWorker + `","status":"done","hard_failed":[{"line":9,"command":"verifyline ../lines/2","status":"failed","reason":"exit 3, expected 0"}]}` + "\n"})
 	if want := "exit 16 done, line 2 failed"; got != want {
@@ -204,6 +221,16 @@ func TestVerifyOverTheRealSoho(t *testing.T) {
 			d := open(t, "", 1)
 			d.clean(op("release"), op("spawn"))
 			d.wantRuns(0, 0)
+		})
+		t.Run("the_check_keeps_the_lock_file_of_a_dead_wait", func(t *testing.T) {
+			t.Parallel()
+			d := open(t, "", 1)
+			d.clean(kill(1, "KILL", false))
+			locks, err := filepath.Glob(filepath.Join(d.h.trial.copiesSession(), "wait", "*.hard-verify-*.lock"))
+			if err != nil || len(locks) != 1 {
+				t.Fatalf("lock files %d (%v), want the one of the dead wait", len(locks), err)
+			}
+			d.clean(op("wait"))
 		})
 		t.Run("a_held_lock_is_seen", func(t *testing.T) {
 			t.Parallel()
