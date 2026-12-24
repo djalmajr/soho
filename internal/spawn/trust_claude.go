@@ -85,7 +85,10 @@ func seedClaudeTrustCwd(o spawnOptions, env platform.Env) {
 	}
 	configDir, note := claudeTrustDir(o, env, workerEnv)
 	if configDir == "" {
-		claudeTrustWarning(o.name, "cannot resolve configuration directory")
+		// Without HOME, soho itself uses the operating system's home. Nothing
+		// in this repository proves that claude does, and the seed writes to
+		// the user's file, so it is skipped.
+		claudeTrustWarning(o.name, "the worker has no HOME, and soho cannot confirm which .claude.json claude reads then")
 		return
 	}
 	file := filepath.Join(configDir, ".claude.json")

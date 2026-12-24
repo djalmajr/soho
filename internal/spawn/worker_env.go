@@ -77,29 +77,41 @@ type workerEnvEntry struct {
 // normally. warn is the spawn's warning closure (silent on admission-only
 // runs).
 func resolveWorkerEnv(ctx *core.Config, env platform.Env, cwd string, warn func(string, *core.Config, platform.Env, string)) map[string]string {
+	return workerEnvValues(ctx, env, cwd, warn, func(message string) {
+		core.DieFriction("spawn: "+message, 2, "", "spawn")
+	})
+}
+
+// workerEnvValues is resolveWorkerEnv with the refusal of the caller. When
+// refuse returns, the entry is left out.
+func workerEnvValues(ctx *core.Config, env platform.Env, cwd string, warn func(string, *core.Config, platform.Env, string), refuse func(string)) map[string]string {
 	entries := workerEnvEntries(ctx, env)
 	if len(entries) == 0 {
 		return nil
 	}
+	var admitted []workerEnvEntry
 	for _, entry := range entries {
 		// The family's own spelling first (SOH-867): a key the loader
 		// folds into the family without the dotted prefix is refused
 		// before its NAME is judged, on every transport, because the
 		// normalized key is what the readers enumerate.
 		if refusal := core.WorkerEnvKeyRefusal(entry.raw); refusal != "" {
-			core.DieFriction("spawn: "+refusal, 2, "", "spawn")
+			refuse(refusal)
+			continue
 		}
 		if refusal := core.WorkerEnvNameRefusal(entry.name); refusal != "" {
-			core.DieFriction("spawn: "+refusal, 2, "", "spawn")
+			refuse(refusal)
+			continue
 		}
+		admitted = append(admitted, entry)
 	}
 	if env.Get("SOHO_TRANSPORT") != "hc" {
 		warn(workerEnvLegacyWarn, ctx, env, "spawn")
 		return nil
 	}
-	values := make(map[string]string, len(entries))
+	values := make(map[string]string, len(admitted))
 	repoRoot, repoRootChecked := "", false
-	for _, entry := range entries {
+	for _, entry := range admitted {
 		value := core.Cfg(ctx, entry.key, "", env)
 		if value == "" {
 			continue
@@ -109,7 +121,8 @@ func resolveWorkerEnv(ctx *core.Config, env platform.Env, cwd string, warn func(
 				repoRoot, repoRootChecked = workerRepoRoot(env, cwd), true
 			}
 			if repoRoot == "" {
-				core.DieFriction("spawn: worker.env."+entry.name+" uses {repo_root} but '"+cwd+"' is not inside a git repository", 2, "", "spawn")
+				refuse("worker.env." + entry.name + " uses {repo_root} but '" + cwd + "' is not inside a git repository")
+				continue
 			}
 			value = strings.ReplaceAll(value, workerEnvPlaceholder, repoRoot)
 		}
@@ -205,49 +218,65 @@ func preSpawnEnvOverrides(o *spawnOptions) map[string]string {
 	return merged
 }
 
-// effectivePreSpawnEnv builds the worker's effective environment for a
-// pre-spawn reader in the final start's exact order: the caller's
-// environment, then the worker.env family, then the --env-from snapshot,
-// then the launch-profile overrides (SOH-860 round 2, F1). A reader that
-// runs the worker's tool or reads its configuration sees the environment
-// the worker itself will run in — the same precedence the backend gives
-// the child. With no explicit channel it returns the caller's environment
-// byte for byte.
-func effectivePreSpawnEnv(env platform.Env, o *spawnOptions) platform.Env {
-	overrides := preSpawnEnvOverrides(o)
-	if overrides == nil {
-		return env
-	}
-	out := env.Clone()
-	for name, value := range overrides {
-		out[name] = value
-	}
-	return out
+// workerLaunchEnv is the environment that a fresh worker of kind will get, as
+// far as soho can know it: the caller's environment, then the explicit channels
+// in the order of the final start (worker.env, --env-from, launch profile,
+// config_dir), then the --env-drop filter. Every check before the start uses
+// it, whether it reads a file of the worker's account or runs the worker's own
+// tool (SOH-860, SOH-981, SOH-997). The result is a private copy; the caller's
+// environment never changes.
+//
+// Native Core sends nothing of the caller's environment to the worker, so a
+// variable that chooses the account or a settings file and that only the
+// caller has does not count there (unsentVariables), unless the worker starts
+// through the login shell: the shell profile then probably sets it again, and
+// the caller's value is the best evidence of what it sets
+// (callerProfileAccount). The rest of the caller's environment stays, the home
+// included: soho does not know the values of Core. A dropped PATH stays too:
+// soho finds its own tools (git, sqlite3, the assistant's CLI) with it, and it
+// names no account.
+func workerLaunchEnv(o *spawnOptions, kind string, env platform.Env) platform.Env {
+	return workerLaunchEnvOn(platform.Current(), o, kind, env)
 }
 
-// workerLaunchEnv is the environment a fresh launch of kind reads its account
-// from (SOH-981): the caller's environment, then the explicit channels
-// (effectivePreSpawnEnv), then config_dir, then the --env-drop filter. Every
-// fresh-launch reader of a file of the worker's account uses it. The result
-// is a private copy; the caller's environment never changes.
-//
-// Native Core does not send the caller's own profile variable to the worker,
-// so a CLAUDE_CONFIG_DIR or CODEX_HOME that only the caller has does not
-// count there, unless the worker starts through the login shell: the shell
-// profile then sets the variable again, and the caller's value is the best
-// evidence of what it sets (callerProfileAccount). A dropped PATH stays: soho finds its own tools (git, sqlite3,
-// the assistant's CLI) with it, and it names no account.
-func workerLaunchEnv(o *spawnOptions, kind string, env platform.Env) platform.Env {
-	out := platform.Env(configDirOverrides(*o, kind, effectivePreSpawnEnv(env, o))).Clone()
-	if name, unsent := unsentProfileVariable(o, kind, env); unsent && o.loginShell == "" {
-		delete(out, name)
+func workerLaunchEnvOn(goos string, o *spawnOptions, kind string, env platform.Env) platform.Env {
+	channels := *o
+	channels.workerEnv = accountNames(o.workerEnv, goos)
+	channels.envSnapshot = accountNames(o.envSnapshot, goos)
+	sent := configDirOverrides(*o, kind, preSpawnEnvOverrides(&channels))
+	out := accountNames(env, goos).Clone()
+	for name, value := range sent {
+		out[name] = value
+	}
+	if env.Get("SOHO_TRANSPORT") == "hc" && o.loginShell == "" {
+		for _, name := range unsentVariables(kind) {
+			if _, isSent := sent[name]; !isSent {
+				delete(out, name)
+			}
+		}
 	}
 	for name := range out {
-		if name != "PATH" && envDropRemoves(o.envDrop, name, platform.Current()) {
+		if name != "PATH" && envDropRemoves(o.envDrop, name, goos) {
 			delete(out, name)
 		}
 	}
 	return out
+}
+
+// unsentVariables names the variables that choose the files that a worker of
+// kind reads and that native Core does not pass on from the caller. The home
+// stays out: the worker has the one of Core, and the caller's stands for it.
+func unsentVariables(kind string) []string {
+	var names []string
+	for _, name := range accountVariablesOf(kind) {
+		if !homeVariable(name) {
+			names = append(names, name)
+		}
+	}
+	if kind == "grok" {
+		names = append(names, "GROK_CONFIG", "GROK_CONFIG_PATH", "GROK_CLAUDE_HOOKS_ENABLED")
+	}
+	return names
 }
 
 // unsentProfileVariable names the profile variable of kind, and reports
@@ -297,14 +326,4 @@ func envDropRemoves(dropped []string, name, goos string) bool {
 		}
 	}
 	return false
-}
-
-// ConfigDirEnv is env with the profile variable of kind set to dir: the
-// account a lane or a role config_dir selects. An empty dir, or a kind
-// without a profile variable, returns env unchanged.
-func ConfigDirEnv(env platform.Env, kind, dir string) platform.Env {
-	if _, ok := configDirEnvName(kind); !ok {
-		return env
-	}
-	return configDirOverrides(spawnOptions{configDir: dir}, kind, env)
 }

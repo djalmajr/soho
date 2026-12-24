@@ -3114,7 +3114,7 @@ func startHcAgentUsingServices(ctx *core.Config, o *spawnOptions, kind string, e
 	// private state dir, and is attached only to this launch's actual argv.
 	// The persisted roster native args and the user's saved argv never see
 	// the generated -e path.
-	managed, piExcludeTools := piManagedLaunch(ctx, effectivePreSpawnEnv(env, o), kind, o.registryDir, o.cwd)
+	managed, piExcludeTools := piManagedLaunch(ctx, workerLaunchEnv(o, kind, env), kind, o.registryDir, o.cwd)
 	if piExcludeTools {
 		// Like the managed asset, the deny rides only this launch's argv,
 		// never the persisted native args.
@@ -4298,9 +4298,8 @@ func freshSpawnArgs(o spawnOptions, lane, kind string, ctx *core.Config, env pla
 		switch kind {
 		case "pi":
 			// SOH-860 round 2 (F1): the listing runs in the worker's
-			// effective environment — caller, family, snapshot, profile, the
-			// final start's order.
-			present, reason := mcpPiListNames(effectivePreSpawnEnv(env, &o), o.cwd)
+			// effective environment, --env-drop included.
+			present, reason := mcpPiListNames(workerLaunchEnv(&o, kind, env), o.cwd)
 			if reason != "" {
 				warn(fmt.Sprintf("spawn: pi could not list its MCP servers (%s); '%s' keeps the user's MCP servers", reason, o.name), ctx, env, "spawn")
 			} else if !mcpNamePresent(core.McpNames(o.mcp), present) {

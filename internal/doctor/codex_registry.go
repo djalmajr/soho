@@ -28,7 +28,7 @@ func doctorCodexAccountPolicy(account doctorAccount, ctx *core.Config, env platf
 	if err != nil {
 		return
 	}
-	path = account.display(path)
+	path = account.file("config.toml")
 	patterns, present, valid := registryIncludeOnly(string(data))
 	if !valid {
 		s.Warning("codex: invalid TOML in " + path + "; cannot check shell_environment_policy include_only")
@@ -38,7 +38,7 @@ func doctorCodexAccountPolicy(account doctorAccount, ctx *core.Config, env platf
 		return
 	}
 
-	if codexenv.HasIncludeFilter(patterns) && uiRoleUsesCodex(ctx, env, cwd, account.holds) {
+	if codexenv.HasIncludeFilter(patterns) && uiRoleUsesCodex(ctx, env, cwd, account.runs) {
 		var dropped []string
 		for _, name := range DisplayVariables {
 			if env.Get(name) != "" && !includeOnlyAdmits(patterns, name) {
@@ -74,15 +74,15 @@ func doctorCodexAccountPolicy(account doctorAccount, ctx *core.Config, env platf
 }
 
 // uiRoleUsesCodex reports whether a UI role runs codex on an account that
-// runsOn accepts by its config_dir.
-func uiRoleUsesCodex(ctx *core.Config, env platform.Env, cwd string, runsOn func(dir string) bool) bool {
+// runsOn accepts for that role.
+func uiRoleUsesCodex(ctx *core.Config, env platform.Env, cwd string, runsOn func(role string) bool) bool {
 	for _, role := range []string{"designer", "inspector", "ui-reviewer"} {
 		key := "role_" + strings.ReplaceAll(role, "-", "_") + "_kind"
 		if core.LanesEnabled(ctx, env) && core.LaneOfRole(ctx, role, env) == "" && core.Cfg(ctx, key, "", env) == "" {
 			continue
 		}
 		res := core.ResolveRoleSettings(role, ctx, env, cwd, core.RoleFlags{})
-		if res.Kind == "codex" && runsOn(roleConfigDir(res, ctx, env)) {
+		if res.Kind == "codex" && runsOn(role) {
 			return true
 		}
 	}

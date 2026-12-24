@@ -548,7 +548,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 		}
 	}
 	doctorOpenCodeTabs(ctx, env, used, s)
-	doctorFxAuth(ctx, env, used, s)
+	doctorFxAuth(ctx, env, cwd, used, s)
 	if persisted := core.PersistedRetiredKindKeys(ctx, env); len(persisted) > 0 {
 		s.Warning("retired-kind config kept on disk (inert, never rewritten automatically): " + strings.Join(persisted, ", ") + " — remove those keys or re-point them to an active kind")
 	}
@@ -568,7 +568,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	for _, w := range hooksOffWarnings(ctx, env) {
 		s.Warning(w)
 	}
-	declared, warnings := kinds.OwnProviderDoctorLines(ctx, env, cwd)
+	declared, warnings := doctorOwnProviders(ctx, env, cwd)
 	for _, w := range warnings {
 		s.Warning(w)
 	}
@@ -744,8 +744,8 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	codexAccounts, _ := doctorAccounts("codex", ctx, env, cwd)
 	for _, account := range codexAccounts {
 		file := ""
-		if !account.own {
-			file = account.display(codexConfigPath(account.env))
+		if !account.only {
+			file = account.file("config.toml")
 		}
 		codexenv.DoctorCodexAccountPolicyWarnings(account.env, platform.Current(), file, s.Warning)
 	}
@@ -1686,13 +1686,18 @@ func doctorModelRoles(ctx *core.Config, env platform.Env, cwd string) []string {
 }
 
 func doctorModelPairs(ctx *core.Config, env platform.Env, cwd string, s *Say) {
+	configured := spawn.NewConfiguredAccounts(ctx, env, cwd)
 	for _, role := range doctorModelRoles(ctx, env, cwd) {
 		res := core.ResolveRoleSettings(role, ctx, env, cwd, core.RoleFlags{})
 		if res.Kind == "" || res.ModelSpec == "" {
 			continue
 		}
 		// The catalog of the account the role's worker gets (SOH-981).
-		catalogEnv := spawn.ConfigDirEnv(env, res.Kind, roleConfigDir(res, ctx, env))
+		// The other kinds share one model list per kind.
+		catalogEnv := env
+		if res.Kind == "codex" {
+			catalogEnv = configured.Of(res.Kind, roleConfigDir(res, ctx, env)).Env
+		}
 		specs := res.LaneModels
 		if len(specs) == 0 {
 			specs = []string{res.ModelSpec}
@@ -2019,14 +2024,7 @@ func doctorFeedbackHookChecks(root string, ctx *core.Config, env platform.Env, c
 		raw, err := platform.ReadTextFile(userFile)
 		if err != nil || !setuptext.FeedbackHookPresent(&raw) {
 			entry := jsonjs.Stringify(jsonjs.O("hooks", []any{jsonjs.O("type", "command", "command", setuptext.SetupHookFeedback())}))
-			display := account.display(userFile)
-			if !filepath.IsAbs(account.env.Get("CLAUDE_CONFIG_DIR")) {
-				// Keep the usual home-relative spelling when the variable is
-				// empty or relative; it names the file without leaking the
-				// machine's absolute home path.
-				display = "~/.claude/settings.json"
-			}
-			s.Warning(fmt.Sprintf("user feedback hook missing in %s: add %s to PostToolUse", display, entry))
+			s.Warning(fmt.Sprintf("user feedback hook missing in %s: add %s to PostToolUse", account.file("settings.json"), entry))
 		}
 	}
 	for _, rel := range []string{".claude/settings.json", ".claude/settings.local.json"} {

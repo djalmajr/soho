@@ -701,7 +701,7 @@ func TestWorkerEnvPreSpawnEnvPrecedence(t *testing.T) {
 		envSnapshot:   map[string]string{"SHARED": "snapshot", "SNAP": "snapshot"},
 		launchProfile: kinds.LaunchProfile{EnvOverrides: map[string]string{"SHARED": "profile", "PROF_ONLY": "profile"}},
 	}
-	eff := effectivePreSpawnEnv(base, &o)
+	eff := workerLaunchEnv(&o, "pi", base)
 	want := platform.Env{"SHARED": "profile", "CALLER_ONLY": "caller", "FAMILY_ONLY": "family", "SNAP": "snapshot", "PROF_ONLY": "profile"}
 	if !reflect.DeepEqual(eff, want) {
 		t.Fatalf("effective=%v, want %v", eff, want)
@@ -717,7 +717,7 @@ func TestWorkerEnvPreSpawnEnvPrecedence(t *testing.T) {
 		t.Fatalf("the caller's environment leaked into the overrides view: %v", layers)
 	}
 	bare := spawnOptions{}
-	if got := effectivePreSpawnEnv(base, &bare); len(got) != 2 || got["SHARED"] != "caller" {
+	if got := workerLaunchEnv(&bare, "pi", base); len(got) != 2 || got["SHARED"] != "caller" {
 		t.Fatalf("absent channels changed the environment: %v", got)
 	}
 	if got := preSpawnEnvOverrides(&bare); got != nil {

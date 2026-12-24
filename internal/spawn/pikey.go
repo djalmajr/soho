@@ -173,7 +173,7 @@ func enforcePiKeyPresent(o *spawnOptions, env platform.Env) {
 	// worker's effective environment — the same channels and order the
 	// presence check and the final start use — so PI_CODING_AGENT_DIR the
 	// worker receives decides which models.json declares the key.
-	if decl, declared := piProviderKeyVariable(effectivePreSpawnEnv(env, o), o.model); declared && !piKeyVariablePresent(o, env, decl.variable) {
+	if decl, declared := piProviderKeyVariable(workerLaunchEnv(o, "pi", env), o.model); declared && !piKeyVariablePresent(o, env, decl.variable) {
 		refusePiKeyMissing(o, env, decl)
 	}
 }

@@ -788,7 +788,7 @@ func guardOpenCodeListedModel(o *spawnOptions, ctx *core.Config, env platform.En
 		return
 	}
 	base, _ := splitOpenCodeModelRef(o.model)
-	listed := checkOpenCodeListedModel(o.cwd, base, openCodeCatalogFor(effectivePreSpawnEnv(env, o), o.launchProfile))
+	listed := checkOpenCodeListedModel(o.cwd, base, openCodeCatalogFor(workerLaunchEnv(o, kind, env), o.launchProfile))
 	hc := env.Get("SOHO_TRANSPORT") == "hc"
 	diagnostics := openCodeProbeDiagnostics(listed, o.outputText)
 	switch listed.state {
@@ -902,8 +902,8 @@ type openCodeCatalog struct {
 // profile is the legacy launch and keeps the historical bare `models` in the
 // spawn environment. The caller hands over the environment with the
 // worker.env family already applied (SOH-860 F5), the base layer under the
-// profile's overrides, the same precedence the final start gives it: the
-// catalog process sees the environment the worker itself will run in.
+// profile's overrides and --env-drop applied (workerLaunchEnv): the catalog
+// process sees the environment the worker itself will run in.
 func openCodeCatalogFor(env platform.Env, profile kinds.LaunchProfile) openCodeCatalog {
 	catalog := openCodeCatalog{env: env}
 	if profile.Name == "" {

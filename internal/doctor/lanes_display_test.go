@@ -162,7 +162,7 @@ func TestDoctorDisplayPolicyRoleConfig(t *testing.T) {
 			}
 			ctx := tm6DoctorConfig(map[string]string{"lanes": lanes, "lane_build_roles": "implementer", "lane_build_kind": "grok", "role_inspector_kind": "codex"}, "project")
 			got := tm6DoctorOutput(t, ctx, env, root)
-			if !strings.Contains(got, path+" drops display variables needed by UI roles: WAYLAND_DISPLAY") || strings.Contains(got, env["WAYLAND_DISPLAY"]) {
+			if !strings.Contains(got, "include_only in config.toml of the account in CODEX_HOME of this shell drops display variables needed by UI roles: WAYLAND_DISPLAY") || strings.Contains(got, env["WAYLAND_DISPLAY"]) {
 				t.Fatalf("lanes=%s output=%s", lanes, got)
 			}
 		})

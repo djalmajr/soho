@@ -3,6 +3,8 @@ package doctor
 import (
 	"fmt"
 	"os"
+	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
@@ -121,18 +123,63 @@ func doctorPiModelsWarnings(ctx *core.Config, env platform.Env, cwd string) []st
 		seen[dedup] = true
 		lines = append(lines, line)
 	}
+	accounts := workerAccounts("pi", ctx, env, cwd)
 	for _, ref := range doctorPiModelRefs(ctx, env, cwd) {
-		decl := kinds.PiOwnModelDeclaration(env, ref.model)
-		if !decl.Known {
-			continue
-		}
-		if !decl.Listed {
-			add(fmt.Sprintf("pi model '%s' referenced by %s is not in models.json; pi will run it as a custom id and ignore --thinking and the context window", ref.model, ref.key), "unlisted:"+ref.model)
-			continue
-		}
-		if !decl.Reasoning && ref.effort != "" {
-			add(fmt.Sprintf("pi model '%s' referenced by %s declares no thinking levels in models.json; the requested effort '%s' is ignored", ref.model, ref.key, ref.effort), "noreasoning:"+ref.model+":"+ref.effort)
+		for _, account := range accounts {
+			decl := kinds.PiOwnModelDeclaration(account.env, ref.model)
+			if !decl.Known {
+				continue
+			}
+			file := "models.json"
+			if !account.only {
+				file = account.file(file)
+			}
+			if !decl.Listed {
+				add(fmt.Sprintf("pi model '%s' referenced by %s is not in %s; pi will run it as a custom id and ignore --thinking and the context window", ref.model, ref.key, file), "unlisted:"+file+":"+ref.model)
+				continue
+			}
+			if !decl.Reasoning && ref.effort != "" {
+				add(fmt.Sprintf("pi model '%s' referenced by %s declares no thinking levels in %s; the requested effort '%s' is ignored", ref.model, ref.key, file, ref.effort), "noreasoning:"+file+":"+ref.model+":"+ref.effort)
+			}
 		}
 	}
 	return lines
+}
+
+// doctorOwnProviders is the own provider check: the pi declarations of the
+// caller's account and of every account that a pi worker can use, then the
+// opencode ones of the caller. Whether a worker can read its key is asked only
+// for the accounts of workers.
+func doctorOwnProviders(ctx *core.Config, env platform.Env, cwd string) (declared bool, lines []string) {
+	named := func(account doctorAccount, warnings []string) {
+		path := filepath.Join(kinds.PiAgentDir(account.env), "models.json")
+		for _, line := range warnings {
+			switch {
+			case strings.Contains(line, path):
+				line = strings.ReplaceAll(line, path, account.file("models.json"))
+			case !account.only:
+				line = account.file("models.json") + ": " + line
+			}
+			lines = append(lines, line)
+		}
+	}
+	accounts, _ := doctorAccounts("pi", ctx, env, cwd)
+	workers := workerAccounts("pi", ctx, env, cwd)
+	for _, worker := range workers {
+		if !slices.ContainsFunc(accounts, func(a doctorAccount) bool { return sameFolder(a.folder, worker.folder) }) {
+			accounts = append(accounts, worker)
+		}
+	}
+	for _, account := range accounts {
+		found, warnings := kinds.PiDoctorLines(ctx, account.env)
+		declared = declared || found
+		named(account, warnings)
+	}
+	found, warnings := kinds.OpencodeDoctorLines(env, cwd)
+	declared = declared || found
+	lines = append(lines, warnings...)
+	for _, account := range workers {
+		named(account, kinds.PiCoreKeyLines(ctx, account.env))
+	}
+	return declared, lines
 }

@@ -322,6 +322,11 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		return code
 	}
 
+	if kind == wkind && env.Get("SOHO_TRANSPORT") == "hc" && account.FromLoginShell(wkind, mcp) && !spawn.LoginShellApplies(ctx, kind, env) {
+		// The shell profile may have chosen the account; soho never saw it.
+		_, _ = fmt.Fprintf(platform.Stderr, "soho: reopen: '%s' was opened through the login shell and %s is off now, so its %s account can be another one\n", agent, core.LoginShellFor(ctx, kind, env).Key, kind)
+	}
+
 	// The pressure admission ran once, above, before the release: the spawn
 	// half never measures again, so a pressure rise after the release cannot
 	// refuse the new pane once the old worker is gone. A spawn refusal cannot

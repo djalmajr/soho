@@ -3,6 +3,7 @@ package cli
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 	"time"
@@ -539,5 +540,49 @@ func TestSoh997FailedReopenSaysTheCommandLacksTheAccount(t *testing.T) {
 		if code == 0 || !strings.Contains(stderr, "to recover, run: soho spawn") || strings.Contains(stderr, line) != chosen || strings.Contains(out+stderr, "hidden-folder") {
 			t.Fatalf("chosen=%v: exit=%d stdout=%q stderr=%q", chosen, code, out, stderr)
 		}
+	}
+}
+
+// A worker of the login shell that is reopened without it can change accounts:
+// one line says so, only then, and the reopen goes on.
+func TestSoh997ReopenWithoutTheLoginShellWarns(t *testing.T) {
+	const said = "was opened through the login shell"
+	folder := t.TempDir()
+	for _, tc := range []struct {
+		name, field string
+		env         map[string]string
+		args        []string
+		want        string
+	}{
+		{"opened with it, off now", "account:v1:", nil, nil, "soho: reopen: 'worker' was opened through the login shell and login_shell is off now, so its claude account can be another one\n"},
+		{"off for the assistant", "account:v1:", map[string]string{"SOHO_LOGIN_SHELL": "on", "SOHO_LOGIN_SHELL_CLAUDE": "off"}, nil, "soho: reopen: 'worker' was opened through the login shell and login_shell.claude is off now, so its claude account can be another one\n"},
+		{"still on", "account:v1:", map[string]string{"SOHO_LOGIN_SHELL": "on", "SHELL": "/bin/sh"}, nil, ""},
+		{"opened without it", "account:v1:CLAUDE_CONFIG_DIR-", nil, nil, ""},
+		{"a recorded folder", accountField("CLAUDE_CONFIG_DIR", folder), nil, nil, ""},
+		{"a row of v0.8.11", "", nil, nil, ""},
+		{"another assistant", "account:v1:", nil, []string{"--kind", "codex"}, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			if tc.env["SHELL"] != "" && runtime.GOOS == "windows" {
+				t.Skip("no login shell on Windows")
+			}
+			f := newReopenHcFixture(t)
+			reopenAccountRow(t, f, tc.field)
+			for name, value := range tc.env {
+				f.env[name] = value
+			}
+			if len(tc.args) != 0 {
+				if _, err := fakecli.Install(t, f.env["PATH"], "codex", nil); err != nil {
+					t.Fatal(err)
+				}
+			}
+			code, out, stderr := f.run(t, append([]string{"reopen", "worker"}, tc.args...)...)
+			if tc.args == nil && code != 0 {
+				t.Fatalf("exit=%d stdout=%q stderr=%q", code, out, stderr)
+			}
+			if want := map[bool]int{true: 1}[tc.want != ""]; strings.Count(stderr, said) != want || !strings.Contains(stderr, tc.want) {
+				t.Fatalf("want %d line %q: exit=%d stderr=%q", want, tc.want, code, stderr)
+			}
+		})
 	}
 }

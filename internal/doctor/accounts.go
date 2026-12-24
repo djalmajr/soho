@@ -4,37 +4,55 @@ import (
 	"fmt"
 	"os"
 	"path/filepath"
+	"slices"
+	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/spawn"
-	"github.com/djalmajr/soho/internal/text"
 )
 
-// doctorAccount is one assistant account a worker of a kind can run on
-// (SOH-981): the caller's own folder, or a folder a config_dir selects.
+// accountFiles has, for each kind whose accounts doctor checks, the variable
+// that selects the folder and how a line spells the folder used without it.
+// soho does not know that folder for fx.
+var accountFiles = map[string]struct{ variable, standard string }{
+	"claude": {"CLAUDE_CONFIG_DIR", "~/.claude"},
+	"codex":  {"CODEX_HOME", "~/.codex"},
+	"pi":     {"PI_CODING_AGENT_DIR", "~/.pi/agent"},
+	"fx":     {"FX_HOME", ""},
+}
+
+// doctorAccount is one assistant account that the caller has or that a worker
+// of a configured role would use (SOH-981, SOH-997).
 type doctorAccount struct {
-	folder string
-	own    bool
-	env    platform.Env // the caller's environment with this account selected
+	kind     string
+	folder   string
+	standard bool     // the folder used without any variable, in the caller's home
+	only     bool     // standard, and the caller has no other one: a line needs no name
+	keys     []string // the configuration keys and variables that choose the folder
+	env      platform.Env
+	roles    map[string]bool // the roles whose worker can run on it
 }
 
-// display is how a line names file, a file of the account. The caller's own
-// account keeps the spelling it always had; a configured folder is escaped.
-func (a doctorAccount) display(file string) string {
-	if a.own {
-		return file
+// file is how a line names a file of the account: by the keys that choose the
+// account, never by its folder.
+func (a doctorAccount) file(name string) string {
+	if a.standard {
+		return accountFiles[a.kind].standard + "/" + name
 	}
-	return text.QuoteControls(file)
+	return name + " of " + a.name()
 }
 
-// holds reports whether a role that resolves to config_dir dir runs on a.
-func (a doctorAccount) holds(dir string) bool {
-	if dir == "" {
-		return a.own
+func (a doctorAccount) name() string {
+	if a.standard {
+		return "the default account"
 	}
-	return sameFolder(a.folder, dir)
+	return "the account in " + strings.Join(a.keys, ", ")
 }
+
+// runs reports whether the worker of role can run on a.
+func (a doctorAccount) runs(role string) bool { return a.roles[role] }
 
 // sameFolder compares two folders by what they resolve to, so a symlink or
 // another spelling of one folder is the same account.
@@ -50,15 +68,25 @@ func sameFolder(a, b string) bool {
 	return errLeft == nil && errRight == nil && os.SameFile(left, right)
 }
 
-// ownAccountFolder is the folder of the caller's own account of kind.
-func ownAccountFolder(kind string, env platform.Env) string {
-	if kind == "claude" {
+// accountFolder is the folder of the account of kind that env selects, or ""
+// without a home.
+func accountFolder(kind string, env platform.Env) string {
+	switch kind {
+	case "claude":
 		if file := claudeUserSettingsPath(env); file != "" {
 			return filepath.Dir(file)
 		}
 		return ""
+	case "codex":
+		return filepath.Dir(codexConfigPath(env))
+	case "pi":
+		return kinds.PiAgentDir(env)
 	}
-	return filepath.Dir(codexConfigPath(env))
+	if folder := env.Get("FX_HOME"); folder != "" {
+		return folder
+	}
+	// No path has a NUL: this only tells the unknown folders of two homes apart.
+	return platform.HomeDir(platform.Current(), env) + "\x00fx"
 }
 
 func codexConfigPath(env platform.Env) string {
@@ -78,41 +106,125 @@ func roleConfigDir(res core.RoleSettings, ctx *core.Config, env platform.Env) st
 	return res.ConfigDir
 }
 
-// doctorAccounts lists the accounts of kind (claude or codex): the caller's
-// own first, then every other config_dir folder a lane or a role sets for that
-// kind, each folder once. problems has one line per folder that cannot be
-// used; such a folder is not listed.
+// doctorAccounts lists the accounts of kind: the caller's own first, then
+// every other one that the worker of a role would use, each folder once. The
+// default account is one of them when a role chooses none and the caller has
+// another one in its variable, also with the login shell: the shell profile may
+// or may not set the variable. There are at most two accounts per role and one
+// more. The only process here is one git call, bounded to 5 s, when a worker.env
+// value has {repo_root}. problems has one line per folder that cannot be used;
+// such a folder is not listed.
 func doctorAccounts(kind string, ctx *core.Config, env platform.Env, cwd string) (accounts []doctorAccount, problems []string) {
-	accounts = []doctorAccount{{folder: ownAccountFolder(kind, env), own: true, env: env}}
-	refused := map[string]bool{}
-	for _, role := range doctorModelRoles(ctx, env, cwd) {
-		res := core.ResolveRoleSettings(role, ctx, env, cwd, core.RoleFlags{})
-		dir := roleConfigDir(res, ctx, env)
-		if res.Kind != kind || dir == "" || refused[dir] {
-			continue
+	variable := accountFiles[kind].variable
+	defaultEnv := env.Clone()
+	delete(defaultEnv, variable)
+	defaultFolder := accountFolder(kind, defaultEnv)
+	callerFolder := accountFolder(kind, env)
+	isStandard := func(folder string) bool { return folder == "" || sameFolder(folder, defaultFolder) }
+	add := func(accountEnv platform.Env, key, role string) {
+		folder := accountFolder(kind, accountEnv)
+		if folder == "" && role != "" {
+			return
 		}
-		problem := ""
-		if !core.ConfigDirValueOk(dir) {
-			problem = "is not a clean absolute path"
-		} else if info, err := os.Stat(dir); err != nil {
-			problem = "does not exist or cannot be read"
-		} else if !info.IsDir() {
-			problem = "is not a folder"
+		at := slices.IndexFunc(accounts, func(a doctorAccount) bool { return sameFolder(a.folder, folder) })
+		if at < 0 {
+			at = len(accounts)
+			standard := isStandard(folder)
+			accounts = append(accounts, doctorAccount{kind: kind, folder: folder, standard: standard, only: standard && isStandard(callerFolder), env: accountEnv, roles: map[string]bool{}})
 		}
-		if problem != "" {
-			refused[dir] = true
-			problems = append(problems, fmt.Sprintf("config: %s: the %s account folder %s %s; the spawn refuses it", res.ConfigDirFrom, kind, text.QuoteControls(dir), problem))
-			continue
+		if key != "" && !slices.Contains(accounts[at].keys, key) {
+			accounts[at].keys = append(accounts[at].keys, key)
 		}
-		known := false
-		for _, account := range accounts {
-			known = known || account.holds(dir)
-		}
-		if !known {
-			accounts = append(accounts, doctorAccount{folder: dir, env: spawn.ConfigDirEnv(env, kind, dir)})
+		if role != "" {
+			accounts[at].roles[role] = true
 		}
 	}
+	configured := spawn.NewConfiguredAccounts(ctx, env, cwd)
+	callerKey := ""
+	if env.Get(variable) != "" {
+		callerKey = variable + " of this shell"
+	}
+	add(env, callerKey, "")
+
+	type refusal struct{ dir, problem string }
+	var refusals []refusal
+	refusedKeys := map[string][]string{}
+	for _, role := range doctorModelRoles(ctx, env, cwd) {
+		if core.LanesEnabled(ctx, env) && core.LaneOfRole(ctx, role, env) == "" && core.Cfg(ctx, "role_"+strings.ReplaceAll(role, "-", "_")+"_kind", "", env) == "" {
+			continue // no lane and no kind of its own: nothing opens it
+		}
+		res := core.ResolveRoleSettings(role, ctx, env, cwd, core.RoleFlags{})
+		if res.Kind != kind {
+			continue
+		}
+		dir := ""
+		if kind == "claude" || kind == "codex" {
+			dir = roleConfigDir(res, ctx, env)
+		}
+		if dir != "" {
+			if problem := configDirProblem(dir); problem != "" {
+				if refusedKeys[dir] == nil {
+					refusals = append(refusals, refusal{dir, problem})
+				}
+				if !slices.Contains(refusedKeys[dir], res.ConfigDirFrom) {
+					refusedKeys[dir] = append(refusedKeys[dir], res.ConfigDirFrom)
+				}
+				continue
+			}
+		}
+		account := configured.Of(kind, dir)
+		key := account.Key
+		if dir != "" {
+			key = res.ConfigDirFrom
+		}
+		add(account.Env, key, role)
+		if key == "" && callerKey != "" && core.TransportMode(ctx, env) == "hc" {
+			add(defaultEnv, "", role)
+		}
+	}
+	for _, refused := range refusals {
+		problems = append(problems, fmt.Sprintf("config: %s: the %s account folder %s; the spawn refuses it", strings.Join(refusedKeys[refused.dir], ", "), kind, refused.problem))
+	}
 	return accounts, problems
+}
+
+func configDirProblem(dir string) string {
+	if !core.ConfigDirValueOk(dir) {
+		return "is not a clean absolute path"
+	}
+	if info, err := os.Stat(dir); err != nil {
+		return "does not exist or cannot be read"
+	} else if !info.IsDir() {
+		return "is not a folder"
+	}
+	return ""
+}
+
+// workerAccounts lists only the accounts that a worker of kind can use. When no
+// role uses the kind, it is the one a worker opened by hand would get.
+func workerAccounts(kind string, ctx *core.Config, env platform.Env, cwd string) []doctorAccount {
+	all, _ := doctorAccounts(kind, ctx, env, cwd)
+	var used []doctorAccount
+	for _, account := range all {
+		if len(account.roles) > 0 {
+			used = append(used, account)
+		}
+	}
+	if len(used) > 0 {
+		return used
+	}
+	configured := spawn.NewConfiguredAccounts(ctx, env, cwd).Of(kind, "")
+	account := doctorAccount{kind: kind, folder: accountFolder(kind, configured.Env), env: configured.Env}
+	switch {
+	case configured.Key != "":
+		account.keys = []string{configured.Key}
+	case configured.Env.Get(accountFiles[kind].variable) != "":
+		account.keys = []string{accountFiles[kind].variable + " of this shell"}
+	default:
+		account.standard = true
+		account.only = all[0].standard
+	}
+	return []doctorAccount{account}
 }
 
 // doctorAccountFolders reports, once each, the configured account folders the

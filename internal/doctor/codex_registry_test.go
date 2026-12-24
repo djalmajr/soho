@@ -127,7 +127,7 @@ func TestDoctorCodexRegistryPolicy(t *testing.T) {
 			t.Cleanup(func() { platform.Stderr, platform.Stdout = oldErr, oldOut })
 			DoctorCheck(ctx, env, cwd, &out)
 			got := out.String()
-			want := fmt.Sprintf(`codex: [shell_environment_policy] include_only in %s drops SOHO_* variables, so codex workers do not see SOHO_REGISTRY_DIR and register copies and processes in the wrong state dir; add "SOHO_*" to include_only`, path)
+			want := fmt.Sprintf(`codex: [shell_environment_policy] include_only in %s drops SOHO_* variables, so codex workers do not see SOHO_REGISTRY_DIR and register copies and processes in the wrong state dir; add "SOHO_*" to include_only`, codexFileOf(env))
 			if strings.Contains(got, want) != tc.warn || strings.Contains(got, "codex: invalid TOML in ") != tc.invalid {
 				t.Fatalf("case=%s want warning=%v invalid=%v path=%q stdout=%s stderr=%s", tc.name, tc.warn, tc.invalid, path, got, stderr.String())
 			}
@@ -198,7 +198,7 @@ func TestDoctorCodexHcTerminalPolicy(t *testing.T) {
 			t.Cleanup(func() { platform.Stderr, platform.Stdout = oldErr, oldOut })
 			DoctorCheck(ctx, env, cwd, &out)
 			got := out.String()
-			wantHC := fmt.Sprintf(`codex: [shell_environment_policy] include_only in %s drops HC_TERMINAL_ID, so codex workers cannot identify their terminal; their registrations fall back to SOHO_AGENT and are unverified when that is missing too; add "HC_TERMINAL_ID" to include_only (not "HC_*": it also passes HC_SOCKET, which lets the codex shell drive Core)`, path)
+			wantHC := fmt.Sprintf(`codex: [shell_environment_policy] include_only in %s drops HC_TERMINAL_ID, so codex workers cannot identify their terminal; their registrations fall back to SOHO_AGENT and are unverified when that is missing too; add "HC_TERMINAL_ID" to include_only (not "HC_*": it also passes HC_SOCKET, which lets the codex shell drive Core)`, codexFileOf(env))
 			if strings.Contains(got, wantHC) != tc.wantHC {
 				t.Fatalf("HC_TERMINAL_ID warning wanted=%v stdout=%s", tc.wantHC, got)
 			}
@@ -246,4 +246,12 @@ func TestDoctorCodexBroadHcPatternNamesOnly(t *testing.T) {
 	if strings.Contains(got, "DO-NOT-PRINT") {
 		t.Fatalf("a value leaked: %s", got)
 	}
+}
+
+// codexFileOf is the name that a line gives the config.toml of the caller.
+func codexFileOf(env platform.Env) string {
+	if env["CODEX_HOME"] == "" {
+		return "~/.codex/config.toml"
+	}
+	return "config.toml of the account in CODEX_HOME of this shell"
 }
