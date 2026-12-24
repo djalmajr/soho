@@ -55,7 +55,7 @@ func TestCopiesLargestListOrderLimitAndOwners(t *testing.T) {
 	low := oneLowDisk(t, "")
 	dir := t.TempDir()
 	marker := func(i int) string {
-		return fmt.Sprintf("project=/p%d/.git\nsource=/p%d\ncreated=x\nworker=w%d\nterminal=t%d\n", i, i, i, i)
+		return filepath.FromSlash(fmt.Sprintf("project=/p%d/.git\nsource=/p%d\n", i, i)) + fmt.Sprintf("created=x\nworker=w%d\nterminal=t%d\n", i, i)
 	}
 	for i := 1; i <= 7; i++ {
 		mkCopyFixture(t, dir, fmt.Sprintf("soho-mutation-%d", i), marker(i), i*10)
@@ -63,17 +63,17 @@ func TestCopiesLargestListOrderLimitAndOwners(t *testing.T) {
 	registered := mkCopyFixture(t, dir, "by-hand", "", 65)
 	now := time.Now()
 	rows := []CopyRow{{Path: registered, Owner: "own-worker", Pane: "t90", Source: "/mine", Created: FrictionISO(now.Add(-3 * time.Hour))}}
-	copies := CopiesOnLowDisks(low, []string{dir}, rows, "/p7/.git", now)
+	copies := CopiesOnLowDisks(low, []string{dir}, rows, filepath.FromSlash("/p7/.git"), now)
 	parents := func(terminal string) string { return map[string]string{"t7": "t1"}[terminal] }
 	lines := LowDiskReport(context.Background(), CopiesDirSize, low, "/low", copies, parents, platform.Env{})
 	at := func(n int) string { return filepath.Join(dir, fmt.Sprintf("soho-mutation-%d", n)) }
 	want := []string{
 		"largest mutation copies on the low disk (all projects):",
-		"  70 B  " + at(7) + "  this project  age=0m  source=/p7  worker=w7  terminal=t7  parent=t1",
+		"  70 B  " + at(7) + "  this project  age=0m  source=" + filepath.FromSlash("/p7") + "  worker=w7  terminal=t7  parent=t1",
 		"  65 B  " + registered + "  this project  age=3h  source=/mine  worker=own-worker  terminal=t90",
-		"  60 B  " + at(6) + "  other project  age=0m  source=/p6  worker=w6  terminal=t6",
-		"  50 B  " + at(5) + "  other project  age=0m  source=/p5  worker=w5  terminal=t5",
-		"  40 B  " + at(4) + "  other project  age=0m  source=/p4  worker=w4  terminal=t4",
+		"  60 B  " + at(6) + "  other project  age=0m  source=" + filepath.FromSlash("/p6") + "  worker=w6  terminal=t6",
+		"  50 B  " + at(5) + "  other project  age=0m  source=" + filepath.FromSlash("/p5") + "  worker=w5  terminal=t5",
+		"  40 B  " + at(4) + "  other project  age=0m  source=" + filepath.FromSlash("/p4") + "  worker=w4  terminal=t4",
 		largestCopiesFooter,
 	}
 	if got := strings.Join(lines, "\n"); got != strings.Join(want, "\n") {
@@ -111,20 +111,20 @@ func TestCopiesOnAnotherDiskAndVanishedCopiesStayOut(t *testing.T) {
 // Every marker that names no owner gives unknown fields, and none is dropped.
 func TestCopiesOwnerUnknownFields(t *testing.T) {
 	dir := t.TempDir()
-	const head = "project=/p/.git\nsource=/p\ncreated=x\n"
+	head := filepath.FromSlash("project=/p/.git\nsource=/p\ncreated=x\n")
 	const unknown = "source=unknown  worker=unknown  terminal=unknown"
 	for _, tc := range []struct{ name, marker, want string }{
 		{"older-version", head, "source=/p  worker=unknown  terminal=unknown"},
 		{"unidentified", head + "worker=-\nterminal=unverified\n", "source=/p  worker=unknown  terminal=unknown"},
 		{"no-terminal", head + "worker=w\n", "source=/p  worker=w  terminal=unknown"},
-		{"broken", "project=/p/.git\nworker=w\n", unknown},
+		{"broken", filepath.FromSlash("project=/p/.git\nworker=w\n"), unknown},
 		{"missing", "", unknown},
-		{"worktree-source", "project=/p/.git\nsource=/p/wt\ncreated=x\n", "source=/p/wt  worker=unknown  terminal=unknown  project=/p/.git"},
+		{"worktree-source", filepath.FromSlash("project=/p/.git\nsource=/p/wt\ncreated=x\n"), "source=/p/wt  worker=unknown  terminal=unknown  project=/p/.git"},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			path := mkCopyFixture(t, dir, "soho-mutation-"+tc.name, tc.marker, 1)
-			if got := ReadCopyOwner(path, nil).Fields(); got != tc.want {
-				t.Fatalf("fields = %q, want %q", got, tc.want)
+			if got, want := ReadCopyOwner(path, nil).Fields(), filepath.FromSlash(tc.want); got != want {
+				t.Fatalf("fields = %q, want %q", got, want)
 			}
 		})
 	}

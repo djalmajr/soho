@@ -772,6 +772,15 @@ func TestSoh997CoreValuesTheRowDoesNotKeep(t *testing.T) {
 	}
 }
 
+// absoluteHere gives the folders of a test, as they are in an answer of Core or
+// in a row, the drive that makes them absolute on Windows.
+func absoluteHere(text string) string {
+	if runtime.GOOS != "windows" {
+		return text
+	}
+	return strings.NewReplacer("=/", "=C:/", "=%2F", "=C%3A%2F").Replace(text)
+}
+
 // An answer that is not whole is no answer, never an absent variable.
 func TestSoh997CoreAnswerThatIsNotWhole(t *testing.T) {
 	const names = "XDG_CONFIG_HOME\x00XDG_DATA_HOME=/d\x00XDG_STATE_HOME\x00"
@@ -791,7 +800,7 @@ func TestSoh997CoreAnswerThatIsNotWhole(t *testing.T) {
 		t.Run(name, func(t *testing.T) {
 			bin := t.TempDir()
 			env := platform.Env{"SOHO_TRANSPORT": "hc", "HOME": "/no-such-home", "PATH": bin, "TMPDIR": bin, "SOHO_FAKECLI_CONFIG": bin, "XDG_STATE_HOME": "/caller"}
-			tc.rule.AnyArgs = true
+			tc.rule.AnyArgs, tc.rule.Stdout, tc.want = true, absoluteHere(tc.rule.Stdout), absoluteHere(tc.want)
 			if _, err := fakecli.Install(t, bin, "hc", []fakecli.Rule{tc.rule}); err != nil {
 				t.Fatal(err)
 			}
@@ -888,6 +897,7 @@ func TestSoh997OneProbeForTheReuseAndTheRow(t *testing.T) {
 		{"a default worker, and Core has a folder", "account:v1:CODEX_HOME-", "CODEX_HOME=/core", false, "account:v1:CODEX_HOME=%2Fcore"},
 		{"a worker of the old folder of Core", "account:v1:CODEX_HOME=%2Fold", "CODEX_HOME", false, "account:v1:CODEX_HOME-"},
 	} {
+		tc.marker, tc.answer, tc.want = absoluteHere(tc.marker), absoluteHere(tc.answer), absoluteHere(tc.want)
 		for _, lanes := range []string{"off", "on"} {
 			t.Run(tc.name+", lanes "+lanes, func(t *testing.T) {
 				cwd, bin, state, env, ctx := hcSpawnFixture(t, "reviewer", "codex")

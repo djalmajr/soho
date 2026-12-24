@@ -485,7 +485,7 @@ func TestSoh997RowWithAnOpenAccount(t *testing.T) {
 		{"a kind without a variable of its own", "account:v1:", "agy", "", false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			account, err := RosterWorkerAccount(accountRow(tc.field))
+			account, err := RosterWorkerAccount(accountRow(absoluteHere(tc.field)))
 			if err != nil {
 				t.Fatal(err)
 			}

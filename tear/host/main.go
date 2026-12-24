@@ -292,8 +292,11 @@ func (h *host) build() error {
 	if err := build(h.sohoBin, "./cmd/soho", "-ldflags", shield); err != nil {
 		return err
 	}
-	// The linker ignores -X for a variable that does not exist.
-	if symbols, err := exec.Command("go", "tool", "nm", h.sohoBin).Output(); err != nil {
+	// The linker ignores -X for a variable that does not exist. On Windows soho
+	// never looks for such leftovers, so its program has no such variable.
+	if runtime.GOOS == "windows" {
+		// nothing to prove
+	} else if symbols, err := exec.Command("go", "tool", "nm", h.sohoBin).Output(); err != nil {
 		return fmt.Errorf("go tool nm %s: %w", h.sohoBin, err)
 	} else if !strings.Contains(string(symbols), " "+gcRootVariable+"\n") {
 		return fmt.Errorf("soho has no variable %s: its gc would look at the leftovers of this machine", gcRootVariable)

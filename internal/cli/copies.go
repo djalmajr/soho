@@ -2799,9 +2799,11 @@ var copyMeasure = core.CopiesDirSize
 type copySizer struct{ spent time.Duration }
 
 func (s *copySizer) size(root string) core.CopySize {
+	// The clock starts before the deadline is set, so a walk that used all the
+	// time leaves none to the next one.
+	start := time.Now()
 	ctx, cancel := context.WithTimeout(context.Background(), copySizeTimeout-s.spent)
 	defer cancel()
-	start := time.Now()
 	bytes, whole := copyMeasure(ctx, root)
 	s.spent += time.Since(start)
 	return core.CopySize{Bytes: bytes, Partial: !whole}
