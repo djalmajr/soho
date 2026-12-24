@@ -986,3 +986,26 @@ func TestStrengthReportWithLayerEvidence(t *testing.T) {
 		t.Fatalf("nested evidence warned: %q", errText)
 	}
 }
+
+// TestStrengthCommentRule holds the shared comment rule in the section reader
+// (SOH-834 F1, F3): what comes before the section does not hide it, and a
+// section inside a comment does not count.
+func TestStrengthCommentRule(t *testing.T) {
+	for name, tt := range map[string]struct {
+		before, mutants string
+		missing         bool
+	}{
+		"comment with an empty line and a fence": {"<!-- note\n\n```\n-->\n", soh835bKilled, false},
+		"quoted opening":                         {"The reader takes `<!--` as an opening.\n", soh835bKilled, false},
+		"opening never closed":                   {"<!-- never closed\n\n", soh835bKilled, false},
+		"items inside a comment":                 {"", "<!--\n\n" + soh835bKilled + "\n-->", true},
+	} {
+		t.Run(name, func(t *testing.T) {
+			f := soh835bFixture(t, tt.before+soh835bReport(tt.mutants, "")+"\n<!-- soho:report-complete -->\n", metricsBriefBackend)
+			_, errText, rc := f.run(t)
+			if rc != 0 || strings.Contains(errText, soh835bMissingNeedle) != tt.missing {
+				t.Errorf("rc=%d, want a missing section %v: %q", rc, tt.missing, errText)
+			}
+		})
+	}
+}

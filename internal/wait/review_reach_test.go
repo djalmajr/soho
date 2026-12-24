@@ -475,3 +475,41 @@ func TestSoh878ReviewReachReadsTheWaitEnv(t *testing.T) {
 		}
 	})
 }
+
+// TestReviewReachCommentRule holds the shared comment rule in the P2 check
+// (SOH-834 F1, F3): neither a real comment with an empty line and a fence nor
+// an opening that is only text hides the "Normal path:" line, and a line
+// inside a comment still covers nothing.
+func TestReviewReachCommentRule(t *testing.T) {
+	const header = "findings: 1 (P0 0, P1 0, P2 1, P3 0) | verdict: fail\n"
+	const finding = "\n- [F1] P2 [origin: impl] [class: x] title\n"
+	const path = "  Normal path: the user runs it\n"
+	for _, tt := range []struct {
+		name, text string
+		warns      bool
+	}{
+		{"F3.1 comment with an empty line and a fence", header + "<!-- template\n\n```\nexample\n-->\n" + finding + path, false},
+		{"F1.1 quoted opening before the finding", header + "The reader takes `<!--` as an opening.\n" + finding + path, false},
+		{"F1.1 opening in the finding text", header + finding + "  It takes <!-- as an opening.\n\n" + path, false},
+		{"path line inside a comment", header + finding + "<!--\n\n" + path + "-->\n", true},
+		{"no path line", header + "`<!--`\n" + finding, true},
+	} {
+		for end, eol := range map[string]string{"LF": "\n", "F1.5 CRLF": "\r\n"} {
+			t.Run(tt.name+"/"+end, func(t *testing.T) {
+				soh837IsolateHome(t)
+				text := strings.ReplaceAll(tt.text+"\n<!-- soho:report-complete -->\n", "\n", eol)
+				f := soh837MetricsFixture(t, "off", metricsReviewerRoster, text, metricsBriefBackend, "")
+				out, errText, rc := f.run(t)
+				if rc != 0 || !strings.Contains(out, `"verdict":"fail"`) {
+					t.Fatalf("rc=%d out=%q err=%q", rc, out, errText)
+				}
+				if got := strings.Contains(errText, soh837WarnNeedle); got != tt.warns {
+					t.Errorf("warned = %v, want %v: %q", got, tt.warns, errText)
+				}
+				if strings.Contains(errText, "origin") {
+					t.Errorf("the finding was not read with its marks: %q", errText)
+				}
+			})
+		}
+	}
+}

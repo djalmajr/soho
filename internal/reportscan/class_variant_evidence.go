@@ -90,31 +90,33 @@ type ClassVariantEvidenceResult struct {
 func ClassVariantEvidence(text string) ClassVariantEvidenceResult {
 	out := ClassVariantEvidenceResult{Entries: []ClassVariantEntry{}, Malformed: []int{}, Duplicates: []int{}}
 	inFence, fenceChar, fenceLen := false, byte(0), 0
-	inComment := false
+	comments := newCommentReader(text)
 	inSection := false
 	seen := map[ClassVariantID]bool{}
 	attempts := 0
 	for index, raw := range strings.Split(text, "\n") {
 		line := strings.TrimSuffix(raw, "\r")
 		if inFence {
+			comments.skip(raw)
 			if close := fenceClose.FindStringSubmatch(line); close != nil && close[1][0] == fenceChar && len(close[1]) >= fenceLen {
 				inFence = false
 			}
 			continue
 		}
-		if inComment {
-			inComment = advanceHTMLComment(line, true)
+		if comments.inComment {
+			comments.mask(raw)
 			continue
 		}
 		if open := fenceOpen.FindStringSubmatch(line); open != nil {
 			inFence, fenceChar, fenceLen = true, open[1][0], len(open[1])
+			comments.skip(raw)
 			continue
 		}
 		if indentedCode(line) {
+			comments.skip(raw)
 			continue
 		}
-		inComment = advanceHTMLComment(line, false)
-		if inComment {
+		if comments.mask(raw); comments.inComment {
 			continue
 		}
 		trim := strings.TrimSpace(line)
@@ -171,33 +173,6 @@ func indentedCode(line string) bool {
 		}
 	}
 	return column >= 4
-}
-
-// advanceHTMLComment scans line for HTML comment markers, starting from the
-// given state, and returns the state at the end of the line. Every transition
-// is followed, so a closing marker may be followed by another opener on the
-// same line. A closer inside an active comment is found anywhere, indentation
-// included; an opener outside one is markup only when the caller has ruled out
-// indented code.
-func advanceHTMLComment(line string, inComment bool) bool {
-	rest := line
-	for {
-		if inComment {
-			end := strings.Index(rest, "-->")
-			if end < 0 {
-				return true
-			}
-			inComment = false
-			rest = rest[end+3:]
-			continue
-		}
-		at := strings.Index(rest, "<!--")
-		if at < 0 {
-			return false
-		}
-		inComment = true
-		rest = rest[at+4:]
-	}
 }
 
 // parseClassVariantEvidenceEntry validates one list line against the entry

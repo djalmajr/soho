@@ -13,6 +13,7 @@ package dispatch
 import (
 	"path/filepath"
 	"reflect"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -373,4 +374,224 @@ func TestRapidSliceSizeFactsFenceCopies(t *testing.T) {
 	if got := briefSliceSizeFacts("# Brief\n\n## Owned files\n```\n- `a.go`\n```\n", nil, ""); got.Paths != 0 || got.Dirs != 0 {
 		t.Errorf("fence-only section: %+v", got)
 	}
+}
+
+// The SOH-834 positive oracles: a generated valid declaration among noise
+// returns the value the generator wrote. The expected value never comes from
+// the reader or from its regular expression.
+
+// absRoot is an absolute folder on this platform: a declared path must be
+// absolute where the test runs.
+func absRoot() string {
+	if runtime.GOOS == "windows" {
+		return "C:/"
+	}
+	return "/"
+}
+
+// brief builds a generated brief line by line, so that a test knows the line
+// number of everything it wrote. decoys are declarations with another value,
+// written only where the readers must not look.
+type brief struct {
+	rt     *rapid.T
+	lines  []string
+	decoys []string
+}
+
+func (b *brief) add(line string) int {
+	b.lines = append(b.lines, line)
+	return len(b.lines)
+}
+
+func (b *brief) decoy() string { return rapid.SampledFrom(b.decoys).Draw(b.rt, "decoy") }
+
+// noise writes up to three blocks that declare nothing.
+func (b *brief) noise() {
+	for range rapid.IntRange(0, 3).Draw(b.rt, "noiseBlocks") {
+		switch rapid.IntRange(0, 2).Draw(b.rt, "noiseKind") {
+		case 0:
+			b.add(rapid.SampledFrom([]string{"", "plain words", "ação: é", "caf\xe9 is not UTF-8", "## Heading", "an open ` tick", "日本語"}).Draw(b.rt, "prose"))
+		case 1:
+			// These declarations start at column zero; a list item is prose.
+			b.add("- " + b.decoy())
+		case 2:
+			b.fence(true)
+		}
+	}
+}
+
+// fence writes a fenced block of decoys and of lines that look like its end.
+func (b *brief) fence(closed bool) {
+	char, other := "`", "~~~~~~"
+	if rapid.Bool().Draw(b.rt, "tildes") {
+		char, other = "~", "``````"
+	}
+	marks := strings.Repeat(char, rapid.IntRange(3, 5).Draw(b.rt, "fenceSize"))
+	b.add(strings.Repeat(" ", rapid.IntRange(0, 3).Draw(b.rt, "fenceIndent")) + marks + rapid.SampledFrom([]string{"", "text"}).Draw(b.rt, "fenceInfo"))
+	for range rapid.IntRange(1, 3).Draw(b.rt, "fencedLines") {
+		b.add(rapid.SampledFrom([]string{"<!-- opens in a fence", other, marks[1:], marks + " text", "words"}).Draw(b.rt, "nearFence"))
+		b.add(b.decoy())
+	}
+	if closed {
+		b.add(marks + rapid.SampledFrom([]string{"", char, "  "}).Draw(b.rt, "fenceEnd"))
+	}
+}
+
+// text ends the brief, one time in two with a fence that never closes, and
+// returns it with LF or CRLF line ends.
+func (b *brief) text() string {
+	b.noise()
+	if rapid.Bool().Draw(b.rt, "unclosedFence") {
+		b.fence(false)
+	}
+	return strings.Join(b.lines, rapid.SampledFrom([]string{"\n", "\r\n"}).Draw(b.rt, "lineEnd"))
+}
+
+// drawRelPath returns one to three folder names; a name can hold a space when
+// spaces is set.
+func drawRelPath(rt *rapid.T, spaces bool) string {
+	parts := make([]string, rapid.IntRange(1, 3).Draw(rt, "parts"))
+	for i := range parts {
+		parts[i] = rapid.StringMatching(`[a-z][a-z0-9._-]{0,6}[a-z0-9]`).Draw(rt, "part") + rapid.SampledFrom([]string{"", "ção", "日"}).Draw(rt, "partEnd")
+		if spaces && rapid.Bool().Draw(rt, "space") {
+			parts[i] += " x"
+		}
+	}
+	return strings.Join(parts, "/")
+}
+
+// drawValue writes value the ways a one-value declaration accepts it: bare,
+// or between backticks when it holds a space, then text that is ignored.
+func drawValue(rt *rapid.T, value string) string {
+	if strings.Contains(value, " ") || rapid.Bool().Draw(rt, "quoted") {
+		value = "`" + value + "`"
+	}
+	return rapid.SampledFrom([]string{"", " ", "  \t"}).Draw(rt, "before") + value +
+		rapid.SampledFrom([]string{"", " ", "  \t", " ação (see `x`)"}).Draw(rt, "after")
+}
+
+func TestRapidDeclaredWorktree(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		b := &brief{rt: rt, decoys: []string{"Worktree: " + absRoot() + "decoy", "Worktree: `" + absRoot() + "decoy`"}}
+		b.noise()
+		want := absRoot() + drawRelPath(rt, true)
+		line := "Worktree:" + drawValue(rt, want)
+		b.add(line)
+		b.noise()
+		b.add(b.decoy()) // the first declaration decides
+		text := b.text()
+		if got := DeclaredWorktree(text); got != want {
+			rt.Fatalf("DeclaredWorktree(%q) = %q, want %q", text, got, want)
+		}
+		if got := declaredWorktreeLine(text); got != line {
+			rt.Errorf("declaredWorktreeLine = %q, want %q", got, line)
+		}
+	})
+}
+
+func TestRapidDeclaredReview(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		b := &brief{rt: rt, decoys: []string{"Review: " + absRoot() + "decoy.md", "Review: `" + absRoot() + "decoy.md`"}}
+		b.noise()
+		value := drawRelPath(rt, true) + ".md"
+		want := "" // a relative path is a value, and no review
+		if rapid.Bool().Draw(rt, "absolute") {
+			value = absRoot() + value
+			want = value
+		}
+		b.add("Review:" + drawValue(rt, value))
+		b.noise()
+		b.add(b.decoy())
+		text := b.text()
+		if got, found := declaredReviewValue(text); got != value || !found {
+			rt.Fatalf("declaredReviewValue(%q) = %q, %v, want %q", text, got, found, value)
+		}
+		if got := DeclaredReview(text); got != want {
+			rt.Errorf("DeclaredReview = %q, want %q", got, want)
+		}
+	})
+}
+
+func TestRapidDeclaredBaseline(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		b := &brief{rt: rt, decoys: []string{"Baseline: decoy", "Baseline: `decoy`"}}
+		b.noise()
+		want := drawRelPath(rt, false)
+		b.add("Baseline:" + drawValue(rt, want))
+		b.noise()
+		b.add(b.decoy())
+		text := b.text()
+		if got, found := declaredBaselineValue(text); got != want || !found {
+			rt.Fatalf("declaredBaselineValue(%q) = %q, %v, want %q", text, got, found, want)
+		}
+	})
+}
+
+func TestRapidDeclaredReferences(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		b := &brief{rt: rt, decoys: []string{"Reference: " + absRoot() + "decoy@abcdef0", "Reference: broken"}}
+		var want []Reference
+		var malformed []int
+		for range rapid.IntRange(1, 4).Draw(rt, "references") {
+			b.noise()
+			ref := Reference{
+				Repo:   absRoot() + drawRelPath(rt, true),
+				Commit: rapid.StringMatching(`[0-9a-fA-F]{7,40}`).Draw(rt, "commit"),
+			}
+			for range rapid.IntRange(0, 3).Draw(rt, "paths") {
+				ref.Paths = append(ref.Paths, drawRelPath(rt, true))
+			}
+			repo, commit, paths := ref.Repo, ref.Commit, strings.Join(ref.Paths, ", ")
+			bad := true
+			switch rapid.IntRange(0, 7).Draw(rt, "defect") {
+			case 0:
+				repo = "relative/repo"
+			case 1:
+				commit = commit[:6]
+			case 2:
+				paths = "../up.go"
+			default:
+				bad = false
+			}
+			line := "Reference: " + repo + "@" + commit
+			if paths != "" {
+				line += ":" + paths
+			}
+			at := b.add(rapid.SampledFrom([]string{"", "  "}).Draw(rt, "indent") + line + rapid.SampledFrom([]string{"", "  \t"}).Draw(rt, "trail"))
+			if bad {
+				malformed = append(malformed, at)
+			} else {
+				want = append(want, ref)
+			}
+		}
+		text := b.text()
+		got, gotMalformed := declaredReferences(text)
+		if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(gotMalformed, malformed) {
+			rt.Fatalf("declaredReferences(%q)\n got %+v malformed %v\nwant %+v malformed %v", text, got, gotMalformed, want, malformed)
+		}
+	})
+}
+
+// TestRapidScopeQueryArgv follows a generated query from the brief to the git
+// argv that the lint runs, the two readers in the order of the lint.
+func TestRapidScopeQueryArgv(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		b := &brief{rt: rt, decoys: []string{"Scope query: git grep decoy", "Scope query: git log"}}
+		b.noise()
+		pattern := rapid.StringMatching(`[a-zA-Z][a-zA-Z0-9 ._]{0,8}[a-z]`).Draw(rt, "pattern")
+		path := drawRelPath(rt, true)
+		command, want := "git grep -n -e '"+pattern+"' -- \""+path+"\"", []string{"grep", "-l", "-z", "-n", "-e", pattern, "--", path}
+		if rapid.Bool().Draw(rt, "lsFiles") {
+			command, want = "git ls-files '"+path+"'", []string{"ls-files", "-z", path}
+		}
+		at := b.add("Scope query: " + command + rapid.SampledFrom([]string{"", "  "}).Draw(rt, "trail"))
+		text := b.text()
+		scope := briefscope.Parse(text)
+		if len(scope.Queries) != 1 || len(scope.Malformed) != 0 || scope.Queries[0] != (briefscope.ScopeQuery{Line: at, Command: command}) {
+			rt.Fatalf("Parse(%q) = %+v, want only %q at line %d", text, scope, command, at)
+		}
+		if got := scopeQueryFields(scope.Queries[0].Command); !reflect.DeepEqual(got, want) {
+			rt.Errorf("scopeQueryFields(%q) = %q, want %q", command, got, want)
+		}
+	})
 }
