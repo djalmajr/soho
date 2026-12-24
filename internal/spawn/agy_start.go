@@ -22,8 +22,8 @@ import (
 // from the transport's first answer to ready or blocked, for a fresh start on
 // both transports and for a reuse.
 
-// agyReadCap bounds one transport call of the loop.
-const agyReadCap = 5 * time.Second
+// agyReadCap bounds one transport call of the loop. Only a test changes it.
+var agyReadCap = 5 * time.Second
 
 // agyLastRead bounds the one call that can end after the deadline.
 const agyLastRead = 500 * time.Millisecond
@@ -245,6 +245,12 @@ func (s agySettle) limit() time.Duration {
 	return min(max(time.Until(s.deadline), agyLastRead), agyReadCap)
 }
 
+// checkLimit bounds the check of the root, which is not a transport call: it
+// gets all the time that is left.
+func (s agySettle) checkLimit() time.Duration {
+	return max(time.Until(s.deadline), agyLastRead)
+}
+
 func (s agySettle) expired() bool { return time.Until(s.deadline) <= 0 }
 
 func (s agySettle) sleep(d time.Duration) {
@@ -338,7 +344,7 @@ func settleAgyStart(s agySettle) agyOutcome {
 				s.sleep(s.poll)
 				continue
 			}
-			if out.why = s.gate.refusal(screen, s.limit()); out.why != "" {
+			if out.why = s.gate.refusal(screen, s.checkLimit()); out.why != "" {
 				if left := s.window - hold(screen); left > 0 {
 					s.sleep(left)
 					continue

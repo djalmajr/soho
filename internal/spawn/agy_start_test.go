@@ -7,6 +7,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"slices"
 	"strconv"
 	"strings"
@@ -431,6 +432,9 @@ func TestAgyNotReadyUnknownScreenStaysBlocked(t *testing.T) {
 			check(t, newAgyHcFixture(t).spawn(t, []string{screen}, []string{agyBlockedRecord, agyIdleRecord}), screen)
 		})
 	}
+	t.Run("Core, composer while it says blocked", func(t *testing.T) {
+		newAgyHcFixture(t).spawn(t, []string{agyReadyScreen()}, []string{agyBlockedRecord}, "--timeout", "4000").want(t, 7, "blocked_at_startup", 0, 1)
+	})
 	t.Run("legacy, composer", func(t *testing.T) {
 		agyLegacySpawn(t, agyLegacyCase{start: agyNotReady, state: "idle", screens: func(string) []string { return []string{agyReadyScreen()} }}).want(t, 0, "ready", 0, 1)
 	})
@@ -467,6 +471,11 @@ func TestAgyAfterEnterNeedsAStableScreen(t *testing.T) {
 		f := newAgyHcFixture(t)
 		question := agyTrustOn(t, f.cwd)
 		f.spawn(t, []string{question, question, "Welcome\n"}, nil).want(t, 0, "ready", 1, 1)
+	})
+	t.Run("stable, while Core says blocked", func(t *testing.T) {
+		f := newAgyHcFixture(t)
+		question := agyTrustOn(t, f.cwd)
+		f.spawn(t, []string{question, question, "Welcome\n"}, []string{agyIdleRecord, agyBlockedRecord}, "--timeout", "4000").want(t, 7, "blocked_at_startup", 1, 1)
 	})
 	t.Run("empty until the end", func(t *testing.T) {
 		f := newAgyHcFixture(t)
@@ -542,6 +551,31 @@ func TestAgyRootCheckIsBounded(t *testing.T) {
 }
 
 // [E5]
+// The check of the root is not one transport call: a slow Git gets the time
+// that the start has left.
+func TestAgyRootCheckGetsTheTimeLeft(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("the slow git is a shell script")
+	}
+	f := newAgyHcFixture(t)
+	git, err := exec.LookPath("git")
+	if err != nil {
+		t.Fatal(err)
+	}
+	slow := filepath.Join(f.bin, "git")
+	if err := os.Remove(slow); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(slow, []byte("#!/bin/sh\n/bin/sleep 1\nexec '"+git+"' \"$@\"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	limit := agyReadCap
+	agyReadCap = 1500 * time.Millisecond
+	t.Cleanup(func() { agyReadCap = limit })
+	question := agyTrustOn(t, f.cwd)
+	f.spawn(t, []string{question, question, agyReadyScreen()}, nil, "--timeout", "60000").want(t, 0, "ready", 1, 1)
+}
+
 func TestAgyBlockedWorkerIsNotDuplicated(t *testing.T) {
 	t.Run("a retry of the blocked spawn", func(t *testing.T) {
 		f := newAgyHcFixture(t)

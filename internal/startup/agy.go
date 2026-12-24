@@ -312,6 +312,9 @@ func agyStatusTail(tail []string) bool {
 // pieces together.
 const agyRuleMin = 10
 
+// agyComposerFooter starts the line below the composer, without its spaces.
+const agyComposerFooter = "?forshortcuts"
+
 func agyRule(line string) bool { return line != "" && strings.Trim(line, "─━") == "" }
 
 func agyInputRow(line string) bool {
@@ -319,9 +322,10 @@ func agyInputRow(line string) bool {
 }
 
 // AgyComposer reports whether agy's composer is at the bottom of the frame: a
-// line that starts with ">" between two horizontal rules, with no more than
-// the footer below. The text after ">" can be a hint and can wrap, as the
-// rules can. The option of the folder question is not a composer.
+// line that starts with ">" between two horizontal rules, with only the footer
+// of the composer below: a menu can have the rules and the ">", but not that
+// footer. The text after ">" can be a hint and can wrap, as the rules and the
+// footer can. The option of the folder question is not a composer.
 func AgyComposer(screen string) bool {
 	var lines []string
 	for _, line := range strings.Split(screen, "\n") {
@@ -348,7 +352,7 @@ func AgyComposer(screen string) bool {
 		}
 	}
 	lower := rule(end)
-	if lower < 0 {
+	if lower < 0 || !strings.HasPrefix(stripWhitespace(text.ASCIILower(strings.Join(lines[end+1:], ""))), agyComposerFooter) {
 		return false
 	}
 	row := lower - 1

@@ -500,7 +500,10 @@ func TestAgySigningIn(t *testing.T) {
 
 // TestAgyComposer uses the screens recorded on agy 1.6.4 (native Core).
 func TestAgyComposer(t *testing.T) {
-	const rule = "────────────────────"
+	const rule, footer = "────────────────────", "\n? for shortcuts\n"
+	if !AgyComposer(rule + "\n>\n" + rule + footer) {
+		t.Error("the plain composer of this test is not one")
+	}
 	wrap := func(screen string, cols int) string {
 		var out []string
 		for _, line := range strings.Split(screen, "\n") {
@@ -526,15 +529,17 @@ func TestAgyComposer(t *testing.T) {
 	}
 	for name, screen := range map[string]string{
 		"recorded question":          question,
-		"question's option in rules": rule + "\n> Yes, I trust this folder\n  No, exit\n" + rule + "\n",
-		"no rules":                   "> hello\n",
-		"no upper rule":              "> hello\n" + rule + "\n",
-		"no lower rule":              rule + "\n> hello\n? for shortcuts\n",
-		"short rules":                "───\n> hello\n───\n",
-		"no input row":               rule + "\nLoading\n" + rule + "\n",
-		"a menu below":               rule + "\n>\n" + rule + "\nUpdate now?\n> Yes\n",
-		"output below":               rule + "\n>\n" + rule + "\none\ntwo\nthree\nfour\n",
-		"question under a composer":  rule + "\n>\n" + rule + "\n" + question,
+		"question's option in rules": rule + "\n> Yes, I trust this folder\n  No, exit\n" + rule + footer,
+		"no rules":                   "> hello" + footer,
+		"no upper rule":              "> hello\n" + rule + footer,
+		"no lower rule":              rule + "\n> hello" + footer,
+		"short rules":                "───\n> hello\n───" + footer,
+		"no input row":               rule + "\nLoading\n" + rule + footer,
+		"a menu below":               rule + "\n>\n" + rule + footer + "Update now?\n> Yes\n",
+		"output below":               rule + "\n>\n" + rule + footer + "one\ntwo\nthree\nfour\n",
+		"question under a composer":  rule + "\n>\n" + rule + footer + question,
+		"a menu between rules":       "Theme\n" + rule + "\n> Dark\n  Light\n" + rule + "\nenter to select\n",
+		"no footer":                  rule + "\n>\n" + rule + "\n",
 		"empty":                      "",
 	} {
 		if AgyComposer(screen) {
