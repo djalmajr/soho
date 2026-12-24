@@ -432,7 +432,9 @@ func TestHardVerifyAdviceOfTimeoutAndSignal(t *testing.T) {
 	}
 	for reason, command := range map[string]string{"timeout": "sleep 30", "killed by signal": crash} {
 		f := hardFixture(t, metricsImplementerRoster, hardCleanReport, verifyBrief(dir, "Hard verify: "+command+" → ok"))
-		f.set("verify_timeout_seconds", "1")
+		if reason == "timeout" { // The crash gets the default: a loaded machine can take a second to start it.
+			f.set("verify_timeout_seconds", "1")
+		}
 		out, stderr, _, code := f.run(t)
 		hardWant(t, out, code, command, reason)
 		if !strings.Contains(stderr, "cannot be accepted: "+correct+"; "+repair+"; "+closing) {

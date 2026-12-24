@@ -608,8 +608,8 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 	// first field does not; the parsed value is unchanged and this is never
 	// a strict refusal.
 	result.Warnings = append(result.Warnings, spacedPathHints(brief, body)...)
-	if !options.PathsOnly && !options.PreviousTask && gittree.InheritsPrevious(body) {
-		warning := fmt.Sprintf("brief %s inherits Owned files but the worker has no previous task in this worktree", brief)
+	if !options.PathsOnly && !options.PreviousTask && gittree.InheritsPrevious(body, aliases["Owned files"]...) {
+		warning := fmt.Sprintf("brief %s inherits Owned files but the worker has no previous task in this worktree; list the paths in the brief", brief)
 		if hintPath := options.LintInheritHintPath; hintPath != "" {
 			displayPath := hintPath
 			retry := "soho lint " + hintPath + " --agent <name>"
@@ -1673,7 +1673,7 @@ func scopeLint(brief, body string, aliases map[string][]string, lintTree string,
 	// alike, strict included, instead of refusing work the previous brief
 	// already authorized. '- None.' is not inheritance: it keeps comparing
 	// as the empty scope.
-	if gittree.InheritsPrevious(body) {
+	if gittree.InheritsPrevious(body, aliases["Owned files"]...) {
 		if len(scope.Queries) > 0 || len(scope.Removes) > 0 || len(scope.Changes) > 0 {
 			warnings = append(warnings, "Scope query not compared: Owned files inherits the previous brief")
 		}

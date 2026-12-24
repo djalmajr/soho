@@ -26,7 +26,7 @@ Never rely on training memory for API details. If you cannot find source evidenc
 </critical>
 
 <report>
-Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it.
+Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it. As a safety net, `wait` keeps each file that the report cites inside your own mutation copy in `<report name without .md>.evidence/` beside the report, up to 5 MiB for each file and 20 files or 20 MiB in all.
 
 - `answer`: direct answer.
 - `sources`: `repo-or-package path:lines` with a short excerpt each.

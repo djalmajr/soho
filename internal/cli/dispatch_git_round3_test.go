@@ -46,7 +46,7 @@ func (r *claim338Run) start(t *testing.T) *claim338Child {
 	}
 	c := &claim338Child{cmd: exec.Command(self, "review338-collect"), done: make(chan struct{})}
 	c.cmd.Dir = r.f.root
-	c.cmd.Env = r.f.env.List()
+	c.cmd.Env = withCoverage(r.f.env.List())
 	c.cmd.Stdout = &c.out
 	c.cmd.Stderr = &c.stderr
 	if err := c.cmd.Start(); err != nil {

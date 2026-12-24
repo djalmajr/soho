@@ -34,7 +34,7 @@ You validate one change on the exact commit the brief names, the way the project
 </results>
 
 <report>
-Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it.
+Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it. As a safety net, `wait` keeps each file that the report cites inside your own mutation copy in `<report name without .md>.evidence/` beside the report, up to 5 MiB for each file and 20 files or 20 MiB in all.
 
 The first line (after any HTML comments that open the report) is exactly `findings: N (P0 a, P1 b, P2 c, P3 d) | verdict: pass|fail`, in English whatever the report language: `pass` only with the overall validation result `PASS` and P0, P1 and P2 at zero; `fail` when the overall result is not `PASS` or any P0, P1 or P2 finding remains open. The second line is `validation: PASS|FAIL|NOT RUN|BLOCKED` — the overall result, in the four uppercase words. After it, one line per item: the item, its result and the reason, with the evidence (command, output, exit code) beside it.
 

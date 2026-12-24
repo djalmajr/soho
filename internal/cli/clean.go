@@ -13,6 +13,7 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
 	"github.com/djalmajr/soho/internal/text"
+	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
 var cleanDaysPattern = regexp.MustCompile(`^[0-9]+$`)
@@ -138,6 +139,9 @@ func cmdClean(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 		daysValid = false
 	}
 	removed := 0
+	expired := func(info os.FileInfo) bool {
+		return daysValid && int64(platform.Now().Sub(info.ModTime())/(24*time.Hour)) > threshold
+	}
 	for _, dir := range []string{"briefs", "reports"} {
 		root := filepath.Join(sd, dir)
 		_ = filepath.WalkDir(root, func(file string, entry os.DirEntry, err error) error {
@@ -145,7 +149,23 @@ func cmdClean(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 				return nil
 			}
 			if entry.IsDir() {
-				return nil
+				// SOH-838: an evidence folder shares its report's lifetime, so
+				// its files are never aged one by one. Without its report it
+				// goes when it is old itself. A folder with such a name that
+				// wait did not write is like any other: each file by its age.
+				owner, evidence := core.ReportEvidenceOwner(entry.Name())
+				if dir != "reports" || !evidence || !waitpkg.WroteEvidence(file) {
+					return nil
+				}
+				if owner != "" {
+					if _, err := os.Lstat(filepath.Join(filepath.Dir(file), owner)); err == nil || !os.IsNotExist(err) {
+						return filepath.SkipDir
+					}
+				}
+				if info, err := entry.Info(); err == nil && expired(info) {
+					removed += core.RemoveReportEvidence(file)
+				}
+				return filepath.SkipDir
 			}
 			if !entry.Type().IsRegular() || strings.HasSuffix(entry.Name(), ".current.md") {
 				return nil
@@ -161,11 +181,14 @@ func cmdClean(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 			if statErr != nil {
 				return nil
 			}
-			if !daysValid || int64(platform.Now().Sub(info.ModTime())/(24*time.Hour)) <= threshold || strings.Contains(keep, file) {
+			if !expired(info) || strings.Contains(keep, file) {
 				return nil
 			}
 			if os.Remove(file) == nil {
 				removed++
+				if folder := core.ReportEvidenceName(file); dir == "reports" && strings.HasSuffix(file, ".md") && waitpkg.WroteEvidence(folder) {
+					removed += core.RemoveReportEvidence(folder)
+				}
 				if strings.HasSuffix(file, ".dispatch.json") {
 					for _, marker := range []string{".git-checked", ".diff-checked", ".snapshot"} {
 						if os.Remove(file+marker) == nil {

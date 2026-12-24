@@ -431,7 +431,7 @@ func TestMutationCopyPrepareInterruptedBySignal(t *testing.T) {
 			dest := filepath.Join(f.root, "copy-signal")
 			cmd := exec.Command(os.Args[0], "-test.run=^TestMutationCopyPrepareSignalHelper$", "-test.count=1")
 			cmd.Dir = f.root
-			cmd.Env = append(f.env.List(),
+			cmd.Env = append(withCoverage(f.env.List()),
 				"SOHO_PREPARE_SIGNAL_SOURCE="+f.source,
 				"SOHO_PREPARE_SIGNAL_DEST="+dest)
 			var stdout, stderr strings.Builder
@@ -525,7 +525,7 @@ func TestMutationCopyPrepareSIGHUPIgnoredDoesNotCancel(t *testing.T) {
 	dest := filepath.Join(f.root, "copy-hup-ignored")
 	cmd := exec.Command(os.Args[0], "-test.run=^TestMutationCopyPrepareSignalHelper$", "-test.count=1")
 	cmd.Dir = f.root
-	cmd.Env = append(f.env.List(),
+	cmd.Env = append(withCoverage(f.env.List()),
 		"SOHO_PREPARE_SIGNAL_SOURCE="+f.source,
 		"SOHO_PREPARE_SIGNAL_DEST="+dest,
 		"SOHO_PREPARE_SIGNAL_IGNORE_HUP=1")

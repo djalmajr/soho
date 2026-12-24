@@ -16,61 +16,160 @@ import (
 	waitpkg "github.com/djalmajr/soho/internal/wait"
 )
 
-func dispatchGitFields(body, workerCwd, cwd, sd, agent, role string, ceiling *dispatchWaitBudget, amend bool, prior *jsonjs.Object, env platform.Env) *jsonjs.Object {
+// ownedSend is what one dispatch knows about the task it continues.
+type ownedSend struct {
+	amend, resend bool
+	briefSHA      string
+	// first is the report of the task that reopen --redispatch sends again:
+	// the release before it closed the task, so the pointer names none.
+	first string
+}
+
+// ownedInheritance is the list that "- inherit: previous brief" adds to one
+// dispatch, and the worktree it belongs to. The lint, the overlap warning, the
+// prompt block and the sidecar all take it from inheritedOwned.
+type ownedInheritance struct {
+	tree  string
+	paths []string
+	found bool
+	// unread is true when a second send found no first one and could not read
+	// the record of a member of the task: paths is then the list of the open
+	// task, not surely the one of the first send.
+	unread bool
+}
+
+func dispatchTree(body, workerCwd, cwd string) string {
+	tree := dispatch.DeclaredWorktree(body)
+	if st, err := os.Stat(tree); err != nil || !st.IsDir() {
+		tree = workerCwd
+	}
+	if tree == "" {
+		tree = cwd
+	}
+	return tree
+}
+
+// inheritedOwned resolves the inherited list: the whole list of the previous
+// task for a new one, the whole list of the open task for an amendment, and
+// for the second send of a brief the list that its first send recorded.
+func inheritedOwned(body, workerCwd, cwd, sd, agent string, send ownedSend, prior *jsonjs.Object, headings []string, env platform.Env) ownedInheritance {
+	out := ownedInheritance{tree: dispatchTree(body, workerCwd, cwd)}
+	if send.first != "" {
+		out.paths, out.found = gittree.RecordedOwned(gittree.Sidecar(sd, send.first), out.tree)
+		return out
+	}
+	if prior == nil {
+		return out
+	}
+	v, _ := prior.Get("current")
+	report, _ := v.(string)
+	if report == "" {
+		return out
+	}
+	current := gittree.Sidecar(sd, report)
+	if send.amend {
+		// An amendment works in the worktree of its task, whatever it declares.
+		if fields := gittree.Fields(current); fields != nil {
+			if v, _ := fields.Get("git_tree"); v != nil {
+				if tree, _ := v.(string); tree != "" {
+					out.tree = tree
+				}
+			}
+		}
+	}
+	// An amendment without the directive reads the section of an earlier
+	// member, so it always records the list of the open task.
+	if !send.amend || gittree.InheritsPrevious(body, headings...) {
+		first, unread := firstSendSidecar(sd, prior, send)
+		out.unread = unread
+		if first != "" {
+			out.paths, out.found = gittree.RecordedOwned(first, out.tree)
+			return out
+		}
+	}
+	out.paths, out.found = gittree.PreviousOwnedWithPointer(current, agent, out.tree, prior, env)
+	if send.amend && !out.found {
+		// The list of the task cannot be read: keep what its sidecar recorded.
+		out.paths, out.found = gittree.RecordedOwned(current, out.tree)
+	}
+	return out
+}
+
+// firstSendSidecar finds, for --resend, the last send of this same brief in the
+// same form among the members of the open task. Its record is the first send's.
+// unread is true when there is none and the record of a member is missing or
+// damaged: that member may be the first send.
+func firstSendSidecar(sd string, prior *jsonjs.Object, send ownedSend) (first string, unread bool) {
+	if !send.resend {
+		return "", false
+	}
+	history, _ := prior.Get("history")
+	members, _ := history.([]any)
+	current, _ := prior.Get("current")
+	members = append(append([]any{}, members...), current)
+	for i := len(members) - 1; i >= 0; i-- {
+		member, _ := members[i].(string)
+		composed, sidecar, ok := memberTaskPaths(sd, member)
+		if !ok {
+			unread = true
+			continue
+		}
+		raw, err := os.ReadFile(sidecar)
+		if err != nil {
+			unread = true
+			continue
+		}
+		value, _ := jsonjs.Parse(raw)
+		record, _ := value.(*jsonjs.Object)
+		if record == nil || authorString(record, "brief_sha256") == "" {
+			unread = true
+			continue
+		}
+		if authorString(record, "brief_sha256") == send.briefSHA && memberIsAmendment(composed) == send.amend {
+			return sidecar, false
+		}
+	}
+	return "", unread
+}
+
+func dispatchGitFields(body, workerCwd, cwd, sd, role string, ceiling *dispatchWaitBudget, amend bool, prior *jsonjs.Object, inherited ownedInheritance, env platform.Env) *jsonjs.Object {
 	if amend {
 		if prior != nil {
 			if v, ok := prior.Get("current"); ok {
 				if report, ok := v.(string); ok && report != "" {
-					return gittree.Fields(gittree.Sidecar(sd, report))
+					fields := gittree.Fields(gittree.Sidecar(sd, report))
+					if fields != nil && inherited.found {
+						fields.Set("git_previous_owned", inherited.paths)
+					}
+					return fields
 				}
 			}
 		}
 		return nil
 	}
-	tree := dispatch.DeclaredWorktree(body)
-	if st, err := os.Stat(tree); err != nil || !st.IsDir() {
-		tree = workerCwd
-	}
-	if tree == "" {
-		tree = cwd
-	}
+	tree := dispatchTree(body, workerCwd, cwd)
 	origin := dispatchOriginBegin(tree, role, cwd, ceiling, amend, env)
 	fields := gittree.Snapshot(env, tree)
-	if fields != nil {
-		if owned, ok := dispatchPreviousOwned(sd, agent, tree, prior); ok {
-			fields.Set("git_previous_owned", owned)
-		}
+	if fields != nil && inherited.found {
+		fields.Set("git_previous_owned", inherited.paths)
 	}
 	origin.bind(env, cwd, tree, fields)
 	return fields
 }
 
-func dispatchPreviousOwned(sd, agent, tree string, prior *jsonjs.Object) ([]string, bool) {
-	if prior == nil {
-		return nil, false
-	}
-	v, _ := prior.Get("current")
-	report, _ := v.(string)
-	if report == "" {
-		return nil, false
-	}
-	return gittree.PreviousOwnedWithPointer(gittree.Sidecar(sd, report), agent, tree, prior)
+func dispatchLintOptions(body, workerCwd, cwd, sd, agent, role string, send ownedSend, ctx *core.Config, env platform.Env) dispatch.BriefLintOptions {
+	inherited := inheritedOwned(body, workerCwd, cwd, sd, agent, send, taskreport.ReadTaskReportPointer(sd, agent), ownedHeadings(ctx, env), env)
+	return dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), Role: role, WorkerCwd: workerCwd, OrchestratorCwd: cwd, PreviousTask: inherited.found}
 }
 
-func dispatchLintOptions(body, workerCwd, cwd, sd, agent, role string, ctx *core.Config, env platform.Env) dispatch.BriefLintOptions {
-	tree := dispatch.DeclaredWorktree(body)
-	if st, err := os.Stat(tree); err != nil || !st.IsDir() {
-		tree = workerCwd
-	}
-	if tree == "" {
-		tree = cwd
-	}
-	_, previous := dispatchPreviousOwned(sd, agent, tree, taskreport.ReadTaskReportPointer(sd, agent))
-	return dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), Role: role, WorkerCwd: workerCwd, OrchestratorCwd: cwd, PreviousTask: previous}
+// ownedHeadings returns the configured headings of the Owned files section.
+func ownedHeadings(ctx *core.Config, env platform.Env) []string {
+	aliases, _ := dispatch.ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
+	return aliases["Owned files"]
 }
 
-func dispatchCaptureGit(sidecar, body, workerCwd, cwd, sd, agent, role string, ceiling *dispatchWaitBudget, amend bool, prior *jsonjs.Object, env platform.Env) *jsonjs.Object {
-	fields := dispatchGitFields(body, workerCwd, cwd, sd, agent, role, ceiling, amend, prior, env)
+func dispatchCaptureGit(sidecar, body, workerCwd, cwd, sd, role string, ceiling *dispatchWaitBudget, amend bool, prior *jsonjs.Object, inherited ownedInheritance, env platform.Env) *jsonjs.Object {
+	fields := dispatchGitFields(body, workerCwd, cwd, sd, role, ceiling, amend, prior, inherited, env)
 	gittree.Preserve(sidecar, fields)
 	return fields
 }

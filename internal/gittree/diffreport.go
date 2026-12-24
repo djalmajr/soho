@@ -407,40 +407,75 @@ func EffectiveOwned(sidecar, agent string) ([]string, bool) {
 	return owned, found && ok
 }
 
-// PreviousOwned reads only the previous task's own declared scope.
+// PreviousOwned is PreviousOwnedWithPointer with the pointer on disk.
 func PreviousOwned(sidecar, agent, tree string) ([]string, bool) {
-	return PreviousOwnedWithPointer(sidecar, agent, tree, nil)
+	return PreviousOwnedWithPointer(sidecar, agent, tree, nil, platform.EnvFromOS())
 }
 
-// PreviousOwnedWithPointer resolves history against a previously saved pointer.
-func PreviousOwnedWithPointer(sidecar, agent, tree string, prior *jsonjs.Object) ([]string, bool) {
+// PreviousOwnedWithPointer returns the whole list that was valid for the task
+// of sidecar: its own items and what it had inherited, as the settled audit
+// reads them, no item twice. Dispatch records it as git_previous_owned, so a
+// reader of the next task needs only that task's sidecar. ok is false for a
+// task of another worktree. prior is a previously saved pointer that resolves
+// the history; nil reads the one on disk.
+func PreviousOwnedWithPointer(sidecar, agent, tree string, prior *jsonjs.Object, env platform.Env) ([]string, bool) {
 	o := read(sidecar)
-	if o == nil {
+	if !recordedForTree(o, tree) {
 		return nil, false
 	}
-	previousTree, _ := stringField(o, "git_tree")
-	if previousTree == "" || platform.CanonPath(previousTree, platform.Current()) != platform.CanonPath(tree, platform.Current()) {
-		return nil, false
-	}
-	seams := commandOwnedSeams()
+	seams := auditOwnedSeams(env)
 	if prior != nil {
 		seams.pointer = func(string, string) (*jsonjs.Object, bool) { return prior, false }
 	}
-	owned, _, ok := diffEffectiveSectionRead(sidecar, agent, o, seams, "owned files")
-	filtered := owned[:0]
-	for _, item := range owned {
-		if item != diffOwnedInherit {
-			filtered = append(filtered, item)
+	owned, _, ok := diffEffectiveOwnedRead(sidecar, agent, o, seams)
+	return ownedOnce(owned), ok
+}
+
+// RecordedOwned returns the inherited list that the dispatch of sidecar
+// recorded, as it is. ok is false without one, or for another worktree.
+func RecordedOwned(sidecar, tree string) ([]string, bool) {
+	o := read(sidecar)
+	if !recordedForTree(o, tree) {
+		return nil, false
+	}
+	value, _ := o.Get("git_previous_owned")
+	items, ok := value.([]any)
+	owned := []string{}
+	for _, item := range items {
+		if s, valid := item.(string); valid {
+			owned = append(owned, s)
 		}
 	}
-	return filtered, ok
+	return owned, ok
+}
+
+func recordedForTree(o *jsonjs.Object, tree string) bool {
+	if o == nil {
+		return false
+	}
+	recorded, _ := stringField(o, "git_tree")
+	return recorded != "" && platform.CanonPath(recorded, platform.Current()) == platform.CanonPath(tree, platform.Current())
+}
+
+// ownedOnce drops repeated items and keeps the order.
+func ownedOnce(owned []string) []string {
+	seen := map[string]bool{}
+	out := []string{}
+	for _, item := range owned {
+		if !seen[item] {
+			seen[item] = true
+			out = append(out, item)
+		}
+	}
+	return out
 }
 
 // InheritsPrevious recognizes the explicit bullet only inside an Owned files
 // section, after the same label and emphasis normalization the lint and the
 // overlap reader apply. An inherit under a negative label is not a directive.
-func InheritsPrevious(text string) bool {
-	lines, _ := OwnedLines(text, nil)
+// headings are the configured headings of the section.
+func InheritsPrevious(text string, headings ...string) bool {
+	lines, _ := OwnedLines(text, headings)
 	for _, line := range lines {
 		if strings.TrimSpace(line) == "- inherit: previous brief" {
 			return true

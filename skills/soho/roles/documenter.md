@@ -23,7 +23,7 @@ Write and update the project's documentation for work that already landed. You d
 </directives>
 
 <report>
-Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it.
+Keep the report short: cite at most 40 lines of any log in the report; put the whole log in a .log file beside the report and link it. As a safety net, `wait` keeps each file that the report cites inside your own mutation copy in `<report name without .md>.evidence/` beside the report, up to 5 MiB for each file and 20 files or 20 MiB in all.
 
 - `files`: the changed files, each with what the change documents, listed in a `## Files changed` section. The `wait` reads only the `## Files changed` section when it checks the report's changed-file claims against the recorded tree, so a file the report merely reads or cites elsewhere is never flagged.
 - `claims`: a table with one row per factual claim you wrote or changed — the claim, and its source (`path:line`, or the exact read-only command and what it printed). A claim without a source is not written.

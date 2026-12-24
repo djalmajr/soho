@@ -125,7 +125,7 @@ func TestLintAgentInheritOwnedFiles(t *testing.T) {
 		t.Fatalf("without --agent: code=%d stdout=%q stderr=%q; want %q", code, out, errText, hint)
 	}
 
-	const oldWarning = "brief %s inherits Owned files but the worker has no previous task in this worktree"
+	const oldWarning = "brief %s inherits Owned files but the worker has no previous task in this worktree; list the paths in the brief"
 	code, out, errText = runEnv("inherit.md", "--agent", "fresh")
 	if code != 1 || out != "" || errText != "soho: warning: "+fmt.Sprintf(oldWarning, "inherit.md")+"\n" {
 		t.Fatalf("worker without previous task: code=%d stdout=%q stderr=%q", code, out, errText)
