@@ -449,14 +449,14 @@ func TestReleaseOpenCodeClose(t *testing.T) {
 // still deletes the session and its tabs after the worker's worktree is
 // gone, and a record of another generation is never used.
 func TestReleaseOpenCodeRecordedSession(t *testing.T) {
-	vanishedRow := func(cwd string) string {
-		return strings.Join([]string{"worker", "p-worker", "opencode", "implementer", "opencode", "1", cwd, core.NowStamp(time.Now().Add(-5 * time.Minute)), "claude", "full", "implementer", "build"}, "\t")
+	vanishedRow := func(cwd, started string) string {
+		return strings.Join([]string{"worker", "p-worker", "opencode", "implementer", "opencode", "1", cwd, started, "claude", "full", "implementer", "build"}, "\t")
 	}
 
 	t.Run("a recorded id deletes the session with the worktree gone and drops the record", func(t *testing.T) {
 		of := newOpenCodeReleaseFixture(t, true)
 		gone := filepath.Join(of.f.cwd, "removed-worktree")
-		if err := os.WriteFile(filepath.Join(of.f.state, "agents.tsv"), []byte("# header\n"+vanishedRow(gone)+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(of.f.state, "agents.tsv"), []byte("# header\n"+vanishedRow(gone, of.started)+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		record := opencodestate.SessionRecordPath(of.f.state, "worker")
@@ -508,7 +508,7 @@ func TestReleaseOpenCodeRecordedSession(t *testing.T) {
 		of := newOpenCodeReleaseFixture(t, true)
 		before := readTabsBytes(t, of.tabsPath)
 		gone := filepath.Join(of.f.cwd, "removed-worktree")
-		if err := os.WriteFile(filepath.Join(of.f.state, "agents.tsv"), []byte("# header\n"+vanishedRow(gone)+"\n"), 0o600); err != nil {
+		if err := os.WriteFile(filepath.Join(of.f.state, "agents.tsv"), []byte("# header\n"+vanishedRow(gone, of.started)+"\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		record := opencodestate.SessionRecordPath(of.f.state, "worker")
