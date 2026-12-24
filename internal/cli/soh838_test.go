@@ -484,3 +484,27 @@ func TestSoh838TwoWaitsOverOneQueue(t *testing.T) {
 		t.Fatalf("registry=%+v queue=%q", rows, q.queueText(t))
 	}
 }
+
+// While the registry is busy, a queued row that names the registered copy of a
+// peer changes nothing: the registry says whose copy it is.
+func TestSoh838QueuedRowNeverTakesARegisteredCopy(t *testing.T) {
+	q := newSoh838Queue(t)
+	peerDir := filepath.Join(q.tmp, "soho-mutation-peer")
+	peerLog := soh838File(t, "theirs", peerDir, "peer.log")
+	q.writeCopies(t, []core.CopyRow{{Path: peerDir, Owner: "peer", Pane: "p-peer", Created: "2026-01-01T00:00:00Z", Source: "-", Origin: "mutation-copy"}})
+	q.queue(t, peerDir, "worker")
+	q.cite(t, peerLog, q.log)
+	old := core.CopiesLockTimeout
+	core.CopiesLockTimeout = 100 * time.Millisecond
+	t.Cleanup(func() { core.CopiesLockTimeout = old })
+	unlock, err := core.LockCopies(q.sd)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+	q.wait(t)
+	q.wantKept(t)
+	if !soh838Gone(t, filepath.Join(q.folder, "peer.log")) {
+		t.Fatal("wait kept the file of a peer")
+	}
+}

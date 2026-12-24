@@ -260,6 +260,10 @@ func TestSoh838Limits(t *testing.T) {
 		if !strings.Contains(out, `"evidence_kept":20`) {
 			t.Fatalf("stdout=%q, want evidence_kept 20", out)
 		}
+		// A full index is a good one for the next wait and for clean.
+		if out, _ := f.settle(t); !strings.Contains(out, `"evidence_kept":20`) || !WroteEvidence(f.evidence) {
+			t.Fatalf("second wait: stdout=%q, wrote=%v", out, WroteEvidence(f.evidence))
+		}
 	})
 	t.Run("total", func(t *testing.T) {
 		f := newSoh838Fixture(t)
@@ -943,7 +947,7 @@ func TestSoh838SecretNames(t *testing.T) {
 	secrets := []string{
 		".env", ".env.local", "server.pem", "server.key", "store.p12", "store.pfx",
 		"id_rsa", "id_ed25519", "id_ecdsa", ".netrc", ".npmrc", ".pypirc",
-		"credentials", "credentials.json", "auth.json", "sub/.env", "sub/ID_ED25519", "CERT.PEM", ".ENV.Production",
+		"credentials", "credentials.json", "CREDENTIALS.LOG", "credentials.go.json", "auth.json", "auth.go/.env", "sub/.env", "sub/ID_ED25519", "CERT.PEM", ".ENV.Production",
 	}
 	for _, name := range secrets {
 		t.Run(name, func(t *testing.T) {
@@ -967,7 +971,7 @@ func TestSoh838SecretNames(t *testing.T) {
 		f := newSoh838Fixture(t)
 		dir := f.addCopy(t, "one", "worker")
 		cited, want := []string{}, [][3]string{}
-		for _, name := range []string{".env.example", ".env.sample", ".env.template", ".ENV.EXAMPLE.d/run.log", "keys.log", "environment", "credentials-test.log", "id_rsa.pub", "oauth.json"} {
+		for _, name := range []string{".env.example", ".env.sample", ".env.template", ".ENV.EXAMPLE.d/run.log", "keys.log", "environment", "credentials-test.log", "id_rsa.pub", "oauth.json", "credentials.go", "src/Credentials.TSX"} {
 			cited = append(cited, soh838Write(t, name, dir, filepath.FromSlash(name)))
 			want = append(want, [3]string{cited[len(cited)-1], name, name})
 		}
@@ -976,6 +980,19 @@ func TestSoh838SecretNames(t *testing.T) {
 		f.want(t, want...)
 		if strings.Contains(stderr, soh838Warning) {
 			t.Fatalf("stderr=%q", stderr)
+		}
+	})
+	t.Run("source-files", func(t *testing.T) {
+		for _, name := range []string{"credentials.go", "credentials.ts", "credentials.tsx", "credentials.js", "credentials.mjs", "credentials.py", "credentials.rs", "credentials.java", "credentials.kt", "credentials.swift", "credentials.sql", "credentials.md", "CREDENTIALS.GO"} {
+			if secretFileName(name) {
+				t.Errorf("%s is refused", name)
+			}
+		}
+		// The endings help only the name credentials.
+		for _, name := range []string{"credentials.txt", "credentials.yaml", "credentials.go.bak", ".env.go", ".env.md"} {
+			if !secretFileName(name) {
+				t.Errorf("%s is kept", name)
+			}
 		}
 	})
 	t.Run("windows-stream", func(t *testing.T) {
@@ -1002,5 +1019,108 @@ func TestSoh838CopyCitedThroughTheCopiesDirLink(t *testing.T) {
 	f.want(t, [3]string{cited, "run.log", "log"})
 	if strings.Contains(stderr, soh838Warning) {
 		t.Fatalf("stderr=%q", stderr)
+	}
+}
+
+// F1 of the second review: the warning, still one line, gives a secret its own
+// advice and every other file the general one.
+func TestSoh838SecretHasItsOwnAdvice(t *testing.T) {
+	const general = "; keep the cited evidence beside the report, never only inside the copy"
+	const secret = "a file with this name usually holds a secret; do not copy it if it holds a secret; if it does not, keep it beside the report under another name"
+	for _, tc := range []struct {
+		name  string
+		cited []string
+		want  func(dir string) string
+	}{
+		{"only-a-secret", []string{".env"}, func(dir string) string {
+			return "'" + filepath.Join(dir, ".env") + "', inside a mutation copy registered to 'worker' that is removed at release, and wait did not keep it: " + secret
+		}},
+		{"only-another-file", []string{"gone.log"}, func(dir string) string {
+			return "'" + filepath.Join(dir, "gone.log") + "', inside a mutation copy registered to 'worker' that is removed at release, and wait did not keep it: it is not there" + general
+		}},
+		{"both", []string{".env", "gone.log", "server.key"}, func(dir string) string {
+			return "it is not there" + general + "; nor '" + filepath.Join(dir, ".env") + "': " + secret + "; nor '" + filepath.Join(dir, "server.key") + "': " + secret
+		}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := newSoh838Fixture(t)
+			dir := f.addCopy(t, "one", "worker")
+			soh838Write(t, "token", dir, ".env")
+			soh838Write(t, "token", dir, "server.key")
+			cited := []string{}
+			for _, name := range tc.cited {
+				cited = append(cited, filepath.Join(dir, name))
+			}
+			f.cite(t, cited...)
+			_, stderr := f.settle(t)
+			line := ""
+			for _, l := range strings.Split(stderr, "\n") {
+				if strings.Contains(l, soh838Warning) {
+					line = l
+				}
+			}
+			wantSoh838Refused(t, line, tc.want(dir))
+			if !strings.HasSuffix(line, tc.want(dir)) {
+				t.Fatalf("the warning goes on after the advice: %q", line)
+			}
+		})
+	}
+	// A secret cited only after the first settle has another reason and the
+	// same advice.
+	t.Run("late", func(t *testing.T) {
+		got := notKeptWarning("worker", []evidenceRefusal{{"/c/one/.env", "it was not kept when the report settled first"}})
+		if len(got) != 1 || strings.Contains(got[0].Message, general) || !strings.Contains(got[0].Message, "do not copy it if it holds a secret") {
+			t.Fatalf("warning = %v", got)
+		}
+	})
+}
+
+// Three copies in folders of one name: the third file needs a numbered name.
+func TestSoh838ThreeCopiesWithOneFolderName(t *testing.T) {
+	f := newSoh838Fixture(t)
+	want := [][3]string{}
+	cited := []string{}
+	for i, kept := range []string{"logs/run.log", "same/logs/run.log", "same-2/logs/run.log"} {
+		content := fmt.Sprintf("copy %d", i)
+		log := soh838Write(t, content, f.addCopy(t, filepath.Join(fmt.Sprintf("p%d", i), "same"), "worker"), "logs", "run.log")
+		cited = append(cited, log)
+		want = append(want, [3]string{log, kept, content})
+	}
+	f.cite(t, cited...)
+	_, stderr := f.settle(t)
+	f.want(t, want...)
+	if strings.Contains(stderr, soh838Warning) {
+		t.Fatalf("stderr=%q", stderr)
+	}
+}
+
+// A file that the mirror cannot create in the state dir is named; the others
+// are mirrored.
+func TestSoh838MirrorNamesAFileItCannotCreate(t *testing.T) {
+	ctx, env, state, _, stem := privateMirror(t)
+	writeFiles(t, map[string]string{stem + ".md": "report\n", stem + ".brief.md": "brief\n"})
+	index := ""
+	for _, name := range []string{"bad.log", "good.log"} {
+		soh838Write(t, name, stem+".evidence", name)
+		sum := sha256.Sum256([]byte(name))
+		index += "/copy/" + name + "\t" + name + "\t" + hex.EncodeToString(sum[:]) + "\n"
+	}
+	soh838Write(t, index, stem+".evidence", "index.tsv")
+	old := createEvidence
+	createEvidence = func(root *os.Root, name string, flag int, mode os.FileMode) (*os.File, error) {
+		if filepath.Base(name) == "bad.log" {
+			return nil, fs.ErrPermission
+		}
+		return old(root, name, flag, mode)
+	}
+	t.Cleanup(func() { createEvidence = old })
+	stderr := captureStderr(t)
+	mirrorReport(state, "worker", stem+".md", ctx, env, "")
+	folder := filepath.Join(state, "reports", filepath.Base(stem)+".evidence")
+	if got, err := os.ReadFile(filepath.Join(folder, "good.log")); err != nil || string(got) != "good.log" {
+		t.Fatalf("good.log = %q, err=%v", got, err)
+	}
+	if !strings.Contains(stderr.String(), "/copy/bad.log") || strings.Contains(stderr.String(), "/copy/good.log") {
+		t.Fatalf("stderr=%q, want a warning that names only bad.log", stderr.String())
 	}
 }

@@ -213,3 +213,23 @@ func TestRolesSayThatWaitKeepsCitedFiles(t *testing.T) {
 		})
 	}
 }
+
+// TestCopyCitationWarningIsDescribedOnce pins SOH-838: a citation inside a copy
+// warns only for a file that wait did not keep, and no text says otherwise.
+func TestCopyCitationWarningIsDescribedOnce(t *testing.T) {
+	for file, rule := range map[string]string{
+		"SKILL.md":                  "one warning names each cited file that was not kept, with the reason; a kept file and the copy itself do not warn.",
+		"references/feature-map.md": "one warning names only what was not kept, with its reason,",
+	} {
+		data, err := os.ReadFile(filepath.Join("soho", filepath.FromSlash(file)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Count(string(data), rule); n != 1 {
+			t.Errorf("%s: the rule is there %d times, want 1", file, n)
+		}
+		if strings.Contains(string(data), "cites a path inside") {
+			t.Errorf("%s: the old sentence is back", file)
+		}
+	}
+}

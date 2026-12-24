@@ -18,6 +18,7 @@ import (
 	"os"
 	"path"
 	"path/filepath"
+	"slices"
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
@@ -40,6 +41,10 @@ const (
 // the checks are there, and it imports this package. With write it moves the
 // worker's queue lines into the registry first. Nil reads the registry only.
 var QueuedCopies func(agent, sd string, write bool, env platform.Env, cwd string) []core.CopyRow
+
+// createEvidence is the exclusive create of a kept file. Tests make it fail
+// for one name.
+var createEvidence = (*os.Root).OpenFile
 
 // Test seams for the two windows of a read: between the check of a file and
 // its open, and between its last byte and the second check.
@@ -366,11 +371,17 @@ var secretFileNames = []string{
 // These match a name above and hold no secret.
 var exampleFileNames = []string{".env.example", ".env.sample", ".env.template"}
 
+// "credentials." with one of these endings is source code or a document.
+var sourceFileEndings = []string{".go", ".ts", ".tsx", ".js", ".mjs", ".py", ".rs", ".java", ".kt", ".swift", ".sql", ".md"}
+
 func secretFileName(name string) bool {
 	name = strings.ToLower(name)
 	if startup.CurrentPlatform() == "win32" {
 		// "name::$DATA" is another way to write name there.
 		name, _, _ = strings.Cut(name, ":")
+	}
+	if strings.HasPrefix(name, "credentials.") && slices.Contains(sourceFileEndings, path.Ext(name)) {
+		return false
 	}
 	matches := func(patterns []string) bool {
 		for _, pattern := range patterns {
@@ -558,7 +569,7 @@ func createEvidenceFile(parent *os.Root, stage string, file evidenceFile, taken 
 		err := parent.MkdirAll(filepath.Dir(target), 0o700)
 		if err == nil {
 			var out *os.File
-			if out, err = parent.OpenFile(target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
+			if out, err = createEvidence(parent, target, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600); err == nil {
 				return out, name, nil
 			}
 		}
@@ -649,14 +660,37 @@ func mirrorEvidence(from, to *os.Root, report string) error {
 }
 
 // notKeptWarning names each cited file that was not kept, with its reason, in
-// one warning.
+// one warning. A file whose name usually holds a secret comes last, each with
+// its own advice: the general one would ask for the copy that wait refused.
 func notKeptWarning(agent string, refused []evidenceRefusal) []ReportWarning {
 	if len(refused) == 0 {
 		return []ReportWarning{}
 	}
-	message := fmt.Sprintf("report of '%s' cites '%s', inside a mutation copy registered to '%s' that is removed at release, and wait did not keep it: %s", agent, refused[0].cited, agent, refused[0].reason)
-	for _, r := range refused[1:] {
+	others, secrets := []evidenceRefusal{}, []evidenceRefusal{}
+	for _, r := range refused {
+		if secretFileName(path.Base(filepath.ToSlash(r.cited))) {
+			secrets = append(secrets, r)
+		} else {
+			others = append(others, r)
+		}
+	}
+	message := ""
+	name := func(r evidenceRefusal) {
+		if message == "" {
+			message = fmt.Sprintf("report of '%s' cites '%s', inside a mutation copy registered to '%s' that is removed at release, and wait did not keep it: %s", agent, r.cited, agent, r.reason)
+			return
+		}
 		message += fmt.Sprintf("; nor '%s': %s", r.cited, r.reason)
 	}
-	return []ReportWarning{{WarningCopyEvidence, message + "; keep the cited evidence beside the report, never only inside the copy"}}
+	for _, r := range others {
+		name(r)
+	}
+	if len(others) > 0 {
+		message += "; keep the cited evidence beside the report, never only inside the copy"
+	}
+	for _, r := range secrets {
+		name(r)
+		message += "; do not copy it if it holds a secret; if it does not, keep it beside the report under another name"
+	}
+	return []ReportWarning{{WarningCopyEvidence, message}}
 }
