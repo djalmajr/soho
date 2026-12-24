@@ -226,7 +226,12 @@ func cmdDispatch(argv []string, ctx *core.Config, env platform.Env, cwd string) 
 	return cmdDispatchWithWake(argv, ctx, env, cwd)
 }
 
-type dispatchOptions struct{ noResend bool }
+type dispatchOptions struct {
+	noResend bool
+	// firstSend is the report of the closed task whose brief this dispatch
+	// sends again (reopen --redispatch).
+	firstSend string
+}
 
 // reviewGuardRecheckProbe is the send-boundary re-probe seam of the review
 // worktree guard: production re-runs the finding's probes bounded by the
@@ -399,7 +404,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// reads its roster row. An amendment has no open task to amend, and a
 		// missing brief is refused below with the worker still released.
 		if info, err := os.Stat(brief); !amend && err == nil && info.Mode().IsRegular() {
-			spawn.AdoptReleasedWorker("dispatch", "nothing was sent", newDispatchServices(env), core.StateDirPath(ctx, env, cwd), agent, ctx, env, cwd)
+			if overCap := spawn.AdoptReleasedWorker("dispatch", "nothing was sent", newDispatchServices(env), core.StateDirPath(ctx, env, cwd), agent, ctx, env, cwd); overCap != "" {
+				core.Warn(overCap, frictionLogPath, "dispatch")
+			}
 		}
 		dispatchLiveRunPreflight(agent, brief, ctx, env, cwd)
 	}
@@ -887,11 +894,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// the original brief's paths (SOH-585 review F1).
 	var findings dispatch.BriefLintResult
 	var amendmentBody string
+	send := ownedSend{amend: amend, resend: resend, briefSHA: sha256Hex(briefBytes), first: behavior.firstSend}
 	if amend {
 		amendmentBody = amendmentOriginalBrief(sd, taskreport.ReadTaskReportPointer(sd, agent))
 		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentBody), ExpandedBody: briefRaw})
 	} else {
-		lintOptions := dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, ctx, env)
+		lintOptions := dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, send, ctx, env)
 		lintOptions.ExpandedBody = briefRaw
 		findings = dispatch.BriefLintFindings(brief, ctx, env, lintOptions)
 	}
@@ -955,7 +963,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		timeoutRaw = strconv.FormatInt(core.RoleTimeoutMs(role, ctx, env, cwd), 10)
 	}
 	if !amend {
-		warnOwnedOverlap(brief, role, agent, sd, ctx, env, cwd, workerCwd)
+		warnOwnedOverlap(brief, role, agent, sd, ctx, env, cwd, workerCwd, send)
 	}
 	core.StateDir(ctx, env, cwd)
 	now := platform.Now()
@@ -1095,7 +1103,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// brief's raw input bytes from the snapshot taken before the --compact
 	// phase, so nothing is written when a member already carries the brief;
 	// the normalized text still serves the prompt composition.
-	briefSHA := sha256Hex(briefBytes)
+	briefSHA := send.briefSHA
 	// SOH-534: the Class variants IDs of the correction brief as dispatched,
 	// parsed from the same snapshot as the brief digest so a later edit of
 	// the brief file cannot change what this attempt records. Only an edit
@@ -1305,8 +1313,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		composition.Prompt = strings.Replace(composition.Prompt, "# Amendment to your current brief\n\n", "# Amendment to your current brief\n\n"+amendmentRoleHeader(roleFile, role, agent, env), 1)
 	}
 	prompt := composition.Prompt
+	// One resolution serves the prompt and the sidecar of this dispatch.
+	inherited := inheritedOwned(briefRaw, workerCwd, cwd, sd, agent, send, priorPointer, ownedHeadings(ctx, env), env)
 	prompt = dispatchReferencePrompt(prompt, briefRaw, role, sd, report, env)
-	prompt = dispatch.OwnedReadingPrompt(dispatchPreviousPrompt(prompt, briefRaw), briefRaw, sd, agent, workerCwd, cwd, amend, priorPointer, ctx, env)
+	prompt = dispatch.OwnedReadingPrompt(dispatchPreviousPrompt(prompt, briefRaw), briefRaw, inherited.tree, inherited.paths, ctx, env)
 	if port := core.RosterE2EPort(cols); port != "" {
 		prompt += "\nUse E2E_PORT=" + port + " (already exported in your shell) for any local server or e2e run; never the project's default port.\n"
 	}
@@ -1757,7 +1767,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 		}
 	}
-	gitFields := dispatchCaptureGit(sidecar, briefRaw, workerCwd, cwd, sd, agent, role, ceiling, amend, priorPointer, env)
+	gitFields := dispatchCaptureGit(sidecar, briefRaw, workerCwd, cwd, sd, role, ceiling, amend, priorPointer, inherited, env)
 	warnSnapshotCap(gitFields)
 	defer func() { gittree.Preserve(sidecar, gitFields) }()
 	queuedHC := false
@@ -1897,7 +1907,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			// SOH-535: the idle wait moved the send boundary; re-probe before
 			// refreshing the baseline and retrying.
 			reviewGuardRecheck()
-			gitFields = dispatchGitFields(briefRaw, workerCwd, cwd, sd, agent, role, ceiling, false, priorPointer, env)
+			gitFields = dispatchGitFields(briefRaw, workerCwd, cwd, sd, role, ceiling, false, priorPointer, inherited, env)
 			warnSnapshotCap(gitFields)
 			if err := gittree.ReplaceBaseline(sidecar, gitFields); err != nil {
 				promptRep.Err = &transport.Failure{Kind: transport.FailureBusy, Message: "could not persist refreshed Git baseline; the send was not retried"}
@@ -4005,15 +4015,17 @@ func emitDispatchResultW(agent, role, kind, composed, report, taskReport, status
 	}
 }
 
-func warnOwnedOverlap(brief, role, agent, sd string, ctx *core.Config, env platform.Env, cwd, workerCwd string) {
+func warnOwnedOverlap(brief, role, agent, sd string, ctx *core.Config, env platform.Env, cwd, workerCwd string, sends ...ownedSend) {
 	aliases, _ := dispatch.ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
 	body, _ := platform.ReadTextFile(brief)
 	mineTree, _ := effectiveBriefTree(body, workerCwd)
 	mine := ownedPathsIn(body, aliases, mineTree, false)
-	if gittree.InheritsPrevious(body) {
-		if inherited, ok := dispatchPreviousOwned(sd, agent, mineTree, taskreport.ReadTaskReportPointer(sd, agent)); ok {
-			mine = append(mine, inherited...)
+	if gittree.InheritsPrevious(body, aliases["Owned files"]...) {
+		var send ownedSend
+		if len(sends) != 0 {
+			send = sends[0]
 		}
+		mine = append(mine, inheritedOwned(body, workerCwd, cwd, sd, agent, send, taskreport.ReadTaskReportPointer(sd, agent), aliases["Owned files"], env).paths...)
 	}
 	if len(mine) == 0 {
 		return
@@ -4047,7 +4059,7 @@ func warnOwnedOverlap(brief, role, agent, sd string, ctx *core.Config, env platf
 			continue
 		}
 		theirs := ownedPathsIn(pendingBody, aliases, peerTree, false)
-		if gittree.InheritsPrevious(pendingBody) {
+		if gittree.InheritsPrevious(pendingBody, aliases["Owned files"]...) {
 			if resolved, ok := gittree.EffectiveOwned(gittree.Sidecar(sd, report), cols[0]); ok {
 				theirs = resolved
 			}

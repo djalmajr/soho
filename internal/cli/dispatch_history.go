@@ -101,6 +101,12 @@ func memberComposedPath(sd, member string) (string, bool) {
 	return "", false
 }
 
+// memberIsAmendment reports whether a composed prompt is an amendment.
+func memberIsAmendment(composed string) bool {
+	body, err := platform.ReadTextFile(composed)
+	return err == nil && strings.SplitN(body, "\n", 2)[0] == "# Amendment to your current brief"
+}
+
 // findDispatchDuplicate looks, among the members of the agent's current task
 // (the pointer's history plus current, in dispatch order), for one that is a
 // dispatch of the same shape (a plain brief for a plain dispatch, an
@@ -191,11 +197,7 @@ func findDispatchDuplicate(sd, agent, briefSHA, role string, amend bool) *dispat
 		// member of the same shape duplicates this one (the orchestrator
 		// re-sending the original brief's content with --amend is a new
 		// amendment, not a duplicate of the plain dispatch).
-		memberAmendment := false
-		if body, err := platform.ReadTextFile(composed); err == nil {
-			memberAmendment = strings.SplitN(body, "\n", 2)[0] == "# Amendment to your current brief"
-		}
-		if memberAmendment != amend {
+		if memberIsAmendment(composed) != amend {
 			continue
 		}
 		// The duplicate waits on the task's current report (the pointer's
