@@ -130,11 +130,18 @@ func TestCommentRuleIsLinear(t *testing.T) {
 				text := strings.Repeat(unit, n)
 				least := time.Duration(1<<63 - 1)
 				for range 7 {
-					started := time.Now()
-					MaskedLines(text)
-					least = min(least, time.Since(started))
+					// The Windows clock advances in steps of up to 16 ms, so a
+					// quick read is repeated until the time is measurable.
+					started, passes := time.Now(), 0
+					total := time.Duration(0)
+					for total < 40*time.Millisecond {
+						MaskedLines(text)
+						passes++
+						total = time.Since(started)
+					}
+					least = min(least, total/time.Duration(passes))
 				}
-				return max(least, time.Microsecond)
+				return max(least, 1)
 			}
 			// One more try when the first ratio is high.
 			ratio := best(small*factor) / best(small)
