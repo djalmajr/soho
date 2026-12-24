@@ -136,28 +136,7 @@ func reviewReachP2WithoutNormalPath(text string) []int {
 	}
 	covered := make([]bool, len(fls))
 	next, open := 0, -1
-	fence := ""
-	inComment := false
-	for i, raw := range strings.Split(text, "\n") {
-		var masked string
-		if inComment {
-			// The comment state is tracked before fences, the shared
-			// walker's order: a fence opener inside a comment opens none.
-			masked, inComment = reviewReachMask(raw, true)
-		} else {
-			if fence == "" {
-				if opened := metricsFenceOpen.FindStringSubmatch(raw); opened != nil {
-					fence = opened[1]
-					continue
-				}
-			} else {
-				if closed := metricsFenceClose.FindStringSubmatch(raw); closed != nil && closed[1][0] == fence[0] && len(closed[1]) >= len(fence) {
-					fence = ""
-				}
-				continue
-			}
-			masked, inComment = reviewReachMask(strings.TrimRight(raw, "\r"), false)
-		}
+	for i, masked := range reportscan.MaskedLines(text) {
 		// A line the walker hides entirely (empty or comment-carried) and a
 		// line inside ## Ruled out carry no finding text and no label.
 		if masked == "" || i >= len(ruledOut) || !ruledOut[i] {
@@ -201,52 +180,9 @@ func reviewReachPriority(line string) int {
 
 // reviewReachNormalPath reports whether the masked line is a `Normal path:`
 // line: the label case-sensitively after an optional list marker and
-// spaces. A comment span (the NUL runs reviewReachMask writes) leaves the
+// spaces. A comment span (the NUL runs of reportscan.MaskedLines) leaves the
 // text after it visible, so the runs read as spaces here.
 func reviewReachNormalPath(masked string) bool {
 	rest := reviewReachListPrefixRE.ReplaceAllString(masked, "")
 	return strings.HasPrefix(rest, "Normal path:")
-}
-
-// reviewReachMask replaces every HTML comment span of line with NUL runs —
-// the shared walker's masking (reportscan's commentSpan), byte for byte, so
-// the masked lines compare equal to reportscan.FindingLines' — and reports
-// whether a comment is still open at the line's end. A comment hides only
-// its own span: the visible text before and after it stays, and a later
-// "<!--" on the closing line can open a new comment.
-func reviewReachMask(line string, inComment bool) (string, bool) {
-	if !inComment && !strings.Contains(line, "<!--") {
-		return line, false
-	}
-	var out strings.Builder
-	out.Grow(len(line))
-	hidden, i := inComment, 0
-	for i < len(line) {
-		if hidden {
-			end := strings.Index(line[i:], "-->")
-			if end < 0 {
-				out.WriteString(strings.Repeat("\x00", len(line)-i))
-				return out.String(), true
-			}
-			out.WriteString(strings.Repeat("\x00", end+3))
-			i += end + 3
-			hidden = false
-			continue
-		}
-		open := strings.Index(line[i:], "<!--")
-		if open < 0 {
-			out.WriteString(line[i:])
-			return out.String(), false
-		}
-		open += i
-		out.WriteString(line[i:open])
-		close := strings.Index(line[open+4:], "-->")
-		if close < 0 {
-			out.WriteString(strings.Repeat("\x00", len(line)-open))
-			return out.String(), true
-		}
-		i = open + 4 + close + 3
-		out.WriteString(strings.Repeat("\x00", i-open))
-	}
-	return out.String(), false
 }

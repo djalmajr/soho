@@ -33,16 +33,15 @@ type Citation struct {
 // checks. Parsing reads no file.
 func Citations(text string) []Citation {
 	var out []Citation
-	walker := sectionWalker{}
+	walker := newSectionWalker(text)
 	reportLine := 0
 	for raw := range strings.SplitSeq(text, "\n") {
 		reportLine++
-		wasInComment := walker.inComment
 		_, content := walker.advance(raw)
 		if !content {
 			continue
 		}
-		line, visible := visibleCitationLine(strings.TrimSuffix(raw, "\r"), wasInComment)
+		line, visible := walker.comments.visible(walker.scanLine)
 		if !visible {
 			continue
 		}
@@ -67,47 +66,19 @@ func Citations(text string) []Citation {
 // path quoted inside a fence or a comment (SOH-430 correction, F5).
 func VisibleLines(text string) []string {
 	out := []string{}
-	walker := sectionWalker{}
+	walker := newSectionWalker(text)
 	for raw := range strings.SplitSeq(text, "\n") {
-		wasInComment := walker.inComment
 		_, content := walker.advance(raw)
 		if !content {
 			continue
 		}
-		line, visible := visibleCitationLine(strings.TrimSuffix(raw, "\r"), wasInComment)
+		line, visible := walker.comments.visible(walker.scanLine)
 		if !visible {
 			continue
 		}
 		out = append(out, line)
 	}
 	return out
-}
-
-// visibleCitationLine strips HTML comment spans from one content line for
-// the citation scan only (the shared walker and its other scans keep
-// their baseline behavior): a line that opens a comment hides the rest
-// of the line, a same-line comment hides only its own span, and text
-// after the close of a comment carried from an earlier line is visible
-// again. visible is false when the line holds no visible text at all.
-func visibleCitationLine(line string, wasInComment bool) (string, bool) {
-	if wasInComment {
-		end := strings.Index(line, "-->")
-		if end < 0 {
-			return "", false
-		}
-		line = line[end+3:]
-	}
-	for {
-		open := strings.Index(line, "<!--")
-		if open < 0 {
-			return line, true
-		}
-		close := strings.Index(line[open+4:], "-->")
-		if close < 0 {
-			return line[:open], true
-		}
-		line = line[:open] + line[open+4+close+3:]
-	}
 }
 
 // isExplicitEvidenceLine reports whether line is an explicit test or

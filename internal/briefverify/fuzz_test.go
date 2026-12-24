@@ -178,3 +178,32 @@ func TestRapidVerifyRoundTrip(t *testing.T) {
 		}
 	})
 }
+
+// TestRapidIsUnfilteredSuite is the SOH-834 positive oracle of the
+// classifier: a generated go test command is a whole suite when the generator
+// wrote ./... and no -run, in every spelling of -C.
+func TestRapidIsUnfilteredSuite(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		words := []string{"go"}
+		goTest, whole, filtered := true, false, false
+		switch rapid.IntRange(0, 3).Draw(rt, "form") {
+		case 1:
+			words = append(words, "-C", "ação/dir")
+		case 2:
+			words = append(words, "-C=dir")
+		case 3:
+			words, goTest = append(words, "vet"), false
+		}
+		words = append(words, "test")
+		for range rapid.IntRange(0, 4).Draw(rt, "arguments") {
+			word := rapid.SampledFrom([]string{"./...", "./internal/wait", "-count=1", "-race", "-run", "-run=TestOne", "./x/..."}).Draw(rt, "argument")
+			whole = whole || word == "./..."
+			filtered = filtered || strings.HasPrefix(word, "-run")
+			words = append(words, word)
+		}
+		command := strings.Join(words, rapid.SampledFrom([]string{" ", "  ", "\t"}).Draw(rt, "space"))
+		if got, want := IsUnfilteredSuite(command), goTest && whole && !filtered; got != want {
+			rt.Fatalf("IsUnfilteredSuite(%q) = %v, want %v", command, got, want)
+		}
+	})
+}
