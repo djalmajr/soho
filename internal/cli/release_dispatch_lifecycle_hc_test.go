@@ -101,7 +101,7 @@ func startLifecycleCommand(t *testing.T, f *dispatchHcFixture, args ...string) *
 	env["TEST_HC_LIFECYCLE_ROOT"] = f.root
 	env["TEST_HC_LIFECYCLE_ARGS"] = string(encoded)
 	env["TEST_HC_LIFECYCLE_LOCK"] = filepath.Join(f.root, "release-lock")
-	cmd.Env = env.List()
+	cmd.Env = withCoverage(env.List())
 	data, err := os.ReadFile(filepath.Join(f.bin, "hc.json"))
 	if err != nil {
 		cancel()
