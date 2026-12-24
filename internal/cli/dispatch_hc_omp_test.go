@@ -1255,12 +1255,12 @@ func TestDispatchHcManagedOMPCompactThenBriefPendingRecovery(t *testing.T) {
 				// the Core reads are the dispatch admission, the compact
 				// admission identity read and the near-send rejoin (the
 				// silent sample itself answers nothing). The third read
-				// answers only after 4 s while the compact budget is 1 s:
+				// answers only after 9 s while the compact budget is 1 s:
 				// the read must die with its own deadline and the compact
 				// timeout must answer — not a session-change refusal, not
 				// a wait past the limit, and no input.
 				healthy := ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision())
-				f.scriptGetRecords(t, healthy, healthy, 3, 4000, "")
+				f.scriptGetRecords(t, healthy, healthy, 3, 9000, "")
 			} else if tc.decision {
 				f.setGetRecord(t, ompCoreGetArgv("sX", "live", "idle", ompCorePID, kinds.OMPNativeManagedProfile, f.argvWithDecision()))
 			}
@@ -1297,8 +1297,13 @@ func TestDispatchHcManagedOMPCompactThenBriefPendingRecovery(t *testing.T) {
 					!strings.Contains(stderr, "the compact step of 'worker' did not finish (exit 9); the brief was not sent") {
 					t.Fatalf("code=%d out=%q stderr=%q, want the bounded compact timeout", code, out, stderr)
 				}
-				if elapsed := time.Since(started); elapsed > 3*time.Second {
-					t.Fatalf("dispatch took %s; the 1s compact budget must bound the rejoin read itself, not just its classification (the silent sample spends one second before the compact phase; the delayed answer alone would need four)", elapsed)
+				// A bounded dispatch takes a little over 2 s. The race
+				// detector on a loaded two-core host adds more than one
+				// second to that (3.07 s against a 3 s limit on the hosted
+				// macOS runner, 2026-12-23), so the limit sits between that
+				// and the 10 s an unbounded read would need.
+				if elapsed := time.Since(started); elapsed > 7*time.Second {
+					t.Fatalf("dispatch took %s; the 1s compact budget must bound the rejoin read itself, not just its classification (the silent sample spends one second before the compact phase; the delayed answer alone would need nine)", elapsed)
 				}
 				if sends := compactCoreSends(t, f); len(sends) != 0 {
 					t.Fatalf("sends=%q, want zero input around the slow rejoin", sends)
