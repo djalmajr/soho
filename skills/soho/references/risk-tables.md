@@ -4,6 +4,12 @@ Use this page when you write a brief, write its tests or review the change. Find
 
 A brief copies the rows that apply and adds the values of the project, such as roles, limits and allowed fields. The worker writes one test per row. The reviewer checks that each test fails when the rule is removed.
 
+## Every slice
+
+| Case | Test that proves it |
+|---|---|
+| A test that creates a resource | The cleanup also runs when the test fails halfway, and removes only what this test created. A cleanup failure does not replace the original error |
+
 ## Protected routes and denials
 
 | Case | Test that proves it |
@@ -37,7 +43,7 @@ A brief copies the rows that apply and adds the values of the project, such as r
 
 | Case | Test that proves it |
 |---|---|
-| Fields that a message may show | The brief lists the allowed fields. A field outside the list does not appear in the message |
+| Fields that a message may show | The brief lists the allowed fields. A field outside the list does not appear in the message, also when it is reached through a relation or a nested path of one, two, or three or more levels |
 | Free text | A free-text field is never in the list of allowed fields. If it must appear, a mask by pattern runs on the final text |
 | A personal number typed in free text | The test puts the number in the middle of a sentence, with and without punctuation, in every field that a user can type. The number does not appear in the message |
 | Unusual values | Null, an unknown operator, an object without a display form, a list of one item, and a range each give a readable message |
@@ -71,7 +77,6 @@ A brief copies the rows that apply and adds the values of the project, such as r
 | Swap of a file or directory | A simulated crash between every two steps. The next start handles the leftovers as the brief states |
 | Partial state | The brief states the answer for each combination, such as a database without its key. Each combination has a test |
 | A fix that is one new call, such as a checkpoint | One test fails when that call is removed |
-| A test that creates a resource | The cleanup also runs when the test fails halfway, and removes only what this test created. A cleanup failure does not replace the original error |
 
 ## API documents next to the code
 

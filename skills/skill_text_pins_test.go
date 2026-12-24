@@ -196,7 +196,7 @@ func TestEditRolesListChangedValues(t *testing.T) {
 // where a worker or a brief writer reads them.
 func TestRiskRulesReachTheRoles(t *testing.T) {
 	const (
-		change  = "Change what an existing test checks, or delete it, only when the brief asks for the behavior change, and list each one in the report with the reason."
+		change  = "Loosen, replace or delete what an existing test checks only when the brief asks for that change, and list each one in the report with the reason. Adding a case or an assertion is allowed."
 		rewrite = "For a rewritten test, name the mutant that the old test killed and show that the new one kills it too."
 		loosen  = "When you remove or loosen an assertion, name the test that still covers the behavior."
 		loop    = "A fixture for a rule about a loop has a good item after the skipped one."
@@ -206,15 +206,16 @@ func TestRiskRulesReachTheRoles(t *testing.T) {
 	files := map[string][]string{
 		"roles/reviewer.md": {
 			"Check that the test the report names still covers the behavior; do not guess.",
-			"Check each item of the brief's `Process lifecycle` section with an executed fixture: a child that ignores TERM, a grandchild, an exit after ready.",
+			"Check each item of the `Process lifecycle` section of the implementer's brief with an executed fixture: a child that ignores TERM, a grandchild, an exit after ready.",
 			tables,
 		},
 		"roles/security-reviewer.md": {
-			"For each new or changed denial, check that a test pins the order of the checks and that the reason does not reveal whether the resource exists.",
+			"For each new or changed denial, check that a test pins the order of the checks and that the reason does not reveal, to a caller who cannot see the resource, that it exists.",
 			tables,
 		},
 		"templates/brief.md": {
-			tables,
+			"The risk tables in references/risk-tables.md list the cases to test",
+			"or `n/a: <reason>` when the slice refuses nobody",
 			"\nOrder of checks: ",
 			"\n## Process lifecycle (only when the slice starts processes)\n",
 			"\n- Processes: ", "\n- Whole tree: ", "\n- TERM to KILL: ", "\n- Readiness: ",
@@ -222,6 +223,7 @@ func TestRiskRulesReachTheRoles(t *testing.T) {
 		},
 		"SKILL.md": {"](references/risk-tables.md)"},
 		"references/risk-tables.md": {
+			"\n## Every slice\n",
 			"\n## Protected routes and denials\n",
 			"\n## Parsers and input validators\n",
 			"\n## List and query parameters\n",
@@ -236,6 +238,7 @@ func TestRiskRulesReachTheRoles(t *testing.T) {
 	for _, role := range []string{"implementer", "critical-implementer", "tasker", "tester"} {
 		files["roles/"+role+".md"] = []string{change, rewrite, loosen, loop, program}
 	}
+	files["roles/tester.md"] = append(files["roles/tester.md"], "rewrite it if it is new, and report it if it already existed.")
 	for rel, wants := range files {
 		t.Run(rel, func(t *testing.T) {
 			data, err := os.ReadFile(filepath.Join("soho", filepath.FromSlash(rel)))

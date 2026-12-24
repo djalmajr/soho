@@ -14,7 +14,7 @@ Worktree: `<absolute path>` — this line feeds review author measurement (`soho
 
 <!-- Before dispatching, reread this brief as the worker and run the checklist in references/orchestration-contract.md § Brief checklist: any place where the worker would have to choose is a gap. One slice covers one mechanism; the size alone does not decide. A change to a brief already in flight is its own file, sent with `dispatch <agent> amend.md --amend` — never a hand-rolled prompt. -->
 
-<!-- The [risk tables](../references/risk-tables.md) list the cases to test for each kind of slice (protected routes, parsers, messages, locks, processes, state on disk and others). Copy the rows that apply. -->
+<!-- The risk tables in references/risk-tables.md list the cases to test for each kind of slice (protected routes, parsers, messages, locks, processes, state on disk and others). Copy the rows that apply, then delete this comment. -->
 
 ## Goal
 
@@ -68,7 +68,7 @@ List the inputs, built hostile where it matters, and the expected response.
 |---|---|
 | <the input, hostile where it matters> | <what the slice does about it> |
 
-Order of checks: <which check runs first, and what a caller who cannot see the resource gets>. A test pins this order.
+Order of checks: <which check runs first, and what a caller who cannot see the resource gets; or `n/a: <reason>` when the slice refuses nobody>. A test pins this order.
 
 ## Process lifecycle (only when the slice starts processes)
 

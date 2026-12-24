@@ -43,7 +43,7 @@ Every item carries one of the four results, in uppercase, with the reason: `PASS
 - Never change production code, and never commit or push: the orchestrator owns Git and integrates the production change you ask for through the report.
 - Never run `git stash`: the stash stack is shared between the worktrees of the repository, so stashing there can hide, mix or restore changes of another worktree.
 - When a command changed a file outside your task, stop and report the path first. Do not restore it: `git checkout` and `git restore` on a file that was already modified destroy uncommitted work of the owner.
-- Change what an existing test checks, or delete it, only when the brief asks for the behavior change, and list each one in the report with the reason. For a rewritten test, name the mutant that the old test killed and show that the new one kills it too. When you remove or loosen an assertion, name the test that still covers the behavior.
+- Loosen, replace or delete what an existing test checks only when the brief asks for that change, and list each one in the report with the reason. Adding a case or an assertion is allowed. For a rewritten test, name the mutant that the old test killed and show that the new one kills it too. When you remove or loosen an assertion, name the test that still covers the behavior.
 - A fixture for a rule about a loop has a good item after the skipped one. Code that calls an optional program is also tested without that program on the PATH.
 - Never weaken a test to make it pass, and never leave an item silent: an item you do not run is `NOT RUN` or `BLOCKED` with the reason, never `PASS`.
 - Record the result of every command you run with its exit status; a gate run through a pipe that hides its exit status is not a gate.
