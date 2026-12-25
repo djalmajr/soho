@@ -207,16 +207,20 @@ func hardVerifyBriefPlan(sd, report, task string, open bool, history []any) hard
 
 // HardVerifyTask is the obligation of one agent's open task, which an
 // amendment inherits.
-type HardVerifyTask struct{ plan hardVerifyPlan }
+type HardVerifyTask struct {
+	plan hardVerifyPlan
+	// role is the role the task runs with, as the wait reads it.
+	role string
+}
 
 // ReadHardVerifyTask reads the obligation of the open task.
 func ReadHardVerifyTask(sd, agent string) HardVerifyTask {
-	return HardVerifyTask{plan: readHardVerifyPlan(sd, agent, core.LastReport(sd, agent))}
+	return HardVerifyTask{plan: readHardVerifyPlan(sd, agent, core.LastReport(sd, agent)), role: TaskRole(sd, agent)}
 }
 
 // AmendRefusal says why the task cannot take an amendment for role, or "".
-// A role that never runs the lines would drop them, and lines that cannot be
-// read cannot be carried over.
+// A read-only role would drop the lines of an edit task, and lines that
+// cannot be read cannot be carried over.
 func (t HardVerifyTask) AmendRefusal(role string, env platform.Env, cwd string) string {
 	if t.plan.empty() {
 		return ""
@@ -224,10 +228,33 @@ func (t HardVerifyTask) AmendRefusal(role string, env platform.Env, cwd string) 
 	if t.plan.lost != "" {
 		return t.plan.lost + "; dispatch a new brief, not an amendment"
 	}
-	if applies, _ := hardVerifyRole(role, env, cwd); !applies {
+	if t.amendDrops(role, env, cwd) {
 		return fmt.Sprintf("the open task has %d Hard verify line(s), and role '%s' cannot edit, so it never runs them; amend with an edit role, or dispatch a new brief", t.plan.total(), role)
 	}
 	return ""
+}
+
+// AmendWarning says that the lines of the task do not run for role, or "". It
+// speaks for the amendments that AmendRefusal lets through: the task already
+// ran with a read-only role, so the amendment loses no check.
+func (t HardVerifyTask) AmendWarning(role string, env platform.Env, cwd string) string {
+	if t.plan.empty() {
+		return ""
+	}
+	if applies, _ := hardVerifyRole(role, env, cwd); applies {
+		return ""
+	}
+	return fmt.Sprintf("the open task has %d Hard verify line(s), and they do not run for role '%s', which cannot edit", t.plan.total(), role)
+}
+
+// amendDrops reports whether the lines run for the task's own role and would
+// not run for the role of the amendment.
+func (t HardVerifyTask) amendDrops(role string, env platform.Env, cwd string) bool {
+	if applies, _ := hardVerifyRole(role, env, cwd); applies {
+		return false
+	}
+	applies, _ := hardVerifyRole(t.role, env, cwd)
+	return applies
 }
 
 // KeepHardVerifyLines keeps the lines of the composed brief, after those the
@@ -379,6 +406,12 @@ func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, reportID, i
 	if died {
 		attempt = rec.Attempt + 1
 	}
+	// The child names a killed run of this path used, also when the report
+	// changed since.
+	used := 0
+	if found && rec.State == hardVerifyRunning {
+		used = (rec.Attempt + 1) * len(plan.lines)
+	}
 	// The Core path can end the process (an invalid SOHO_BIN), so it resolves
 	// before the record says that the run started.
 	child := verifyCorePath(ctx, env)
@@ -400,7 +433,7 @@ func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, reportID, i
 		}
 		rec.Items = append(rec.Items, plan.malformed...)
 		if child != nil {
-			for n := plan.first; n < first; n++ {
+			for n := plan.first; n < plan.first+used; n++ {
 				_ = child.runner.RemoveFinishedChild(context.Background(), verifyChildName(agent, n), transport.Call{})
 			}
 		}
@@ -539,7 +572,7 @@ func HardVerifyNext(agent string, failed [][2]string) string {
 }
 
 func hardVerifyNext(agent string, failed []hardVerifyItem) string {
-	var correction, maybeLine, line, environment, lost bool
+	var correction, hang, maybeLine, line, environment, lost bool
 	for _, item := range failed {
 		reason := item.Reason
 		switch {
@@ -554,13 +587,19 @@ func hardVerifyNext(agent string, failed []hardVerifyItem) string {
 		case strings.HasPrefix(reason, verifyStartReason):
 			// A program that is missing, or one the line misspells.
 			environment, maybeLine = true, true
+		case reason == verifyTimeoutReason, strings.HasPrefix(reason, verifySignalReason):
+			// The code can be the cause, or the machine.
+			environment, hang = true, true
 		default:
 			environment = true
 		}
 	}
 	parts := []string{}
-	if correction {
+	switch {
+	case correction:
 		parts = append(parts, "send a correction")
+	case hang:
+		parts = append(parts, "if the code hangs or crashes, send a correction")
 	}
 	switch {
 	case line:

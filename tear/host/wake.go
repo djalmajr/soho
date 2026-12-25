@@ -1363,7 +1363,7 @@ func checkWake(f wakeFacts) (name, message string, expected, observed any) {
 			// A finished child with none of these ended for a reason the model
 			// does not know — the failure stands.
 			if !settledAny {
-				gone := wakeGoneObservations(f.CoreDir, w)
+				gone := wakeGoneObservations(f.CoreDir, w, f.Guards != nil)
 				justified := len(gone) > 0 && wakeEndJustified(w, func(agent string) bool {
 					return reportedOf(agent) || gone[agent]
 				})
@@ -1404,7 +1404,13 @@ func checkWake(f wakeFacts) (name, message string, expected, observed any) {
 // parse proves nothing, and an agent the wake does not watch never counts — a
 // gone line for another caller's worker is not this child's end. An unreadable
 // output proves nothing and answers empty: the failure stands.
-func wakeGoneObservations(coreDir string, w wakeRec) map[string]bool {
+//
+// A child that starts slowly can read the roster only after the release took
+// the row away. It then ends at once and names the agent in one stderr line,
+// which is read by its whole start and never by a part of it. The line counts
+// only with lateStart, where guards tell a real release: a child that read a
+// wrong state directory ends with the same line.
+func wakeGoneObservations(coreDir string, w wakeRec, lateStart bool) map[string]bool {
 	data, err := os.ReadFile(filepath.Join(coreDir, "terminals", w.Name+".out"))
 	if err != nil {
 		return nil
@@ -1412,6 +1418,13 @@ func wakeGoneObservations(coreDir string, w wakeRec) map[string]bool {
 	gone := map[string]bool{}
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSpace(line)
+		if rest, late := strings.CutPrefix(line, "soho: agent '"); late && lateStart {
+			agent, _, late := strings.Cut(rest, "' is not in the roster (state dir: ")
+			if late && slices.Contains(w.Agents, agent) {
+				gone[agent] = true
+			}
+			continue
+		}
 		if !strings.HasPrefix(line, "{") {
 			continue
 		}

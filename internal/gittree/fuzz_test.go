@@ -3,7 +3,7 @@ package gittree
 // SOH-824 stage 1: fuzz tests for the Owned item readers. The readers take
 // one item line and the backticked spans the caller extracted from it (the
 // audit and the scope reader extract them with diffTokenRE, diffreport.go),
-// so the targets extract the tokens the same way and call the readers with
+// so the targets extract the same tokens and call the readers with
 // an empty root and no recorded roots: the shape rule only, hermetic — no
 // filesystem read on any input. Generic Owned items seed the corpus — no
 // project-private identifier.
@@ -18,21 +18,32 @@ import (
 	"reflect"
 	"strings"
 	"testing"
+
+	"pgregory.net/rapid"
 )
 
 // fuzzInputMaxBytes is the SOH-824 [boundary] bound.
 const fuzzInputMaxBytes = 64 * 1024
 
-// quotedTokens extracts the backticked spans of an item the way the audit
-// and scope readers do: diffTokenRE captures, nil when the item holds none.
+// quotedTokens extracts the backticked spans of an item with its own scanner
+// (SOH-834), not with the diffTokenRE of the readers: a span is one or more
+// characters between two backticks on one line. An empty pair starts no span:
+// its second backtick can open the next one.
 func quotedTokens(item string) []string {
-	matches := diffTokenRE.FindAllStringSubmatch(item, -1)
-	if len(matches) == 0 {
-		return nil
-	}
-	tokens := make([]string, 0, len(matches))
-	for _, m := range matches {
-		tokens = append(tokens, m[1])
+	var tokens []string
+	open := -1
+	for i := 0; i < len(item); i++ {
+		switch item[i] {
+		case '\r', '\n':
+			open = -1
+		case '`':
+			if open >= 0 && i > open+1 {
+				tokens = append(tokens, item[open+1:i])
+				open = -1
+			} else {
+				open = i
+			}
+		}
 	}
 	return tokens
 }
@@ -170,7 +181,13 @@ func checkOwnedSectionLines(t *testing.T, lines []string) {
 		t.Fatalf("mask holds %d entries for %d input lines", len(mask), len(lines))
 	}
 	oracle := fenceMaskOracle(lines)
+	// A section label needs a colon. Without one, every line outside a fence
+	// comes back as written (SOH-834): an output of empty lines fails here.
+	unlabeled := !strings.Contains(strings.Join(lines, "\n"), ":")
 	for i := range lines {
+		if unlabeled && !oracle[i] && kept[i] != lines[i] {
+			t.Errorf("line %d = %q, want it unchanged: %q", i+1, kept[i], lines[i])
+		}
 		if oracle[i] && kept[i] != "" {
 			t.Errorf("fenced line %d leaked into the section output: %q", i+1, kept[i])
 		}
@@ -246,5 +263,115 @@ func FuzzOwnedSectionLines(f *testing.F) {
 			t.Skipf("input of %d bytes over the 64 KiB fuzz bound", len(data))
 		}
 		checkOwnedSectionLines(t, strings.Split(data, "\n"))
+	})
+}
+
+// ownedToken is a generated backticked token and whether it names a path. The
+// kinds are the ones the Owned grammar documents.
+type ownedToken struct {
+	text string
+	path bool
+}
+
+func drawOwnedToken(rt *rapid.T) ownedToken {
+	word := rapid.StringMatching(`[a-z][a-z0-9]{0,6}`).Draw(rt, "word")
+	folder := rapid.SampledFrom([]string{"src/", "ação/", "my dir/"}).Draw(rt, "folder")
+	return rapid.SampledFrom([]ownedToken{
+		{folder + word + ".go", true},
+		{folder, true},
+		{"src/*." + word, true},
+		{word + ".mp4", true},
+		{word, false},
+		{word + ".openChat", false},
+		{"ask the " + word, false},
+		{word + "ção", false},
+	}).Draw(rt, "token")
+}
+
+// TestRapidOwnedItemReaders is the SOH-834 positive oracle of the three item
+// readers: each returns exactly the path tokens that the generator wrote.
+func TestRapidOwnedItemReaders(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		first := ownedToken{"src/" + rapid.StringMatching(`[a-z]{1,6}`).Draw(rt, "first") + ".go", true}
+		tokens := []ownedToken{first}
+		item := "`" + first.text + "`"
+		for range rapid.IntRange(0, 4).Draw(rt, "more") {
+			token := drawOwnedToken(rt)
+			tokens = append(tokens, token)
+			item += rapid.SampledFrom([]string{", ", " and ", " é\xff "}).Draw(rt, "between") + "`" + token.text + "`"
+		}
+		// The quoted reader takes every span; the anchored one drops the
+		// spans inside parentheses.
+		var quoted, all, anchored []string
+		for _, token := range tokens {
+			quoted = append(quoted, token.text)
+			if token.path {
+				all = append(all, token.text)
+				anchored = append(anchored, token.text)
+			}
+		}
+		if rapid.Bool().Draw(rt, "aside") {
+			item += " (see `src/aside.go`)"
+			quoted = append(quoted, "src/aside.go")
+			all = append(all, "src/aside.go")
+		}
+		item += rapid.SampledFrom([]string{"", "  ", "\r"}).Draw(rt, "trail")
+		if got := quotedTokens(item); !reflect.DeepEqual(got, quoted) {
+			rt.Fatalf("the scanner of this test read %q from %q, want %q", got, item, quoted)
+		}
+		if got := OwnedQuotedPaths(item, quoted, "", nil); !reflect.DeepEqual(got, all) {
+			rt.Errorf("OwnedQuotedPaths(%q) = %q, want %q", item, got, all)
+		}
+		if got := OwnedItemPaths(item, quoted, "", nil); !reflect.DeepEqual(got, all) {
+			rt.Errorf("OwnedItemPaths(%q) = %q, want %q", item, got, all)
+		}
+		if got := OwnedItemPathsAnchored(item, quoted, "", nil); !reflect.DeepEqual(got, anchored) {
+			rt.Errorf("OwnedItemPathsAnchored(%q) = %q, want %q", item, got, anchored)
+		}
+	})
+}
+
+// TestRapidOwnedSectionLines is the SOH-834 positive oracle of the section
+// reader: positive labels are stripped, a negative label hides what follows
+// it until the next positive one, fences are left out, and every other line
+// comes back as written, at its own position.
+func TestRapidOwnedSectionLines(t *testing.T) {
+	rapid.Check(t, func(rt *rapid.T) {
+		var lines, want []string
+		var fenced []bool
+		add := func(line, kept string, inFence bool) {
+			lines, want, fenced = append(lines, line), append(want, kept), append(fenced, inFence)
+		}
+		excluded := false
+		for range rapid.IntRange(1, 10).Draw(rt, "blocks") {
+			path := "src/" + rapid.StringMatching(`[a-z]{1,6}`).Draw(rt, "path") + ".go"
+			switch rapid.IntRange(0, 3).Draw(rt, "block") {
+			case 0:
+				line := rapid.SampledFrom([]string{"- `", "  * `", "1. ação `", "caf\xe9 `"}).Draw(rt, "marker") + path + "`" + rapid.SampledFrom([]string{"", "  ", "\r"}).Draw(rt, "trail")
+				if excluded {
+					add(line, "", false)
+				} else {
+					add(line, line, false)
+				}
+			case 1:
+				add(rapid.SampledFrom([]string{"- Owned: ", "**Owned:** ", "May edit: ", "- arquivos próprios: "}).Draw(rt, "positive")+path, "- "+path, false)
+				excluded = false
+			case 2:
+				add(rapid.SampledFrom([]string{"- Forbidden: ", "**Do not touch:** ", "Não tocar: "}).Draw(rt, "negative")+path, "", false)
+				excluded = true
+			case 3:
+				marks := rapid.SampledFrom([]string{"```", "~~~~"}).Draw(rt, "fence")
+				for _, line := range []string{marks, "- Owned: decoy.go", "- Forbidden: decoy.go", marks[1:], marks} {
+					add(line, "", true)
+				}
+			}
+		}
+		got, mask := OwnedSectionLines(lines)
+		if !reflect.DeepEqual(got, want) || !reflect.DeepEqual(mask, fenced) {
+			rt.Fatalf("OwnedSectionLines(%q)\n got %q %v\nwant %q %v", lines, got, mask, want, fenced)
+		}
+		if got := OwnedSectionLinesWithMask(lines, fenced); !reflect.DeepEqual(got, want) {
+			rt.Errorf("OwnedSectionLinesWithMask(%q)\n got %q\nwant %q", lines, got, want)
+		}
 	})
 }

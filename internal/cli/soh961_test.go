@@ -171,7 +171,7 @@ func TestSoh961OwnedInheritedListIsShown(t *testing.T) {
 		t.Fatalf("correction block = %q", got)
 	}
 	prompt, report, _ = soh961Dispatch(t, f, "# Owned files\n- inherit: previous brief\n- other/z.go\n", "--amend")
-	if got := soh961Block(prompt); strings.Join(got, "|") != "other/z.go|dir/a.go" {
+	if got := soh961Block(prompt); strings.Join(got, "|") != "other/z.go|dir/b.go|dir/a.go" {
 		t.Fatalf("amendment block = %q", got)
 	}
 	for _, file := range []string{"dir/a.go", "other/z.go"} {

@@ -23,7 +23,23 @@ type OwnModel struct {
 
 // OwnProviderDoctorLines returns safe configuration diagnostics for local providers.
 func OwnProviderDoctorLines(ctx *core.Config, env platform.Env, cwd string) (bool, []string) {
-	models := append(PiOwnModelsWithConfig(ctx, env), OpencodeOwnModels(env, cwd)...)
+	pi, warnings := PiDoctorLines(ctx, env)
+	opencode, more := OpencodeDoctorLines(env, cwd)
+	return pi || opencode, append(append(warnings, more...), PiCoreKeyLines(ctx, env)...)
+}
+
+// PiDoctorLines is the part of OwnProviderDoctorLines about the models.json of
+// the pi account that env selects.
+func PiDoctorLines(ctx *core.Config, env platform.Env) (bool, []string) {
+	return ownModelLines(PiOwnModelsWithConfig(ctx, env))
+}
+
+// OpencodeDoctorLines is the part of OwnProviderDoctorLines about opencode.
+func OpencodeDoctorLines(env platform.Env, cwd string) (bool, []string) {
+	return ownModelLines(OpencodeOwnModels(env, cwd))
+}
+
+func ownModelLines(models []OwnModel) (bool, []string) {
 	seen := map[string]bool{}
 	warnings := []string{}
 	for _, model := range models {
@@ -40,7 +56,6 @@ func OwnProviderDoctorLines(ctx *core.Config, env platform.Env, cwd string) (boo
 			warnings = append(warnings, warning)
 		}
 	}
-	warnings = append(warnings, piBarePrintenvWarnings(ctx, env)...)
 	return len(models) > 0, warnings
 }
 
@@ -72,7 +87,10 @@ var piCoreEnvLaunch = func(ctx context.Context, env platform.Env, args ...string
 	return hc.New(env).Launch(ctx, env, args...)
 }
 
-func piBarePrintenvWarnings(ctx *core.Config, env platform.Env) []string {
+// PiCoreKeyLines warns about each key that the models.json of the account env
+// selects reads from a variable that a worker may not have. Each probe of Core
+// has 5 s.
+func PiCoreKeyLines(ctx *core.Config, env platform.Env) []string {
 	if ctx == nil {
 		ctx = &core.Config{}
 	}

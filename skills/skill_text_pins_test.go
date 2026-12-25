@@ -191,3 +191,132 @@ func TestEditRolesListChangedValues(t *testing.T) {
 		}
 	}
 }
+
+// TestHardVerifyAfterAKilledWaitTexts pins what a second run after a killed
+// wait does, and what an amendment of a read-only worker does (SOH-996).
+func TestHardVerifyAfterAKilledWaitTexts(t *testing.T) {
+	for name, needles := range map[string][]string{
+		"soho/SKILL.md": {
+			"such as the child of a killed wait, holds it",
+			"is not killed and ends at its own time bound",
+			"a correction when the code hangs or crashes, or the repair",
+			"takes the amendment, with one warning that the lines do not run for its role",
+		},
+		"soho/references/commands.md": {"on the legacy transport the command of a killed wait can still run while the next wait starts the same line in the same worktree"},
+		"../docs/guide.md":            {"names both the correction and the repair"},
+	} {
+		data, err := os.ReadFile(filepath.FromSlash(name))
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, needle := range needles {
+			if !strings.Contains(string(data), needle) {
+				t.Errorf("%s misses %q", name, needle)
+			}
+		}
+	}
+}
+
+// TestRiskRulesReachTheRoles pins the rules of SOH-971, SOH-956 and SOH-958
+// where a worker or a brief writer reads them.
+func TestRiskRulesReachTheRoles(t *testing.T) {
+	const (
+		change  = "Loosen, replace or delete what an existing test checks only when the brief asks for that change, and list each one in the report with the reason. Adding a case or an assertion is allowed."
+		rewrite = "For a rewritten test, name the mutant that the old test killed and show that the new one kills it too."
+		loosen  = "When you remove or loosen an assertion, name the test that still covers the behavior."
+		loop    = "A fixture for a rule about a loop has a good item after the skipped one."
+		program = "Code that calls an optional program is also tested without that program on the PATH."
+		tables  = "](../references/risk-tables.md)"
+	)
+	files := map[string][]string{
+		"roles/reviewer.md": {
+			"Check that the test the report names still covers the behavior; do not guess.",
+			"Check each item of the `Process lifecycle` section of the implementer's brief with an executed fixture: a child that ignores TERM, a grandchild, an exit after ready.",
+			tables,
+		},
+		"roles/security-reviewer.md": {
+			"For each new or changed denial, check that a test pins the order of the checks and that the reason does not reveal, to a caller who cannot see the resource, that it exists.",
+			tables,
+		},
+		"templates/brief.md": {
+			"The risk tables in references/risk-tables.md list the cases to test",
+			"or `n/a: <reason>` when the slice refuses nobody",
+			"\nOrder of checks: ",
+			"\n## Process lifecycle (only when the slice starts processes)\n",
+			"\n- Processes: ", "\n- Whole tree: ", "\n- TERM to KILL: ", "\n- Readiness: ",
+			"After a late edit, run only the tests of the package that changed. Run the complete gate of this brief once, on the final tree.",
+		},
+		"SKILL.md": {"](references/risk-tables.md)"},
+		"references/risk-tables.md": {
+			"\n## Every slice\n",
+			"\n## Protected routes and denials\n",
+			"\n## Parsers and input validators\n",
+			"\n## List and query parameters\n",
+			"\n## Messages built from data\n",
+			"\n## Locks and guards under concurrency\n",
+			"\n## Processes\n",
+			"\n## State on disk and swaps of a file\n",
+			"\n## API documents next to the code\n",
+			"\n## User-facing errors\n",
+		},
+	}
+	for _, role := range []string{"implementer", "critical-implementer", "tasker", "tester"} {
+		files["roles/"+role+".md"] = []string{change, rewrite, loosen, loop, program}
+	}
+	files["roles/tester.md"] = append(files["roles/tester.md"], "rewrite it if it is new, and report it if it already existed.")
+	for rel, wants := range files {
+		t.Run(rel, func(t *testing.T) {
+			data, err := os.ReadFile(filepath.Join("soho", filepath.FromSlash(rel)))
+			if err != nil {
+				t.Fatal(err)
+			}
+			for _, want := range wants {
+				if !strings.Contains(string(data), want) {
+					t.Errorf("%s misses %q", rel, want)
+				}
+			}
+		})
+	}
+}
+
+// TestRolesSayThatWaitKeepsCitedFiles pins the SOH-838 sentence, with the
+// same words in every role that writes a report, right after the rule that
+// the log goes beside the report: the kept copy is only a safety net.
+func TestRolesSayThatWaitKeepsCitedFiles(t *testing.T) {
+	const rule = "put the whole log in a .log file beside the report and link it. As a safety net, `wait` keeps each file that the report cites inside your own mutation copy in `<report name without .md>.evidence/` beside the report, up to 5 MiB for each file and 20 files or 20 MiB in all."
+	roles, err := filepath.Glob(filepath.Join("soho", "roles", "*.md"))
+	if err != nil || len(roles) == 0 {
+		t.Fatalf("roles = %v, err=%v", roles, err)
+	}
+	for _, role := range roles {
+		t.Run(filepath.Base(role), func(t *testing.T) {
+			data, err := os.ReadFile(role)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if n := strings.Count(string(data), rule); n != 1 {
+				t.Fatalf("the sentence is there %d times, want 1", n)
+			}
+		})
+	}
+}
+
+// TestCopyCitationWarningIsDescribedOnce pins SOH-838: a citation inside a copy
+// warns only for a file that wait did not keep, and no text says otherwise.
+func TestCopyCitationWarningIsDescribedOnce(t *testing.T) {
+	for file, rule := range map[string]string{
+		"SKILL.md":                  "one warning names each cited file that was not kept, with the reason; a kept file and the copy itself do not warn.",
+		"references/feature-map.md": "one warning names only what was not kept, with its reason,",
+	} {
+		data, err := os.ReadFile(filepath.Join("soho", filepath.FromSlash(file)))
+		if err != nil {
+			t.Fatal(err)
+		}
+		if n := strings.Count(string(data), rule); n != 1 {
+			t.Errorf("%s: the rule is there %d times, want 1", file, n)
+		}
+		if strings.Contains(string(data), "cites a path inside") {
+			t.Errorf("%s: the old sentence is back", file)
+		}
+	}
+}

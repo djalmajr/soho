@@ -160,16 +160,16 @@ func TestSetupProbeJavaScriptCases(t *testing.T) {
 		}},
 		{"probeDefaultModel: the worker-model chain and the pass-through kinds", func(t *testing.T) {
 			ctx := &core.Config{Entries: map[string]core.ConfigEntry{"model_claude_worker": {Value: "worker", Source: "project"}, "model_pi": {Value: "base", Source: "project"}}}
-			if got := probeDefaultModel(ctx, "claude", platform.Env{}, "."); got != "worker" {
+			if got := probeDefaultModel(ctx, "claude", platform.Env{}, ".", nil); got != "worker" {
 				t.Fatalf("worker model=%q", got)
 			}
-			if got := probeDefaultModel(ctx, "pi", platform.Env{}, "."); got != "base" {
+			if got := probeDefaultModel(ctx, "pi", platform.Env{}, ".", nil); got != "base" {
 				t.Fatalf("fallback model=%q", got)
 			}
 		}},
 		{"probeDefaultModel: a project-layer model.<kind>.worker wins, a listing kind resolves it", func(t *testing.T) {
 			ctx := &core.Config{Entries: map[string]core.ConfigEntry{"model_claude_worker": {Value: "project-model", Source: "project"}}}
-			if got := probeDefaultModel(ctx, "claude", platform.Env{}, "."); got != "project-model" {
+			if got := probeDefaultModel(ctx, "claude", platform.Env{}, ".", nil); got != "project-model" {
 				t.Fatalf("model=%q", got)
 			}
 		}},

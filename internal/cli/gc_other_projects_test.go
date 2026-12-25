@@ -2,6 +2,7 @@ package cli
 
 import (
 	"os"
+	"path/filepath"
 	"strings"
 	"testing"
 )
@@ -48,14 +49,15 @@ func TestGcOtherProjectsVerbose(t *testing.T) {
 			f := gcEmptyFixture(t)
 			other := mkOldUnregCopy(t, f.tmp, "soho-mutation-other", 40)
 			own := mkOldUnregCopy(t, f.tmp, "soho-mutation-own", 17)
-			writeTestOriginMarker(t, other, "/other/.git", "/other")
+			project := filepath.FromSlash("/other")
+			writeTestOriginMarker(t, other, filepath.Join(project, ".git"), project)
 			writeTestOriginMarker(t, own, gitCommonDirOf(t, f.repo, f.env), f.repo)
 			argv := []string{"gc", "--verbose"}
 			if yes {
 				argv = append(argv, "--yes")
 			}
 			code, out, errOut := f.run(t, f.env, argv...)
-			wantRows := gcUnregisteredHeader + "\n" + other + "  40 B  3h  another project: /other\n" + own + "  17 B  3h  this project\n"
+			wantRows := gcUnregisteredHeader + "\n" + other + "  40 B  3h  another project: " + project + "  source=" + project + "  worker=unknown  terminal=unknown\n" + own + "  17 B  3h  this project\n"
 			if code != 0 || errOut != "" || !strings.Contains(out, wantRows) || strings.Contains(out, "are not listed;") {
 				t.Fatalf("argv=%v code=%d stderr=%q stdout=%q; want rows %q and no summary", argv, code, errOut, out, wantRows)
 			}

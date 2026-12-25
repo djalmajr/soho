@@ -166,7 +166,7 @@ func TestGcUnregisteredListsTheTerminalsOnce(t *testing.T) {
 		f.writeCopies(t, rows)
 		hcHkInstall(t, f.env, f.env["SOHO_FAKECLI_CONFIG"], []fakecli.Rule{{Argv: []string{"ls"}, ArgvPrefix: true, Stdout: `{"terminals":[{"address":"p-worker"},{"address":"t9"}]}`}})
 		code, out, errOut := f.run(t, f.env, argv...)
-		if code != 0 || strings.Count(out, "its terminal t9 is live") != copies || len(f.copiesRows(t)) != copies {
+		if code != 0 || strings.Count(out, "its terminal t9 is live") != 2*copies || len(f.copiesRows(t)) != copies {
 			t.Fatalf("code=%d out=%q err=%q; want every copy kept", code, out, errOut)
 		}
 		n := 0

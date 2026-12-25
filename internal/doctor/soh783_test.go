@@ -102,12 +102,7 @@ func TestSoh783DoctorCopiesVolumeUnderPressure(t *testing.T) {
 	t.Cleanup(func() {
 		platform.DiskFree, platform.DiskDevice, doctorCopiesSize = oldDisk, oldDevice, oldSize
 	})
-	platform.DiskFree = func(path string) (int64, int64, bool) {
-		if path == parent {
-			return 1, 100, true
-		}
-		return 50, 100, true
-	}
+	platform.DiskFree = func(string) (int64, int64, bool) { return 1, 100, true }
 	platform.DiskDevice = func(string) (string, bool) { return "copy", true }
 	doctorCopiesSize = func(context.Context, string) (int64, bool) { return 600 * 1024 * 1024, true }
 	copyPath := filepath.Join(parent, "soho-mutation-heavy")

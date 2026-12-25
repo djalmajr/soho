@@ -51,7 +51,7 @@ func TestReopenConfigDirCarriesStoredChoice(t *testing.T) {
 		t.Fatalf("spawn JSON does not name the re-carried config_dir: %q", out)
 	}
 	fields := strings.Split(core.RosterLine(f.sd, "worker"), "\t")
-	if len(fields) != 22 || fields[21] != "config-dir:v1:"+dir {
+	if len(fields) != 24 || fields[21] != "config-dir:v1:"+dir {
 		t.Fatalf("replacement row lost the stored choice: %q", fields)
 	}
 }

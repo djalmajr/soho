@@ -101,7 +101,7 @@ func startLifecycleCommand(t *testing.T, f *dispatchHcFixture, args ...string) *
 	env["TEST_HC_LIFECYCLE_ROOT"] = f.root
 	env["TEST_HC_LIFECYCLE_ARGS"] = string(encoded)
 	env["TEST_HC_LIFECYCLE_LOCK"] = filepath.Join(f.root, "release-lock")
-	cmd.Env = env.List()
+	cmd.Env = withCoverage(env.List())
 	data, err := os.ReadFile(filepath.Join(f.bin, "hc.json"))
 	if err != nil {
 		cancel()
@@ -510,8 +510,8 @@ func TestReleaseHcLifecycleCleanupOnFailure(t *testing.T) {
 	ctx, cancel := context.WithTimeout(context.Background(), 25*time.Second)
 	defer cancel()
 	cmd := exec.CommandContext(ctx, self, "-test.run=^TestReleaseHcLifecycleCleanupFailureHelper$", "-test.count=1")
-	cmd.Env = (platform.Env{"HOME": root, "USERPROFILE": root, "XDG_CONFIG_HOME": root, "TMPDIR": root, "PATH": root,
-		"TEST_HC_LIFECYCLE_CLEANUP_MARKER": marker, "GORACE": fakecli.RaceOptions(testutil.CleanEnv(t))}).List()
+	cmd.Env = withCoverage((platform.Env{"HOME": root, "USERPROFILE": root, "XDG_CONFIG_HOME": root, "TMPDIR": root, "PATH": root,
+		"TEST_HC_LIFECYCLE_CLEANUP_MARKER": marker, "GORACE": fakecli.RaceOptions(testutil.CleanEnv(t))}).List())
 	output, err := cmd.CombinedOutput()
 	if err == nil || !strings.Contains(string(output), "intentional assertion failure with gated Core child") {
 		t.Fatalf("expected assertion failure: %v\n%s", err, output)

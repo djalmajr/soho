@@ -69,8 +69,8 @@ func TestFeedbackHookGlobalDoctorUserSettings(t *testing.T) {
 	f := newGlobalFeedbackDoctorFixture(t)
 	userFile := filepath.Join(f.config, "settings.json")
 	out := f.run(t)
-	want := "user feedback hook missing in " + userFile
-	if strings.Count(out, want) != 1 {
+	want := "user feedback hook missing in settings.json of the account in CLAUDE_CONFIG_DIR of this shell:"
+	if strings.Count(out, want) != 1 || strings.Contains(out, "hook missing in "+f.config) {
 		t.Fatalf("missing user settings warning count != 1:\n%s", out)
 	}
 	entry := `{"hooks":[{"type":"command","command":"soho hook feedback"}]}`
@@ -279,7 +279,7 @@ func TestFeedbackHookGlobalDoctorProjectLeftover(t *testing.T) {
 	f.write(t, projectFile, globalFeedbackDoctorSettings("soho hook feedback"))
 	out := f.run(t)
 	want := "project feedback hook remains in " + projectFile + ": run '" + entryScript(f.env) + " setup' to remove it"
-	if strings.Count(out, want) != 1 {
+	if strings.Count(out, want) != 1 || strings.Contains(out, "hook missing in "+f.config) {
 		t.Fatalf("project leftover warning missing or repeated:\n%s", out)
 	}
 	if strings.Contains(out, "user feedback hook missing") {

@@ -68,7 +68,7 @@ const (
 // named paths are never opened.
 func EvidenceReferences(text string) EvidenceReferenceSet {
 	var out EvidenceReferenceSet
-	walker := sectionWalker{}
+	walker := newSectionWalker(text)
 	section := evidenceOutside
 	entries := 0
 	// SplitSeq walks the lines without allocating a slice of all of them:
@@ -76,12 +76,8 @@ func EvidenceReferences(text string) EvidenceReferenceSet {
 	reportLine := 0
 	for raw := range strings.SplitSeq(text, "\n") {
 		reportLine++
-		// Inside a comment, a fence marker is just text, even on the
-		// line that closes the comment.
-		if walker.inComment {
-			walker.inComment = !strings.Contains(raw, "-->")
-			continue
-		}
+		// A line that starts inside a comment is no entry, also when the
+		// comment ends on it.
 		_, content := walker.advance(raw)
 		if walker.hiddenLine {
 			continue

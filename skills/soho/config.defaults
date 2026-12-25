@@ -368,6 +368,9 @@ pressure_refuse_swap_percent=95
 # Total team footprint (registered copies on disk + state dir + workspace scratch) at which `doctor` warns. 1 GB = 1024^3 bytes; 0 = off.
 footprint_warn_gb=5
 
+# Size in MB (1 MB = 1024^2 bytes) over which `wait` warns, once per report, about each registered copy of the worker whose report settled. Whole number; 0 = off. The measure stops after 2 s for the whole settle; a copy already over the limit then warns with "at least".
+copy_warn_mb=5120
+
 # Total size of the project's `.tmp/` directory at which `doctor` warns. Positive integer, MB (1 MB = 1024^2 bytes); the measurement stops after 2 s or 200000 entries and the warning then says "at least".
 tmp_max_size_mb=2048
 
@@ -432,6 +435,7 @@ caller_check=refuse
 # refused as a dialog (exit 17). An invalid value counts as block. Codex only.
 hooks_review=trust
 # Codex gets a session-only root override; Claude gets projects[<root>].hasTrustDialogAccepted=true in .claude.json.
+# Agy gets one Enter on its folder question, when it names the worker's folder.
 trust_cwd=on
 
 # Worker-to-worker messages: off (default) | policy. With policy, named

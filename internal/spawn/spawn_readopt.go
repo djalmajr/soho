@@ -198,9 +198,13 @@ var readoptLifecycleLock = core.LockWorkerLifecycle
 // writes. The capacity count is not reserved against a spawn or an adoption of
 // another name at the same moment, the same window a spawn has. The registry
 // write drops the row of a pane that is gone.
-func AdoptReleasedWorker(command, untouched string, svc transport.Services, sd, name string, ctx *core.Config, env platform.Env, cwd string) {
+//
+// It returns the model_cap warning of the worker it took back, or "". The
+// caller prints it: reopen starts a new worker right after, and that spawn
+// gives the same warning.
+func AdoptReleasedWorker(command, untouched string, svc transport.Services, sd, name string, ctx *core.Config, env platform.Env, cwd string) string {
 	if core.Nowrite(env) || core.RosterLine(sd, name) != "" || len(releasedRowsOf(name, ctx, env, cwd)) == 0 {
-		return
+		return ""
 	}
 	if !core.WorkerLifecycleHeld(sd, name) {
 		unlock, err := readoptLifecycleLock(sd, name)
@@ -212,11 +216,11 @@ func AdoptReleasedWorker(command, untouched string, svc transport.Services, sd, 
 	// Another command may have taken the worker back, or closed it, while this
 	// one waited for the lock.
 	if core.RosterLine(sd, name) != "" {
-		return
+		return ""
 	}
 	candidates := releasedRowsOf(name, ctx, env, cwd)
 	if len(candidates) == 0 {
-		return
+		return ""
 	}
 	refuse := func(row core.ReleasedPane, cause, remedy string) {
 		core.DieFriction(fmt.Sprintf("%s: released worker '%s' (%s) was not taken back: %s; %s. %s", command, name, text.SanitizeCause(row.Pane), cause, untouched, remedy), 3, "", command)
@@ -281,9 +285,10 @@ func AdoptReleasedWorker(command, untouched string, svc transport.Services, sd, 
 			continue
 		}
 		enforceReadoptCapacity(command, untouched, name, sd, fields, ctx, env, cwd)
+		overCap := readoptModelCapWarning(command, fields[8], ctx, env, cwd)
 		restoreReleasedRow(sd, row.Pane, fields, ctx, env, cwd)
 		_, _ = fmt.Fprintf(platform.Stderr, "soho: %s: '%s' was outside the team (released without --close) and its terminal %s is still open; it is back in the team\n", command, name, row.Pane)
-		return
+		return overCap
 	}
 	for i, row := range gone {
 		core.ReleasedPanesForget(ctx, env, cwd, row.Pane)
@@ -293,6 +298,7 @@ func AdoptReleasedWorker(command, untouched string, svc transport.Services, sd, 
 		RemoveJailReadOnlySidecar(sd, name)
 	}
 	refuse(failedRow, failedCause, failedRemedy)
+	return ""
 }
 
 // releasedRowsOf lists the registry rows of one name, in file order.
@@ -386,6 +392,20 @@ func enforceReadoptCapacity(command, untouched, name, sd string, fields []string
 	}
 }
 
+// readoptModelCapWarning is spawn's warning for a fixed model at model_cap, or
+// "". It is read before the row comes back, so it counts the other workers.
+func readoptModelCapWarning(command, model string, ctx *core.Config, env platform.Env, cwd string) string {
+	capN, capped := core.ModelCap(ctx, env)
+	if !capped {
+		return ""
+	}
+	count := core.LiveModelCount(ctx, env, cwd, model)
+	if count < capN {
+		return ""
+	}
+	return fmt.Sprintf("%s: model '%s' already has %d live workers (model_cap %d)", command, model, count, capN)
+}
+
 // readoptNativeParent reports whether a native Core terminal is a child of
 // the calling terminal.
 func readoptNativeParent(svc transport.Services, env platform.Env, live *transport.Terminal) bool {
@@ -437,6 +457,9 @@ func readoptSettingsFailure(o spawnOptions, row core.ReleasedPane, fields []stri
 	}
 	if storedKind != liveKind {
 		return fmt.Sprintf("kind differs (%s vs %s)", storedKind, liveKind)
+	}
+	if !newAccountRequest(&o, env).matches(fields, storedKind) {
+		return "account differs"
 	}
 	if len(o.native) > 0 {
 		return fmt.Sprintf("args differs (%s vs %s)", fields[13], strings.Join(o.native, " "))

@@ -532,6 +532,12 @@ func TestWakeInvariantChildEndsWhenSettled(t *testing.T) {
 	b.wake("wake-w0", "w0")
 	b.child(t, "wake-w0", "finished", callerTerminal, []string{"w0"}, true)
 	assertWakeFails(t, b, "child-ends-when-settled")
+	// Nor does a child that did not find its live agent in the roster: this
+	// trial releases nobody, so the child read a wrong state directory.
+	if err := os.WriteFile(filepath.Join(b.facts.CoreDir, "terminals", "wake-w0.out"), []byte("soho: agent 'w0' is not in the roster (state dir: /wrong)\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	assertWakeFails(t, b, "child-ends-when-settled")
 	// The settled wake ended with its note: held.
 	b = newWakeFacts(t)
 	b.wake("wake-w0", "w0")
@@ -671,8 +677,8 @@ func TestHostServesBothTests(t *testing.T) {
 		t.Fatal(err)
 	}
 	tests, ok := reply.Result.(map[string]any)["tests"].([]any)
-	if !ok || len(tests) != 5 {
-		t.Fatalf("describe result = %v, want five tests", reply.Result)
+	if !ok || len(tests) != 8 {
+		t.Fatalf("describe result = %v, want eight tests", reply.Result)
 	}
 	ids := []string{}
 	bugs := map[string]string{}
@@ -683,11 +689,11 @@ func TestHostServesBothTests(t *testing.T) {
 			bugs[m["id"].(string)] = bug
 		}
 	}
-	if !slicesEqualUnordered(ids, []string{testID, wakeTestID, settleTestID, systemTestID, reopenTestID}) {
+	if !slicesEqualUnordered(ids, []string{testID, wakeTestID, settleTestID, systemTestID, reopenTestID, comebackTestID, copiesTestID, verifyTestID}) {
 		t.Fatalf("describe ids = %v", ids)
 	}
-	if bugs[testID] != bugName || bugs[wakeTestID] != wakeBugName || bugs[settleTestID] != settleBugName || bugs[systemTestID] != systemBugName {
-		t.Fatalf("describe bugs = %v, want %s, %s, %s and %s", bugs, bugName, wakeBugName, settleBugName, systemBugName)
+	if bugs[testID] != bugName || bugs[wakeTestID] != wakeBugName || bugs[settleTestID] != settleBugName || bugs[systemTestID] != systemBugName || bugs[comebackTestID] != comebackBugName || bugs[copiesTestID] != copiesBugName || bugs[verifyTestID] != verifyBugName {
+		t.Fatalf("describe bugs = %v, want %s, %s, %s, %s, %s, %s and %s", bugs, bugName, wakeBugName, settleBugName, systemBugName, comebackBugName, copiesBugName, verifyBugName)
 	}
 	// The reopen test plants no bug: NoReopenGap is the declared known bug
 	// SOH-857, not a planted one (SOH-823 stage 5b).

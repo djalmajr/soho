@@ -1524,6 +1524,31 @@ func TestSystemArmWaitsForPendingEndBeforeGuard(t *testing.T) {
 	}
 }
 
+// A child that starts after the release took the row ends with another line.
+func TestWakeGoneObservationsOfALateChild(t *testing.T) {
+	dir := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(dir, "terminals"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, tc := range []struct {
+		line string
+		want bool
+	}{
+		{"soho: agent 'w0' is not in the roster (state dir: /x)", true},
+		{`{"agent":"w0","status":"gone"}`, true},
+		{"soho: agent 'w9' is not in the roster (state dir: /x)", false},
+		{"soho: warning: agent 'w0' is not in the roster (state dir: /x)", false},
+		{"soho: agent 'w0' is busy", false},
+	} {
+		if err := os.WriteFile(filepath.Join(dir, "terminals", "wake-w0.out"), []byte(tc.line+"\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		if got := wakeGoneObservations(dir, wakeRec{Name: "wake-w0", Agents: []string{"w0"}}, true)["w0"]; got != tc.want {
+			t.Errorf("%s: gone=%v, want %v", tc.line, got, tc.want)
+		}
+	}
+}
+
 // TestSystemClosedReleaseEndsWatchers holds SOH-872's gone end end to end on
 // the system trial, where the spawn registration makes the gone observation
 // real: the closing release of a watched agent ends its wake child on the
@@ -1554,7 +1579,7 @@ func TestSystemClosedReleaseEndsWatchers(t *testing.T) {
 	if len(m.wake.wakes) != 0 || !m.retired[retiredKey(callerTerminal, wakeName)] {
 		t.Fatalf("the gone-ended wake was not retired: wakes=%+v retired=%v", m.wake.wakes, m.retired)
 	}
-	if len(wakeGoneObservations(h.trial.coreDir, wakeRec{Name: wakeName, Agents: []string{names[0]}})) == 0 {
+	if len(wakeGoneObservations(h.trial.coreDir, wakeRec{Name: wakeName, Agents: []string{names[0]}}, true)) == 0 {
 		t.Fatal("the child's output carries no gone observation")
 	}
 	if reply, err := h.handle(Request{ID: 13, Op: "settle", Raw: map[string]json.RawMessage{}}); err != nil || !reply.OK {

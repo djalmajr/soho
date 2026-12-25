@@ -540,7 +540,7 @@ func runMutationCopy(args []string, env platform.Env) int {
 	finaliseCopyOriginMarker(markerPath, project, source, worker, terminal, workspace)
 	// SOH-441: the copy's size goes to stderr, never stdout, so a
 	// --print-path consumer still captures exactly one path line.
-	_, _ = fmt.Fprintf(platform.Stderr, "mutation-copy: copy size %s\n", humanSize(copyDirSize(dest)))
+	_, _ = fmt.Fprintf(platform.Stderr, "mutation-copy: copy size %s\n", new(copySizer).size(dest))
 	// SOH-783 item 3a: one advisory line for the heavy dependency
 	// directories the copy carries; stderr, like the size line, and never
 	// a link or an exclude the caller did not ask for.

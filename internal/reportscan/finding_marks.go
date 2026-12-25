@@ -105,7 +105,7 @@ func FindingLines(text string) []FindingLine {
 	if text == "" {
 		return out
 	}
-	walker := sectionWalker{}
+	walker := newSectionWalker(text)
 	seen := map[int]bool{}
 	for _, raw := range strings.Split(text, "\n") {
 		section, content := walker.advance(raw)

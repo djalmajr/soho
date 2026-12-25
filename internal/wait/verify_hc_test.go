@@ -492,8 +492,9 @@ func TestVerifyCoreRunChildFailure(t *testing.T) { // mutation: a RunChild failu
 	runner.mu.Lock()
 	removed := runner.removed
 	runner.mu.Unlock()
-	if len(removed) != 1 || removed[0] != "verify-worker-1" {
-		t.Fatalf("removed = %v, want [verify-worker-1]", removed)
+	// The holder of the first name, then the second name (SOH-996).
+	if len(removed) != 2 || removed[0] != "verify-worker-1" || len(runner.runs) != 2 || removed[1] != runner.runs[1].Name {
+		t.Fatalf("removed = %v, want verify-worker-1 and the second name", removed)
 	}
 }
 

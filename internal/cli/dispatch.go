@@ -226,7 +226,12 @@ func cmdDispatch(argv []string, ctx *core.Config, env platform.Env, cwd string) 
 	return cmdDispatchWithWake(argv, ctx, env, cwd)
 }
 
-type dispatchOptions struct{ noResend bool }
+type dispatchOptions struct {
+	noResend bool
+	// firstSend is the report of the closed task whose brief this dispatch
+	// sends again (reopen --redispatch).
+	firstSend string
+}
 
 // reviewGuardRecheckProbe is the send-boundary re-probe seam of the review
 // worktree guard: production re-runs the finding's probes bounded by the
@@ -399,7 +404,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// reads its roster row. An amendment has no open task to amend, and a
 		// missing brief is refused below with the worker still released.
 		if info, err := os.Stat(brief); !amend && err == nil && info.Mode().IsRegular() {
-			spawn.AdoptReleasedWorker("dispatch", "nothing was sent", newDispatchServices(env), core.StateDirPath(ctx, env, cwd), agent, ctx, env, cwd)
+			if overCap := spawn.AdoptReleasedWorker("dispatch", "nothing was sent", newDispatchServices(env), core.StateDirPath(ctx, env, cwd), agent, ctx, env, cwd); overCap != "" {
+				core.Warn(overCap, frictionLogPath, "dispatch")
+			}
 		}
 		dispatchLiveRunPreflight(agent, brief, ctx, env, cwd)
 	}
@@ -806,7 +813,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	guardOMPDispatchPolicy(rosterFields, role, at(3), agent, explicitRole, svc, env, cwd)
 	refuseReadOnlyEditBrief(briefRaw, brief, agent, kind, role, explicitRole, noWait, ctx, env, cwd, writer)
 	warnSecurityBrief(briefRaw, brief, agent, at(3), at(14), cwd, ctx, env)
-	warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, spawn.LiveWorkerEnv(env, kind, rosterFields))
+	if accountEnv, err := spawn.LiveWorkerAccount(env, kind, rosterFields); err == nil {
+		warnDispatchDisplay(briefRaw, kind, agent, at(13), sd, accountEnv)
+	}
 	// The report and the composed prompt follow the state dir only when the
 	// worker can reach it: a sandboxed worker writes inside its own cwd, so
 	// a sandboxed codex (approvals other than unsandboxed) with a non-empty
@@ -887,11 +896,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// the original brief's paths (SOH-585 review F1).
 	var findings dispatch.BriefLintResult
 	var amendmentBody string
+	send := ownedSend{amend: amend, resend: resend, briefSHA: sha256Hex(briefBytes), first: behavior.firstSend}
 	if amend {
 		amendmentBody = amendmentOriginalBrief(sd, taskreport.ReadTaskReportPointer(sd, agent))
 		findings = dispatch.BriefLintFindings(brief, ctx, env, dispatch.BriefLintOptions{ReadOnly: !core.RoleIsEdit(role, env, cwd), PathsOnly: true, WorkerCwd: workerCwd, OrchestratorCwd: cwd, InheritedWorktree: dispatch.DeclaredWorktree(amendmentBody), ExpandedBody: briefRaw})
 	} else {
-		lintOptions := dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, ctx, env)
+		lintOptions := dispatchLintOptions(briefRaw, workerCwd, cwd, sd, agent, role, send, ctx, env)
 		lintOptions.ExpandedBody = briefRaw
 		findings = dispatch.BriefLintFindings(brief, ctx, env, lintOptions)
 	}
@@ -950,12 +960,15 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if refusal := hardPrior.AmendRefusal(role, env, cwd); refusal != "" {
 			core.DieFriction("dispatch: --amend to '"+agent+"': "+refusal+"; nothing was sent", 2, frictionLogPath, "dispatch")
 		}
+		if warning := hardPrior.AmendWarning(role, env, cwd); warning != "" {
+			core.Warn("dispatch: --amend to '"+agent+"': "+warning, frictionLogPath, "dispatch")
+		}
 	}
 	if timeoutRaw == "" {
 		timeoutRaw = strconv.FormatInt(core.RoleTimeoutMs(role, ctx, env, cwd), 10)
 	}
 	if !amend {
-		warnOwnedOverlap(brief, role, agent, sd, ctx, env, cwd, workerCwd)
+		warnOwnedOverlap(brief, role, agent, sd, ctx, env, cwd, workerCwd, send)
 	}
 	core.StateDir(ctx, env, cwd)
 	now := platform.Now()
@@ -1095,7 +1108,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// brief's raw input bytes from the snapshot taken before the --compact
 	// phase, so nothing is written when a member already carries the brief;
 	// the normalized text still serves the prompt composition.
-	briefSHA := sha256Hex(briefBytes)
+	briefSHA := send.briefSHA
 	// SOH-534: the Class variants IDs of the correction brief as dispatched,
 	// parsed from the same snapshot as the brief digest so a later edit of
 	// the brief file cannot change what this attempt records. Only an edit
@@ -1305,8 +1318,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		composition.Prompt = strings.Replace(composition.Prompt, "# Amendment to your current brief\n\n", "# Amendment to your current brief\n\n"+amendmentRoleHeader(roleFile, role, agent, env), 1)
 	}
 	prompt := composition.Prompt
+	// One resolution serves the prompt and the sidecar of this dispatch.
+	inherited := inheritedOwned(briefRaw, workerCwd, cwd, sd, agent, send, priorPointer, ownedHeadings(ctx, env), env)
+	if inherited.unread && inherited.found && gittree.InheritsPrevious(briefRaw, ownedHeadings(ctx, env)...) {
+		core.Warn("dispatch: --resend could not read the record of an earlier send of this task; the inherited Owned files may include files of a later amendment; list the paths in the brief to be sure", frictionLogPath, "dispatch")
+	}
 	prompt = dispatchReferencePrompt(prompt, briefRaw, role, sd, report, env)
-	prompt = dispatch.OwnedReadingPrompt(dispatchPreviousPrompt(prompt, briefRaw), briefRaw, sd, agent, workerCwd, cwd, amend, priorPointer, ctx, env)
+	prompt = dispatch.OwnedReadingPrompt(dispatchPreviousPrompt(prompt, briefRaw), briefRaw, inherited.tree, inherited.paths, ctx, env)
 	if port := core.RosterE2EPort(cols); port != "" {
 		prompt += "\nUse E2E_PORT=" + port + " (already exported in your shell) for any local server or e2e run; never the project's default port.\n"
 	}
@@ -1570,6 +1588,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	transcriptCount := func(path, marker string) (int, bool) { return 0, false }
 	var copilotReceipt *transcript.CopilotReceipt
+	accountSvc := accountServices(svc, env, kind, rosterFields)
 	if checkOn && !hcMode && (kind == "claude" || kind == "pi" || kind == "copilot") {
 		if kind == "claude" {
 			transcriptCount = func(path, marker string) (int, bool) {
@@ -1583,7 +1602,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		var path string
 		switch kind {
 		case "claude":
-			path = accountServices(svc, env, kind, rosterFields).Legacy.ClaudeTranscriptPath(context.Background(), transport.Target{ID: agent}).Value
+			path = accountSvc.Legacy.ClaudeTranscriptPath(context.Background(), transport.Target{ID: agent}).Value
 		case "pi":
 			path = svc.Legacy.PiSessionPath(context.Background(), transport.Target{ID: agent}).Value
 		default:
@@ -1593,7 +1612,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			// spent leaves it unresolved, which cold-probes after the send.
 			if d, ok := copilotProbeBudget(); ok {
 				probeCtx, cancel := context.WithTimeout(context.Background(), d)
-				path = svc.Legacy.CopilotSessionPath(probeCtx, transport.Target{ID: agent}).Value
+				path = accountSvc.Legacy.CopilotSessionPath(probeCtx, transport.Target{ID: agent}).Value
 				cancel()
 			}
 		}
@@ -1698,10 +1717,10 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			defer cancel()
 			var accepted bool
 			if !transcriptArmed {
-				probe := svc.Legacy.CopilotReceiptProbe(probeCtx, transport.Target{ID: agent}, transcriptPathMarker(composed), transcriptPathMarker(report), copilotAttempt)
+				probe := accountSvc.Legacy.CopilotReceiptProbe(probeCtx, transport.Target{ID: agent}, transcriptPathMarker(composed), transcriptPathMarker(report), copilotAttempt)
 				accepted = probe.Valid && probe.Err == nil && probe.Value > 0
 			} else {
-				accepted = svc.Legacy.CopilotSessionPath(probeCtx, transport.Target{ID: agent}).Value == transcriptPath
+				accepted = accountSvc.Legacy.CopilotSessionPath(probeCtx, transport.Target{ID: agent}).Value == transcriptPath
 			}
 			// Re-check after the synchronous work (the growth read and the
 			// identity lookup ran in between): a positive whose result lands
@@ -1757,7 +1776,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			}
 		}
 	}
-	gitFields := dispatchCaptureGit(sidecar, briefRaw, workerCwd, cwd, sd, agent, role, ceiling, amend, priorPointer, env)
+	gitFields := dispatchCaptureGit(sidecar, briefRaw, workerCwd, cwd, sd, role, ceiling, amend, priorPointer, inherited, env)
 	warnSnapshotCap(gitFields)
 	defer func() { gittree.Preserve(sidecar, gitFields) }()
 	queuedHC := false
@@ -1897,7 +1916,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			// SOH-535: the idle wait moved the send boundary; re-probe before
 			// refreshing the baseline and retrying.
 			reviewGuardRecheck()
-			gitFields = dispatchGitFields(briefRaw, workerCwd, cwd, sd, agent, role, ceiling, false, priorPointer, env)
+			gitFields = dispatchGitFields(briefRaw, workerCwd, cwd, sd, role, ceiling, false, priorPointer, inherited, env)
 			warnSnapshotCap(gitFields)
 			if err := gittree.ReplaceBaseline(sidecar, gitFields); err != nil {
 				promptRep.Err = &transport.Failure{Kind: transport.FailureBusy, Message: "could not persist refreshed Git baseline; the send was not retried"}
@@ -2014,7 +2033,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// session after the worktree is removed. Best effort, like the sidecar
 	// write above: it never fails the dispatch.
 	if kind == "opencode" {
-		recordOpenCodeSession(sd, agent, at(6), at(7), env)
+		// An account that cannot be read records nothing: the caller's
+		// sessions are not the worker's.
+		if accountEnv, err := spawn.LiveWorkerAccount(env, kind, rosterFields); err == nil {
+			recordOpenCodeSession(sd, agent, at(6), at(7), accountEnv)
+		} else {
+			dropForeignOpenCodeSessionRecord(sd, agent, at(7))
+		}
 	}
 	// Only an accepted submission ends the failed-submission protection: a
 	// dispatch that stops before sending (a hooks review block, a restore)
@@ -2467,6 +2492,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 // nothing keeps an id recorded for this same generation; a record left by
 // an earlier generation of the name is removed instead, because release
 // --close would delete that worker's session. Only a failed write warns.
+// env is the environment of the worker's account.
 func recordOpenCodeSession(sd, agent, wdir, started string, env platform.Env) {
 	if wdir == "" {
 		return
@@ -4005,16 +4031,25 @@ func emitDispatchResultW(agent, role, kind, composed, report, taskReport, status
 	}
 }
 
-func warnOwnedOverlap(brief, role, agent, sd string, ctx *core.Config, env platform.Env, cwd, workerCwd string) {
+// ownedFilesOnly leaves out the items of a recorded list that are no path, as
+// "new tests": the record marks them with a NUL, which no path can hold.
+func ownedFilesOnly(items []string) []string {
+	return slices.DeleteFunc(slices.Clone(items), func(item string) bool { return strings.HasPrefix(item, "\x00") })
+}
+
+func warnOwnedOverlap(brief, role, agent, sd string, ctx *core.Config, env platform.Env, cwd, workerCwd string, sends ...ownedSend) {
 	aliases, _ := dispatch.ParseBriefLintAliases(core.Cfg(ctx, "brief_lint_aliases", "", env))
 	body, _ := platform.ReadTextFile(brief)
 	mineTree, _ := effectiveBriefTree(body, workerCwd)
 	mine := ownedPathsIn(body, aliases, mineTree, false)
-	if gittree.InheritsPrevious(body) {
-		if inherited, ok := dispatchPreviousOwned(sd, agent, mineTree, taskreport.ReadTaskReportPointer(sd, agent)); ok {
-			mine = append(mine, inherited...)
+	if gittree.InheritsPrevious(body, aliases["Owned files"]...) {
+		var send ownedSend
+		if len(sends) != 0 {
+			send = sends[0]
 		}
+		mine = append(mine, inheritedOwned(body, workerCwd, cwd, sd, agent, send, taskreport.ReadTaskReportPointer(sd, agent), aliases["Owned files"], env).paths...)
 	}
+	mine = ownedFilesOnly(mine)
 	if len(mine) == 0 {
 		return
 	}
@@ -4047,11 +4082,12 @@ func warnOwnedOverlap(brief, role, agent, sd string, ctx *core.Config, env platf
 			continue
 		}
 		theirs := ownedPathsIn(pendingBody, aliases, peerTree, false)
-		if gittree.InheritsPrevious(pendingBody) {
+		if gittree.InheritsPrevious(pendingBody, aliases["Owned files"]...) {
 			if resolved, ok := gittree.EffectiveOwned(gittree.Sidecar(sd, report), cols[0]); ok {
 				theirs = resolved
 			}
 		}
+		theirs = ownedFilesOnly(theirs)
 		for i, q := range theirs {
 			theirs[i] = ownedPathForOverlap(q, mineTree, goos)
 		}

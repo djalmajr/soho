@@ -50,6 +50,9 @@ type verifyCore struct {
 	// entry the verify child receives, because the child inherits the
 	// daemon's environment, not the wait's (SOH-694).
 	path string
+	// taken are the first names that another terminal still held when this
+	// run wanted them; removeTaken cleans them after the last line.
+	taken []string
 }
 
 // verifyCorePath resolves the Core path once per run: the ChildRunner comes
@@ -113,6 +116,14 @@ func verifyChildName(agent string, n int) string {
 	return "verify-" + hex.EncodeToString(sum[:])[:8]
 }
 
+// verifyRetryName is the second name of one item, for when another terminal
+// holds the first: verify- plus 8 hex digits of the SHA-256 of the item's
+// evidence prefix. The evidence folder belongs to this run alone.
+func verifyRetryName(prefix string) string {
+	sum := sha256.Sum256([]byte(prefix))
+	return "verify-" + hex.EncodeToString(sum[:])[:8]
+}
+
 // runVerifyItemCore runs one Verify: command as a child terminal of the
 // orchestrator (SOH-587 stage b2): the child runs `soho gate <prefix>
 // <bound> -- <program> [args…]` — the same executor as the b1 path — and the
@@ -130,20 +141,34 @@ func runVerifyItemCore(child *verifyCore, dir, logDir, agent string, n int, v br
 	if child.path != "" {
 		childEnv = map[string]string{"PATH": child.path}
 	}
-	rep := child.runner.RunChild(context.Background(), transport.ChildRun{
-		Name:          name,
-		Program:       child.launcher,
-		Args:          args,
-		Cwd:           dir,
-		Env:           childEnv,
-		NotifyCaller:  false,
-		OutliveCaller: false,
-		StateDir:      child.stateDir,
-	}, transport.Call{})
+	launch := func(name string) transport.Reply[string] {
+		return child.runner.RunChild(context.Background(), transport.ChildRun{
+			Name:          name,
+			Program:       child.launcher,
+			Args:          args,
+			Cwd:           dir,
+			Env:           childEnv,
+			NotifyCaller:  false,
+			OutliveCaller: false,
+			StateDir:      child.stateDir,
+		}, transport.Call{})
+	}
+	rep := launch(name)
+	// SOH-996: the child of a killed wait can still hold the name. It is
+	// removed when it is finished and ours, never killed, and the item
+	// launches once more under a name no other run has.
+	if rep.Err != nil && rep.Err.Kind == transport.FailureConflict {
+		if gone := child.runner.RemoveFinishedChild(context.Background(), name, transport.Call{}); gone.Err != nil || !gone.Value {
+			child.taken = append(child.taken, name)
+		}
+		name = verifyRetryName(prefix)
+		rep = launch(name)
+	}
 	// An unknown outcome means the request went out and the child may be
 	// running: the wait does not give up, it keeps polling the result like a
 	// normal launch and reports what the end shows. Every other RunChild
-	// failure — a name conflict, a validation — refuses the item at once.
+	// failure — a second name conflict, a validation — refuses the item at
+	// once.
 	unknown := rep.Err != nil && rep.Err.Kind == transport.FailureRunOutcomeUnknown
 	if rep.Err != nil && !unknown {
 		_ = child.runner.RemoveFinishedChild(context.Background(), name, transport.Call{})
@@ -166,7 +191,7 @@ func runVerifyItemCore(child *verifyCore, dir, logDir, agent string, n int, v br
 		}
 		// The bound expired — the item is not-run (timeout); the cleanup
 		// above closed the child through its address.
-		return verifyItem(v, "not-run", "timeout")
+		return verifyItem(v, "not-run", verifyTimeoutReason)
 	}
 	return compareGateOutcome(v, res, prefix)
 }
@@ -203,6 +228,15 @@ func cleanupVerifyChild(child *verifyCore, name, address string) {
 	if address != "" {
 		child.runtime.Close(context.Background(), transport.Target{ID: address}, transport.Call{})
 	}
+}
+
+// removeTaken removes the terminals that held a first name of this run and
+// finished since: one attempt each, so the run never waits for a live one.
+func (c *verifyCore) removeTaken() {
+	for _, name := range c.taken {
+		_ = c.runner.RemoveFinishedChild(context.Background(), name, transport.Call{})
+	}
+	c.taken = nil
 }
 
 // waitForVerifyResult polls the gate's result.json every 200ms until it

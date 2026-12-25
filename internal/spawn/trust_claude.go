@@ -34,8 +34,7 @@ const claudeTrustLoginShellNote = "; login_shell=on: a shell profile that sets "
 
 // claudeSentConfigDir is the config directory the native Core launch itself
 // sends to the worker: worker.env, then --env-from, then the launch profile,
-// then config_dir, unless --env-drop removes it. The caller's own variable is
-// not sent, so it does not count.
+// then config_dir, unless --env-drop removes it.
 func claudeSentConfigDir(o spawnOptions) string {
 	if envDropRemoves(o.envDrop, claudeConfigDirEnv, platform.Current()) {
 		return ""
@@ -44,20 +43,22 @@ func claudeSentConfigDir(o spawnOptions) string {
 }
 
 // claudeTrustDir is the directory of the .claude.json the worker reads, and
-// the note the success line carries when soho cannot be sure of it. The legacy
-// transport reads the variable from workerEnv; native Core reads only what the
-// launch sends and resolves a relative value from the worker's cwd.
+// the note the success line carries when soho cannot be sure of it. workerEnv
+// has the variable as the worker gets it, except with the login shell, where
+// only what the launch sends counts. Native Core resolves a relative value from
+// the worker's cwd.
 func claudeTrustDir(o spawnOptions, env, workerEnv platform.Env) (dir, note string) {
+	dir = workerEnv.Get(claudeConfigDirEnv)
 	if env.Get("SOHO_TRANSPORT") == "hc" {
-		dir = claudeSentConfigDir(o)
+		if o.loginShell != "" {
+			dir = claudeSentConfigDir(o)
+		}
 		if o.loginShell != "" && !envDropRemoves(o.envDrop, claudeConfigDirEnv, platform.Current()) {
 			note = o.loginShellSetting.NameKey(claudeTrustLoginShellNote)
 		}
 		if dir != "" && !filepath.IsAbs(dir) {
 			dir = filepath.Join(o.cwd, dir)
 		}
-	} else {
-		dir = workerEnv.Get(claudeConfigDirEnv)
 	}
 	if dir == "" {
 		dir = workerEnv.Get("HOME")
@@ -85,7 +86,10 @@ func seedClaudeTrustCwd(o spawnOptions, env platform.Env) {
 	}
 	configDir, note := claudeTrustDir(o, env, workerEnv)
 	if configDir == "" {
-		claudeTrustWarning(o.name, "cannot resolve configuration directory")
+		// Without HOME, soho itself uses the operating system's home. Nothing
+		// in this repository proves that claude does, and the seed writes to
+		// the user's file, so it is skipped.
+		claudeTrustWarning(o.name, "the worker has no HOME, and soho cannot confirm which .claude.json claude reads then")
 		return
 	}
 	file := filepath.Join(configDir, ".claude.json")

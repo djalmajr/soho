@@ -329,7 +329,7 @@ func TestSpawnLoginShellKindGrokProbeFollowsTheKey(t *testing.T) {
 			_, _, calls := spawnHcWithConn(t, f.bin, []string{"writer", "--model", "custom/x", "--effort", "xhigh"}, &ctx, f.env, f.cwd, conn)
 			probes := 0
 			for _, call := range calls {
-				if call.Argv[0] == "exec" {
+				if call.Argv[0] == "exec" && !hcAccountProbeCall(call.Argv) {
 					probes++
 				}
 			}
