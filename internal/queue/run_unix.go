@@ -157,9 +157,10 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 			return
 		}
 		// A lock, repository, worktree or alone blocker names the
-		// reason first; the holder fallback below covers the plain
-		// slot-full wait.
-		if len(pos.BlockedBy) > 0 {
+		// reason first. A plain slot-full wait (no free slot, or the
+		// free slots are taken by earlier jobs) falls through to
+		// the original holder line below, byte for byte.
+		if len(pos.BlockedBy) > 0 && !isSlotFullReason(pos.BlockedBy[0]) {
 			holderKey := "blocked|" + pos.BlockedBy[0]
 			holderText := compactBlockedBy(pos.BlockedBy[0])
 			waiting := pos.Waiting

@@ -179,13 +179,26 @@ func (t ticketJSON) toTicket(name, dir string) Ticket {
 		Identity: t.Identity,
 		Label:    t.Label,
 		Project:  t.Project,
-		Locks:    append([]string(nil), t.Locks...),
+		Locks:    sanitizeLocks(t.Locks),
 		Alone:    t.Alone,
 		Parallel: t.Parallel,
 		Repo:     t.Repo,
 		Worktree: t.Worktree,
 		dir:      dir,
 	}
+}
+
+// sanitizeLocks re-checks lock names decoded from a record: an
+// invalid name (control characters, wrong shape) is left out and
+// the rest of the record goes on counting.
+func sanitizeLocks(locks []string) []string {
+	var out []string
+	for _, name := range locks {
+		if ValidateLock(name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func ticketFromTicket(t Ticket) ticketJSON {

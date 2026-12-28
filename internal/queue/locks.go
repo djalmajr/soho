@@ -61,7 +61,12 @@ type EnqueueSpec struct {
 // worktree (checkout root) for cwd, reading .git only — no child
 // process. A mutation copy belongs to the repository of its
 // .soho-origin marker and is a worktree of its own. A folder with no
-// Git is a repository and worktree of its own (itself).
+// Git is a repository and worktree of its own (itself). Identities
+// are `<dev>:<ino>` from os.Stat (which follows links), so case
+// spellings, symlinks and Unicode forms of one folder give one
+// answer; when a folder cannot be read, its resolved path is the
+// identity as a last resort. Tickets of an older version keep their
+// text identity and never match a dev:ino identity by accident.
 func ResolveIdentity(cwd string) (repo, worktree string) {
 	abs, err := filepath.Abs(cwd)
 	if err != nil {
@@ -72,7 +77,7 @@ func ResolveIdentity(cwd string) (repo, worktree string) {
 	// naming project= attributes the copy to that repository.
 	for dir := abs; ; dir = filepath.Dir(dir) {
 		if project := readOriginProject(dir + ".soho-origin"); project != "" {
-			return canonicalPath(project), canonicalPath(dir)
+			return identityOrPath(project), identityOrPath(dir)
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -84,7 +89,7 @@ func ResolveIdentity(cwd string) (repo, worktree string) {
 		info, err := os.Lstat(gitPath)
 		if err == nil {
 			if info.IsDir() {
-				return canonicalPath(gitPath), canonicalPath(dir)
+				return identityOrPath(gitPath), identityOrPath(dir)
 			}
 			if info.Mode().IsRegular() {
 				if gitdir := readGitdirFile(gitPath); gitdir != "" {
@@ -92,7 +97,7 @@ func ResolveIdentity(cwd string) (repo, worktree string) {
 					if commondir, ok := readCommondir(gitdir); ok && commondir != "" {
 						common = commondir
 					}
-					return canonicalPath(common), canonicalPath(dir)
+					return identityOrPath(common), identityOrPath(dir)
 				}
 			}
 		}
@@ -101,7 +106,16 @@ func ResolveIdentity(cwd string) (repo, worktree string) {
 			break
 		}
 	}
-	return abs, abs
+	return identityOrPath(abs), identityOrPath(abs)
+}
+
+// identityOrPath returns the dev:ino identity of path, or its
+// resolved path when the folder cannot be read.
+func identityOrPath(path string) string {
+	if id := fileIdentity(path); id != "" {
+		return id
+	}
+	return canonicalPath(path)
 }
 
 func canonicalPath(p string) string {
@@ -325,6 +339,14 @@ func sinceSuffix(t time.Time) string {
 		return ""
 	}
 	return " since " + t.Local().Format("15:04")
+}
+
+// isSlotFullReason reports a plain slot-full blocked reason (no free
+// slot, or the free slots are taken by earlier jobs): the queue run
+// waiting line renders those with the original holder text instead
+// of the compact blocked-by form.
+func isSlotFullReason(reason string) bool {
+	return strings.HasPrefix(reason, "waiting for slot") || reason == "waiting for a free slot"
 }
 
 // compactBlockedBy renders a waiting-for reason for the queue run

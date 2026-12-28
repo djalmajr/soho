@@ -7,11 +7,15 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"regexp"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
 	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil"
 )
 
 func enqueueSpec(t *testing.T, o Options, label string, spec EnqueueSpec) *Ticket {
@@ -409,7 +413,7 @@ func runGit(t *testing.T, dir string, args ...string) {
 	t.Helper()
 	cmd := exec.Command("git", args...)
 	cmd.Dir = dir
-	cmd.Env = append(os.Environ(), "GIT_AUTHOR_NAME=A", "GIT_AUTHOR_EMAIL=a@b.c", "GIT_COMMITTER_NAME=A", "GIT_COMMITTER_EMAIL=a@b.c")
+	cmd.Env = append(testutil.HermeticGitEnv(testutil.CleanEnv(t)), "GIT_AUTHOR_NAME=A", "GIT_AUTHOR_EMAIL=a@b.c", "GIT_COMMITTER_NAME=A", "GIT_COMMITTER_EMAIL=a@b.c")
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("git %v in %s: %v\n%s", args, dir, err, out)
 	}
@@ -421,8 +425,8 @@ func TestResolveIdentityNonGitAndGit(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo, wt := ResolveIdentity(plain)
-	if repo != plain || wt != plain {
-		t.Fatalf("non-git identity = %q %q, want %q", repo, wt, plain)
+	if repo != fileIdentity(plain) || wt != fileIdentity(plain) {
+		t.Fatalf("non-git identity = %q %q, want dev:ino %q", repo, wt, fileIdentity(plain))
 	}
 	root := t.TempDir()
 	runGit(t, root, "init", "-q")
@@ -432,11 +436,11 @@ func TestResolveIdentityNonGitAndGit(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo, wt = ResolveIdentity(sub)
-	if wt != canonicalPath(root) {
-		t.Fatalf("worktree = %q, want %q", wt, canonicalPath(root))
+	if wt != fileIdentity(root) {
+		t.Fatalf("worktree = %q, want dev:ino %q", wt, fileIdentity(root))
 	}
-	if repo != canonicalPath(filepath.Join(root, ".git")) {
-		t.Fatalf("repo = %q, want %q", repo, canonicalPath(filepath.Join(root, ".git")))
+	if repo != fileIdentity(filepath.Join(root, ".git")) {
+		t.Fatalf("repo = %q, want dev:ino %q", repo, fileIdentity(filepath.Join(root, ".git")))
 	}
 }
 
@@ -451,8 +455,8 @@ func TestResolveIdentityLinkedWorktree(t *testing.T) {
 	if repo1 != repo2 {
 		t.Fatalf("linked worktree repo = %q, want main repo %q", repo2, repo1)
 	}
-	if wt1 == wt2 || wt2 != canonicalPath(wtPath) {
-		t.Fatalf("linked worktree = %q (main %q), want %q", wt2, wt1, canonicalPath(wtPath))
+	if wt1 == wt2 || wt2 != fileIdentity(wtPath) {
+		t.Fatalf("linked worktree = %q (main %q), want dev:ino %q", wt2, wt1, fileIdentity(wtPath))
 	}
 }
 
@@ -469,8 +473,8 @@ func TestResolveIdentitySubmodule(t *testing.T) {
 	if modRepo == superRepo {
 		t.Fatalf("submodule repo = %q, want its own, not the superproject %q", modRepo, superRepo)
 	}
-	if modWt != canonicalPath(filepath.Join(root, "submod")) {
-		t.Fatalf("submodule worktree = %q, want %q", modWt, canonicalPath(filepath.Join(root, "submod")))
+	if modWt != fileIdentity(filepath.Join(root, "submod")) {
+		t.Fatalf("submodule worktree = %q, want dev:ino %q", modWt, fileIdentity(filepath.Join(root, "submod")))
 	}
 }
 
@@ -484,9 +488,119 @@ func TestResolveIdentityMutationCopy(t *testing.T) {
 		t.Fatal(err)
 	}
 	repo, wt := ResolveIdentity(filepath.Join(copyRoot, "sub"))
-	if repo != "/some/.git" || wt != canonicalPath(copyRoot) {
-		t.Fatalf("mutation copy identity = %q %q, want /some/.git %q", repo, wt, canonicalPath(copyRoot))
+	if repo != "/some/.git" || wt != fileIdentity(copyRoot) {
+		t.Fatalf("mutation copy identity = %q %q, want /some/.git (project folder gone: path fallback) and dev:ino %q", repo, wt, fileIdentity(copyRoot))
 	}
+}
+
+func TestIdentityCaseAndSymlinkOneFolder(t *testing.T) {
+	base := t.TempDir()
+	plain := filepath.Join(base, "RealRepo")
+	if err := os.MkdirAll(plain, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(base, "link")
+	if err := os.Symlink(plain, link); err != nil {
+		t.Fatal(err)
+	}
+	repoReal, wtReal := ResolveIdentity(plain)
+	repoLink, wtLink := ResolveIdentity(link)
+	if repoReal != repoLink || wtReal != wtLink {
+		t.Fatalf("symlink identity = %q/%q, want same as %q/%q", repoLink, wtLink, repoReal, wtReal)
+	}
+	if _, err := os.Stat(filepath.Join(base, "REALREPO")); err == nil {
+		// Case-insensitive volume: the upper-case spelling is the
+		// same folder and must give the same identity.
+		repoUpper, wtUpper := ResolveIdentity(filepath.Join(base, "REALREPO"))
+		if repoUpper != repoReal || wtUpper != wtReal {
+			t.Fatalf("case identity = %q/%q, want same as %q/%q", repoUpper, wtUpper, repoReal, wtReal)
+		}
+	} // else: case-sensitive disk, the case variant is another folder.
+
+	// Same through Git: a symlinked checkout root is one worktree.
+	runGit(t, plain, "init", "-q")
+	runGit(t, plain, "commit", "-q", "--allow-empty", "-m", "init")
+	repoReal, wtReal = ResolveIdentity(plain)
+	repoLink, wtLink = ResolveIdentity(link)
+	if repoReal != repoLink || wtReal != wtLink {
+		t.Fatalf("git symlink identity = %q/%q, want same as %q/%q", repoLink, wtLink, repoReal, wtReal)
+	}
+	if _, err := os.Stat(filepath.Join(base, "REALREPO")); err == nil {
+		repoUpper, wtUpper := ResolveIdentity(filepath.Join(base, "REALREPO"))
+		if repoUpper != repoReal || wtUpper != wtReal {
+			t.Fatalf("git case identity = %q/%q, want same as %q/%q", repoUpper, wtUpper, repoReal, wtReal)
+		}
+	}
+	// A text (older-version) identity never matches a dev:ino one.
+	qdir, _ := queueDir(t)
+	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	old := enqueueSpec(t, o, "old-text", EnqueueSpec{Repo: "/some/.git", Worktree: "/some"})
+	newID := enqueueSpec(t, o, "new-id", EnqueueSpec{Repo: repoReal, Worktree: wtReal})
+	h1 := mustAcquire(t, o, old)
+	h2 := mustAcquire(t, o, newID) // no conflict across identity forms
+	_ = h1.Release()
+	_ = h2.Release()
+}
+
+func TestIdentityRemovedFolderKeepsIdentity(t *testing.T) {
+	dir := filepath.Join(t.TempDir(), "gone")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	repo, wt := ResolveIdentity(dir)
+	if repo == "" || wt == "" {
+		t.Fatalf("identity of existing folder = %q %q", repo, wt)
+	}
+	if err := os.RemoveAll(dir); err != nil {
+		t.Fatal(err)
+	}
+	repo2, wt2 := ResolveIdentity(dir)
+	if repo2 == "" || wt2 == "" {
+		t.Fatalf("removed folder identity = %q %q, want path fallback", repo2, wt2)
+	}
+	// The enqueued identity survives removal: two tickets carrying
+	// the stored identity still conflict with each other.
+	qdir, _ := queueDir(t)
+	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	a := enqueueSpec(t, o, "a", EnqueueSpec{Repo: repo, Worktree: wt})
+	b := enqueueSpec(t, o, "b", EnqueueSpec{Repo: repo, Worktree: wt})
+	ha := mustAcquire(t, o, a)
+	mustNotAcquire(t, o, b)
+	_ = ha.Release()
+}
+
+func TestRetiredSlotStillBlocksLock(t *testing.T) {
+	qdir, _ := queueDir(t)
+	o3 := Options{Dir: qdir, Slots: 3, Env: platform.EnvFromOS()}
+	h0 := mustAcquire(t, o3, enqueueSpec(t, o3, "slot0", EnqueueSpec{}))
+	h1 := mustAcquire(t, o3, enqueueSpec(t, o3, "slot1", EnqueueSpec{}))
+	screen := mustAcquire(t, o3, enqueueSpec(t, o3, "screen-holder", EnqueueSpec{Locks: []string{"screen"}}))
+	if screen.Slot != 2 {
+		t.Fatalf("screen holder slot = %d, want 2", screen.Slot)
+	}
+	// Free the configured slots; slot 2 stays held.
+	_ = h0.Release()
+	_ = h1.Release()
+	// Shrink: only slot 0 is configured now. The retired slot 2 is
+	// never granted, but its lock still blocks a screen waiter,
+	// and a job without the lock starts on slot 0.
+	o1 := Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}
+	waiter := enqueueSpec(t, o1, "screen-waiter", EnqueueSpec{Locks: []string{"screen"}})
+	mustNotAcquire(t, o1, waiter)
+	plain := mustAcquire(t, o1, enqueueSpec(t, o1, "plain", EnqueueSpec{}))
+	if plain.Slot != 0 {
+		t.Fatalf("plain job slot = %d, want configured slot 0", plain.Slot)
+	}
+	_ = plain.Release()
+	// Status with the shrunk count shows the retired holder.
+	var out, errBuf strings.Builder
+	if code := Status([]string{"status", "--json"}, RunConfig{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}, &out, &errBuf); code != 0 {
+		t.Fatalf("status code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"slot":2`) || !strings.Contains(out.String(), `"locks":["screen"]`) {
+		t.Fatalf("status after shrink = %s, want retired slot 2 holder with screen", out.String())
+	}
+	_ = screen.Release()
 }
 
 func TestLockRunWaitingLineNamesLock(t *testing.T) {
@@ -552,5 +666,163 @@ func TestLockStatusJSONAndText(t *testing.T) {
 	text := out.String()
 	if !strings.Contains(text, "screen") || !strings.Contains(text, `waiting for lock screen, held by "web: e2e"`) {
 		t.Fatalf("status text = %q", text)
+	}
+}
+
+func TestRetiredSlotFileAboveLimitAndSymlink(t *testing.T) {
+	qdir, _ := queueDir(t)
+	o := Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}
+	// A held lock file far above the configured count is shown
+	// while held and never granted, but does not block an
+	// unrelated job on slot 0.
+	high := slotLockPath(qdir, 999)
+	f, err := os.OpenFile(high, os.O_RDWR|os.O_CREATE, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); _ = f.Close() }()
+	snap, err := Read(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	found := false
+	for _, h := range snap.Holders {
+		if h.Slot == 999 && h.Held {
+			found = true
+		}
+	}
+	if !found {
+		t.Fatalf("holders = %+v, want held slot 999", snap.Holders)
+	}
+	h := mustAcquire(t, o, enqueueSpec(t, o, "plain", EnqueueSpec{}))
+	if h.Slot != 0 {
+		t.Fatalf("plain slot = %d, want 0", h.Slot)
+	}
+	_ = h.Release()
+	// A symlinked slot file is not a holder.
+	link := slotLockPath(qdir, 5)
+	if err := os.Symlink(high, link); err != nil {
+		t.Fatal(err)
+	}
+	snap, err = Read(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, h := range snap.Holders {
+		if h.Slot == 5 {
+			t.Fatalf("symlinked slot 5 surfaced as holder: %+v", h)
+		}
+	}
+}
+
+func TestRunWaitingLineSlotFullOldText(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	pidFile := filepath.Join(p, "holder.pid")
+	holder := startQueueRun(t, p, qdir, 1,
+		append([]string{"run", "--label", "holder"}, append([]string{"--"}, payloadArgv("sleep", pidFile)...)...)...)
+	_ = waitFile(t, pidFile)
+	waiter := startQueueRun(t, p, qdir, 1,
+		append([]string{"run", "--label", "waiter"}, append([]string{"--"}, payloadArgv("exit", "0")...)...)...)
+	_ = waitForWaiting(t, Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}, "waiter")
+	time.Sleep(400 * time.Millisecond)
+	snap, err := Read(Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()})
+	if err != nil || len(snap.Holders) != 1 || !snap.Holders[0].Held {
+		t.Fatalf("snapshot holders = %+v err=%v", snap.Holders, err)
+	}
+	want := regexp.MustCompile(`^soho queue: \d{2}:\d{2}:\d{2} waiting: position 1 of 1; slot held by holder \(` +
+		regexp.QuoteMeta(canonicalPath(p)) + `, pid ` + strconv.Itoa(holder.cmd.Process.Pid) + `\) since ` +
+		snap.Holders[0].Since.Local().Format("15:04") + `$`)
+	for _, line := range strings.Split(waiter.stderr(), "\n") {
+		if want.MatchString(line) {
+			killPayloadPid(t, pidFile)
+			if code := holder.waitCode(t); code != 137 {
+				t.Fatalf("holder = %d (stderr=%q), want 137", code, holder.stderr())
+			}
+			if code := waiter.waitCode(t); code != 0 {
+				t.Fatalf("waiter = %d (stderr=%q)", code, waiter.stderr())
+			}
+			return
+		}
+	}
+	t.Fatalf("waiter stderr = %q, want a whole old slot-full line for pid %d since %s",
+		waiter.stderr(), holder.cmd.Process.Pid, snap.Holders[0].Since.Local().Format("15:04"))
+}
+
+func TestReadableRecordIgnoresStaleSlotMetaLocks(t *testing.T) {
+	qdir, _ := queueDir(t)
+	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	first := mustAcquire(t, o, enqueueSpec(t, o, "first-screen", EnqueueSpec{Locks: []string{"screen"}}))
+	if err := first.Release(); err != nil { // lock-file meta keeps screen
+		t.Fatal(err)
+	}
+	// Hold slot 0 manually (its lock file still carries the stale
+	// screen meta) while a readable holder record with no locks
+	// says the holder asks for nothing. The record must win.
+	f, err := os.OpenFile(slotLockPath(qdir, 0), os.O_RDWR, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); _ = f.Close() }()
+	if err := writeHolderRecord(qdir, 0, Ticket{
+		Priority: PriorityNormal, Arrival: time.Now().UTC().Add(-time.Minute), PID: os.Getpid(),
+		Label: "second-plain", Project: "proj",
+	}, time.Now().UTC().Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := Read(o)
+	if err != nil || len(snap.Holders) < 1 || !snap.Holders[0].Held {
+		t.Fatalf("holders = %+v err=%v", snap.Holders, err)
+	}
+	if len(snap.Holders[0].Ticket.Locks) != 0 {
+		t.Fatalf("holder locks = %v, want none (readable record beats stale lock-file meta)", snap.Holders[0].Ticket.Locks)
+	}
+	third := mustAcquire(t, o, enqueueSpec(t, o, "third-screen", EnqueueSpec{Locks: []string{"screen"}}))
+	_ = third.Release()
+}
+
+func TestRecordLockNamesRevalidated(t *testing.T) {
+	qdir, _ := queueDir(t)
+	o := Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}
+	now := time.Now().UTC()
+	if err := writeHolderRecord(qdir, 0, Ticket{
+		Priority: PriorityNormal, Arrival: now.Add(-time.Minute), PID: os.Getpid(),
+		Label: "holder", Project: "proj",
+		Locks: []string{"screen", "bad\nname", "UPPER", "ok-1", "with space"},
+	}, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	snap, err := Read(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	got := snap.Holders[0].Ticket.Locks
+	if len(got) != 2 || got[0] != "screen" || got[1] != "ok-1" {
+		t.Fatalf("holder locks after revalidation = %q, want [screen ok-1]", got)
+	}
+	// The same applies to a waiting ticket record.
+	writeTicketFile(t, qdir, Ticket{
+		Priority: PriorityNormal, Arrival: now, PID: os.Getpid(),
+		Label: "waiter", Project: "proj", Locks: []string{"good", "bad\ttab"},
+	})
+	snap, err = Read(o)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(snap.Waiting) != 1 || len(snap.Waiting[0].Locks) != 1 || snap.Waiting[0].Locks[0] != "good" {
+		t.Fatalf("waiting locks after revalidation = %+v, want [good]", snap.Waiting)
+	}
+	var out, errBuf strings.Builder
+	if code := Status([]string{"status"}, RunConfig{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}, &out, &errBuf); code != 0 {
+		t.Fatalf("status code=%d err=%q", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "bad") {
+		t.Fatalf("status text leaks an invalid lock name: %q", out.String())
 	}
 }

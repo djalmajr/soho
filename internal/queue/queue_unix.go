@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -379,6 +380,36 @@ func parseTicketName(name string) (Priority, int64, int, bool) {
 		return 0, 0, 0, false
 	}
 	return Priority(prio), ns, pid, true
+}
+
+// slotNumbers lists the slot numbers that have a `<n>.lock` file in
+// slotsDir, in ascending order. It is the filesystem-driven bound
+// for retired slots: a slot whose number is at or above the
+// configured queue_slots still counts while its lock is held.
+func slotNumbers(dir string) []int {
+	entries, err := os.ReadDir(slotsDir(dir))
+	if err != nil {
+		return nil
+	}
+	var out []int
+	seen := map[int]bool{}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSuffix(name, ".lock"))
+		if err != nil || n < 0 || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
 }
 
 // scanWaiting reads matching ticket files in waiting/, ignoring foreign,
@@ -763,6 +794,18 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 			busy = append(busy, Holder{Slot: n, Ticket: ht, Since: hs, MaxHold: hm, Held: true})
 		}
 	}
+	// Retired slots (number at or above the configured count, left
+	// by a lowered queue_slots) are never granted, but a held one
+	// still counts as busy with all its names.
+	for _, n := range slotNumbers(r.dir) {
+		if n < r.slots {
+			continue
+		}
+		if probeSlotHeld(r.dir, n) {
+			ht, hs, hm := holderInfo(r.dir, n, true)
+			busy = append(busy, Holder{Slot: n, Ticket: ht, Since: hs, MaxHold: hm, Held: true})
+		}
+	}
 	firstGrantable, _ := evaluateGrant(ordered, busy, len(free))
 	if rank != firstGrantable {
 		// Blocked by a holder, an earlier claim, or an earlier
@@ -981,6 +1024,15 @@ func Read(o Options) (Snapshot, error) {
 		ticket, since, maxHold := holderInfo(r.dir, n, held)
 		holders = append(holders, Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: held})
 	}
+	for _, n := range slotNumbers(r.dir) {
+		if n < r.slots {
+			continue
+		}
+		if held := probeSlotHeld(r.dir, n); held {
+			ticket, since, maxHold := holderInfo(r.dir, n, true)
+			holders = append(holders, Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: true})
+		}
+	}
 	return Snapshot{Holders: holders, Waiting: ordered}, nil
 }
 
@@ -1028,6 +1080,15 @@ func ReadOnly(o Options) (Snapshot, error) {
 		held := probeSlotHeldReadOnly(r.dir, n)
 		ticket, since, maxHold := holderInfo(r.dir, n, held)
 		holders[n] = Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: held}
+	}
+	for _, n := range slotNumbers(r.dir) {
+		if n < r.slots {
+			continue
+		}
+		if held := probeSlotHeldReadOnly(r.dir, n); held {
+			ticket, since, maxHold := holderInfo(r.dir, n, true)
+			holders = append(holders, Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: true})
+		}
 	}
 	if ordered == nil {
 		ordered = []Ticket{}
