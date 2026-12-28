@@ -3,8 +3,10 @@ package once
 import (
 	"encoding/json"
 	"io"
+	"os"
 	"strings"
 	"sync"
+	"time"
 
 	"github.com/djalmajr/soho/internal/gotest"
 )
@@ -78,52 +80,152 @@ func (d *teeDetector) noTest() bool {
 
 const teeLineKeep = 8192
 
+// teePumpTracker records which pumps are inside a Write and which
+// have finished, for the shared end-of-wait: the 2 seconds count
+// only while no pump is in a write.
+type teePumpTracker struct {
+	mu      sync.Mutex
+	writing int
+	done    int
+	changed chan struct{} // notified on every state change
+}
+
+func newTeePumpTracker() *teePumpTracker {
+	return &teePumpTracker{changed: make(chan struct{}, 8)}
+}
+
+func (t *teePumpTracker) poke() {
+	select {
+	case t.changed <- struct{}{}:
+	default:
+	}
+}
+
+func (t *teePumpTracker) writeStart() {
+	t.mu.Lock()
+	t.writing++
+	t.mu.Unlock()
+	t.poke()
+}
+
+func (t *teePumpTracker) writeEnd() {
+	t.mu.Lock()
+	t.writing--
+	t.mu.Unlock()
+	t.poke()
+}
+
+func (t *teePumpTracker) markDone() {
+	t.mu.Lock()
+	t.done++
+	t.mu.Unlock()
+	t.poke()
+}
+
+func (t *teePumpTracker) snapshot() (writing, done int) {
+	t.mu.Lock()
+	defer t.mu.Unlock()
+	return t.writing, t.done
+}
+
 // pumpTee copies r to w as it arrives, feeding complete lines to d.
 // A line longer than teeLineKeep keeps only its first bytes for the
-// detection; every byte is forwarded. activity, when set, is called
-// on each chunk that arrives, before it is written. Read returns as
-// soon as any byte is available, so a stream with no newline yet
-// still forwards (and resets the caller's idle clock).
-func pumpTee(r io.Reader, w io.Writer, d *teeDetector, activity func()) {
+// detection; every byte is forwarded. The tracker marks the write
+// phase around each Write.
+// Read returns as soon as any byte is available, so a stream with
+// no newline yet still forwards.
+func pumpTee(r io.Reader, w io.Writer, d *teeDetector, tracker *teePumpTracker) {
 	buf := make([]byte, 4096)
 	kept := make([]byte, 0, 1024)
+	keep := func(part []byte) {
+		if room := teeLineKeep - len(kept); len(part) > room {
+			part = part[:room]
+		}
+		kept = append(kept, part...)
+	}
 	for {
 		n, err := r.Read(buf)
 		if n > 0 {
-			if activity != nil {
-				activity()
+			if tracker != nil {
+				tracker.writeStart()
 			}
 			_, _ = w.Write(buf[:n])
+			if tracker != nil {
+				tracker.writeEnd()
+			}
 			rest := buf[:n]
 			for {
 				i := indexByte(rest, '\n')
 				if i < 0 {
 					break
 				}
-				if len(kept) < teeLineKeep {
-					if room := teeLineKeep - len(kept); i+1 > room {
-						kept = append(kept, rest[:room]...)
-					} else {
-						kept = append(kept, rest[:i+1]...)
-					}
-				}
+				keep(rest[:i+1])
 				d.feed(string(kept))
 				kept = kept[:0]
 				rest = rest[i+1:]
 			}
-			if len(rest) > 0 && len(kept) < teeLineKeep {
-				if room := teeLineKeep - len(kept); len(rest) > room {
-					kept = append(kept, rest[:room]...)
-				} else {
-					kept = append(kept, rest...)
-				}
-			}
+			keep(rest)
 		}
 		if err != nil {
 			if len(kept) > 0 {
 				d.feed(string(kept))
 			}
 			return
+		}
+	}
+}
+
+// waitTeePumps is the one end-of-wait for both systems, called
+// after the command has ended. The 2 seconds count only while no
+// pump is inside a write: a blocked write stops the clock, and the
+// clock starts again from zero when that write ends. The reads are
+// closed only when no write is in progress. A signal on signaled
+// (nil on Windows), already forwarded to the group, ends the wait at
+// once: onSignal closes the reads and its return value is the exit
+// code. It
+// returns (0, false) when the pumps drained or the idle bound
+// closed the reads, and (code, true) when a signal ended the wait.
+func waitTeePumps(tracker *teePumpTracker, pumpDone <-chan struct{}, signaled <-chan os.Signal, closeReads func(), onSignal func(os.Signal) int) (int, bool) {
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		writing, done := tracker.snapshot()
+		if done >= 2 {
+			return 0, false
+		}
+		if writing > 0 {
+			select {
+			case <-pumpDone:
+				tracker.markDone()
+			case s := <-signaled:
+				return onSignal(s), true
+			case <-tracker.changed:
+				deadline = time.Now().Add(2 * time.Second)
+			}
+			continue
+		}
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
+			closeReads()
+			for func() bool { _, d := tracker.snapshot(); return d < 2 }() {
+				<-pumpDone
+				tracker.markDone()
+			}
+			return 0, false
+		}
+		select {
+		case <-pumpDone:
+			tracker.markDone()
+		case s := <-signaled:
+			return onSignal(s), true
+		case <-tracker.changed:
+			deadline = time.Now().Add(2 * time.Second)
+		case <-time.After(remaining):
+			closeReads()
+			for func() bool { _, d := tracker.snapshot(); return d < 2 }() {
+				<-pumpDone
+				tracker.markDone()
+			}
+			return 0, false
 		}
 	}
 }

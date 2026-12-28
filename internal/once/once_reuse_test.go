@@ -435,3 +435,133 @@ func TestOnceTeeTricklingDescendant(t *testing.T) {
 		t.Fatalf("returned in %v, before the descendant finished", time.Since(start))
 	}
 }
+
+// pausedWriter blocks its first Write, as a full pipe with a paused
+// reader does.
+type pausedWriter struct {
+	data  []byte
+	pause time.Duration
+	done  bool
+}
+
+func (w *pausedWriter) Write(p []byte) (int, error) {
+	if !w.done {
+		w.done = true
+		time.Sleep(w.pause)
+	}
+	w.data = append(w.data, p...)
+	return len(p), nil
+}
+
+// TestOnceTeeBlockedWriteFitsPipe: output that fits in the pipe, so
+// the command ends while the write is blocked; every byte arrives
+// (E8).
+func TestOnceTeeBlockedWriteFitsPipe(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script")
+	}
+	repo := initRepo(t)
+	script := filepath.Join(t.TempDir(), "mid.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nhead -c 40000 /dev/zero | tr '\\0' 'a'\nprintf 'ok  \\texample/x\\t0.01s\\n'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": filepath.Join(t.TempDir(), "state"), "PATH": testutil.HostPath()}
+	for _, pause := range []time.Duration{0, 3 * time.Second} {
+		var errOut bytes.Buffer
+		w := &pausedWriter{pause: pause}
+		code := Run(Options{Env: env, Cwd: repo, Stdout: w, Stderr: &errOut, Argv: []string{script, "test", "./x/", "-run", "TestA"}, AllowWrite: true, MaxAgeDays: DefaultMaxAgeDays, Again: "probe"})
+		if code != 0 || len(w.data) < 40000 {
+			t.Errorf("pause=%v code=%d bytes=%d err=%q, want 0 and at least 40000", pause, code, len(w.data), errOut.String())
+		}
+	}
+}
+
+// TestOnceTeeBlockedWriteNoTestAtEnd: the lost part holds the
+// `no tests to run` line, and the run is not recorded (E9).
+func TestOnceTeeBlockedWriteNoTestAtEnd(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script")
+	}
+	repo := initRepo(t)
+	state := filepath.Join(t.TempDir(), "state")
+	script := filepath.Join(t.TempDir(), "mid.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nhead -c 40000 /dev/zero | tr '\\0' 'a'\nprintf '\\nok  \\texample/x\\t0.01s [no tests to run]\\n'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": state, "PATH": testutil.HostPath()}
+	w := &pausedWriter{pause: 3 * time.Second}
+	var errOut bytes.Buffer
+	code := Run(Options{Env: env, Cwd: repo, Stdout: w, Stderr: &errOut, Argv: []string{script, "test", "./x/", "-run", "Nothing"}, AllowWrite: true, MaxAgeDays: DefaultMaxAgeDays, Again: "probe"})
+	if code != 0 || !strings.Contains(errOut.String(), "soho once: no test ran; not recorded") {
+		t.Fatalf("code=%d err=%q, want the no-test line", code, errOut.String())
+	}
+	if rec, _ := LookupReuse(Options{Env: env, Cwd: repo, Argv: []string{script, "test", "./x/", "-run", "Nothing"}, MaxAgeDays: DefaultMaxAgeDays}); rec != nil {
+		t.Fatalf("recorded a no-test run: %v", rec)
+	}
+}
+
+// TestOnceTeeBlockedWriteOnStderr: the blocked write is on stderr
+// and the stdout output is quiet (D1.1).
+func TestOnceTeeBlockedWriteOnStderr(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script")
+	}
+	repo := initRepo(t)
+	script := filepath.Join(t.TempDir(), "err.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nhead -c 40000 /dev/zero | tr '\\0' 'e' >&2\nprintf 'ok  \\texample/x\\t0.01s\\n'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": filepath.Join(t.TempDir(), "state"), "PATH": testutil.HostPath()}
+	var out bytes.Buffer
+	w := &pausedWriter{pause: 3 * time.Second}
+	code := Run(Options{Env: env, Cwd: repo, Stdout: &out, Stderr: w, Argv: []string{script, "test", "./x/", "-run", "TestA"}, AllowWrite: true, MaxAgeDays: DefaultMaxAgeDays, Again: "probe"})
+	if code != 0 || len(w.data) < 40000 || !strings.Contains(out.String(), "ok") {
+		t.Fatalf("code=%d stderr bytes=%d stdout=%q, want 0, at least 40000 and ok", code, len(w.data), out.String())
+	}
+}
+
+// TestOnceTeeQuietDescendantTwoSeconds: a descendant that is quiet
+// and keeps the output open holds the call back for 2 seconds and
+// no more (E11).
+func TestOnceTeeQuietDescendantTwoSeconds(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script")
+	}
+	repo := initRepo(t)
+	script := filepath.Join(t.TempDir(), "quiet.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n(sleep 30) &\nprintf 'ok  \\texample/x\\t0.01s\\n'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": filepath.Join(t.TempDir(), "state"), "PATH": testutil.HostPath()}
+	var out, errOut bytes.Buffer
+	start := time.Now()
+	code := Run(Options{Env: env, Cwd: repo, Stdout: &out, Stderr: &errOut, Argv: []string{script, "test", "./x/", "-run", "TestA"}, AllowWrite: true, MaxAgeDays: DefaultMaxAgeDays, Again: "probe"})
+	elapsed := time.Since(start)
+	if code != 0 || elapsed < 1500*time.Millisecond || elapsed >= 4*time.Second {
+		t.Fatalf("code=%d elapsed=%v, want 0 and between 1.5s and 4s", code, elapsed)
+	}
+}
+
+// TestPumpTeeLongLineBetweenChunks: a line longer than the kept part that
+// starts and ends in the middle of a chunk is forwarded whole, and the
+// line after it is still read.
+func TestPumpTeeLongLineBetweenChunks(t *testing.T) {
+	for _, size := range []int{teeLineKeep - 1, teeLineKeep, teeLineKeep + 1, 9000, 3 * teeLineKeep} {
+		in := "hello\n" + strings.Repeat("a", size) + "\nok  \texample/x\t0.01s [no tests to run]\n"
+		var out bytes.Buffer
+		det := newTeeDetector([]string{"go", "test", "./x/", "-run", "Nothing"})
+		pumpTee(strings.NewReader(in), &out, det, nil)
+		if out.String() != in {
+			t.Fatalf("size %d: got %d bytes, want %d", size, out.Len(), len(in))
+		}
+		if !det.noTest() {
+			t.Fatalf("size %d: the line after the long one was not read", size)
+		}
+	}
+	// The words in the output of a test are not the line of go test.
+	det := newTeeDetector([]string{"go", "test", "./x/", "-run", "TestA"})
+	pumpTee(strings.NewReader("log: [no tests to run]\n"), &bytes.Buffer{}, det, nil)
+	if det.noTest() {
+		t.Fatal("the words outside a result line counted")
+	}
+}

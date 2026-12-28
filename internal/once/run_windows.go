@@ -7,7 +7,6 @@ import (
 	"io"
 	"os"
 	"os/exec"
-	"time"
 )
 
 // osVersion has no standard-library source on Windows; the key still
@@ -78,46 +77,17 @@ func runPayloadTee(argv []string, cwd string, envList []string, stdout, stderr i
 	_ = outW.Close()
 	_ = errW.Close()
 	det := newTeeDetector(argv)
-	activity := make(chan struct{}, 8)
-	signalActivity := func() {
-		select {
-		case activity <- struct{}{}:
-		default:
-		}
-	}
+	tracker := newTeePumpTracker()
 	pumpDone := make(chan struct{}, 2)
-	go func() { pumpTee(outR, stdout, det, signalActivity); pumpDone <- struct{}{} }()
-	go func() { pumpTee(errR, stderr, det, signalActivity); pumpDone <- struct{}{} }()
+	go func() { pumpTee(outR, stdout, det, tracker); pumpDone <- struct{}{} }()
+	go func() { pumpTee(errR, stderr, det, tracker); pumpDone <- struct{}{} }()
 	waitErr := cmd.Wait()
-	// The 2s count only while nothing arrives, as on Unix.
-	deadline := time.Now().Add(2 * time.Second)
-	pumps := 2
-	for pumps > 0 {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			_ = outR.Close()
-			_ = errR.Close()
-			for pumps > 0 {
-				<-pumpDone
-				pumps--
-			}
-			break
-		}
-		select {
-		case <-pumpDone:
-			pumps--
-		case <-activity:
-			deadline = time.Now().Add(2 * time.Second)
-		case <-time.After(remaining):
-			_ = outR.Close()
-			_ = errR.Close()
-			for pumps > 0 {
-				<-pumpDone
-				pumps--
-			}
-			pumps = 0
-		}
-	}
+	// The 2s count only while both pumps wait in a read, as on Unix.
+	// No signal arrives on Windows.
+	_, _ = waitTeePumps(tracker, pumpDone, nil, func() {
+		_ = outR.Close()
+		_ = errR.Close()
+	}, nil)
 	if waitErr != nil {
 		if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() >= 0 {
 			return cmd.ProcessState.ExitCode(), det.noTest()

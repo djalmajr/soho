@@ -9,6 +9,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"strings"
+	"sync/atomic"
 	"syscall"
 	"time"
 )
@@ -161,8 +162,14 @@ func runPayloadTee(argv []string, cwd string, envList []string, stdout, stderr i
 	_ = outW.Close()
 	_ = errW.Close()
 	pid := cmd.Process.Pid
+	// The forwarder lives until the function returns, so a signal
+	// after the command ends still reaches the process group, and only
+	// such a signal ends the pump wait below: one that came earlier is
+	// the command's own to answer, with its last output and its code.
 	done := make(chan struct{})
 	forwardDone := make(chan struct{})
+	signaled := make(chan os.Signal, 8)
+	var ended atomic.Bool
 	go func() {
 		defer close(forwardDone)
 		for {
@@ -171,57 +178,44 @@ func runPayloadTee(argv []string, cwd string, envList []string, stdout, stderr i
 				if sig, ok := s.(syscall.Signal); ok && pid > 1 {
 					_ = syscall.Kill(-pid, sig)
 				}
+				if ended.Load() {
+					select {
+					case signaled <- s:
+					default:
+					}
+				}
 			case <-done:
 				return
 			}
 		}
 	}()
 	det := newTeeDetector(argv)
-	activity := make(chan struct{}, 8)
-	signalActivity := func() {
-		select {
-		case activity <- struct{}{}:
-		default:
-		}
-	}
+	tracker := newTeePumpTracker()
 	pumpDone := make(chan struct{}, 2)
-	go func() { pumpTee(outR, stdout, det, signalActivity); pumpDone <- struct{}{} }()
-	go func() { pumpTee(errR, stderr, det, signalActivity); pumpDone <- struct{}{} }()
+	go func() { pumpTee(outR, stdout, det, tracker); pumpDone <- struct{}{} }()
+	go func() { pumpTee(errR, stderr, det, tracker); pumpDone <- struct{}{} }()
 	waitErr := cmd.Wait()
+	ended.Store(true)
+	// The process has ended; the 2 seconds count only while both
+	// pumps wait in a read, and a signal still forwards to the
+	// group and ends the wait without waiting for a blocked write.
+	closeReads := func() {
+		_ = outR.Close()
+		_ = errR.Close()
+	}
+	if code, ok := waitTeePumps(tracker, pumpDone, signaled, closeReads, func(s os.Signal) int {
+		closeReads()
+		if sig, isSig := s.(syscall.Signal); isSig && pid > 1 {
+			return 128 + int(sig)
+		}
+		return 128
+	}); ok {
+		close(done)
+		<-forwardDone
+		return code, false
+	}
 	close(done)
 	<-forwardDone
-	// The process has ended; the 2s count only while nothing
-	// arrives: a descendant that keeps a stream open holds the call
-	// back only while it keeps writing, plus 2s of quiet after its
-	// last byte, then the reads close ourselves.
-	deadline := time.Now().Add(2 * time.Second)
-	pumps := 2
-	for pumps > 0 {
-		remaining := time.Until(deadline)
-		if remaining <= 0 {
-			_ = outR.Close()
-			_ = errR.Close()
-			for pumps > 0 {
-				<-pumpDone
-				pumps--
-			}
-			break
-		}
-		select {
-		case <-pumpDone:
-			pumps--
-		case <-activity:
-			deadline = time.Now().Add(2 * time.Second)
-		case <-time.After(remaining):
-			_ = outR.Close()
-			_ = errR.Close()
-			for pumps > 0 {
-				<-pumpDone
-				pumps--
-			}
-			pumps = 0
-		}
-	}
 	if cmd.ProcessState != nil {
 		if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 			return 128 + int(ws.Signal()), false
