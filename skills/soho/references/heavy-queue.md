@@ -16,6 +16,7 @@ soho queue status [--json]
 - A `normal` job that has waited longer than `queue_aging_minutes` (default 60) competes as `e2e`, still by its own arrival time, so an aged waiter is marked `*` in `queue status` and cannot be passed forever by newer `e2e` jobs; `queue_aging_minutes=0` turns aging off.
 - `--label <text>` is only the name shown in `queue status` (and in max-hold warnings); without it, the label is the base name of the command.
 - A nested call from inside a queued command runs directly without queueing again, but only when the inherited slot descriptor proves the slot is really held; the environment variable alone is not proof.
+- The command starts with a `nice` value `queue_nice` (default 10, 0 to 19, 0 turns it off) above the caller's own, from its first instant, with all of its children, without running through the `nice` program, so its exit code stays its own.
 - A waiter that would get a free slot waits while the machine is over its limits (`queue_max_load_per_core`, `queue_min_memory_percent`): the waiting line says `machine busy: <reason>` instead of the holder text, and the reason, not the changing number, repeats only on change or after 60 seconds. After `queue_pressure_wait_minutes` of machine-refused waiting (time behind other jobs does not count) the job starts anyway with one stderr line saying so. An unreadable machine value never holds a job and warns once per run. See "Machine configuration".
 
 ## Exit codes and signals
@@ -48,7 +49,7 @@ With `--json`, the output is one object: `schema` (1), `slots`, `holders` (one p
 
 ## Machine configuration
 
-The seven keys are read from the user configuration file only — never the project file, the session layer or the environment — and `soho config get <key>` prints exactly what the queue reads, including the defaults; an invalid value exits 2 naming the key.
+The eight keys are read from the user configuration file only — never the project file, the session layer or the environment — and `soho config get <key>` prints exactly what the queue reads, including the defaults; an invalid value exits 2 naming the key.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -59,10 +60,17 @@ The seven keys are read from the user configuration file only — never the proj
 | `queue_max_load_per_core` | `1.5` | 1-minute load average limit per logical CPU: over the limit means load greater than this times the CPU count; `0` disables the load check, otherwise a decimal from 0 to 100. |
 | `queue_min_memory_percent` | `10` | Minimum `MemAvailable` percent of `MemTotal` on Linux; `0` disables the memory check, otherwise a whole number from 0 to 90. On macOS the system memory-pressure level decides instead (over the limit when it is not normal) and the number only says on or off. |
 | `queue_pressure_wait_minutes` | `5` | Maximum minutes one ticket waits for the machine (only machine-refused time counts); `0` turns the whole machine check off, otherwise a whole number from 0 to 1440. |
+| `queue_nice` | `10` | Nice delta over the caller's own value when the command starts; `0` turns the priority change off, otherwise a whole number from 0 to 19. |
 
 The machine values are read with no child process: Linux reads `/proc/loadavg` and `/proc/meminfo`, macOS reads `vm.loadavg` and `kern.memorystatus_vm_pressure_level` through sysctl. `soho pressure --json` reports the same inputs in its `machine` object (`load_one_minute`, `cpus`, `memory`, `memory_available_percent`).
 
 Because the default directory lives under the user's own home, each OS user on the machine has a separate queue and separate slots by default.
+
+## The turn file: waiting does not eat the check's limit
+
+`soho gate <prefix> <duration> -- <command>` gives its child `SOHO_TURN_FILE=<prefix>.turn`. A program that has to wait for a turn writes there `waiting <RFC 3339 time>` and, at its turn, `running <RFC 3339 time>`, each time through a temporary file in the same folder and a rename, so a reader sees the old line or the new one, never a part. A program that does not wait writes nothing. While the file says `waiting`, the gate's limit stops; at `running` it starts from zero, once, and a later `waiting` changes nothing. A file that is not one of the two lines, a link, or over 1 KiB counts as no file, and the gate removes an old turn file of the same prefix before it starts. The wait itself has its own limit of 2 hours: past it the gate ends the child as in a normal limit (exit 124), as `not-run` with the reason `no turn in the queue after 2h0m0s`. The gate's `<prefix>.result.json` carries `queue_wait_ms` (0 when there was no wait).
+
+`soho queue run` writes the file when the variable is set: `waiting` only when it does not get the slot in the first try and `running` once it has the slot, before it starts the command. A nested call that already holds the slot writes nothing, and a file that cannot be written gives one warning while the job goes on. The command never sees `SOHO_TURN_FILE` (it is taken out of its environment, like `SOHO_QUEUE_HELD`). With `gate.queue=on` the gate writes the same file while it waits for its slot. `soho wait` and `soho accept` move the deadline of a child terminal's result poll while the file says `waiting` and restart it at `running`.
 
 ## Worker discipline
 
@@ -78,7 +86,7 @@ exec soho queue run --priority normal --label "${label:-heavy}" -- "$@"
 
 Use `--priority release` or `--priority e2e` where the script runs release or end-to-end suites, and set `label` from the script's own arguments.
 
-Prefer calling `soho queue run` directly in briefs instead of through a wrapper, so the priority is explicit at every call site. A project-local queue and `soho queue` do not see or exclude each other, so migrate every caller to the new queue together rather than mixing both on the same machine.
+Prefer calling `soho queue run` directly in briefs instead of through a wrapper. `--priority` is optional and `normal` is the default. A project-local queue and `soho queue` do not see or exclude each other, so migrate every caller to the new queue together rather than mixing both on the same machine.
 
 ## Platforms
 

@@ -229,7 +229,7 @@ func inferredPreflightFailure(workdir string, lookPath func(string) (string, err
 // same machine-wait lines through queuepkg.MachineWaitPrinter. The
 // returned release frees it; the caller defers it, so success,
 // failure and a signal that ends the supervised run all release.
-func acquireQueueSlot(ctx context.Context, workdir string, stderr io.Writer) (func(), error) {
+func acquireQueueSlot(ctx context.Context, workdir string, stderr io.Writer, turnPath string) (func(), error) {
 	env := platform.EnvFromOS()
 	opts, err := gateQueueOptions(env)
 	if err != nil {
@@ -242,23 +242,40 @@ func acquireQueueSlot(ctx context.Context, workdir string, stderr io.Writer) (fu
 			return nil, err
 		}
 	}
-	return waitForSlot(ctx, opts, project, 2*time.Second, stderr)
+	return waitForSlot(ctx, opts, project, 2*time.Second, stderr, turnPath)
 }
 
 // waitForSlot queues one ticket of the gate and waits for its turn, with the
-// waiting lines on stderr.
-func waitForSlot(ctx context.Context, opts queuepkg.Options, project string, poll time.Duration, stderr io.Writer) (func(), error) {
+// waiting lines on stderr. When turnPath is set it writes `waiting` on the
+// first unsuccessful round and `running` once the slot is held, so a wait
+// watching the gate sees the queue wait like a child queue run's.
+func waitForSlot(ctx context.Context, opts queuepkg.Options, project string, poll time.Duration, stderr io.Writer, turnPath string) (func(), error) {
 	ticket, err := queuepkg.Enqueue(opts, queuepkg.PriorityNormal, "gate", project)
 	if err != nil {
 		return nil, err
 	}
 	printer := queuepkg.NewMachineWaitPrinter("soho: gate: ")
+	wroteWaiting, warned := false, false
+	writeTurn := func(state queuepkg.TurnState) {
+		if turnPath == "" {
+			return
+		}
+		if err := queuepkg.WriteTurnFile(turnPath, state, time.Now()); err != nil && !warned {
+			warned = true
+			_, _ = fmt.Fprintf(stderr, "soho: gate: warning: cannot write turn file %s: %v\n", turnPath, err)
+		}
+	}
 	hold, err := queuepkg.Acquire(ctx, opts, ticket, poll, func(pos queuepkg.Position) {
+		if !wroteWaiting {
+			wroteWaiting = true
+			writeTurn(queuepkg.TurnWaiting)
+		}
 		_ = printer.OnWait(stderr, pos)
 	})
 	if err != nil {
 		return nil, err
 	}
+	writeTurn(queuepkg.TurnRunning)
 	printer.Exceeded(stderr, hold, opts.PressureWait)
 	return func() { _ = hold.Release() }, nil
 }

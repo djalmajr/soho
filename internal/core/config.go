@@ -128,7 +128,7 @@ var fallbackKeys = []string{"fallback_edit", "fallback_review"}
 // queueMachineKeys are the SOH-511 queue machine keys: like jobMachineKeys
 // they are read only from the user configuration file and stay out of
 // ConfigScalarKeys, so `soho config` keeps the frozen listing order.
-var queueMachineKeys = []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes"}
+var queueMachineKeys = []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes", "queue_nice"}
 
 // nudgeKeys are the SOH-588 stalled-worker nudge keys. Like startupDialogKeys
 // they stay out of ConfigScalarKeys, so `soho config` keeps the row order
@@ -1411,6 +1411,14 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		}
 		n, err := strconv.ParseInt(value, 10, 64)
 		return err == nil && n >= 0 && n <= 1440
+	case key == "queue_nice":
+		// Whole delta 0..19 over the caller's own nice value; 0
+		// turns the priority change off.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 0 && n <= 19
 	default:
 		// Both worker.env spellings: config set validates the dotted key
 		// the user typed, and a caller holding the loader's normalized

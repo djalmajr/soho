@@ -28,6 +28,7 @@ func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && strings.HasPrefix(os.Args[1], helperFlag) {
 		os.Exit(helperMain(strings.TrimPrefix(os.Args[1], helperFlag), os.Args[2:]))
 	}
+	defaultNice = 0
 	os.Exit(m.Run())
 }
 

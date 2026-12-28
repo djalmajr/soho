@@ -39,8 +39,12 @@ type RunConfig struct {
 	Slots   int
 	Aging   time.Duration
 	MaxHold time.Duration // <= 0 disables unless --max-hold overrides
-	Env     platform.Env
-	Cwd     string
+	// Nice is the queue_nice delta added to the caller's own nice
+	// value when the command starts: nil selects the default 10, 0
+	// turns it off, and the result is clamped to 19.
+	Nice *int
+	Env  platform.Env
+	Cwd  string
 	// Machine checks: 0 disables each; PressureWait 0 turns the
 	// whole check off. MachineReader nil reads the real host.
 	MaxLoadPerCore   float64
@@ -289,12 +293,32 @@ func sanitizeForLine(s string) string {
 func envWithHeld(base []string) []string {
 	out := make([]string, 0, len(base)+1)
 	for _, kv := range base {
-		if strings.HasPrefix(kv, "SOHO_QUEUE_HELD=") {
+		if strings.HasPrefix(kv, "SOHO_QUEUE_HELD=") || strings.HasPrefix(kv, TurnEnvVar+"=") {
 			continue
 		}
 		out = append(out, kv)
 	}
 	return append(out, "SOHO_QUEUE_HELD=1")
+}
+
+// defaultNice is queue_nice without a configuration. A variable only for the
+// tests: a run inside the test process would lower the priority of all of them.
+var defaultNice = 10
+
+// niceDelta is the queue_nice value of the config: nil selects the
+// default 10, 0 turns the priority change off, anything else is a
+// delta over the caller's own nice value.
+func (c RunConfig) niceDelta() int {
+	if c.Nice == nil {
+		return defaultNice
+	}
+	if *c.Nice < 0 {
+		return 0
+	}
+	if *c.Nice > 19 {
+		return 19
+	}
+	return *c.Nice
 }
 
 func streamWriter(w io.Writer) io.Writer { return w }

@@ -7,6 +7,7 @@ package wait
 
 import (
 	"context"
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -20,6 +21,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
+	queuepkg "github.com/djalmajr/soho/internal/queue"
 	"github.com/djalmajr/soho/internal/transport"
 )
 
@@ -683,5 +685,75 @@ func TestVerifyInvalidLauncherLeavesNoClaim(t *testing.T) { // mutation: the Cor
 	checkVerify(f.sd, "worker", f.report, "implementer", obj, f.ctx, f.env)
 	if _, ok := obj.Get("verify"); !ok {
 		t.Fatalf("after fixing SOHO_BIN the report was not verified: %v", obj)
+	}
+}
+
+// E5: the result poll keeps waiting while the turn file says
+// `waiting` and restarts the deadline at `running`.
+func TestWaitForVerifyResultMovesDeadlineWhileWaiting(t *testing.T) {
+	dir := t.TempDir()
+	prefix := filepath.Join(dir, "3")
+	resultPath := prefix + ".result.json"
+	go func() {
+		_ = queuepkg.WriteTurnFile(prefix+".turn", queuepkg.TurnWaiting, time.Now())
+		time.Sleep(450 * time.Millisecond)
+		_ = queuepkg.WriteTurnFile(prefix+".turn", queuepkg.TurnRunning, time.Now())
+		data, _ := json.Marshal(gateResult{NativeExit: 0})
+		_ = os.WriteFile(resultPath, data, 0o600)
+	}()
+	start := time.Now()
+	res, ok := waitForVerifyResult(resultPath, 200*time.Millisecond)
+	if !ok || res.NativeExit != 0 {
+		t.Fatalf("ok=%v res=%+v, want the result after the turn", ok, res)
+	}
+	if elapsed := time.Since(start); elapsed < 400*time.Millisecond {
+		t.Fatalf("elapsed %v: the poll did not wait for the turn", elapsed)
+	}
+}
+
+// A gate that died while it waited leaves `waiting` behind: the poll ends a
+// grace after the limit of the wait.
+func TestWaitForVerifyResultEndsForADeadGate(t *testing.T) {
+	oldLimit, oldGrace := verifyQueueWaitLimit, verifyCoreGrace
+	verifyQueueWaitLimit, verifyCoreGrace = 300*time.Millisecond, 50*time.Millisecond
+	t.Cleanup(func() { verifyQueueWaitLimit, verifyCoreGrace = oldLimit, oldGrace })
+	prefix := filepath.Join(t.TempDir(), "3")
+	if err := queuepkg.WriteTurnFile(prefix+".turn", queuepkg.TurnWaiting, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	ended := make(chan bool, 1)
+	go func() {
+		_, ok := waitForVerifyResult(prefix+".result.json", 100*time.Millisecond)
+		ended <- ok
+	}()
+	select {
+	case ok := <-ended:
+		if ok {
+			t.Fatal("waitForVerifyResult returned a result that does not exist")
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("the poll never ended for a gate that died while it waited")
+	}
+}
+
+// E5: without a turn file the deadline is the bound.
+func TestWaitForVerifyResultExpiresWithoutTurnFile(t *testing.T) {
+	resultPath := filepath.Join(t.TempDir(), "3.result.json")
+	start := time.Now()
+	if _, ok := waitForVerifyResult(resultPath, 120*time.Millisecond); ok {
+		t.Fatal("waitForVerifyResult returned a result that does not exist")
+	}
+	if elapsed := time.Since(start); elapsed < 100*time.Millisecond {
+		t.Fatalf("elapsed %v, want the bound", elapsed)
+	}
+}
+
+// Each line of the holder can wait for its own turn, one after the other.
+func TestHardVerifyLockDeadlineIncludesQueueWait(t *testing.T) {
+	now := time.Now()
+	got := hardVerifyLockDeadline(now, 3, time.Minute)
+	want := now.Add(3*time.Minute + 3*verifyQueueWaitLimit)
+	if !got.Equal(want) {
+		t.Fatalf("deadline = %v, want %v", got, want)
 	}
 }
