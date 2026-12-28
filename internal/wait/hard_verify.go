@@ -374,9 +374,11 @@ func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, reportID, i
 		return plan.failAll("SOHO_NOWRITE=1: the check cannot run"), ""
 	}
 	// The holder runs every line within its own bound; past the sum of them
-	// the loser stops waiting and fails closed.
+	// the loser stops waiting and fails closed. A line may wait for its
+	// turn in the queue before that, and a loser that gives up early would
+	// fail a run that was still waiting.
 	bound := verifyBound(verifyTimeoutSeconds(ctx, env)) + verifyCoreGrace + verifyChildCleanupBound
-	deadline := time.Now().Add(time.Duration(len(plan.lines)+1) * bound)
+	deadline := hardVerifyLockDeadline(time.Now(), len(plan.lines)+1, bound)
 	var unlock func()
 	for {
 		var err error
@@ -443,6 +445,13 @@ func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, reportID, i
 		return plan.failAll("the result cannot be kept: " + err.Error()), rec.Log
 	}
 	return hardVerifyFailures(plan, rec), rec.Log
+}
+
+// hardVerifyLockDeadline is how long a wait that lost the lock of the
+// hard check waits for the holder: the holder runs one line after the
+// other, and each one can wait for its own turn before its bound starts.
+func hardVerifyLockDeadline(now time.Time, lines int, bound time.Duration) time.Time {
+	return now.Add(time.Duration(lines) * (bound + verifyQueueWaitLimit))
 }
 
 // hardVerifyFailures reads a record against the plan: every declared line

@@ -490,6 +490,12 @@ func runVerifyItemGate(dir, logDir string, n int, v briefverify.Verify, timeout 
 // child runs the same executor — read through it.
 func compareGateOutcome(v briefverify.Verify, res gateResult, prefix string) *jsonjs.Object {
 	switch {
+	case res.QueueWaitExpired:
+		reason := res.QueueWaitReason
+		if reason == "" {
+			reason = verifyQueueWaitReason
+		}
+		return verifyItem(v, "not-run", reason)
 	case res.ContextExpired:
 		return verifyItem(v, "not-run", verifyTimeoutReason)
 	case res.StartError != "":
@@ -542,12 +548,15 @@ func verifyGateRefusal(stderr string) string {
 // gateResult is the part of the gate's result.json the verification reads:
 // how the started process really ended (internal/gate's resultRecord).
 type gateResult struct {
-	NativeExit     int    `json:"native_exit"`
-	Signal         string `json:"signal"`
-	ContextExpired bool   `json:"context_expired"`
-	WaitJoined     bool   `json:"wait_joined"`
-	WaitError      string `json:"wait_error"`
-	StartError     string `json:"start_error"`
+	NativeExit       int    `json:"native_exit"`
+	Signal           string `json:"signal"`
+	ContextExpired   bool   `json:"context_expired"`
+	WaitJoined       bool   `json:"wait_joined"`
+	WaitError        string `json:"wait_error"`
+	StartError       string `json:"start_error"`
+	QueueWaitMs      int64  `json:"queue_wait_ms"`
+	QueueWaitExpired bool   `json:"queue_wait_expired"`
+	QueueWaitReason  string `json:"queue_wait_reason"`
 }
 
 func readGateResult(path string) (gateResult, error) {
@@ -702,6 +711,7 @@ const (
 	verifyWorktreeReason    = "Worktree line is not an absolute path"
 	verifyStartReason       = "start failed: "
 	verifyTimeoutReason     = "timeout"
+	verifyQueueWaitReason   = "no turn in the queue after 2h0m0s"
 	verifySignalReason      = "killed by signal "
 )
 

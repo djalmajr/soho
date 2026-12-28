@@ -275,7 +275,7 @@ func TestSoh540AcquireQueueSlotCancelRemovesTicketReal(t *testing.T) {
 	done := make(chan acquired, 1)
 	project := t.TempDir()
 	go func() {
-		release, err := acquireQueueSlot(ctx, project, io.Discard)
+		release, err := acquireQueueSlot(ctx, project, io.Discard, "")
 		done <- acquired{release: release, err: err}
 	}()
 	waiting := filepath.Join(qdir, "waiting")
@@ -344,7 +344,7 @@ func TestGateMachineBusyLineOnce(t *testing.T) {
 		},
 	}
 	var errBuf strings.Builder
-	if _, err := waitForSlot(ctx, opts, t.TempDir(), 5*time.Millisecond, &errBuf); err != context.Canceled {
+	if _, err := waitForSlot(ctx, opts, t.TempDir(), 5*time.Millisecond, &errBuf, ""); err != context.Canceled {
 		t.Fatalf("waitForSlot err=%v, want context.Canceled", err)
 	}
 	if got := strings.Count(errBuf.String(), "machine busy:"); got != 1 || rounds < 4 {

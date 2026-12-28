@@ -11,6 +11,8 @@ import (
 	"strings"
 	"testing"
 	"time"
+
+	queuepkg "github.com/djalmajr/soho/internal/queue"
 )
 
 const helperFlag = "--gate-helper="
@@ -67,6 +69,85 @@ func helper(mode string, args []string) int {
 		}
 		_, _ = fmt.Fprintln(f, args[1])
 		_ = f.Close()
+		return 0
+	case "turn-wait":
+		// waitMs runMs: write waiting, sleep, write running, sleep,
+		// exit 0. The gate must count only the running sleep.
+		path := os.Getenv("SOHO_TURN_FILE")
+		if path == "" {
+			return 2
+		}
+		waitMs, _ := strconv.Atoi(args[0])
+		runMs, _ := strconv.Atoi(args[1])
+		if err := queuepkg.WriteTurnFile(path, queuepkg.TurnWaiting, time.Now()); err != nil {
+			return 3
+		}
+		time.Sleep(time.Duration(waitMs) * time.Millisecond)
+		if err := queuepkg.WriteTurnFile(path, queuepkg.TurnRunning, time.Now()); err != nil {
+			return 4
+		}
+		time.Sleep(time.Duration(runMs) * time.Millisecond)
+		return 0
+	case "turn-wait-die":
+		// write waiting, then exit with args[0] while still waiting.
+		path := os.Getenv("SOHO_TURN_FILE")
+		if path == "" {
+			return 2
+		}
+		if err := queuepkg.WriteTurnFile(path, queuepkg.TurnWaiting, time.Now()); err != nil {
+			return 3
+		}
+		code, _ := strconv.Atoi(args[0])
+		return code
+	case "turn-other-clock":
+		// waiting in 2020, waitMs of real time, running in 2030.
+		path := os.Getenv("SOHO_TURN_FILE")
+		if err := queuepkg.WriteTurnFile(path, queuepkg.TurnWaiting, time.Date(2020, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+			return 3
+		}
+		waitMs, _ := strconv.Atoi(args[0])
+		time.Sleep(time.Duration(waitMs) * time.Millisecond)
+		if err := queuepkg.WriteTurnFile(path, queuepkg.TurnRunning, time.Date(2030, 1, 1, 0, 0, 0, 0, time.UTC)); err != nil {
+			return 3
+		}
+		time.Sleep(200 * time.Millisecond)
+		return 0
+	case "turn-wait-then-exit":
+		// write waiting, sleep waitMs, exit with code args[1].
+		if err := queuepkg.WriteTurnFile(os.Getenv("SOHO_TURN_FILE"), queuepkg.TurnWaiting, time.Now()); err != nil {
+			return 9
+		}
+		waitMs, _ := strconv.Atoi(args[0])
+		time.Sleep(time.Duration(waitMs) * time.Millisecond)
+		code, _ := strconv.Atoi(args[1])
+		return code
+	case "turn-wait-forever":
+		// write waiting, then sleep far past every test bound.
+		path := os.Getenv("SOHO_TURN_FILE")
+		if path == "" {
+			return 2
+		}
+		if err := queuepkg.WriteTurnFile(path, queuepkg.TurnWaiting, time.Now()); err != nil {
+			return 3
+		}
+		time.Sleep(60 * time.Second)
+		return 0
+	case "turn-running-then-wait":
+		// write running, sleep runMs, write waiting (must be
+		// ignored), sleep, exit 0.
+		path := os.Getenv("SOHO_TURN_FILE")
+		if path == "" {
+			return 2
+		}
+		if err := queuepkg.WriteTurnFile(path, queuepkg.TurnRunning, time.Now()); err != nil {
+			return 3
+		}
+		runMs, _ := strconv.Atoi(args[0])
+		time.Sleep(time.Duration(runMs) * time.Millisecond)
+		if err := queuepkg.WriteTurnFile(path, queuepkg.TurnWaiting, time.Now()); err != nil {
+			return 4
+		}
+		time.Sleep(time.Duration(runMs) * time.Millisecond)
 		return 0
 	case "gate":
 		return Run(args, os.Stdout, os.Stderr)

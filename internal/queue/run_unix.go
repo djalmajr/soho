@@ -65,7 +65,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 		if fg {
 			signal.Notify(sigCh, syscall.SIGQUIT)
 		}
-		outcome := runChild(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg, maxHoldLimit)
+		outcome := runChildNice(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg, maxHoldLimit, opts.niceDelta())
 		if fg {
 			signal.Reset(syscall.SIGQUIT)
 		}
@@ -129,7 +129,26 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	var lastKey string
 	var lastPrint time.Time
 	printer := NewMachineWaitPrinter("soho queue: ")
+	// Turn file: a gate that gave this process SOHO_TURN_FILE watches
+	// it. `waiting` is written only when the first try did not get
+	// the slot (Acquire calls onWait after each unsuccessful round);
+	// a nested call above writes nothing.
+	turnPath := env.Get(TurnEnvVar)
+	wroteWaiting, warnedTurn := false, false
+	writeTurn := func(state TurnState) {
+		if turnPath == "" {
+			return
+		}
+		if err := WriteTurnFile(turnPath, state, time.Now()); err != nil && !warnedTurn {
+			warnedTurn = true
+			_, _ = fmt.Fprintf(stderr, "soho queue: warning: cannot write turn file %s: %v\n", turnPath, err)
+		}
+	}
 	onWait := func(pos Position) {
+		if !wroteWaiting {
+			wroteWaiting = true
+			writeTurn(TurnWaiting)
+		}
 		if printer.OnWait(stderr, pos) {
 			return
 		}
@@ -204,6 +223,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	default:
 	}
 
+	writeTurn(TurnRunning)
 	printer.Exceeded(stderr, hold, options.PressureWait)
 	_, _ = fmt.Fprintf(stderr, "soho queue: %s running %s (priority %s)\n", now().Format("15:04:05"), label, req.priority.String())
 	outcome, fg := runModeChild(hold)
@@ -225,7 +245,12 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 // the child's pid only, never to the shared group. In background
 // mode the payload gets its own group (Setpgid) and signals are
 // forwarded to that group; the terminal is likewise untouched.
+// runChild runs the payload with no priority change.
 func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool, maxHold time.Duration) childOutcome {
+	return runChildNice(req, cwd, baseEnv, hold, sigCh, stdout, stderr, fg, maxHold, 0)
+}
+
+func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool, maxHold time.Duration, nice int) childOutcome {
 	cmd := exec.Command(req.argv[0], req.argv[1:]...)
 	cmd.Dir = cwd
 	cmd.Env = envWithHeld(baseEnv)
@@ -233,7 +258,7 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	prepareChild(cmd, hold, fg)
-	if err := cmd.Start(); err != nil {
+	if err := startWithNice(cmd, nice); err != nil {
 		_, _ = fmt.Fprintf(stderr, "soho queue: cannot run %s: %v\n", req.argv[0], err)
 		return childOutcome{code: 125}
 	}
@@ -757,6 +782,38 @@ var beforeFinalDrainForTest func()
 // Test seam only (tests restore it with t.Cleanup); nil in
 // production.
 var endOfToleranceDrainForTest func()
+
+// startWithNice starts cmd with a nice value delta above this process's own,
+// at most 19, from its first instant: the child inherits the value of whoever
+// forks it. The command never runs through the `nice` program, so its exit
+// code stays its own. The system lets no ordinary user lower a nice value
+// again, so nothing here tries to. On Linux the value belongs to one thread,
+// which ends with the goroutine that locked it; elsewhere it belongs to this
+// process, which from then on only waits for the command.
+func startWithNice(cmd *exec.Cmd, delta int) error {
+	if delta <= 0 {
+		return cmd.Start()
+	}
+	started := make(chan error, 1)
+	go func() {
+		// Never unlocked: the runtime ends the thread with the goroutine.
+		runtime.LockOSThread()
+		if own, err := syscall.Getpriority(syscall.PRIO_PROCESS, 0); err == nil {
+			_ = syscall.Setpriority(syscall.PRIO_PROCESS, 0, min(niceFromSyscall(runtime.GOOS, own)+delta, 19))
+		}
+		started <- cmd.Start()
+	}()
+	return <-started
+}
+
+// niceFromSyscall turns what getpriority gives into a nice value: the Linux
+// system call answers 20 minus it, from 1 to 40, so as never to be negative.
+func niceFromSyscall(goos string, value int) int {
+	if goos == "linux" {
+		return 20 - value
+	}
+	return value
+}
 
 func prepareChild(cmd *exec.Cmd, hold *Hold, fg bool) {
 	if !fg {

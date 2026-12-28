@@ -818,3 +818,45 @@ func TestVerifyGateRefusalNeverReadsStaleResult(t *testing.T) { // mutation: the
 		})
 	}
 }
+
+// E3: a gate that ended on the queue wait limit is not-run with the
+// queue reason, never failed and never a plain timeout.
+func TestVerifyQueueWaitExpiryIsNotRun(t *testing.T) {
+	v := briefverify.Verify{Line: 7, Command: "soho queue run -- go test ./x", Expect: "exit", ExitCode: 0}
+	item := compareGateOutcome(v, gateResult{ContextExpired: true, QueueWaitExpired: true, QueueWaitReason: "no turn in the queue after 2h0m0s", NativeExit: -1}, filepath.Join(t.TempDir(), "1"))
+	status, reason := verifyItemFields(t, item)
+	if status != "not-run" || reason != "no turn in the queue after 2h0m0s" {
+		t.Fatalf("status=%q reason=%q, want not-run with the queue reason", status, reason)
+	}
+	// Without a gate-written reason the default 2-hour reason stands.
+	item = compareGateOutcome(v, gateResult{ContextExpired: true, QueueWaitExpired: true}, filepath.Join(t.TempDir(), "1"))
+	status, reason = verifyItemFields(t, item)
+	if status != "not-run" || reason != "no turn in the queue after 2h0m0s" {
+		t.Fatalf("status=%q reason=%q", status, reason)
+	}
+}
+
+// E1: two Verify lines, one after the other, each waiting longer
+// than the gate bound and running after the turn, both verify.
+func TestVerifyTwoQueuedLinesBothVerify(t *testing.T) {
+	verifyPOSIXOnly(t)
+	dir := t.TempDir()
+	script := filepath.Join(dir, "waiter.sh")
+	body := "#!/bin/sh\n" +
+		"printf 'waiting %s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > \"$SOHO_TURN_FILE.tmp\" && mv \"$SOHO_TURN_FILE.tmp\" \"$SOHO_TURN_FILE\"\n" +
+		"sleep 1.3\n" +
+		"printf 'running %s\\n' \"$(date -u +%Y-%m-%dT%H:%M:%SZ)\" > \"$SOHO_TURN_FILE.tmp\" && mv \"$SOHO_TURN_FILE.tmp\" \"$SOHO_TURN_FILE\"\n" +
+		"exit 0\n"
+	if err := os.WriteFile(script, []byte(body), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	logDir := t.TempDir()
+	for _, n := range []int{1, 2} {
+		v := briefverify.Verify{Line: n, Command: script, Expect: "exit", ExitCode: 0}
+		item := runVerifyItem(dir, logDir, "worker", n, v, time.Second, nil)
+		status, reason := verifyItemFields(t, item)
+		if status != "verified" {
+			t.Fatalf("item %d: status=%q reason=%q, want verified", n, status, reason)
+		}
+	}
+}
