@@ -205,6 +205,18 @@ verify=on
 # (timeout)); positive integer, a larger value runs as 3600.
 verify_timeout_seconds=300
 
+# `soho once`: how long a recorded pass counts, in days (user file only;
+# default 14, range 1 to 365). An older record does not count.
+once_max_age_days=14
+# `soho once`: environment variable names (comma list, project file only)
+# whose values join the content key. Only the names are recorded; the
+# values are hashed with a local salt and never stored or printed.
+# once.env=
+# `soho once`: relative paths inside the repository (comma list, project
+# file only, no `..`) whose content joins the key, for generated files
+# Git does not see.
+# once.files=
+
 # Layers the project proves only in CI, as a comma-separated list of layer names.
 # test_layers.ci=e2e,coverage
 

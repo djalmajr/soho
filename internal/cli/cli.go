@@ -48,7 +48,7 @@ var knownCommands = map[string]bool{
 	"procs": true, "install": true, "update": true, "promote": true, "validate": true,
 	"collaborate": true, "capabilities": true, "hook": true, "job": true, "inventory": true,
 	"report": true, "model-set": true, "evidence": true, "release-status": true, "bind": true, "handoff": true,
-	"tmp": true, "worktree": true, "queue": true, "pressure": true,
+	"tmp": true, "worktree": true, "queue": true, "pressure": true, "once": true,
 }
 
 // unknownCommandAliases maps a retired or natural word to the command that
@@ -386,6 +386,16 @@ func Run(args []string, env platform.Env) (code int) {
 			return queuepkg.Status(args[1:], queueConfig, platform.Stdout, platform.Stderr)
 		}
 		return queuepkg.Run(args[1:], queueConfig, platform.Stdout, platform.Stderr)
+	}
+	// once needs no Herdr context and no configuration load: like queue it
+	// runs before the project is read and before the transport guard, so
+	// it works outside Herdr on either transport. --check never writes and
+	// is admitted under SOHO_NOWRITE=1; a run writes a record, so the
+	// generic read-only refusal applies to it (cmdOnce parses first so a
+	// bad invocation still exits 2).
+	if command == "once" {
+		onceCwd, _ := os.Getwd()
+		return cmdOnce(args[1:], decisionEnv, onceCwd)
 	}
 	var configCtx *core.Config
 	commandCwd, _ := os.Getwd()
@@ -869,7 +879,7 @@ func hcCommandAllowed(command string) bool {
 		// create and register resources under the project root and read and
 		// write soho's own state; they never touch the worker transport.
 		return true
-	case "kinds", "models", "model", "roles", "role", "lint", "install", "update", "env", "validate", "setup", "stats":
+	case "kinds", "models", "model", "roles", "role", "lint", "install", "update", "env", "validate", "setup", "stats", "once":
 		// validate never touches the worker transport: it reads the project's
 		// VALIDATION.md and runs its declared test layers through sh, like env
 		// runs the herdr binary version probe, never the transport.
