@@ -157,6 +157,36 @@ func TestGateTurnPathIsAbsoluteInAnotherFolder(t *testing.T) {
 	}
 }
 
+// The wait is measured with the clock of the gate: the times in the file are
+// data, and a clock that jumped does not reach the result.
+func TestGateTurnWaitIsMeasuredByTheGate(t *testing.T) {
+	shortenTurnSeams(t)
+	prefix := filepath.Join(t.TempDir(), "run")
+	if got := runGate(t, prefix, "30s", helperArgs("turn-other-clock", "300")...); got.code != 0 {
+		t.Fatalf("code=%d stderr=%q", got.code, got.errOut)
+	}
+	if res := readResult(t, prefix); res.QueueWaitMs < 100 || res.QueueWaitMs > 30_000 {
+		t.Fatalf("QueueWaitMs=%d, want about 300", res.QueueWaitMs)
+	}
+}
+
+// A child that ends by itself when the wait expires keeps its own code: here
+// the expiry comes first, and the gate looks at the child only after its end.
+func TestGateTurnChildEndsAsTheWaitExpires(t *testing.T) {
+	shortenTurnSeams(t)
+	oldWait := queueWaitLimit
+	queueWaitLimit = 100 * time.Millisecond
+	beforeWaitExpiryForTest = func() { time.Sleep(2 * time.Second) }
+	t.Cleanup(func() { queueWaitLimit, beforeWaitExpiryForTest = oldWait, nil })
+	prefix := filepath.Join(t.TempDir(), "run")
+	if got := runGate(t, prefix, "30s", helperArgs("turn-wait-then-exit", "400", "3")...); got.code != 3 {
+		t.Fatalf("code=%d stderr=%q, want the code of the child", got.code, got.errOut)
+	}
+	if res := readResult(t, prefix); res.QueueWaitExpired || res.ContextExpired {
+		t.Fatalf("result = %+v, want no expiry", res)
+	}
+}
+
 // E3.1: a child that ends by itself while waiting keeps its own code.
 func TestGateTurnChildExitsWhileWaiting(t *testing.T) {
 	shortenTurnSeams(t)

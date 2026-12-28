@@ -47,6 +47,10 @@ var termGrace = 5 * time.Second
 // It is a variable only so tests can shorten the wait.
 var queueWaitLimit = queuepkg.TurnWaitLimit
 
+// beforeWaitExpiryForTest runs when the wait for the turn expires, before the
+// child is looked at. Nil in production.
+var beforeWaitExpiryForTest func()
+
 // turnPollInterval is how often supervise reads the turn file.
 var turnPollInterval = 25 * time.Millisecond
 
@@ -384,6 +388,9 @@ loop:
 			break loop
 		case <-waitTimer.C:
 			if paused && !runningSeen {
+				if beforeWaitExpiryForTest != nil {
+					beforeWaitExpiryForTest()
+				}
 				// A child that ended by itself in the same instant keeps its
 				// own result, as with the bound.
 				select {
