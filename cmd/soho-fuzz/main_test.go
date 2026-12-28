@@ -6,6 +6,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"slices"
+	"strconv"
 	"strings"
 	"testing"
 	"time"
@@ -180,5 +181,58 @@ func TestSearchProblem(t *testing.T) {
 				t.Errorf("searchProblem = %v, want %q", err, tt.want)
 			}
 		})
+	}
+}
+
+// TestEndedByDeadline reads the end of a search that Go fails for its own
+// deadline, and the failures that look like it.
+func TestEndedByDeadline(t *testing.T) {
+	t.Parallel()
+	const progress = "fuzz: elapsed: 18s, execs: 90685 (5344/sec), new interesting: 140 (total: 152)\nfuzz: elapsed: 20s, execs: 102079 (5580/sec), new interesting: 152 (total: 164)\n"
+	const deadline = "--- FAIL: FuzzA (20.04s)\n    context deadline exceeded\nFAIL\n"
+	for _, tt := range []struct {
+		name, output string
+		want         bool
+	}{
+		{"only the deadline", progress + deadline, true},
+		{"only the deadline, on Windows", strings.ReplaceAll(progress+deadline, "\n", "\r\n"), true},
+		{"before the time", progress + strings.Replace(deadline, "20.04s", "19.99s", 1), false},
+		{"another target", progress + strings.Replace(deadline, "FuzzA", "FuzzAB", 1), false},
+		{"an input was written", progress + strings.Replace(deadline, "exceeded\n", "exceeded\n    Failing input written to testdata/fuzz/FuzzA/1\n", 1), false},
+		{"another reason first", progress + strings.Replace(deadline, "    context", "    a_test.go:9: wrong\n    context", 1), false},
+		{"the target says the same words", progress + strings.Replace(deadline, "    context", "    a_test.go:9: context", 1), false},
+		{"another failure before", "--- FAIL: FuzzB (20.10s)\n    wrong\n" + deadline, false},
+		{"a panic after", progress + deadline + "panic: wrong\n", false},
+		{"passed", progress + "PASS\n", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := endedByDeadline(tt.output, "FuzzA", 20*time.Second); got != tt.want {
+				t.Errorf("endedByDeadline = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
+
+// TestSearchAcceptsOnlyTheDeadline runs test binaries that end like a search
+// that Go fails for its own deadline: one searched until the end, and one
+// stopped before it.
+func TestSearchAcceptsOnlyTheDeadline(t *testing.T) {
+	t.Parallel()
+	file := func(last string) string {
+		return "package p\n\nimport (\n\t\"fmt\"\n\t\"os\"\n\t\"slices\"\n\t\"testing\"\n)\n\nfunc TestMain(m *testing.M) {\n\tif !slices.Contains(os.Args, \"-test.fuzz\") { os.Exit(m.Run()) }\n\tfmt.Print(" +
+			strconv.Quote("fuzz: elapsed: 3s, execs: 500 (9/sec), new interesting: 1 (total: 2)\n"+last+
+				"--- FAIL: FuzzA (20.04s)\n    context deadline exceeded\nFAIL\n") +
+			")\n\tos.Exit(1)\n}\n\nfunc FuzzA(f *testing.F) { f.Fuzz(func(*testing.T, string) {}) }\n"
+	}
+	root := writeModule(t, map[string]string{
+		"whole/a_test.go":   file("fuzz: elapsed: 20s, execs: 900 (9/sec), new interesting: 1 (total: 2)\n"),
+		"stopped/a_test.go": file("fuzz: elapsed: 20s, execs: 500 (0/sec), new interesting: 1 (total: 2)\n"),
+	})
+	var out bytes.Buffer
+	err := run(t.Context(), root, options{each: time.Second, grace: endGrace, jobs: 2, only: all}, &out)
+	if err == nil || !strings.Contains(err.Error(), "1 of 2 targets failed: FuzzA") ||
+		!strings.Contains(out.String(), "ok   example.com/m/whole FuzzA") ||
+		!strings.Contains(out.String(), "FAIL example.com/m/stopped FuzzA: the search stopped at 500 inputs") {
+		t.Fatalf("run = %v, want only the stopped search to fail\n%s", err, out.String())
 	}
 }

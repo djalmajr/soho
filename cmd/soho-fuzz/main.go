@@ -223,7 +223,7 @@ func search(ctx context.Context, targets []target, opts options, out io.Writer) 
 			return output, errors.New("stopped by a signal")
 		case limited.Err() != nil:
 			return output, fmt.Errorf("did not end %s after its time", opts.grace)
-		case err != nil:
+		case err != nil && !endedByDeadline(string(output), t.name, opts.each):
 			return output, err
 		}
 		return output, searchProblem(string(output))
@@ -316,6 +316,25 @@ func searchProblem(output string) error {
 		return fmt.Errorf("the search stopped at %d inputs, %s before its end: an input can hang the target", count, end-grew)
 	}
 	return nil
+}
+
+// endedByDeadline reports whether the only failure in the output is the end of
+// the search time. Go can take its own deadline for a failure of the target
+// (https://github.com/golang/go/issues/75804): it then writes no input, and
+// names no reason but the deadline.
+func endedByDeadline(output, name string, each time.Duration) bool {
+	output = strings.ReplaceAll(output, "\r\n", "\n")
+	_, failure, found := strings.Cut(output, "--- FAIL: ")
+	if !found {
+		return false
+	}
+	taken, found := strings.CutPrefix(failure, name+" (")
+	if !found {
+		return false
+	}
+	taken, rest, _ := strings.Cut(taken, ")\n")
+	elapsed, err := time.ParseDuration(taken)
+	return err == nil && elapsed >= each && rest == "    context deadline exceeded\nFAIL\n"
 }
 
 var writtenInput = regexp.MustCompile(`(?m)Failing input written to (\S+)$`)
