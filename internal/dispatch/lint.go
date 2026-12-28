@@ -645,10 +645,21 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		}
 		result.MissingMessage += finding
 	}
+	heavyPrefixes := core.QueueHeavy(ctx)
+	// An invalid queue.heavy is said once, naming the key and the bad
+	// item: a warning in warn and strict alike, never a refusal, and
+	// QueueHeavy already counts no prefix of that value.
+	if item, invalid := core.QueueHeavyInvalidItem(ctx); invalid {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: queue.heavy has an invalid item %q; no prefix of queue.heavy counts", brief, text.QuoteControls(item)))
+	}
 	lintVerifyCommands := func(kind string, lines []briefverify.Verify) {
 		for _, v := range lines {
-			if briefverify.IsUnfilteredSuite(v.Command) {
+			queued := briefverify.IsQueuedOrGated(v.Command)
+			if !queued && briefverify.IsUnfilteredSuite(v.Command) {
 				result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: %s line %d runs a whole suite (%s); name the packages or add a -run filter", brief, kind, v.Line, v.Command))
+			} else if !queued && currentPlatform() != "win32" && briefverify.IsHeavyCommand(v.Command, heavyPrefixes) {
+				safe := text.QuoteControls(v.Command)
+				result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: %s line %d runs a heavy command outside the queue (%s); leave it to CI or write: soho queue run --label <name> -- %s", brief, kind, v.Line, safe, safe))
 			}
 			// SOH-730: Verify lines run without a shell, so a quote passes into
 			// the argument itself. Like the whole-suite warning above it only

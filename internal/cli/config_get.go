@@ -104,6 +104,10 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 		} else {
 			value = "off"
 		}
+	case key == "queue_heavy":
+		// queue.heavy prints the project file's value via
+		// core.QueueHeavyRaw, never a user, session or environment value.
+		value = core.QueueHeavyRaw(configCtx)
 	case key == "copy_setup":
 		// copy.setup prints what `mutation-copy --prepare` would run: the
 		// project file's command via core.CopySetup, never the
