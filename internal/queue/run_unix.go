@@ -128,7 +128,11 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	now := time.Now
 	var lastKey string
 	var lastPrint time.Time
+	printer := NewMachineWaitPrinter("soho queue: ")
 	onWait := func(pos Position) {
+		if printer.OnWait(stderr, pos) {
+			return
+		}
 		holderKey := "free"
 		holderText := "slot is free"
 		for _, h := range pos.Holders {
@@ -200,6 +204,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	default:
 	}
 
+	printer.Exceeded(stderr, hold, options.PressureWait)
 	_, _ = fmt.Fprintf(stderr, "soho queue: %s running %s (priority %s)\n", now().Format("15:04:05"), label, req.priority.String())
 	outcome, fg := runModeChild(hold)
 	runtime.KeepAlive(hold)

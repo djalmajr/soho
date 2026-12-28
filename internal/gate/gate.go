@@ -159,7 +159,7 @@ func runWithConfig(dir string, args []string, stdout, stderr io.Writer, cfg gate
 		default:
 			acquire := cfg.Acquire
 			if acquire == nil {
-				acquire = func(ctx context.Context) (func(), error) { return acquireQueueSlot(ctx, dir) }
+				acquire = func(ctx context.Context) (func(), error) { return acquireQueueSlot(ctx, dir, stderr) }
 			}
 			// The wait runs under a signal-cancellable context
 			// (SOH-604 F5): an interruption while waiting cancels

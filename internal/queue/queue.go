@@ -10,6 +10,7 @@ import (
 	"sort"
 	"time"
 
+	"github.com/djalmajr/soho/internal/hostpressure"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -61,6 +62,17 @@ type Options struct {
 	Env      platform.Env
 	Now      func() time.Time // nil = time.Now
 	Liveness func(pid int) (identity string, live platform.ProcLiveness)
+	// Machine checks (0 disables each): MaxLoadPerCore is the load
+	// limit per logical CPU, MinMemoryPercent the minimum available
+	// memory percent (Linux) or the on/off switch for the macOS
+	// pressure level, and PressureWait the maximum time one ticket
+	// waits for the machine (0 turns the whole check off).
+	MaxLoadPerCore   float64
+	MinMemoryPercent int
+	PressureWait     time.Duration
+	// MachineReader supplies the machine reading; nil reads the real
+	// host through hostpressure. Tests inject a fake.
+	MachineReader func() hostpressure.Machine
 }
 
 // Ticket is one waiter's place in the queue.
@@ -92,6 +104,12 @@ type Hold struct {
 	Since   time.Time
 	MaxHold time.Duration
 
+	// MachineExceeded is true when the grant waited out the machine
+	// maximum (PressureWait) and started anyway.
+	MachineExceeded bool
+	// MachineWaited is the accumulated machine-refused wait at the grant.
+	MachineWaited time.Duration
+
 	dir      string
 	released bool
 }
@@ -110,6 +128,7 @@ type Position struct {
 	Rank    int // 0-based among live waiters in effective order
 	Waiting int
 	Holders []Holder
+	Machine MachineState
 }
 
 // Snapshot is a point-in-time view of holders and waiters.
@@ -191,13 +210,17 @@ func Order(ts []Ticket, now time.Time, aging time.Duration) []Ticket {
 }
 
 type resolvedOptions struct {
-	dir      string
-	slots    int
-	aging    time.Duration
-	maxHold  time.Duration
-	env      platform.Env
-	now      func() time.Time
-	liveness func(pid int) (string, platform.ProcLiveness)
+	dir              string
+	slots            int
+	aging            time.Duration
+	maxHold          time.Duration
+	env              platform.Env
+	now              func() time.Time
+	liveness         func(pid int) (string, platform.ProcLiveness)
+	maxLoadPerCore   float64
+	minMemoryPercent int
+	pressureWait     time.Duration
+	machineReader    func() hostpressure.Machine
 }
 
 func (o Options) resolve() (resolvedOptions, error) {
@@ -226,13 +249,17 @@ func (o Options) resolve() (resolvedOptions, error) {
 		}
 	}
 	return resolvedOptions{
-		dir:      dir,
-		slots:    slots,
-		aging:    o.Aging,
-		maxHold:  o.MaxHold,
-		env:      o.Env,
-		now:      now,
-		liveness: live,
+		dir:              dir,
+		slots:            slots,
+		aging:            o.Aging,
+		maxHold:          o.MaxHold,
+		env:              o.Env,
+		now:              now,
+		liveness:         live,
+		maxLoadPerCore:   o.MaxLoadPerCore,
+		minMemoryPercent: o.MinMemoryPercent,
+		pressureWait:     o.PressureWait,
+		machineReader:    o.MachineReader,
 	}, nil
 }
 

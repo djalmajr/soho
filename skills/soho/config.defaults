@@ -565,3 +565,11 @@ transport=herdr
 inventory=off
 # Optional display name from the project file only; empty uses the project root's base name.
 inventory_name=
+
+# Heavy-job queue machine keys: read from the user configuration file only,
+# never the project file, session layer or environment. A waiter that would
+# get a free slot waits while the machine is over the load or memory limits,
+# up to queue_pressure_wait_minutes of machine-refused time, then starts.
+queue_max_load_per_core=1.5
+queue_min_memory_percent=10
+queue_pressure_wait_minutes=5
