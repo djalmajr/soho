@@ -646,6 +646,12 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		result.MissingMessage += finding
 	}
 	heavyPrefixes := core.QueueHeavy(ctx)
+	// An invalid queue.heavy is said once, naming the key and the bad
+	// item: a warning in warn and strict alike, never a refusal, and
+	// QueueHeavy already counts no prefix of that value.
+	if item, invalid := core.QueueHeavyInvalidItem(ctx); invalid {
+		result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: queue.heavy has an invalid item %q; no prefix of queue.heavy counts", brief, text.QuoteControls(item)))
+	}
 	lintVerifyCommands := func(kind string, lines []briefverify.Verify) {
 		for _, v := range lines {
 			queued := briefverify.IsQueuedOrGated(v.Command)

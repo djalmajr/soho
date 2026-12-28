@@ -87,6 +87,11 @@ func TestHeavyLintSilentCases(t *testing.T) {
 	if len(got.Warnings) == 0 || !strings.Contains(got.Warnings[0], "Verify line 12 runs a heavy command") {
 		t.Errorf("CRLF heavy warnings = %q", got.Warnings)
 	}
+	// A wrapper after echo is not a wrapper: the whole-suite warning fires.
+	echoBrief := writeVerifyBrief(t, root, "Verify: echo soho queue run -- go test ./... → ok")
+	if got := heavyLint(echoBrief, "warn", ""); len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], "runs a whole suite") {
+		t.Errorf("echo wrapper warnings = %q", got.Warnings)
+	}
 	// Two heavy lines warn twice; brief_lint=off silences all.
 	two := writeVerifyBrief(t, root, "Verify: cargo clippy --workspace → ok", "Verify: tear test → ok")
 	if got := heavyLint(two, "warn", ""); len(got.Warnings) != 2 {
@@ -103,6 +108,29 @@ func TestHeavyLintWindowsSilent(t *testing.T) {
 	brief := writeVerifyBrief(t, root, "Verify: cargo clippy --workspace → ok")
 	if got := heavyLint(brief, "warn", ""); len(got.Warnings) != 0 {
 		t.Errorf("Windows heavy warning = %q, want none", got.Warnings)
+	}
+}
+
+func TestHeavyLintInvalidQueueHeavy(t *testing.T) {
+	root := t.TempDir()
+	brief := writeVerifyBrief(t, root, "Verify: make e2e → ok")
+	for _, mode := range []string{"warn", "strict"} {
+		result := heavyLint(brief, mode, "make e2e; bad")
+		if len(result.Warnings) != 1 || !strings.Contains(result.Warnings[0], "queue.heavy has an invalid item \"make e2e; bad\"; no prefix of queue.heavy counts") {
+			t.Errorf("%s: Warnings = %q, want one invalid queue.heavy warning", mode, result.Warnings)
+		}
+		if result.MissingMessage != "" {
+			t.Errorf("%s: invalid queue.heavy must never refuse: %q", mode, result.MissingMessage)
+		}
+	}
+	// An empty item is said too, and no prefix counts.
+	empty := heavyLint(brief, "warn", "make e2e,,scripts/full.sh")
+	if len(empty.Warnings) != 1 || !strings.Contains(empty.Warnings[0], "queue.heavy has an invalid item \"\"") {
+		t.Errorf("empty item Warnings = %q", empty.Warnings)
+	}
+	// A valid value stays quiet.
+	if got := heavyLint(brief, "warn", "make e2e"); len(got.Warnings) != 1 || !strings.Contains(got.Warnings[0], "runs a heavy command") {
+		t.Errorf("valid queue.heavy Warnings = %q, want the heavy warning", got.Warnings)
 	}
 }
 

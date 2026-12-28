@@ -227,6 +227,139 @@ func TestQueuedOrGatedAndUnwrap(t *testing.T) {
 	}
 }
 
+// Class variants of the correction brief: F1 (program by place), F2 (a
+// file by path or extension), F3 (wrapper only at the start).
+func TestHeavyCommandClassVariants(t *testing.T) {
+	t.Run("F1.1 launchers skip options with and without a value", func(t *testing.T) {
+		for _, tc := range []struct {
+			command string
+			want    bool
+		}{
+			{"npx --yes e2e explore \"x\"", true},
+			{"npx -y playwright test", true},
+			{"npx --package e2e e2e explore", true},
+			{"npx --package=e2e e2e explore", true},
+			{"npx -p e2e e2e explore", true},
+			{"npx -- cargo test --workspace", true},
+			{"bunx --bun playwright test", true},
+			{"bunx --package playwright playwright test", true},
+			{"pnpm -C /app exec e2e explore", true},
+			{"pnpm --dir /app exec e2e explore", true},
+			{"pnpm --filter web exec e2e explore", true},
+			{"pnpm --filter=web exec e2e explore", true},
+			{"pnpm dlx --package playwright playwright test", true},
+			{"cargo +nightly test --workspace", true},
+			{"cargo +nightly-2026-01-01 clippy --all", true},
+			{"cargo +nightly nextest run --workspace", true},
+			{"cargo --manifest-path Cargo.toml test --workspace", true},
+			{"cargo --manifest-path=Cargo.toml test --workspace", true},
+			{"cargo --config a.toml test --workspace", true},
+			{"cargo --color always test --workspace", true},
+			{"cargo -Z build-std test --workspace", true},
+			{"cargo -C /app test --workspace", true},
+			{"cargo --locked test --workspace", true},
+			{"nice --adjustment 15 cargo test --workspace", true},
+			{"nice --adjustment=15 cargo test --workspace", true},
+			{"nice -n15 cargo test --workspace", true},
+			{"nice -15 cargo test --workspace", true},
+			{"nice -n 15 -- cargo test --workspace", true},
+			{"nice cargo test --workspace", true},
+			{"npx --yes make e2e", true},
+		} {
+			custom := [][]string{{"make", "e2e"}}
+			if got := IsHeavyCommand(tc.command, custom); got != tc.want {
+				t.Errorf("F1.1 IsHeavyCommand(%q) = %v, want %v", tc.command, got, tc.want)
+			}
+		}
+	})
+	t.Run("F1.2 programs by path are heavy", func(t *testing.T) {
+		for _, tc := range []string{
+			"./node_modules/.bin/playwright test",
+			"/usr/local/bin/cargo test --workspace",
+			"/usr/bin/cargo clippy --all",
+			"./bin/e2e explore",
+			"./bin/tear test",
+		} {
+			if !IsHeavyCommand(tc, nil) {
+				t.Errorf("F1.2 IsHeavyCommand(%q) = false, want true", tc)
+			}
+		}
+	})
+	t.Run("F1.3 light commands through launchers stay light", func(t *testing.T) {
+		for _, tc := range []string{
+			"npx -y prettier --check .",
+			"cargo +nightly test -p x",
+			"cargo --manifest-path Cargo.toml test -p x",
+			"npx --yes go test ./internal/wait/",
+			"nice -n 15 go test ./internal/wait/",
+		} {
+			if IsHeavyCommand(tc, nil) {
+				t.Errorf("F1.3 IsHeavyCommand(%q) = true, want false", tc)
+			}
+		}
+	})
+	t.Run("F2.1 an option value in the next word is not a file", func(t *testing.T) {
+		for _, tc := range []string{
+			"playwright test --grep smoke",
+			"playwright test --workers 4",
+			"e2e run --workers 4",
+			"e2e run --grep auth",
+			"playwright test --project chromium",
+			"e2e run --config playwright.config.ts",
+			"playwright test --timeout 30000",
+			"playwright test --reporter html",
+		} {
+			if !IsHeavyCommand(tc, nil) {
+				t.Errorf("F2.1 IsHeavyCommand(%q) = false, want true", tc)
+			}
+		}
+	})
+	t.Run("F2.2 a real file keeps the command light", func(t *testing.T) {
+		for _, tc := range []string{
+			"playwright test tests/a.spec.ts:12",
+			"e2e run tests/a.e2e.ts",
+			"playwright test tests/a.spec.ts",
+			"e2e run ./tests/a.e2e.ts",
+			"playwright test --project chromium tests/a.spec.ts",
+			"playwright test --headed tests/a.spec.ts",
+			"playwright test --config e2e/playwright.config.ts tests/a.spec.ts",
+		} {
+			if IsHeavyCommand(tc, nil) {
+				t.Errorf("F2.2 IsHeavyCommand(%q) = true, want false", tc)
+			}
+		}
+	})
+}
+
+func TestQueuedOrGatedClassVariants(t *testing.T) {
+	t.Run("F3.1 a queue wrapper after nice still counts, one after echo does not", func(t *testing.T) {
+		if !IsQueuedOrGated("nice soho gate p 5m -- go test ./...") {
+			t.Error("nice soho gate must count as gated")
+		}
+		if !IsQueuedOrGated("nice -n 15 soho queue run --label a -- go test ./...") {
+			t.Error("nice -n 15 soho queue run must count as queued")
+		}
+		if IsQueuedOrGated("echo soho queue run -- cargo clippy --workspace") {
+			t.Error("echo soho queue run must not count as queued")
+		}
+		if IsQueuedOrGated("echo soho gate p 5m -- go test ./...") {
+			t.Error("echo soho gate must not count as gated")
+		}
+		if got := UnwrapQueueGate("echo soho queue run -- cargo clippy --workspace"); got != "echo soho queue run -- cargo clippy --workspace" {
+			t.Errorf("UnwrapQueueGate(echo) = %q, want unchanged", got)
+		}
+		if got := UnwrapQueueGate("soho queue run --label a -- soho queue run --label b -- cargo clippy --workspace"); got != "cargo clippy --workspace" {
+			t.Errorf("UnwrapQueueGate(nested) = %q, want innermost payload", got)
+		}
+		if got := UnwrapQueueGate("nice -n 15 soho queue run --label a -- cargo clippy --workspace"); got != "cargo clippy --workspace" {
+			t.Errorf("UnwrapQueueGate(nice queue) = %q, want payload", got)
+		}
+		if got := UnwrapQueueGate("soho queue run --label a -- nice -n 15 cargo test --workspace"); got != "nice -n 15 cargo test --workspace" {
+			t.Errorf("UnwrapQueueGate(queue nice) = %q, want nice payload", got)
+		}
+	})
+}
+
 // SOH-944: Hard verify: has the grammar of Verify:, and neither kind reads
 // the lines of the other.
 func TestParseHard(t *testing.T) {

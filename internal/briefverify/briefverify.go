@@ -121,7 +121,7 @@ func IsUnfilteredSuite(command string) bool {
 	fields := strings.Fields(command)
 	goTest := false
 	for i := 0; i < len(fields); i++ {
-		if fields[i] != "go" {
+		if baseName(fields[i]) != "go" {
 			continue
 		}
 		j := i + 1
@@ -150,68 +150,258 @@ func IsUnfilteredSuite(command string) bool {
 	return whole
 }
 
-// unwrapProgramFields strips the launchers the heavy list reads through:
-// npx, bunx, pnpm exec, pnpm dlx and nice -n <N> (also nice -<N> and
-// nice --adjustment=<N>) count as the program itself.
-func unwrapProgramFields(fields []string) []string {
+// baseName returns the last part of a path word, on either separator.
+func baseName(word string) string {
+	if i := strings.LastIndexAny(word, "/\\"); i >= 0 {
+		return word[i+1:]
+	}
+	return word
+}
+
+// skipNiceAdjustment reports how many words a nice adjustment at fields[i]
+// consumes, or 0 when fields[i] is not an adjustment form. The forms are
+// -n N, -nN, -N, --adjustment=N, --adjustment N and a lone --.
+func skipNiceAdjustment(fields []string, i int) int {
+	if i >= len(fields) {
+		return 0
+	}
+	tok := fields[i]
+	switch {
+	case tok == "--":
+		return 1
+	case tok == "-n" && i+1 < len(fields):
+		return 2
+	case strings.HasPrefix(tok, "-n") && len(tok) > 2 && tok[2] >= '0' && tok[2] <= '9':
+		return 1
+	case len(tok) > 1 && tok[0] == '-' && tok[1] >= '0' && tok[1] <= '9':
+		return 1
+	case strings.HasPrefix(tok, "--adjustment="):
+		return 1
+	case tok == "--adjustment" && i+1 < len(fields):
+		return 2
+	}
+	return 0
+}
+
+// skipLauncherOption reports how many words a launcher option at fields[i]
+// consumes, or 0 when fields[i] is not an option. Value options take the
+// next word unless the value rides on the same word (-pfoo, --package=x).
+func skipLauncherOption(fields []string, i int) int {
+	if i >= len(fields) {
+		return 0
+	}
+	tok := fields[i]
+	switch tok {
+	case "-p", "--package", "-C", "--dir", "--filter":
+		if i+1 < len(fields) && !strings.HasPrefix(fields[i+1], "-") {
+			return 2
+		}
+		return 1
+	case "--":
+		return 1
+	}
+	if strings.HasPrefix(tok, "--package=") || strings.HasPrefix(tok, "--dir=") || strings.HasPrefix(tok, "--filter=") || strings.HasPrefix(tok, "-p") && len(tok) > 2 || strings.HasPrefix(tok, "-C") && len(tok) > 2 {
+		return 1
+	}
+	if strings.HasPrefix(tok, "-") && tok != "-" {
+		return 1
+	}
+	return 0
+}
+
+// cargoGlobalValueOpts are the cargo global options that take a value.
+var cargoGlobalValueOpts = map[string]bool{
+	"--manifest-path": true, "--config": true, "--color": true, "-Z": true, "-C": true,
+}
+
+func skipCargoGlobal(fields []string, i int) int {
+	if i >= len(fields) {
+		return 0
+	}
+	tok := fields[i]
+	if strings.HasPrefix(tok, "+") && tok != "+" {
+		return 1
+	}
+	if cargoGlobalValueOpts[tok] && i+1 < len(fields) && !strings.HasPrefix(fields[i+1], "-") {
+		return 2
+	}
+	if strings.HasPrefix(tok, "-") && tok != "-" {
+		return 1
+	}
+	return 0
+}
+
+// programFields gives the program and its arguments from the words of a
+// command: launchers (npx, bunx, pnpm exec, pnpm dlx, pnpm with options
+// before exec), nice in every form, and cargo (a +toolchain word and global
+// options before the subcommand) are skipped, and the program compares by
+// the last part of its path. The returned first word is the program name
+// (for cargo, "cargo" followed by the subcommand).
+func programFields(fields []string) []string {
 	for len(fields) > 0 {
-		switch {
-		case fields[0] == "npx" || fields[0] == "bunx":
-			if len(fields) < 2 {
-				return fields[1:]
+		switch baseName(fields[0]) {
+		case "npx", "bunx":
+			i := 1
+			for i < len(fields) {
+				if fields[i] == "--" {
+					i++
+					break
+				}
+				if n := skipLauncherOption(fields, i); n > 0 {
+					i += n
+					continue
+				}
+				break
 			}
-			fields = fields[1:]
-		case fields[0] == "pnpm" && len(fields) >= 3 && (fields[1] == "exec" || fields[1] == "dlx"):
-			fields = fields[2:]
-		case fields[0] == "nice":
-			rest := fields[1:]
-			if len(rest) >= 2 && rest[0] == "-n" {
-				fields = rest[2:]
-			} else if len(rest) >= 1 && len(rest[0]) > 1 && rest[0][0] == '-' && rest[0][1] >= '0' && rest[0][1] <= '9' {
-				fields = rest[1:]
-			} else if len(rest) >= 1 && strings.HasPrefix(rest[0], "--adjustment=") {
-				fields = rest[1:]
+			if i >= len(fields) {
+				return nil
+			}
+			fields = fields[i:]
+		case "pnpm":
+			i := 1
+			for i < len(fields) && strings.HasPrefix(fields[i], "-") {
+				if n := skipLauncherOption(fields, i); n > 0 {
+					i += n
+					continue
+				}
+				break
+			}
+			if i < len(fields) && (fields[i] == "exec" || fields[i] == "dlx") {
+				i++
+				for i < len(fields) {
+					if fields[i] == "--" {
+						i++
+						break
+					}
+					if n := skipLauncherOption(fields, i); n > 0 {
+						i += n
+						continue
+					}
+					break
+				}
+				if i >= len(fields) {
+					return nil
+				}
+				fields = fields[i:]
 			} else {
 				return fields
 			}
+		case "nice":
+			i := 1
+			for i < len(fields) {
+				if n := skipNiceAdjustment(fields, i); n > 0 {
+					i += n
+					continue
+				}
+				break
+			}
+			if i >= len(fields) {
+				return nil
+			}
+			fields = fields[i:]
+		case "cargo":
+			i := 1
+			for i < len(fields) {
+				if n := skipCargoGlobal(fields, i); n > 0 {
+					i += n
+					continue
+				}
+				break
+			}
+			if i >= len(fields) {
+				return []string{"cargo"}
+			}
+			out := make([]string, 0, len(fields)-i+1)
+			out = append(out, "cargo")
+			out = append(out, fields[i:]...)
+			return out
 		default:
 			return fields
 		}
 	}
-	return fields
+	return nil
 }
 
-// hasHeavyPositional reports whether args carry a file argument: a token
-// that is not a flag. A flag written as --name=value carries its value; a
-// flag in the small value-taking set also consumes the next token.
-var heavyValueFlags = map[string]bool{
-	"--project": true, "--config": true, "--reporter": true, "--shard": true,
-	"--timeout": true, "--cwd": true, "-c": true,
+// sourceExtensions are the extensions that make a word a source file.
+var sourceExtensions = map[string]bool{
+	".ts": true, ".tsx": true, ".js": true, ".jsx": true, ".mjs": true, ".cjs": true,
+	".mts": true, ".cts": true, ".go": true, ".py": true, ".rs": true, ".java": true,
+	".rb": true, ".php": true, ".cs": true, ".swift": true, ".kt": true, ".kts": true,
+	".scala": true, ".sh": true, ".coffee": true, ".vue": true, ".svelte": true,
+	".lua": true, ".pl": true, ".r": true, ".cpp": true, ".cc": true, ".cxx": true,
+	".h": true, ".hpp": true, ".c": true,
 }
 
-func hasHeavyPositional(args []string) bool {
+// isHeavyFileWord reports whether a bare word is a file: it carries a path
+// separator or a source-file extension, with an optional :line suffix.
+func isHeavyFileWord(word string) bool {
+	base := word
+	if at := strings.LastIndexByte(base, ':'); at >= 0 && at+1 < len(base) {
+		allDigits := true
+		for _, r := range base[at+1:] {
+			if r < '0' || r > '9' {
+				allDigits = false
+				break
+			}
+		}
+		if allDigits {
+			base = base[:at]
+		}
+	}
+	if strings.ContainsAny(base, "/\\") {
+		return true
+	}
+	if at := strings.LastIndexByte(base, '.'); at > 0 {
+		return sourceExtensions[base[at:]]
+	}
+	return false
+}
+
+// fileValueOptions are the options whose value looks like a file and is not
+// a test to run.
+var fileValueOptions = map[string]bool{
+	"-c": true, "--config": true, "--tsconfig": true, "--reporter": true, "--output": true,
+}
+
+// hasHeavyFile reports whether args carry a file argument: a word judged by
+// isHeavyFileWord that is not the value of one of fileValueOptions. A file
+// after an option with no value (--headed) counts.
+func hasHeavyFile(args []string) bool {
 	for i := 0; i < len(args); i++ {
 		tok := args[i]
-		if tok == "" {
+		if tok == "--" {
 			continue
 		}
-		if strings.HasPrefix(tok, "-") {
-			if !strings.Contains(tok, "=") && heavyValueFlags[tok] && i+1 < len(args) {
+		if strings.HasPrefix(tok, "-") && tok != "-" {
+			if fileValueOptions[tok] {
 				i++
 			}
 			continue
 		}
-		return true
+		if isHeavyFileWord(tok) {
+			return true
+		}
+	}
+	return false
+}
+
+func heavyHasWorkspace(args []string) bool {
+	for _, tok := range args {
+		if tok == "--workspace" || strings.HasPrefix(tok, "--workspace=") || tok == "--all" || tok == "--all-packages" {
+			return true
+		}
 	}
 	return false
 }
 
 // IsHeavyCommand reports whether command is a heavy command: what
-// IsUnfilteredSuite already finds, cargo test / nextest run / clippy / build
-// with --workspace or --all, playwright test or e2e run with no file,
-// e2e explore, tear test, or a command whose first words match one of the
-// project-declared custom prefixes (compared word by word). Launchers
-// (npx, bunx, pnpm exec, pnpm dlx, nice -n <N>) count as the program itself.
+// IsUnfilteredSuite already finds, cargo test / nextest run / clippy /
+// build with --workspace or --all, playwright test or e2e run with no
+// file, e2e explore, tear test, or a command whose first words match one
+// of the project-declared custom prefixes (compared word by word). The
+// program is found by programFields, so launchers, nice forms, cargo
+// toolchains and global options and path-qualified programs count the
+// same as their bare forms.
 func IsHeavyCommand(command string, custom [][]string) bool {
 	fields := strings.Fields(command)
 	if len(fields) == 0 {
@@ -220,50 +410,38 @@ func IsHeavyCommand(command string, custom [][]string) bool {
 	if IsUnfilteredSuite(command) {
 		return true
 	}
-	program := unwrapProgramFields(fields)
+	program := programFields(fields)
 	if len(program) == 0 {
 		return false
 	}
+	normalized := make([]string, len(program))
+	copy(normalized, program)
+	normalized[0] = baseName(normalized[0])
 	for _, prefix := range custom {
-		if len(prefix) == 0 || len(prefix) > len(program) {
+		if len(prefix) == 0 {
 			continue
 		}
-		match := true
-		for i, word := range prefix {
-			if program[i] != word {
-				match = false
-				break
-			}
-		}
-		if match {
+		if wordsMatchPrefix(program, prefix) || wordsMatchPrefix(normalized, prefix) {
 			return true
 		}
 	}
-	switch program[0] {
+	switch baseName(program[0]) {
 	case "cargo":
 		if len(program) >= 2 && (program[1] == "test" || program[1] == "clippy" || program[1] == "build") {
-			for _, tok := range program[2:] {
-				if tok == "--workspace" || strings.HasPrefix(tok, "--workspace=") || tok == "--all" || tok == "--all-packages" {
-					return true
-				}
-			}
+			return heavyHasWorkspace(program[2:])
 		}
 		if len(program) >= 3 && program[1] == "nextest" && program[2] == "run" {
-			for _, tok := range program[3:] {
-				if tok == "--workspace" || strings.HasPrefix(tok, "--workspace=") || tok == "--all" || tok == "--all-packages" {
-					return true
-				}
-			}
+			return heavyHasWorkspace(program[3:])
 		}
 	case "playwright":
-		if len(program) >= 2 && program[1] == "test" && !hasHeavyPositional(program[2:]) {
+		if len(program) >= 2 && program[1] == "test" && !hasHeavyFile(program[2:]) {
 			return true
 		}
 	case "e2e":
 		if len(program) >= 2 && program[1] == "explore" {
 			return true
 		}
-		if len(program) >= 2 && program[1] == "run" && !hasHeavyPositional(program[2:]) {
+		if len(program) >= 2 && program[1] == "run" && !hasHeavyFile(program[2:]) {
 			return true
 		}
 	case "tear":
@@ -274,51 +452,97 @@ func IsHeavyCommand(command string, custom [][]string) bool {
 	return false
 }
 
-// IsQueuedOrGated reports whether command is already inside a queue or
-// gate wrapper: it starts with `soho queue run` or `soho gate`, or a
-// `soho queue run … --` separator appears anywhere in it.
-func IsQueuedOrGated(command string) bool {
-	fields := strings.Fields(command)
-	for i := 0; i+1 < len(fields); i++ {
-		if fields[i] != "soho" {
-			continue
-		}
-		if fields[i+1] == "gate" && i == 0 {
-			return true
-		}
-		if fields[i+1] == "queue" && i+2 < len(fields) && fields[i+2] == "run" {
-			if i == 0 {
-				return true
-			}
-			for _, tok := range fields[i+3:] {
-				if tok == "--" {
-					return true
-				}
-			}
+// wordsMatchPrefix reports whether words start with the prefix, word by
+// word. The second form matches a prefix whose first word is the program
+// basename when words hold a path-qualified program.
+func wordsMatchPrefix(words, prefix []string) bool {
+	if len(prefix) > len(words) {
+		return false
+	}
+	for i, word := range prefix {
+		if words[i] != word {
+			return false
 		}
 	}
-	return false
+	return true
 }
 
-// UnwrapQueueGate returns the payload after the first `--` of a
-// `soho queue run` or `soho gate` wrapper, or command unchanged when it
-// carries no such wrapper.
-func UnwrapQueueGate(command string) string {
-	fields := strings.Fields(command)
-	for i := 0; i+1 < len(fields); i++ {
-		if fields[i] != "soho" {
-			continue
+// skipNicePrefix returns the index after any leading nice adjustments,
+// or -1 when a leading nice carries no adjustment form.
+func skipNicePrefix(fields []string) int {
+	i := 0
+	for i < len(fields) && baseName(fields[i]) == "nice" {
+		if i+1 >= len(fields) {
+			return -1
 		}
-		if fields[i+1] == "gate" || (fields[i+1] == "queue" && i+2 < len(fields) && fields[i+2] == "run") {
-			for j := i + 2; j < len(fields); j++ {
-				if fields[j] == "--" && j+1 < len(fields) {
-					return strings.Join(fields[j+1:], " ")
-				}
+		j := i + 1
+		for j < len(fields) {
+			if n := skipNiceAdjustment(fields, j); n > 0 {
+				j += n
+				continue
 			}
-			return command
+			break
+		}
+		i = j
+	}
+	return i
+}
+
+// wrapperAtStart reports whether fields start (after nice adjustments of
+// any form) with `soho queue run` or `soho gate`, returning the payload
+// after the first `--` when one appears. A wrapper anywhere else in the
+// command never counts.
+func wrapperAtStart(fields []string) (payload []string, ok bool) {
+	i := skipNicePrefix(fields)
+	if i < 0 {
+		return nil, false
+	}
+	if i+1 >= len(fields) || baseName(fields[i]) != "soho" {
+		return nil, false
+	}
+	if fields[i+1] != "gate" && !(fields[i+1] == "queue" && i+2 < len(fields) && fields[i+2] == "run") {
+		return nil, false
+	}
+	for j := i + 2; j < len(fields); j++ {
+		if fields[j] == "--" && j+1 < len(fields) {
+			return fields[j+1:], true
 		}
 	}
-	return command
+	return nil, false
+}
+
+// IsQueuedOrGated reports whether command starts (after nice adjustments)
+// with `soho queue run` or `soho gate`.
+func IsQueuedOrGated(command string) bool {
+	fields := strings.Fields(command)
+	if len(fields) == 0 {
+		return false
+	}
+	if _, ok := wrapperAtStart(fields); ok {
+		return true
+	}
+	// A wrapper at the start with no `--` payload still counts as queued:
+	// it is a wrapper invocation, not a payload command.
+	i := skipNicePrefix(fields)
+	if i < 0 {
+		return false
+	}
+	return i+1 < len(fields) && baseName(fields[i]) == "soho" && (fields[i+1] == "gate" || (fields[i+1] == "queue" && i+2 < len(fields) && fields[i+2] == "run"))
+}
+
+// UnwrapQueueGate returns the innermost payload after unwrapping queue
+// and gate wrappers at the start of the command (after nice adjustments),
+// or command unchanged when it carries no such wrapper.
+func UnwrapQueueGate(command string) string {
+	fields := strings.Fields(command)
+	for {
+		payload, ok := wrapperAtStart(fields)
+		if !ok {
+			return command
+		}
+		fields = payload
+		command = strings.Join(fields, " ")
+	}
 }
 
 // briefFenceMask is the fenced code block detection of internal/dispatch's

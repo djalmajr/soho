@@ -910,6 +910,29 @@ func QueueHeavy(ctx *Config) [][]string {
 	return prefixes
 }
 
+// QueueHeavyInvalidItem returns the first invalid comma item of the
+// project-layer queue.heavy value (an empty item or one carrying shell
+// syntax), and whether the value is invalid. An absent or empty value is
+// valid.
+func QueueHeavyInvalidItem(ctx *Config) (string, bool) {
+	raw := QueueHeavyRaw(ctx)
+	if strings.TrimSpace(raw) == "" {
+		return "", false
+	}
+	for _, part := range strings.Split(raw, ",") {
+		item := strings.TrimSpace(part)
+		if item == "" {
+			return "", true
+		}
+		for _, word := range strings.Fields(part) {
+			if strings.ContainsAny(word, ";|&$`\"'<>(){}[]*?~#\\") {
+				return item, true
+			}
+		}
+	}
+	return "", false
+}
+
 func CfgSource(ctx *Config, key string, env platform.Env) string {
 	if env.Get("SOHO_"+strings.ToUpper(key)) != "" {
 		return "env"

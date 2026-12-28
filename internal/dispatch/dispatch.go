@@ -125,7 +125,7 @@ const mcpNoneNote = "- The orchestrator asked for you to run without MCP servers
 
 const copySetupHint = "- This project declares copy.setup: create mutation copies with soho mutation-copy --print-path --prepare.\n"
 
-const heavyQueuePromptLine = "- This brief has a heavy command: run it through `soho queue run --label <worker name> -- …` as one job for each turn of the queue, in the foreground, and give the shell tool a limit of 2 hours, because the wait can pass one hour.\n"
+const heavyQueuePromptLine = "- This brief has a heavy command: run it through `soho queue run --label <worker name> [--priority release|e2e] -- …` as one job for each turn of the queue, in the foreground, and give the shell tool a limit of 2 hours, because the wait can pass one hour.\n"
 
 // heavyQueuePromptLineFor returns the heavy-queue line only when the brief
 // has a heavy Verify: or Hard verify: command by the shared heavy list

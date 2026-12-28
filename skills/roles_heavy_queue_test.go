@@ -16,9 +16,11 @@ func TestRolesCarryTheHeavyQueueText(t *testing.T) {
 		"`cargo test`/`cargo nextest run`/`cargo clippy`/`cargo build` with `--workspace` or `--all`",
 		"`playwright test` or `e2e run` with no file",
 		"a `queue.heavy` prefix",
-		"`soho queue run --label <worker name> -- …`",
-		"a limit of 2 hours",
+		"Run a heavy command locally only when the brief or the project's role append asks for it",
+		"`soho queue run --label <worker name> [--priority release|e2e] -- <command>`",
+		"with a shell-tool limit of 2 hours",
 		"a wait in the queue is not a failure",
+		"On Windows, where the queue does not exist, a heavy command goes to CI",
 	}
 	for _, role := range []string{"implementer", "critical-implementer", "tester", "validator", "reviewer", "security-reviewer", "inspector", "tasker", "designer"} {
 		t.Run(role, func(t *testing.T) {
@@ -26,10 +28,22 @@ func TestRolesCarryTheHeavyQueueText(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			text := string(data)
 			for _, want := range queueNeedles {
-				if !strings.Contains(string(data), want) {
+				if !strings.Contains(text, want) {
 					t.Errorf("skills/soho/roles/%s.md misses the queue text %q", role, want)
 				}
+			}
+			// One queue paragraph: the queue command and the heavy
+			// definition each appear exactly once.
+			if got := strings.Count(text, "`soho queue run --label <worker name> [--priority release|e2e] -- <command>`"); got != 1 {
+				t.Errorf("skills/soho/roles/%s.md carries the queue command %d times, want 1", role, got)
+			}
+			if got := strings.Count(text, "Heavy means an unfiltered whole suite"); got != 1 {
+				t.Errorf("skills/soho/roles/%s.md carries the heavy definition %d times, want 1", role, got)
+			}
+			if strings.Contains(text, "--priority <release|e2e|normal>") {
+				t.Errorf("skills/soho/roles/%s.md still carries the old unconditional priority form", role)
 			}
 		})
 	}
