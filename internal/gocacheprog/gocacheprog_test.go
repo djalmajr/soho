@@ -8,6 +8,7 @@ import (
 	"encoding/hex"
 	"encoding/json"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -445,5 +446,208 @@ func TestGocacheprogGoBuildReusesSharedAndWritesPrivateOnly(t *testing.T) {
 		if out, err := cmd.CombinedOutput(); err != nil {
 			t.Fatalf("prog go test %d: %v\n%s", i, out, err)
 		}
+	}
+}
+
+func TestGocacheprogBodyLineVariants(t *testing.T) {
+	t.Run("quote and more text after it", func(t *testing.T) {
+		dir := t.TempDir()
+		body := []byte("payload with trailing junk")
+		var in bytes.Buffer
+		in.Write(reqLine(t, 1, "put", hashOf([]byte("qjunk")), hashOf(body), int64(len(body))))
+		in.Write([]byte(`"` + base64.StdEncoding.EncodeToString(body) + `" trailing junk here` + "\n"))
+		in.Write(reqLine(t, 2, "get", hashOf([]byte("qjunk")), nil, 0))
+		_, resps := runProg(t, filepath.Join(dir, "priv"), filepath.Join(dir, "shared"), in.Bytes())
+		if len(resps) != 3 || resps[1].Err != "" || resps[2].Miss {
+			t.Fatalf("resps=%+v", resps)
+		}
+	})
+	t.Run("text after the quote longer than the reader", func(t *testing.T) {
+		dir := t.TempDir()
+		body := []byte("payload with a long tail")
+		var in bytes.Buffer
+		in.Write(reqLine(t, 1, "put", hashOf([]byte("qlong")), hashOf(body), int64(len(body))))
+		in.Write([]byte(`"` + base64.StdEncoding.EncodeToString(body) + `"` + strings.Repeat("x", 200*1024) + "\n"))
+		in.Write(reqLine(t, 2, "get", hashOf([]byte("qlong")), nil, 0))
+		_, resps := runProg(t, filepath.Join(dir, "priv"), filepath.Join(dir, "shared"), in.Bytes())
+		if len(resps) != 3 || resps[1].Err != "" || resps[2].Miss {
+			t.Fatalf("resps=%+v", resps)
+		}
+	})
+	t.Run("empty line before the body", func(t *testing.T) {
+		dir := t.TempDir()
+		body := []byte("after blank lines")
+		var in bytes.Buffer
+		in.Write(reqLine(t, 1, "put", hashOf([]byte("blank")), hashOf(body), int64(len(body))))
+		in.WriteString("\n\n")
+		in.Write(bodyLine(body))
+		in.Write(reqLine(t, 2, "get", hashOf([]byte("blank")), nil, 0))
+		_, resps := runProg(t, filepath.Join(dir, "priv"), filepath.Join(dir, "shared"), in.Bytes())
+		if len(resps) != 3 || resps[1].Err != "" || resps[2].Miss {
+			t.Fatalf("resps=%+v", resps)
+		}
+	})
+	t.Run("no closing quote leaves the next request intact", func(t *testing.T) {
+		dir := t.TempDir()
+		body := []byte("truncated body")
+		var in bytes.Buffer
+		in.Write(reqLine(t, 1, "put", hashOf([]byte("trunc")), hashOf(body), int64(len(body))))
+		// Truncated line: opening quote, base64, no closing quote.
+		in.WriteString(`"` + base64.StdEncoding.EncodeToString(body) + "\n")
+		in.Write(reqLine(t, 2, "get", hashOf([]byte("anything")), nil, 0))
+		in.Write(reqLine(t, 3, "close", nil, nil, 0))
+		_, resps := runProg(t, filepath.Join(dir, "priv"), filepath.Join(dir, "shared"), in.Bytes())
+		if len(resps) != 4 {
+			t.Fatalf("resps=%+v want announcement, Err, get miss, close", resps)
+		}
+		if resps[1].Err == "" {
+			t.Fatalf("truncated body must answer Err: %+v", resps[1])
+		}
+		if !resps[2].Miss || resps[2].ID != 2 {
+			t.Fatalf("next get lost: %+v", resps[2])
+		}
+		if resps[3].ID != 3 || resps[3].Err != "" {
+			t.Fatalf("close: %+v", resps[3])
+		}
+	})
+	t.Run("end of input in the middle of the body", func(t *testing.T) {
+		dir := t.TempDir()
+		body := []byte("cut by EOF")
+		var in bytes.Buffer
+		in.Write(reqLine(t, 1, "put", hashOf([]byte("eof")), hashOf(body), int64(len(body))))
+		in.WriteString(`"` + base64.StdEncoding.EncodeToString(body)[:8])
+		_, resps := runProg(t, filepath.Join(dir, "priv"), filepath.Join(dir, "shared"), in.Bytes())
+		if len(resps) != 2 || resps[1].Err == "" {
+			t.Fatalf("EOF mid-body must answer Err: %+v", resps)
+		}
+	})
+}
+
+func TestGocacheprogBodyChunkBoundaries(t *testing.T) {
+	// The reader buffer is 64 KiB, so encoded lengths of 65536 bytes
+	// (decoded 49152) straddle a part; test one byte around it.
+	for _, size := range []int{49151, 49152, 49153} {
+		t.Run(fmt.Sprintf("decoded %d bytes", size), func(t *testing.T) {
+			dir := t.TempDir()
+			body := bytes.Repeat([]byte("0123456789abcdef"), size/16+1)[:size]
+			var in bytes.Buffer
+			in.Write(reqLine(t, 1, "put", hashOf([]byte("boundary")), hashOf(body), int64(size)))
+			in.Write(bodyLine(body))
+			in.Write(reqLine(t, 2, "get", hashOf([]byte("boundary")), nil, 0))
+			_, resps := runProg(t, filepath.Join(dir, "priv"), filepath.Join(dir, "shared"), in.Bytes())
+			if len(resps) != 3 || resps[1].Err != "" || resps[2].Miss {
+				t.Fatalf("size %d: resps=%+v", size, resps)
+			}
+			got, err := os.ReadFile(resps[1].DiskPath)
+			if err != nil || !bytes.Equal(got, body) {
+				t.Fatalf("size %d: round trip len=%d err=%v", size, len(got), err)
+			}
+		})
+	}
+}
+
+func TestGocacheprogPrivateSymlinkRefused(t *testing.T) {
+	dir := t.TempDir()
+	outside := filepath.Join(dir, "outside")
+	if err := os.MkdirAll(outside, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	priv := filepath.Join(dir, "priv")
+	if err := os.Symlink(outside, priv); err != nil {
+		t.Fatal(err)
+	}
+	body := []byte("must not escape")
+	var in bytes.Buffer
+	in.Write(reqLine(t, 1, "put", hashOf([]byte("link")), hashOf(body), int64(len(body))))
+	in.Write(bodyLine(body))
+	var out, errBuf bytes.Buffer
+	code := Run(&in, &out, &errBuf, priv, filepath.Join(dir, "shared"))
+	if code != 1 {
+		t.Fatalf("code=%d want 1 for a symlinked private folder", code)
+	}
+	entries, _ := os.ReadDir(outside)
+	if len(entries) != 0 {
+		t.Fatalf("wrote through the link: %v", entries)
+	}
+}
+
+func TestGocacheprogPutMemoryBounded(t *testing.T) {
+	allocFor := func(size int) uint64 {
+		dir := t.TempDir()
+		var before, after runtime.MemStats
+		runtime.GC()
+		runtime.ReadMemStats(&before)
+		var out bytes.Buffer
+		_ = Run(&streamingBodyInput{size: size}, &out, &bytes.Buffer{}, filepath.Join(dir, "priv"), filepath.Join(dir, "shared"))
+		runtime.ReadMemStats(&after)
+		return after.TotalAlloc - before.TotalAlloc
+	}
+	small := allocFor(1024)
+	big := allocFor(64 * 1024 * 1024)
+	if int64(big)-int64(small) > 8*1024*1024 {
+		t.Fatalf("64 MiB put allocated %d bytes more than a small put (limit 8 MiB)", int64(big)-int64(small))
+	}
+}
+
+// streamingBodyInput generates a put request, a base64 body line and a
+// close request in fixed-size chunks, never materializing the body.
+type streamingBodyInput struct {
+	size    int
+	stage   int // 0 request, 1 body, 2 close, 3 done
+	pending []byte
+	pos     int
+	done    int // decoded bytes already produced
+	opened  bool
+	scratch [16384]byte // reused encoded chunk; Read copies it out
+	raw     [12288]byte // reused decoded chunk
+}
+
+func (s *streamingBodyInput) Read(p []byte) (int, error) {
+	for s.pos >= len(s.pending) {
+		if !s.fill() {
+			return 0, io.EOF
+		}
+		s.pos = 0
+	}
+	n := copy(p, s.pending[s.pos:])
+	s.pos += n
+	return n, nil
+}
+
+func (s *streamingBodyInput) fill() bool {
+	switch s.stage {
+	case 0:
+		req, _ := json.Marshal(map[string]any{"ID": int64(1), "Command": "put", "ActionID": hashOf([]byte("mem")), "OutputID": hashOf([]byte("mem-out")), "BodySize": int64(s.size)})
+		s.pending = append(append([]byte{}, req...), '\n')
+		s.stage = 1
+		return true
+	case 1:
+		if !s.opened {
+			s.opened = true
+			s.pending = []byte(`"`)
+			return true
+		}
+		if s.done >= s.size {
+			s.pending = []byte(`"` + "\n")
+			s.stage = 2
+			return true
+		}
+		chunk := s.size - s.done
+		if chunk > 12288 {
+			chunk = 12288
+		}
+		for i := range s.raw[:chunk] {
+			s.raw[i] = byte('0' + i%10)
+		}
+		base64.StdEncoding.Encode(s.scratch[:], s.raw[:chunk])
+		s.pending = s.scratch[:base64.StdEncoding.EncodedLen(chunk)]
+		s.done += chunk
+		return true
+	case 2:
+		s.pending = []byte(`{"ID":2,"Command":"close"}` + "\n")
+		s.stage = 3
+		return true
+	default:
+		return false
 	}
 }

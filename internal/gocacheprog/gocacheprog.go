@@ -58,11 +58,27 @@ type response struct {
 // returns the process exit code (always 0). stderr is reserved for fatal
 // diagnostics; per-request failures are answered with Err. Nothing in the
 // shared directory is ever written, renamed, touched or removed.
+// privateDirUsable reports whether the private folder itself is not a
+// link: a link there would let a write go outside the copy, so the
+// program refuses before writing anything. (mutation-run passes the
+// copy's resolved path, so ancestors are already canonical.)
+func privateDirUsable(priv string) bool {
+	info, err := os.Lstat(priv)
+	if err != nil {
+		return true // missing: MkdirAll makes it
+	}
+	return info.Mode()&os.ModeSymlink == 0
+}
+
 func Run(stdin io.Reader, stdout io.Writer, stderr io.Writer, private, shared string) int {
 	priv, err := filepath.Abs(private)
 	if err != nil {
 		fmt.Fprintf(stderr, "gocacheprog: private dir: %v\n", err)
 		return 0
+	}
+	if !privateDirUsable(priv) {
+		fmt.Fprintf(stderr, "gocacheprog: private dir %s is a link\n", priv)
+		return 1
 	}
 	shr := ""
 	if shared != "" {
@@ -206,6 +222,12 @@ func handleGet(req request, private, shared string) response {
 // layout (-d keyed by OutputID, -a keyed by ActionID). No temporary file
 // survives a failure, and the private directory is the only place written.
 func handlePut(req request, in *bufio.Reader, private string) response {
+	if !privateDirUsable(private) {
+		if req.BodySize > 0 {
+			_, _ = drainBody(in)
+		}
+		return response{ID: req.ID, Err: "private dir is a link"}
+	}
 	if len(req.ActionID) != hashSize || len(req.OutputID) != hashSize || req.BodySize < 0 {
 		// Drain a body that may follow so the next request stays aligned.
 		if req.BodySize > 0 {
@@ -309,19 +331,25 @@ func drainBody(in *bufio.Reader) (int64, error) {
 	return io.Copy(io.Discard, base64.NewDecoder(base64.StdEncoding, br))
 }
 
-// bodyReader serves the base64 payload of one body line: it skips ahead to
-// the opening quote, then returns payload bytes until the closing quote and
-// consumes the rest of the line. It reads in chunks, never the whole line.
+// bodyReader serves the base64 payload of exactly one body line. It
+// reads with ReadSlice in parts of at most the reader's buffer size, so
+// memory stays fixed whatever the body size, and it never crosses the
+// line: a line without a closing quote is an error for that request
+// and the next line is left intact for the next request.
 type bodyReader struct {
 	in      *bufio.Reader
-	chunk   []byte
+	part    []byte // current part, valid until the next ReadSlice
 	pos     int
 	started bool
-	done    bool
+	ended   bool // the line's closing quote was seen
+	bad     bool // the line ended without a closing quote
 }
 
 func (b *bodyReader) Read(p []byte) (int, error) {
-	if b.done && b.pos >= len(b.chunk) {
+	if b.bad {
+		return 0, fmt.Errorf("body line has no closing quote")
+	}
+	if b.ended && b.pos >= len(b.part) {
 		return 0, io.EOF
 	}
 	if !b.started {
@@ -329,7 +357,7 @@ func (b *bodyReader) Read(p []byte) (int, error) {
 		for {
 			c, err := b.in.ReadByte()
 			if err != nil {
-				b.done = true
+				b.bad = true
 				return 0, err
 			}
 			if c == '"' {
@@ -339,52 +367,54 @@ func (b *bodyReader) Read(p []byte) (int, error) {
 			if c == '\r' || c == '\n' || c == ' ' || c == '\t' {
 				continue
 			}
-			b.done = true
+			b.bad = true
 			return 0, fmt.Errorf("body line does not start with a quote")
 		}
 	}
-	for b.pos >= len(b.chunk) {
-		chunk, err := b.in.ReadBytes('\n')
-		if len(chunk) == 0 {
-			b.done = true
-			if err != nil {
-				return 0, err
+	for b.pos >= len(b.part) {
+		part, err := b.in.ReadSlice('\n')
+		if len(part) > 0 {
+			if i := bytes.IndexByte(part, '"'); i >= 0 {
+				// Closing quote: payload is part[:i]. What is left of the
+				// line is no request, and Run skips it. A quote in a part
+				// that ends at EOF without a newline is still the end of
+				// the line.
+				b.part = part[:i]
+				b.pos = 0
+				b.ended = true
+				if len(b.part) == 0 {
+					return 0, io.EOF
+				}
+				break
 			}
-			return 0, io.EOF
-		}
-		if i := bytes.IndexByte(chunk, '"'); i >= 0 {
-			// Closing quote: payload is chunk[:i]; consume the rest.
-			b.chunk = chunk[:i]
+			if err != bufio.ErrBufferFull {
+				// The line ended (newline, or EOF) with no closing
+				// quote: serve what there is, then report the error
+				// instead of continuing into the next request.
+				b.part = bytes.TrimSuffix(bytes.TrimSuffix(part, []byte("\n")), []byte("\r"))
+				b.pos = 0
+				b.bad = true
+				if len(b.part) == 0 {
+					return 0, fmt.Errorf("body line has no closing quote")
+				}
+				break
+			}
+			b.part = part
 			b.pos = 0
-			b.done = true // after this chunk, Read returns EOF
-			if i+1 < len(chunk) {
-				// Remainder of the line after the quote (the newline).
-				// ReadBytes already consumed it, so nothing more to do.
-			}
-			if len(b.chunk) == 0 {
-				return 0, io.EOF
-			}
 			break
 		}
-		b.chunk = bytes.TrimSuffix(chunk, []byte("\n"))
-		b.chunk = bytes.TrimSuffix(b.chunk, []byte("\r"))
-		b.pos = 0
 		if err != nil {
-			// A final chunk without newline at EOF: serve it, then EOF.
-			if len(b.chunk) == 0 {
-				b.done = true
-				return 0, io.EOF
-			}
-			break
+			b.bad = true
+			return 0, err
 		}
 	}
-	if b.pos >= len(b.chunk) {
-		if b.done {
-			return 0, io.EOF
+	if b.pos >= len(b.part) {
+		if b.bad {
+			return 0, fmt.Errorf("body line has no closing quote")
 		}
 		return 0, io.EOF
 	}
-	n := copy(p, b.chunk[b.pos:])
+	n := copy(p, b.part[b.pos:])
 	b.pos += n
 	return n, nil
 }
