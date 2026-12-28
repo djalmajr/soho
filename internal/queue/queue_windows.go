@@ -24,6 +24,11 @@ func Enqueue(o Options, p Priority, label, project string) (*Ticket, error) {
 	return nil, ErrUnsupported
 }
 
+// EnqueueWith is unsupported on Windows.
+func EnqueueWith(o Options, p Priority, label, project string, spec EnqueueSpec) (*Ticket, error) {
+	return nil, ErrUnsupported
+}
+
 // Remove is unsupported on Windows.
 func (t *Ticket) Remove() error {
 	return ErrUnsupported

@@ -18,7 +18,7 @@ func TestQueueCLIHelpAndRefusals(t *testing.T) {
 	if code != 0 || errOut != "" {
 		t.Fatalf("queue --help code=%d err=%q, want 0 silent stderr", code, errOut)
 	}
-	if !strings.Contains(out, "soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] -- <command> [args…]") || !strings.Contains(out, "soho queue status [--json]") {
+	if !strings.Contains(out, "soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] -- <command> [args…]") || !strings.Contains(out, "soho queue status [--json]") {
 		t.Fatalf("queue --help out=%q, want the queue usage block listing both forms", out)
 	}
 	// SOH-687: the CLI help (internal/cli/usage.go), not only
@@ -149,6 +149,46 @@ func TestQueueMachineKeys(t *testing.T) {
 	code, _, errOut = runIn(t, []string{"config", "set", "queue_slots=3"}, env, cwd)
 	if code != 0 {
 		t.Fatalf("config set queue_slots=3 code=%d err=%q, want accepted", code, errOut)
+	}
+}
+
+// TestQueueLockUsageErrors: bad lock names, too many locks and
+// --lock without a value exit 2 with usage; valid forms run.
+func TestQueueLockUsageErrors(t *testing.T) {
+	env, cwd := commandFixture(t)
+	queueDir := filepath.Join(t.TempDir(), "queue")
+	writeConfigFile(t, platform.UserConfigPath(platform.Current(), env), "queue_dir="+queueDir+"\nqueue_pressure_wait_minutes=0\n")
+	if runtime.GOOS == "windows" {
+		for _, args := range [][]string{
+			{"queue", "run", "--lock", "Bad", "--", "true"},
+			{"queue", "run", "--alone", "--", "true"},
+		} {
+			code, _, errOut := runIn(t, args, env, cwd)
+			if code != 2 || !strings.Contains(errOut, "not supported on Windows") {
+				t.Fatalf("windows %v code=%d err=%q, want unsupported at 2", args, code, errOut)
+			}
+		}
+		return
+	}
+	many := []string{"queue", "run"}
+	for i := 0; i < 9; i++ {
+		many = append(many, "--lock", "l"+string(rune('a'+i)))
+	}
+	many = append(many, "--", "true")
+	for _, args := range [][]string{
+		{"queue", "run", "--lock", "Bad", "--", "true"},
+		{"queue", "run", "--lock", "a/b", "--", "true"},
+		{"queue", "run", "--lock"},
+		many,
+	} {
+		code, _, errOut := runIn(t, args, env, cwd)
+		if code != 2 || !strings.Contains(errOut, "usage: soho queue run") {
+			t.Fatalf("%v code=%d err=%q, want usage at 2", args, code, errOut)
+		}
+	}
+	code, _, errOut := runIn(t, []string{"queue", "run", "--lock", "port-9423", "--lock", "screen", "--alone", "--parallel", "--", "true"}, env, cwd)
+	if code != 0 {
+		t.Fatalf("valid lock/alone/parallel run code=%d err=%q, want 0", code, errOut)
 	}
 }
 

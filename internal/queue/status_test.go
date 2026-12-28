@@ -84,6 +84,20 @@ type parsedStatusText struct {
 	waiting        [][]string
 }
 
+// isBlockedLine reports a status blocked-reason line (`<pos>: waiting for …`).
+func isBlockedLine(line string) bool {
+	idx := strings.Index(line, ": waiting for ")
+	if idx < 1 {
+		return false
+	}
+	for _, c := range line[:idx] {
+		if c < '0' || c > '9' {
+			return false
+		}
+	}
+	return true
+}
+
 func statusColumnStarts(header string) ([]string, []int) {
 	headers := strings.Fields(header)
 	starts := make([]int, len(headers))
@@ -128,7 +142,7 @@ func parseStatusText(t *testing.T, text string) parsedStatusText {
 		case strings.HasPrefix(line, "POS\t") || strings.HasPrefix(line, "POS "):
 			parsed.waitingHeaders, starts = statusColumnStarts(line)
 			inWaiting = true
-		case strings.TrimSpace(line) == "" || strings.HasPrefix(line, "waiting:") || strings.HasPrefix(line, "* aged"):
+		case strings.TrimSpace(line) == "" || strings.HasPrefix(line, "waiting:") || strings.HasPrefix(line, "* aged") || isBlockedLine(line):
 			starts = nil
 		case starts != nil && !inWaiting:
 			parsed.holders = append(parsed.holders, statusRowCells(line, starts))
@@ -326,8 +340,8 @@ func TestStatusFreeSlotStaleHolderRecord(t *testing.T) {
 	text := out.String()
 	for _, line := range strings.Split(text, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 7 && fields[0] == "0" {
-			if strings.Join(fields, " ") != "0 free - - - - -" {
+		if len(fields) == 8 && fields[0] == "0" {
+			if strings.Join(fields, " ") != "0 free - - - - - -" {
 				t.Fatalf("holder row=%q, want free slot with dashes", line)
 			}
 			return
@@ -397,8 +411,8 @@ func TestStatusHolderAndWaiters(t *testing.T) {
 	}
 	text := out.String()
 	parsed := parseStatusText(t, text)
-	if strings.Join(parsed.holderHeaders, " ") != "SLOT STATE PRIORITY LABEL PROJECT PID SINCE" {
-		t.Fatalf("holder headers=%v, want SLOT STATE PRIORITY LABEL PROJECT PID SINCE", parsed.holderHeaders)
+	if strings.Join(parsed.holderHeaders, " ") != "SLOT STATE PRIORITY LABEL PROJECT PID SINCE LOCKS" {
+		t.Fatalf("holder headers=%v, want SLOT STATE PRIORITY LABEL PROJECT PID SINCE LOCKS", parsed.holderHeaders)
 	}
 	if len(parsed.holders) != 1 {
 		t.Fatalf("holder rows=%v, want exactly one", parsed.holders)
@@ -414,8 +428,8 @@ func TestStatusHolderAndWaiters(t *testing.T) {
 	if since := cell("SINCE"); !strings.Contains(since, " (") || !strings.HasSuffix(since, ")") {
 		t.Fatalf("SINCE cell=%q, want '<time> (<age>)'", since)
 	}
-	if strings.Join(parsed.waitingHeaders, " ") != "POS PRIORITY LABEL PROJECT PID AGE" {
-		t.Fatalf("waiting headers=%v, want POS PRIORITY LABEL PROJECT PID AGE", parsed.waitingHeaders)
+	if strings.Join(parsed.waitingHeaders, " ") != "POS PRIORITY LABEL PROJECT PID AGE LOCKS" {
+		t.Fatalf("waiting headers=%v, want POS PRIORITY LABEL PROJECT PID AGE LOCKS", parsed.waitingHeaders)
 	}
 	if len(parsed.waiting) != 2 {
 		t.Fatalf("waiting rows=%v, want two", parsed.waiting)

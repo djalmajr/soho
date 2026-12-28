@@ -250,7 +250,12 @@ func acquireQueueSlot(ctx context.Context, workdir string, stderr io.Writer, tur
 // first unsuccessful round and `running` once the slot is held, so a wait
 // watching the gate sees the queue wait like a child queue run's.
 func waitForSlot(ctx context.Context, opts queuepkg.Options, project string, poll time.Duration, stderr io.Writer, turnPath string) (func(), error) {
-	ticket, err := queuepkg.Enqueue(opts, queuepkg.PriorityNormal, "gate", project)
+	// gate.queue=on enqueues with the repository and worktree of
+	// its folder and no lock names.
+	repo, worktree := queuepkg.ResolveIdentity(project)
+	ticket, err := queuepkg.EnqueueWith(opts, queuepkg.PriorityNormal, "gate", project, queuepkg.EnqueueSpec{
+		Repo: repo, Worktree: worktree,
+	})
 	if err != nil {
 		return nil, err
 	}

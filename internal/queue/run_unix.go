@@ -103,7 +103,11 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	project := sanitizeForLine(projectOf(cwd, opts.envList()))
 	options := opts.options()
 	options.MaxHold = maxHoldLimit
-	ticket, err := Enqueue(options, req.priority, req.label, project)
+	repo, worktree := ResolveIdentity(cwd)
+	ticket, err := EnqueueWith(options, req.priority, req.label, project, EnqueueSpec{
+		Locks: req.locks, Alone: req.alone, Parallel: req.parallel,
+		Repo: repo, Worktree: worktree,
+	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "soho queue: %v\n", err)
 		return 1
@@ -150,6 +154,28 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 			writeTurn(TurnWaiting)
 		}
 		if printer.OnWait(stderr, pos) {
+			return
+		}
+		// A lock, repository, worktree or alone blocker names the
+		// reason first; the holder fallback below covers the plain
+		// slot-full wait.
+		if len(pos.BlockedBy) > 0 {
+			holderKey := "blocked|" + pos.BlockedBy[0]
+			holderText := compactBlockedBy(pos.BlockedBy[0])
+			waiting := pos.Waiting
+			rank := pos.Rank
+			if rank > waiting {
+				rank = waiting
+			}
+			key := fmt.Sprintf("%d|%d|%s", rank, waiting, holderKey)
+			t := now()
+			if key == lastKey && t.Sub(lastPrint) < 60*time.Second {
+				return
+			}
+			lastKey = key
+			lastPrint = t
+			_, _ = fmt.Fprintf(stderr, "soho queue: %s waiting: position %d of %d; %s\n",
+				t.Format("15:04:05"), rank+1, waiting, holderText)
 			return
 		}
 		holderKey := "free"

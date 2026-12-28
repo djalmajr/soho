@@ -1,0 +1,344 @@
+package queue
+
+import (
+	"os"
+	"path/filepath"
+	"regexp"
+	"sort"
+	"strings"
+	"time"
+)
+
+// MaxLocks is the most --lock names one queue run may carry.
+const MaxLocks = 8
+
+var lockNameRe = regexp.MustCompile(`^[a-z0-9][a-z0-9._:-]*$`)
+
+// ValidateLock reports whether name is a lock name: 1 to 64 characters
+// matching [a-z0-9][a-z0-9._:-]*. It is checked before a name reaches
+// a terminal line or a file, so hostile characters never get there.
+func ValidateLock(name string) bool {
+	if len(name) < 1 || len(name) > 64 {
+		return false
+	}
+	return lockNameRe.MatchString(name)
+}
+
+// NormalizeLocks validates and deduplicates locks in first-seen order.
+// The returned problem names the first bad name or the count overflow.
+func NormalizeLocks(locks []string) ([]string, string) {
+	if len(locks) > MaxLocks {
+		return nil, "too many --lock names: at most 8"
+	}
+	seen := map[string]bool{}
+	out := make([]string, 0, len(locks))
+	for _, name := range locks {
+		if !ValidateLock(name) {
+			return nil, "invalid --lock name " + name + ": must be 1 to 64 characters matching [a-z0-9][a-z0-9._:-]*"
+		}
+		if !seen[name] {
+			seen[name] = true
+			out = append(out, name)
+		}
+	}
+	return out, ""
+}
+
+// EnqueueSpec carries the conflict identity of one enqueue: lock names,
+// the --alone and --parallel choices, and the repository and worktree
+// resolved from the caller's folder. Empty Repo/Worktree means no
+// known repository (an older record, or a caller that did not resolve
+// one): such a ticket only takes its slot.
+type EnqueueSpec struct {
+	Locks    []string
+	Alone    bool
+	Parallel bool
+	Repo     string
+	Worktree string
+}
+
+// ResolveIdentity returns the repository (common Git folder) and the
+// worktree (checkout root) for cwd, reading .git only — no child
+// process. A mutation copy belongs to the repository of its
+// .soho-origin marker and is a worktree of its own. A folder with no
+// Git is a repository and worktree of its own (itself).
+func ResolveIdentity(cwd string) (repo, worktree string) {
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return "", ""
+	}
+	abs = filepath.Clean(abs)
+	// Mutation-copy marker first: a sibling <root>.soho-origin file
+	// naming project= attributes the copy to that repository.
+	for dir := abs; ; dir = filepath.Dir(dir) {
+		if project := readOriginProject(dir + ".soho-origin"); project != "" {
+			return canonicalPath(project), canonicalPath(dir)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+	}
+	for dir := abs; ; dir = filepath.Dir(dir) {
+		gitPath := filepath.Join(dir, ".git")
+		info, err := os.Lstat(gitPath)
+		if err == nil {
+			if info.IsDir() {
+				return canonicalPath(gitPath), canonicalPath(dir)
+			}
+			if info.Mode().IsRegular() {
+				if gitdir := readGitdirFile(gitPath); gitdir != "" {
+					common := gitdir
+					if commondir, ok := readCommondir(gitdir); ok && commondir != "" {
+						common = commondir
+					}
+					return canonicalPath(common), canonicalPath(dir)
+				}
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+	}
+	return abs, abs
+}
+
+func canonicalPath(p string) string {
+	if resolved, err := filepath.EvalSymlinks(p); err == nil {
+		return resolved
+	}
+	if abs, err := filepath.Abs(p); err == nil {
+		return filepath.Clean(abs)
+	}
+	return filepath.Clean(p)
+}
+
+func readOriginProject(markerPath string) string {
+	info, err := os.Lstat(markerPath)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return ""
+	}
+	data, err := os.ReadFile(markerPath)
+	if err != nil {
+		return ""
+	}
+	for _, line := range strings.Split(string(data), "\n") {
+		if v, ok := strings.CutPrefix(line, "project="); ok && v != "" {
+			return v
+		}
+	}
+	return ""
+}
+
+func readGitdirFile(path string) string {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return ""
+	}
+	line := strings.TrimSpace(strings.SplitN(string(data), "\n", 2)[0])
+	gitdir, ok := strings.CutPrefix(line, "gitdir:")
+	if !ok {
+		return ""
+	}
+	gitdir = strings.TrimSpace(gitdir)
+	if gitdir == "" {
+		return ""
+	}
+	if !filepath.IsAbs(gitdir) {
+		gitdir = filepath.Join(filepath.Dir(path), gitdir)
+	}
+	return filepath.Clean(gitdir)
+}
+
+func readCommondir(gitdir string) (string, bool) {
+	data, err := os.ReadFile(filepath.Join(gitdir, "commondir"))
+	if err != nil {
+		return "", false
+	}
+	value := strings.TrimSpace(string(data))
+	if value == "" {
+		return "", false
+	}
+	if !filepath.IsAbs(value) {
+		value = filepath.Join(gitdir, value)
+	}
+	return filepath.Clean(value), true
+}
+
+func hasLock(t Ticket, locks []string) bool {
+	for _, l := range t.Locks {
+		for _, want := range locks {
+			if l == want {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+func lockOverlap(a, b Ticket) bool {
+	for _, l := range a.Locks {
+		for _, m := range b.Locks {
+			if l == m {
+				return true
+			}
+		}
+	}
+	return false
+}
+
+// repoConflict: same known repository, unless both jobs say --parallel.
+// An unknown repository (empty) never conflicts.
+func repoConflict(a, b Ticket) bool {
+	if a.Repo == "" || b.Repo == "" || a.Repo != b.Repo {
+		return false
+	}
+	return !(a.Parallel && b.Parallel)
+}
+
+// worktreeConflict: same known worktree, always, even with --parallel.
+func worktreeConflict(a, b Ticket) bool {
+	return a.Worktree != "" && b.Worktree != "" && a.Worktree == b.Worktree
+}
+
+func holderLabel(h Holder) string {
+	if h.Ticket.Label != "" {
+		return h.Ticket.Label
+	}
+	return "-"
+}
+
+// evaluateGrant scans ordered waiters against the busy holders and the
+// number of free slots, applying the passing rules. It returns the
+// index of the first waiter that could start now (or -1), and for
+// every waiter that cannot start, the waiting-for reasons. A blocked
+// waiter still claims what it asks for: later waiters needing the
+// same lock, repository or worktree are held back by the claim. A
+// waiting --alone job at the head holds back every later waiter;
+// behind the head it holds back nobody. Grantable waiters behind the
+// first grantable one are reported as waiting for the earlier job.
+func evaluateGrant(ordered []Ticket, holders []Holder, freeCount int) (int, map[int][]string) {
+	reasons := map[int][]string{}
+	if freeCount <= 0 {
+		// No slot is free: the slot itself holds every waiter back,
+		// whatever else it asks for.
+		held := holdersHeld(holders)
+		var why []string
+		if len(held) > 0 {
+			why = []string{`waiting for slot, held by "` + sanitizeForLine(holderLabel(held[0])) + `"` + sinceSuffix(held[0].Since)}
+		} else {
+			why = []string{"waiting for a free slot"}
+		}
+		for i := range ordered {
+			reasons[i] = why
+		}
+		return -1, reasons
+	}
+	firstGrantable := -1
+	granted := 0
+	headAlone := len(ordered) > 0 && ordered[0].Alone
+	heldHolders := holdersHeld(holders)
+	for i, w := range ordered {
+		var why []string
+		add := func(s string) {
+			for _, existing := range why {
+				if existing == s {
+					return
+				}
+			}
+			why = append(why, s)
+		}
+		if headAlone && i > 0 {
+			add(`waiting for alone job "` + sanitizeForLine(ordered[0].Label) + `"`)
+		}
+		for _, h := range heldHolders {
+			if h.Ticket.Alone {
+				add(`waiting for alone job "` + sanitizeForLine(holderLabel(h)) + `"`)
+			}
+			for _, l := range w.Locks {
+				if hasLock(h.Ticket, []string{l}) {
+					add(`waiting for lock ` + l + `, held by "` + sanitizeForLine(holderLabel(h)) + `"` + sinceSuffix(h.Since))
+				}
+			}
+			if repoConflict(w, h.Ticket) {
+				add(`waiting for repository, held by "` + sanitizeForLine(holderLabel(h)) + `"`)
+			}
+			if worktreeConflict(w, h.Ticket) {
+				add(`waiting for worktree, held by "` + sanitizeForLine(holderLabel(h)) + `"`)
+			}
+		}
+		for j := 0; j < i; j++ {
+			earlier := ordered[j]
+			for _, l := range w.Locks {
+				if hasLock(earlier, []string{l}) {
+					add(`waiting for lock ` + l + `, held by earlier waiter "` + sanitizeForLine(earlier.Label) + `"`)
+				}
+			}
+			if repoConflict(w, earlier) {
+				add(`waiting for repository, held by earlier waiter "` + sanitizeForLine(earlier.Label) + `"`)
+			}
+			if worktreeConflict(w, earlier) {
+				add(`waiting for worktree, held by earlier waiter "` + sanitizeForLine(earlier.Label) + `"`)
+			}
+		}
+		if w.Alone && (len(heldHolders) > 0 || granted > 0) {
+			add(`waiting for alone job to have every slot free`)
+		}
+		if len(why) == 0 && granted >= freeCount {
+			if len(heldHolders) > 0 {
+				h := heldHolders[0]
+				add(`waiting for slot, held by "` + sanitizeForLine(holderLabel(h)) + `"` + sinceSuffix(h.Since))
+			} else if firstGrantable >= 0 {
+				add(`waiting for earlier job "` + sanitizeForLine(ordered[firstGrantable].Label) + `"`)
+			} else {
+				add(`waiting for a free slot`)
+			}
+		}
+		grantable := len(why) == 0
+		if grantable {
+			granted++
+			if firstGrantable < 0 {
+				firstGrantable = i
+			} else {
+				reasons[i] = []string{`waiting for earlier job "` + sanitizeForLine(ordered[firstGrantable].Label) + `"`}
+			}
+		} else {
+			reasons[i] = why
+		}
+	}
+	return firstGrantable, reasons
+}
+
+func holdersHeld(holders []Holder) []Holder {
+	var out []Holder
+	for _, h := range holders {
+		if h.Held {
+			out = append(out, h)
+		}
+	}
+	return out
+}
+
+func sinceSuffix(t time.Time) string {
+	if t.IsZero() {
+		return ""
+	}
+	return " since " + t.Local().Format("15:04")
+}
+
+// compactBlockedBy renders a waiting-for reason for the queue run
+// waiting line: `waiting for lock screen, held by "x" since 14:02`
+// becomes `lock screen held by "x" since 14:02`.
+func compactBlockedBy(reason string) string {
+	r := strings.TrimPrefix(reason, "waiting for ")
+	r = strings.Replace(r, ", held by", " held by", 1)
+	return r
+}
+
+// sortedLocks returns a copy sorted for stable display.
+func sortedLocks(locks []string) []string {
+	out := append([]string(nil), locks...)
+	sort.Strings(out)
+	return out
+}

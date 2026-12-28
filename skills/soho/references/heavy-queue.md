@@ -3,7 +3,7 @@
 The queue gives a heavy job — a full test suite, an end-to-end run, a long build — exclusive use of one of a small number of slots on this machine, per OS user and across every project, so two projects' suites never run at the same time by accident (with the default `queue_slots=1`, exactly one heavy job runs at a time for the user).
 
 ```text
-soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] -- <command> [args…]
+soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] -- <command> [args…]
 soho queue status [--json]
 ```
 
@@ -18,6 +18,28 @@ soho queue status [--json]
 - A nested call from inside a queued command runs directly without queueing again, but only when the inherited slot descriptor proves the slot is really held; the environment variable alone is not proof.
 - The command starts with a `nice` value `queue_nice` (default 10, 0 to 19, 0 turns it off) above the caller's own, from its first instant, with all of its children, without running through the `nice` program, so its exit code stays its own.
 - A waiter that would get a free slot waits while the machine is over its limits (`queue_max_load_per_core`, `queue_min_memory_percent`): the waiting line says `machine busy: <reason>` instead of the holder text, and the reason, not the changing number, repeats only on change or after 60 seconds. After `queue_pressure_wait_minutes` of machine-refused waiting (time behind other jobs does not count) the job starts anyway with one stderr line saying so. An unreadable machine value never holds a job and warns once per run. See "Machine configuration".
+
+## Locks, alone and parallel
+
+With more than one slot, a job can still say what it cannot share. `--lock <name>` (up to 8 times; a name has 1 to 64 characters matching `[a-z0-9][a-z0-9._:-]*`, and any other form is a usage error, exit 2) means two jobs carrying one name in common never run at the same time; names belong to the machine, not to a project. `--alone` means no other job of the queue runs with it: it waits for all the slots, and nothing starts while it runs. By default the same repository never runs twice at the same time, and the same worktree never does either; `--parallel` on both jobs lifts the repository rule for two different worktrees, never the worktree rule. The repository is the common Git folder found from the call's folder by reading `.git` (no child process); a mutation copy belongs to the repository of its `.soho-origin` marker and is a worktree of its own; a folder with no Git is a repository of its own.
+
+Waiting jobs are read in the present order. A job held back by a name, a repository or a worktree does not hold back the ones after it, but what it asks for is taken: no later job that needs the same thing passes it. A waiting `--alone` job at the head holds back all the ones after it, so that its turn comes; behind the head, it holds back nobody. The wait for the machine (load, memory) stays as before: only the first job that could start now counts that time.
+
+For example, two suites that both bind a fixed port:
+
+```text
+soho queue run --label "web: e2e" --lock port-9423 -- npm run e2e
+soho queue run --label "api: e2e" --lock port-9423 -- npm run e2e
+```
+
+and two jobs that both drive the same test device:
+
+```text
+soho queue run --label "device: install" --lock device -- ./install.sh
+soho queue run --label "device: tests" --lock device -- ./device-tests.sh
+```
+
+While a job with `screen` runs, `soho queue run --label "web: e2e" --lock port-9423 --lock screen -- npm run e2e` waits with a line naming the lock and its holder, `soho queue: waiting: position 1 of 1; lock screen held by "app: ui tests" since 14:02`, and `queue status` shows the same reason for a waiting job. A lock name counts only while its slot is held: the names are kept in the slot's lock file itself, so a slot held by a descendant after its supervisor exits keeps its names until the last holder dies. `gate.queue=on` enqueues with the repository and worktree of its folder and no names. On Windows the options are read and the queue goes on being refused.
 
 ## Exit codes and signals
 
@@ -41,9 +63,9 @@ The slot is a lock descriptor the command inherits (fd 3), so the slot stays hel
 
 ## `queue status`
 
-Text output is a `SLOT STATE PRIORITY LABEL PROJECT PID SINCE` table (a free slot shows `-` cells), a blank line, a `machine:` line with the 1-minute load, its limit and the memory state (with `holding: <reason>` when the machine would hold the next job now), then either `waiting: none` or a `POS PRIORITY LABEL PROJECT PID AGE` table in effective order, with an aged waiter's priority marked `*` and a `* aged` footnote when any waiter is aged.
+Text output is a `SLOT STATE PRIORITY LABEL PROJECT PID SINCE LOCKS` table (a free slot shows `-` cells), a blank line, a `machine:` line with the 1-minute load, its limit and the memory state (with `holding: <reason>` when the machine would hold the next job now), then either `waiting: none` or a `POS PRIORITY LABEL PROJECT PID AGE LOCKS` table in effective order, with an aged waiter's priority marked `*` and a `* aged` footnote when any waiter is aged, followed by one line per waiting job naming what holds it back (for example `waiting for lock screen, held by "web: e2e"`).
 
-With `--json`, the output is one object: `schema` (1), `slots`, `holders` (one per slot: `slot`, `held`, and when held also `priority`, `label`, `project`, `pid`, `since` as RFC 3339, `age_seconds`, `max_hold_seconds` and `over_max_hold`), `waiting` (in effective order: `position`, `priority`, `aged`, `label`, `project`, `pid`, `arrival` as RFC 3339 and `age_seconds`), and `machine` (`load_one_minute`, `load_limit`, `cpus`, `memory`, `holding` and `reason`; unreadable values are `null`, never zero, and `memory` is `"unknown"` when unreadable).
+With `--json`, the output is one object: `schema` (1), `slots`, `holders` (one per slot: `slot`, `held`, and when held also `priority`, `label`, `project`, `pid`, `since` as RFC 3339, `age_seconds`, `max_hold_seconds`, `over_max_hold`, `locks`, `alone` and `parallel`), `waiting` (in effective order: `position`, `priority`, `aged`, `label`, `project`, `pid`, `arrival` as RFC 3339, `age_seconds`, `locks`, `alone`, `parallel` and `blocked_by`), and `machine` (`load_one_minute`, `load_limit`, `cpus`, `memory`, `holding` and `reason`; unreadable values are `null`, never zero, and `memory` is `"unknown"` when unreadable).
 
 `queue status` is read-only in both forms — it creates and removes nothing, runs under `SOHO_NOWRITE=1`, on either transport and outside Herdr — and exits 0, or 2 on usage errors, or 1 when the snapshot cannot be read; `queue run` refuses `SOHO_NOWRITE=1` because it writes tickets and slot records, and both commands run before the transport guard, so both work on the legacy TUI and on native Core (`hc`) alike, and `capabilities` reports `"queue":1`.
 

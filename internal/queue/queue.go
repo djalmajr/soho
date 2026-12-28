@@ -84,6 +84,11 @@ type Ticket struct {
 	Identity string
 	Label    string
 	Project  string
+	Locks    []string
+	Alone    bool
+	Parallel bool
+	Repo     string
+	Worktree string
 
 	dir string
 }
@@ -129,6 +134,10 @@ type Position struct {
 	Waiting int
 	Holders []Holder
 	Machine MachineState
+	// BlockedBy lists, in waiting-for form, what holds this waiter
+	// back (locks, repository, worktree, alone, earlier jobs, slots).
+	// Empty when the waiter could start now.
+	BlockedBy []string
 }
 
 // Snapshot is a point-in-time view of holders and waiters.
@@ -144,6 +153,14 @@ type ticketJSON struct {
 	Identity  string   `json:"identity"`
 	Label     string   `json:"label"`
 	Project   string   `json:"project"`
+	// Locks, Alone, Parallel, Repo and Worktree are new fields: an
+	// older record without them reads with no locks and no known
+	// repository, and an older reader ignores them.
+	Locks    []string `json:"locks,omitempty"`
+	Alone    bool     `json:"alone,omitempty"`
+	Parallel bool     `json:"parallel,omitempty"`
+	Repo     string   `json:"repo,omitempty"`
+	Worktree string   `json:"worktree,omitempty"`
 }
 
 type holderJSON struct {
@@ -162,6 +179,11 @@ func (t ticketJSON) toTicket(name, dir string) Ticket {
 		Identity: t.Identity,
 		Label:    t.Label,
 		Project:  t.Project,
+		Locks:    append([]string(nil), t.Locks...),
+		Alone:    t.Alone,
+		Parallel: t.Parallel,
+		Repo:     t.Repo,
+		Worktree: t.Worktree,
 		dir:      dir,
 	}
 }
@@ -174,6 +196,11 @@ func ticketFromTicket(t Ticket) ticketJSON {
 		Identity:  t.Identity,
 		Label:     t.Label,
 		Project:   t.Project,
+		Locks:     append([]string(nil), t.Locks...),
+		Alone:     t.Alone,
+		Parallel:  t.Parallel,
+		Repo:      t.Repo,
+		Worktree:  t.Worktree,
 	}
 }
 

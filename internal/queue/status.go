@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"text/tabwriter"
 	"time"
 )
@@ -88,16 +89,19 @@ func agedTicket(t Ticket, now time.Time, aging time.Duration) bool {
 }
 
 type holderOut struct {
-	Slot           int    `json:"slot"`
-	Held           bool   `json:"held"`
-	Priority       string `json:"priority,omitempty"`
-	Label          string `json:"label,omitempty"`
-	Project        string `json:"project,omitempty"`
-	PID            int    `json:"pid,omitempty"`
-	Since          string `json:"since,omitempty"`
-	AgeSeconds     *int64 `json:"age_seconds,omitempty"`
-	MaxHoldSeconds *int64 `json:"max_hold_seconds,omitempty"`
-	OverMaxHold    *bool  `json:"over_max_hold,omitempty"`
+	Slot           int      `json:"slot"`
+	Held           bool     `json:"held"`
+	Priority       string   `json:"priority,omitempty"`
+	Label          string   `json:"label,omitempty"`
+	Project        string   `json:"project,omitempty"`
+	PID            int      `json:"pid,omitempty"`
+	Since          string   `json:"since,omitempty"`
+	AgeSeconds     *int64   `json:"age_seconds,omitempty"`
+	MaxHoldSeconds *int64   `json:"max_hold_seconds,omitempty"`
+	OverMaxHold    *bool    `json:"over_max_hold,omitempty"`
+	Locks          []string `json:"locks,omitempty"`
+	Alone          bool     `json:"alone,omitempty"`
+	Parallel       bool     `json:"parallel,omitempty"`
 }
 
 func overMaxHold(h Holder, now time.Time) bool {
@@ -105,14 +109,18 @@ func overMaxHold(h Holder, now time.Time) bool {
 }
 
 type waitingOut struct {
-	Position   int    `json:"position"`
-	Priority   string `json:"priority"`
-	Aged       bool   `json:"aged"`
-	Label      string `json:"label"`
-	Project    string `json:"project"`
-	PID        int    `json:"pid"`
-	Arrival    string `json:"arrival"`
-	AgeSeconds int64  `json:"age_seconds"`
+	Position   int      `json:"position"`
+	Priority   string   `json:"priority"`
+	Aged       bool     `json:"aged"`
+	Label      string   `json:"label"`
+	Project    string   `json:"project"`
+	PID        int      `json:"pid"`
+	Arrival    string   `json:"arrival"`
+	AgeSeconds int64    `json:"age_seconds"`
+	Locks      []string `json:"locks"`
+	Alone      bool     `json:"alone,omitempty"`
+	Parallel   bool     `json:"parallel,omitempty"`
+	BlockedBy  []string `json:"blocked_by"`
 }
 
 type machineOut struct {
@@ -161,11 +169,27 @@ func buildStatus(snap Snapshot, now time.Time, aging time.Duration, machine Mach
 			out.MaxHoldSeconds = &maxHoldSeconds
 			over := overMaxHold(h, now)
 			out.OverMaxHold = &over
+			out.Locks = append([]string(nil), h.Ticket.Locks...)
+			out.Alone = h.Ticket.Alone
+			out.Parallel = h.Ticket.Parallel
 		}
 		holders = append(holders, out)
 	}
+	ordered := Order(snap.Waiting, now, aging)
+	freeCount := 0
+	for _, h := range snap.Holders {
+		if !h.Held {
+			freeCount++
+		}
+	}
+	_, blocked := evaluateGrant(ordered, snap.Holders, freeCount)
 	waiting := make([]waitingOut, 0, len(snap.Waiting))
-	for i, t := range snap.Waiting {
+	for i, t := range ordered {
+		blockedBy := blocked[i]
+		if blockedBy == nil {
+			blockedBy = []string{}
+		}
+		locks := append([]string{}, t.Locks...)
 		waiting = append(waiting, waitingOut{
 			Position:   i + 1,
 			Priority:   t.Priority.String(),
@@ -175,6 +199,10 @@ func buildStatus(snap Snapshot, now time.Time, aging time.Duration, machine Mach
 			PID:        t.PID,
 			Arrival:    t.Arrival.UTC().Format(time.RFC3339),
 			AgeSeconds: ageSeconds(now, t.Arrival),
+			Locks:      locks,
+			Alone:      t.Alone,
+			Parallel:   t.Parallel,
+			BlockedBy:  blockedBy,
 		})
 	}
 	return statusDocument{Schema: 1, Slots: len(snap.Holders), Holders: holders, Waiting: waiting, Machine: buildMachineOut(machine)}
@@ -206,9 +234,16 @@ func formatMachineLine(m MachineState) string {
 	return line
 }
 
+func locksCell(locks []string) string {
+	if len(locks) == 0 {
+		return "-"
+	}
+	return strings.Join(locks, ", ")
+}
+
 func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, aging time.Duration, machine MachineState) int {
 	w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "SLOT\tSTATE\tPRIORITY\tLABEL\tPROJECT\tPID\tSINCE")
+	_, _ = fmt.Fprintln(w, "SLOT\tSTATE\tPRIORITY\tLABEL\tPROJECT\tPID\tSINCE\tLOCKS")
 	for _, h := range snap.Holders {
 		state := "free"
 		if h.Held {
@@ -219,11 +254,11 @@ func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, aging time.
 			if overMaxHold(h, now) {
 				sinceCell = fmt.Sprintf("%s (%s, over %s)", h.Since.Local().Format("15:04:05"), formatAge(now, h.Since), h.MaxHold.String())
 			}
-			_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\n",
+			_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\n",
 				h.Slot, state, h.Ticket.Priority.String(), sanitizeForLine(h.Ticket.Label),
-				sanitizeForLine(h.Ticket.Project), h.Ticket.PID, sinceCell)
+				sanitizeForLine(h.Ticket.Project), h.Ticket.PID, sinceCell, locksCell(h.Ticket.Locks))
 		} else {
-			_, _ = fmt.Fprintf(w, "%d\t%s\t-\t-\t-\t-\t-\n", h.Slot, state)
+			_, _ = fmt.Fprintf(w, "%d\t%s\t-\t-\t-\t-\t-\t-\n", h.Slot, state)
 		}
 	}
 	_ = w.Flush()
@@ -233,21 +268,34 @@ func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, aging time.
 		_, _ = fmt.Fprintln(stdout, "waiting: none")
 		return 0
 	}
+	ordered := Order(snap.Waiting, now, aging)
+	freeCount := 0
+	for _, h := range snap.Holders {
+		if !h.Held {
+			freeCount++
+		}
+	}
+	_, blocked := evaluateGrant(ordered, snap.Holders, freeCount)
 	w = tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "POS\tPRIORITY\tLABEL\tPROJECT\tPID\tAGE")
+	_, _ = fmt.Fprintln(w, "POS\tPRIORITY\tLABEL\tPROJECT\tPID\tAGE\tLOCKS")
 	anyAged := false
-	for i, t := range snap.Waiting {
+	for i, t := range ordered {
 		pri := t.Priority.String()
 		if agedTicket(t, now, aging) {
 			pri += "*"
 			anyAged = true
 		}
-		_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%s\n",
-			i+1, pri, sanitizeForLine(t.Label), sanitizeForLine(t.Project), t.PID, formatAge(now, t.Arrival))
+		_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%s\t%s\n",
+			i+1, pri, sanitizeForLine(t.Label), sanitizeForLine(t.Project), t.PID, formatAge(now, t.Arrival), locksCell(t.Locks))
 	}
 	_ = w.Flush()
 	if anyAged {
 		_, _ = fmt.Fprintln(stdout, "* aged")
+	}
+	for i := range ordered {
+		for _, reason := range blocked[i] {
+			_, _ = fmt.Fprintf(stdout, "%d: %s\n", i+1, reason)
+		}
 	}
 	return 0
 }

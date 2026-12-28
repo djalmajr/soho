@@ -19,7 +19,7 @@ import (
 
 // QueueUsage is the one-line usage printed (to stderr, exit 2) for every
 // malformed `soho queue` invocation; it lists both subcommands.
-const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] -- <command> [args…] | soho queue status [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
+const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] -- <command> [args…] | soho queue status [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
 
 // maxHoldWarnRepeat is how often the over-limit warning repeats while a
 // payload still holds the slot. Tests shorten it (restored with cleanup).
@@ -87,6 +87,9 @@ type runRequest struct {
 	maxHold    time.Duration
 	hasMaxHold bool
 	stop       bool
+	locks      []string
+	alone      bool
+	parallel   bool
 }
 
 // effectiveMaxHold resolves the per-call --max-hold override over the
@@ -147,6 +150,9 @@ func parseRunArgs(args []string) (runRequest, string) {
 	var maxHold time.Duration
 	hasMaxHold := false
 	stop := false
+	var locks []string
+	alone := false
+	parallel := false
 	sep := -1
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
@@ -181,6 +187,20 @@ func parseRunArgs(args []string) (runRequest, string) {
 				v = strings.TrimPrefix(arg, "--label=")
 			}
 			label = v
+		case arg == "--alone":
+			alone = true
+		case arg == "--parallel":
+			parallel = true
+		case arg == "--lock" || strings.HasPrefix(arg, "--lock="):
+			v := strings.TrimPrefix(arg, "--lock=")
+			if arg == "--lock" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--lock needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			locks = append(locks, v)
 		case arg == "--stop":
 			stop = true
 		case arg == "--max-hold" || strings.HasPrefix(arg, "--max-hold="):
@@ -212,7 +232,11 @@ func parseRunArgs(args []string) (runRequest, string) {
 	if label == "" {
 		label = filepath.Base(argv[0])
 	}
-	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop}, ""
+	if _, problem := NormalizeLocks(locks); problem != "" {
+		return runRequest{}, problem
+	}
+	normalized, _ := NormalizeLocks(locks)
+	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop, locks: normalized, alone: alone, parallel: parallel}, ""
 }
 
 // Run executes `soho queue run …` (args are what follows `queue`) and

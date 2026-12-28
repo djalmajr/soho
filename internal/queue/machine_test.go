@@ -371,7 +371,7 @@ func TestMachineNonHeadTryAcquireExpiryRefused(t *testing.T) {
 	second := mustEnqueue(t, o, "expiry-second")
 	// Even with a machineWaited past its own maximum, a non-head
 	// ticket is refused: nobody passes the head.
-	if _, ok, err, _, _, _ := tryAcquire(o, second, 200*time.Millisecond); err != nil || ok {
+	if _, ok, err, _, _, _, _ := tryAcquire(o, second, 200*time.Millisecond); err != nil || ok {
 		t.Fatalf("non-head tryAcquire ok=%v err=%v, want refused past its own maximum", ok, err)
 	}
 	_ = head
@@ -643,7 +643,7 @@ func TestMachineWaitObserve(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var w machineWait
 			for _, r := range tt.rounds {
-				w.observe(r.rank, r.held, at(r.seconds), poll)
+				w.observe(r.rank == 0, r.rank, r.held, at(r.seconds), poll)
 			}
 			if w.total != tt.want {
 				t.Errorf("total = %v, want %v", w.total, tt.want)
