@@ -188,6 +188,23 @@ func TestGateTurnStaleFileRemoved(t *testing.T) {
 	}
 }
 
+// A gate that refuses a prefix in use leaves the turn file of that run alone.
+func TestGateTurnRefusalKeepsTheFileOfTheOtherRun(t *testing.T) {
+	prefix := filepath.Join(t.TempDir(), "run")
+	if err := os.WriteFile(FilesFor(prefix).Command, []byte("{}\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := queuepkg.WriteTurnFile(prefix+".turn", queuepkg.TurnWaiting, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if got := runGate(t, prefix, "30s", helperArgs("echo")...); got.code != 2 {
+		t.Fatalf("code=%d stderr=%q, want a refusal", got.code, got.errOut)
+	}
+	if state, _, ok := queuepkg.ReadTurnFile(prefix + ".turn"); !ok || state != queuepkg.TurnWaiting {
+		t.Fatalf("turn file state=%v ok=%v, want the one of the other run", state, ok)
+	}
+}
+
 // E4: an invalid turn file counts as no file.
 func TestGateTurnInvalidFileIgnored(t *testing.T) {
 	shortenTurnSeams(t)

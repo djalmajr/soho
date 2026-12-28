@@ -133,8 +133,8 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 // queueMachineValues is the raw string of the queue machine keys:
 // the defaults (queue_dir empty, queue_slots 1, queue_aging_minutes 60,
 // queue_max_hold_minutes 60, queue_max_load_per_core 1.5,
-// queue_min_memory_percent 10, queue_pressure_wait_minutes 5)
-// overridden only by the user configuration file, before any validation
+// queue_min_memory_percent 10, queue_pressure_wait_minutes 5,
+// queue_nice 10) overridden only by the user configuration file, before any validation
 // or expansion, like job.MachineValues. An unreadable user file is an
 // error with code 2.
 func queueMachineValues(env platform.Env) (map[string]string, error) {

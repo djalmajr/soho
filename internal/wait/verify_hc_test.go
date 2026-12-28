@@ -748,11 +748,11 @@ func TestWaitForVerifyResultExpiresWithoutTurnFile(t *testing.T) {
 	}
 }
 
-// The hard-check lock deadline includes the queue wait limit.
+// Each line of the holder can wait for its own turn, one after the other.
 func TestHardVerifyLockDeadlineIncludesQueueWait(t *testing.T) {
 	now := time.Now()
 	got := hardVerifyLockDeadline(now, 3, time.Minute)
-	want := now.Add(3*time.Minute + verifyQueueWaitLimit)
+	want := now.Add(3*time.Minute + 3*verifyQueueWaitLimit)
 	if !got.Equal(want) {
 		t.Fatalf("deadline = %v, want %v", got, want)
 	}

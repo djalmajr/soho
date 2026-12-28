@@ -162,9 +162,12 @@ func runWithConfig(dir string, args []string, stdout, stderr io.Writer, cfg gate
 	if abs, err := filepath.Abs(turnPath); err == nil {
 		turnPath = abs
 	}
-	// The turn file is of this run: an old one with the same prefix
-	// counts as no file, so remove it before anything writes.
-	_ = os.Remove(turnPath)
+	// The turn file is of this run: one that an old run left counts as no
+	// file, so remove it before anything writes. With the files of a run at
+	// this prefix, the gate refuses below, and that run may still be alive.
+	if _, err := os.Lstat(FilesFor(req.prefix).Command); err != nil {
+		_ = os.Remove(turnPath)
+	}
 	// The bound's deadline starts at the gate run: every preflight
 	// command runs under the time remaining of it (SOH-604 F3).
 	deadline := time.Now().Add(req.bound)
@@ -312,10 +315,9 @@ func supervise(cmd *exec.Cmd, bound time.Duration, interrupts <-chan os.Signal, 
 	var waitErr error
 	var paused, runningSeen bool
 	var waitingSince time.Time
-	var waitingStamp time.Time
 	var queueWaitMs int64
 	observeTurn := func() {
-		state, at, ok := queuepkg.ReadTurnFile(turnPath)
+		state, _, ok := queuepkg.ReadTurnFile(turnPath)
 		if !ok {
 			return
 		}
@@ -323,7 +325,6 @@ func supervise(cmd *exec.Cmd, bound time.Duration, interrupts <-chan os.Signal, 
 			if !paused {
 				paused = true
 				waitingSince = time.Now()
-				waitingStamp = at
 				if !execTimer.Stop() {
 					select {
 					case <-execTimer.C:
@@ -337,17 +338,8 @@ func supervise(cmd *exec.Cmd, bound time.Duration, interrupts <-chan os.Signal, 
 		if state == queuepkg.TurnRunning && !runningSeen {
 			runningSeen = true
 			if !waitingSince.IsZero() {
-				if waitingStamp.IsZero() {
-					queueWaitMs = time.Since(waitingSince).Milliseconds()
-				} else {
-					queueWaitMs = at.Sub(waitingStamp).Milliseconds()
-				}
-				if queueWaitMs < 0 {
-					queueWaitMs = time.Since(waitingSince).Milliseconds()
-				}
-				if queueWaitMs < 0 {
-					queueWaitMs = 0
-				}
+				// The own clock, and not the times in the file: they are data.
+				queueWaitMs = time.Since(waitingSince).Milliseconds()
 			}
 			if paused {
 				waitTimer.Stop()
@@ -392,6 +384,13 @@ loop:
 			break loop
 		case <-waitTimer.C:
 			if paused && !runningSeen {
+				// A child that ended by itself in the same instant keeps its
+				// own result, as with the bound.
+				select {
+				case waitErr = <-done:
+					break loop
+				default:
+				}
 				expired = true
 				res.ContextExpired = true
 				res.QueueWaitExpired = true
@@ -407,9 +406,6 @@ loop:
 	if expired || (paused && !runningSeen && queueWaitMs == 0 && !waitingSince.IsZero()) {
 		if queueWaitMs == 0 && !waitingSince.IsZero() {
 			queueWaitMs = time.Since(waitingSince).Milliseconds()
-			if queueWaitMs < 0 {
-				queueWaitMs = 0
-			}
 		}
 	}
 	res.QueueWaitMs = queueWaitMs
