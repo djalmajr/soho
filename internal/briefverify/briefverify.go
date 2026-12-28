@@ -357,10 +357,11 @@ func isHeavyFileWord(word string) bool {
 	return false
 }
 
-// fileValueOptions are the options whose value looks like a file and is not
-// a test to run.
+// fileValueOptions are the options whose value looks like a file (--shard 1/4
+// has a separator too) and is not a test to run.
 var fileValueOptions = map[string]bool{
 	"-c": true, "--config": true, "--tsconfig": true, "--reporter": true, "--output": true,
+	"--shard": true, "--cwd": true,
 }
 
 // hasHeavyFile reports whether args carry a file argument: a word judged by

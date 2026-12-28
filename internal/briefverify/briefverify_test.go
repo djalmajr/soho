@@ -130,6 +130,7 @@ func TestIsUnfilteredSuite(t *testing.T) {
 	}{
 		{"go test ./...", true},
 		{"go test -race ./...", true},
+		{"/usr/local/go/bin/go test ./...", true},
 		{"go test -count=1 ./...", true},
 		{"go test -run X ./...", false},
 		{"go test ./... -run X", false},
@@ -308,6 +309,9 @@ func TestHeavyCommandClassVariants(t *testing.T) {
 			"e2e run --config playwright.config.ts",
 			"playwright test --timeout 30000",
 			"playwright test --reporter html",
+			"playwright test --shard 1/4",
+			"e2e run --shard 1/4",
+			"playwright test --cwd ./app",
 		} {
 			if !IsHeavyCommand(tc, nil) {
 				t.Errorf("F2.1 IsHeavyCommand(%q) = false, want true", tc)
