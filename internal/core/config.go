@@ -96,7 +96,7 @@ var ConfigScalarKeys = []string{
 	"pressure_disk_free_percent", "pressure_disk_free_min_gb", "pressure_swap_percent",
 	"pressure_refuse_disk_free_percent", "pressure_refuse_disk_free_min_gb", "pressure_refuse_swap_percent",
 	"footprint_warn_gb", "login_shell", "copies_dir", "model_cap", "tmp_max_size_mb",
-	"verify", "verify_timeout_seconds",
+	"verify", "verify_timeout_seconds", "verify_once",
 }
 
 // jobMachineKeys are known to ConfigKeyOk. They stay out of ConfigScalarKeys
@@ -1110,6 +1110,53 @@ func PiReadyTimeoutMS(ctx *Config, env platform.Env) int {
 	return n
 }
 
+// OnceMaxAgeDays reads once_max_age_days from the user configuration file
+// only (like the queue machine keys). An absent or invalid value keeps the
+// default of 14 days. `soho once` and the wait's Verify: reuse read it here,
+// in one place.
+func OnceMaxAgeDays(env platform.Env) int {
+	file := EffectiveUserConfigFile(platform.Current(), env, UserSelection{})
+	pairs, err := ReadConfigFilePairs(file)
+	if err != nil {
+		return 14
+	}
+	for _, pair := range pairs {
+		if pair.Key != "once_max_age_days" {
+			continue
+		}
+		n, err := strconv.Atoi(pair.Value)
+		if err == nil && n >= 1 && n <= 365 {
+			return n
+		}
+	}
+	return 14
+}
+
+// OnceProjectDecls reads once.env and once.files from the project
+// configuration file only. An absent file or key contributes nothing;
+// malformed values are left for internal/once to refuse as a doubt.
+// `soho once` and the wait's Verify: reuse read them here, in one place.
+func OnceProjectDecls(env platform.Env, cwd string) (string, string) {
+	file := ProjectConfigFileUsed(env, cwd)
+	if file == "" {
+		return "", ""
+	}
+	pairs, err := ReadConfigFilePairs(file)
+	if err != nil {
+		return "", ""
+	}
+	var envNames, files string
+	for _, pair := range pairs {
+		switch pair.Key {
+		case "once_env":
+			envNames = pair.Value
+		case "once_files":
+			files = pair.Value
+		}
+	}
+	return envNames, files
+}
+
 func ConfigRolesOk(raw string, env platform.Env, cwd string) bool {
 	if raw == "" {
 		return false
@@ -1158,6 +1205,11 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// The settle-time verification mode (SOH-587): off runs nothing,
 		// on verifies, warn verifies too in this stage.
 		return value == "off" || value == "on" || value == "warn"
+	case key == "verify_once":
+		// Whether the Verify: run reuses `soho once` passes (SOH-1027):
+		// on reuses, off always runs; the reader keeps the default on
+		// with a warning on any other value.
+		return value == "on" || value == "off"
 	case key == "verify_timeout_seconds":
 		// The verification time limit (SOH-587): a positive integer of
 		// seconds; the reader keeps the default with a warning otherwise.

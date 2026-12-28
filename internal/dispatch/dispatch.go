@@ -146,6 +146,30 @@ func heavyQueuePromptLineFor(briefRaw string, ctx *core.Config) string {
 	return ""
 }
 
+const onceVerifyPromptLine = "- This brief has Verify: lines: run each of them through `soho once -- <command>` in the worktree, because the check at the end then reuses the pass.\n"
+
+const onceListPromptLine = "- Run `soho once --list` in the declared worktree: it shows what already passed on this content; do not run it again, look for what is missing.\n"
+
+// oncePromptLineFor is the `soho once` line of the composed prompt: an
+// edit role with Verify: lines runs each through `soho once`, a
+// read-only role with a Worktree: line lists what already passed.
+// verify_once=off (an invalid value counts as on) shows neither.
+func oncePromptLineFor(briefRaw, role string, ctx *core.Config, env platform.Env) string {
+	if raw := core.Cfg(ctx, "verify_once", "on", env); raw == "off" {
+		return ""
+	}
+	if cwd, err := os.Getwd(); err == nil && core.RoleIsEdit(role, env, cwd) {
+		if verifies, _ := briefverify.Parse(briefRaw); len(verifies) > 0 {
+			return onceVerifyPromptLine
+		}
+		return ""
+	}
+	if DeclaredWorktree(briefRaw) != "" {
+		return onceListPromptLine
+	}
+	return ""
+}
+
 // copySetupHintFor returns the copy.setup hint (SOH-603 D9) for the roles
 // that create mutation copies, only when the project file declares the key
 // (read through core.CopySetup, so the environment never counts).
@@ -319,6 +343,7 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 		fmt.Fprintf(&out, "- Test layers that apply: %s; mark the others n/a: <why>.\n", strings.Join(declared, ", "))
 	}
 	out.WriteString(heavyQueuePromptLineFor(briefRaw, ctx))
+	out.WriteString(oncePromptLineFor(briefRaw, role, ctx, env))
 	out.WriteString(copySetupHintFor(role, ctx))
 	if cooperative == "" {
 		out.WriteString(reportPublishNote)
@@ -449,6 +474,7 @@ func composeAmendment(raw, report, original, role string, ctx *core.Config, env 
 		fmt.Fprintf(&out, "- Test layers that apply: %s; mark the others n/a: <why>.\n", strings.Join(declared, ", "))
 	}
 	out.WriteString(heavyQueuePromptLineFor(raw, ctx))
+	out.WriteString(oncePromptLineFor(raw, role, ctx, env))
 	out.WriteString(copySetupHintFor(role, ctx))
 	if cooperative == "" {
 		out.WriteString(reportPublishNote)

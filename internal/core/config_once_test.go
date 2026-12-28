@@ -3,7 +3,7 @@ package core
 import "testing"
 
 func TestOnceConfigKeys(t *testing.T) {
-	for _, key := range []string{"once_max_age_days", "once.env", "once.files"} {
+	for _, key := range []string{"once_max_age_days", "once.env", "once.files", "verify_once"} {
 		if !ConfigKeyOk(key) {
 			t.Fatalf("ConfigKeyOk(%q) = false, want true", key)
 		}
@@ -27,6 +27,10 @@ func TestOnceConfigKeys(t *testing.T) {
 		{"once.files", "../escape", false},
 		{"once.files", "/absolute", false},
 		{"once.files", "a/../../escape", false},
+		{"verify_once", "on", true},
+		{"verify_once", "off", true},
+		{"verify_once", "bogus", false},
+		{"verify_once", "", false},
 	}
 	for _, tc := range cases {
 		if got := ConfigValueOk(tc.key, tc.value, nil, ""); got != tc.ok {

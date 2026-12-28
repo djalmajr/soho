@@ -31,7 +31,9 @@ import (
 	"github.com/djalmajr/soho/internal/briefverify"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/gate"
+	"github.com/djalmajr/soho/internal/gotest"
 	"github.com/djalmajr/soho/internal/jsonjs"
+	"github.com/djalmajr/soho/internal/once"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/reportscan"
 )
@@ -71,6 +73,34 @@ func verifyMode(ctx *core.Config, env platform.Env) string {
 	}
 	warnVerifyConfig("verify", raw, verifyDefaultMode)
 	return verifyDefaultMode
+}
+
+// verifyOnceEnabled reads verify_once the same way: on|off, default on,
+// an invalid value warns once per wait run and counts as on.
+func verifyOnceEnabled(ctx *core.Config, env platform.Env) bool {
+	raw := core.Cfg(ctx, "verify_once", "on", env)
+	if core.ConfigValueOk("verify_once", raw, env, "") {
+		return raw == "on"
+	}
+	warnVerifyConfig("verify_once", raw, "on")
+	return true
+}
+
+// verifyOnceOptions builds the once options of one Verify: line: the
+// user age limit and the project declarations, read in one place.
+func verifyOnceOptions(env platform.Env, dir string, command string) once.Options {
+	envNames, files := core.OnceProjectDecls(env, dir)
+	return once.Options{
+		Env: env, Cwd: dir, Argv: strings.Fields(command),
+		MaxAgeDays: core.OnceMaxAgeDays(env), EnvNames: envNames, Files: files,
+	}
+}
+
+// verifyReuseEligible reports whether a line may reuse or record a
+// `soho once` pass: only an exit-0 expectation. Hard verify: lines
+// never reach here with reuse allowed.
+func verifyReuseEligible(v briefverify.Verify) bool {
+	return v.Expect == "exit" && v.ExitCode == 0
 }
 
 // verifyTimeoutSeconds reads verify_timeout_seconds the same way: a positive
@@ -165,7 +195,7 @@ func checkVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *core.
 		line.Set("verify", items)
 		return summarizeVerify(items, "")
 	}
-	items, logDir := runVerifyItems(sd, agent, body, verifies, 1, child, ctx, env)
+	items, logDir := runVerifyItems(sd, agent, body, verifies, 1, child, ctx, env, verifyOnceEnabled(ctx, env))
 	line.Set("verify", items)
 	if logDir != "" {
 		line.Set("verify_log", logDir)
@@ -254,7 +284,7 @@ func verifyClaimFile(sd, agent, report string) string {
 // of item n lands in logDir under the name n (decision 5). Items are numbered
 // from first, so the Hard verify: run never reuses a child name of the
 // Verify: run before it.
-func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, first int, child *verifyCore, ctx *core.Config, env platform.Env) ([]any, string) {
+func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, first int, child *verifyCore, ctx *core.Config, env platform.Env, reuse bool) ([]any, string) {
 	logDir, err := makeVerifyLogDir(sd, agent)
 	if err != nil {
 		return allVerifyItems(verifies, fmt.Sprintf("verify log could not be created: %v", err)), ""
@@ -269,7 +299,7 @@ func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, first
 	timeout := verifyBound(verifyTimeoutSeconds(ctx, env))
 	items := make([]any, 0, len(verifies))
 	for n, v := range verifies {
-		items = append(items, runVerifyItem(dir, logDir, agent, first+n, v, timeout, child))
+		items = append(items, runVerifyItemOnce(dir, logDir, agent, first+n, v, timeout, child, ctx, env, reuse))
 	}
 	if child != nil {
 		child.removeTaken()
@@ -450,6 +480,36 @@ func runVerifyItem(dir, logDir, agent string, n int, v briefverify.Verify, timeo
 	return runVerifyItemGate(dir, logDir, n, v, timeout)
 }
 
+// runVerifyItemOnce runs one Verify: line, reusing a `soho once` pass
+// when reuse is allowed and the line is eligible, and recording a
+// verified run so the next check reuses it. A lookup doubt runs the
+// line as today; a recording error changes nothing in the item.
+func runVerifyItemOnce(dir, logDir, agent string, n int, v briefverify.Verify, timeout time.Duration, child *verifyCore, ctx *core.Config, env platform.Env, reuse bool) *jsonjs.Object {
+	if token := verifyShellSyntax(v.Command); token != "" {
+		return verifyItem(v, "not-run", verifyShellSyntaxReason+token+")")
+	}
+	if !reuse || !verifyReuseEligible(v) {
+		return runVerifyItem(dir, logDir, agent, n, v, timeout, child)
+	}
+	opts := verifyOnceOptions(env, dir, v.Command)
+	if rec, doubt := once.LookupReuse(opts); rec != nil && !doubt {
+		if data, err := json.Marshal(rec); err == nil {
+			_ = platform.AtomicWrite(filepath.Join(logDir, strconv.Itoa(n)+".reused.json"), string(data)+"\n")
+		}
+		item := jsonjs.O("line", v.Line, "command", v.Command, "status", "verified", "reused", true, "passed_at", rec.Started, "reused_from", rec.Worktree)
+		return item
+	}
+	before, _ := once.ComputeKeyCreatingSalt(opts)
+	started := time.Now()
+	item := runVerifyItem(dir, logDir, agent, n, v, timeout, child)
+	if before != nil {
+		if status, ok := item.Get("status"); ok && status == "verified" {
+			_ = once.WritePass(opts, before, started)
+		}
+	}
+	return item
+}
+
 // verifyGateUsageExit is the exit code the gate uses for its own usage and
 // reservation refusals, before the program starts.
 const verifyGateUsageExit = 2
@@ -507,12 +567,12 @@ func compareGateOutcome(v briefverify.Verify, res gateResult, prefix string) *js
 	}
 	if v.Expect == "exit" {
 		if res.NativeExit == v.ExitCode {
-			if res.NativeExit == 0 && verifyGoTestRunCommand(v.Command) {
+			if res.NativeExit == 0 && gotest.IsGoTestRunCommand(strings.Fields(v.Command)) {
 				output, ok := readGateOutput(prefix)
 				if !ok {
 					return verifyItem(v, "not-run", "gate evidence unreadable")
 				}
-				if verifyNoTestRanForCommand(v.Command, output) {
+				if gotest.NoTestRan(strings.Fields(v.Command), output) {
 					return verifyItem(v, "failed", "no test matched -run")
 				}
 			}
@@ -526,7 +586,7 @@ func compareGateOutcome(v briefverify.Verify, res gateResult, prefix string) *js
 		return verifyItem(v, "not-run", "gate evidence unreadable")
 	}
 	if strings.Contains(string(stdout)+string(stderr), v.Text) {
-		if res.NativeExit == 0 && verifyGoTestRunCommand(v.Command) && verifyNoTestRanForCommand(v.Command, string(stdout)+string(stderr)) {
+		if res.NativeExit == 0 && gotest.IsGoTestRunCommand(strings.Fields(v.Command)) && gotest.NoTestRan(strings.Fields(v.Command), string(stdout)+string(stderr)) {
 			return verifyItem(v, "failed", "no test matched -run")
 		}
 		return verifyItem(v, "verified", "")
@@ -579,119 +639,6 @@ func readGateOutput(prefix string) (string, bool) {
 		return "", false
 	}
 	return string(stdout) + string(stderr), true
-}
-
-// verifyGoTestRunCommand reports whether a Verify: command is a go test run
-// filtered by -run (SOH-676): the direct `go test` form, or a contained
-// wrapper whose arguments carry the literal token `test` followed by more
-// arguments and a `-run` flag among them.
-func verifyGoTestRunCommand(command string) bool {
-	fields := strings.Fields(command)
-	if len(fields) >= 2 && fields[0] == "go" && fields[1] == "test" {
-		return true
-	}
-	hasRun := false
-	hasTest := false
-	for i, field := range fields {
-		if field == "-run" || strings.HasPrefix(field, "-run=") || field == "--run" || strings.HasPrefix(field, "--run=") {
-			hasRun = true
-		}
-		if field == "test" && i+1 < len(fields) {
-			hasTest = true
-		}
-	}
-	return hasRun && hasTest
-}
-
-// verifyGoTestJSONCommand reports whether a Verify: command's go test
-// arguments include -json.
-func verifyGoTestJSONCommand(command string) bool {
-	for _, field := range strings.Fields(command) {
-		if field == "-json" || field == "--json" || strings.HasPrefix(field, "-json=") || strings.HasPrefix(field, "--json=") {
-			return true
-		}
-	}
-	return false
-}
-
-// verifyNoTestRanForCommand decides the no-run from the command's output
-// form: -json output is read from its JSON events, anything else keeps the
-// text rules of verifyNoTestRan.
-func verifyNoTestRanForCommand(command, output string) bool {
-	if verifyGoTestJSONCommand(command) {
-		return verifyNoTestRanJSON(output)
-	}
-	return verifyNoTestRan(output)
-}
-
-// verifyNoTestRanJSON reports whether -json gate output ran no test: at
-// least one run/pass/fail event with a non-empty Test field means a test
-// ran; lines that do not parse as JSON are ignored, and a package-level
-// run/pass/fail or skip event (empty Test) with no test event at all is a
-// no-run — a package-level skip is the real `go test -json` event for a
-// package with no test files. A test-level skip (non-empty Test) does not
-// mean the test ran.
-func verifyNoTestRanJSON(output string) bool {
-	ran := false
-	seen := false
-	for _, line := range strings.Split(output, "\n") {
-		trimmed := strings.TrimSpace(line)
-		if trimmed == "" {
-			continue
-		}
-		var event struct {
-			Action string `json:"Action"`
-			Test   string `json:"Test"`
-		}
-		if err := json.Unmarshal([]byte(trimmed), &event); err != nil {
-			continue
-		}
-		switch event.Action {
-		case "run", "pass", "fail":
-			seen = true
-			if event.Test != "" {
-				ran = true
-			}
-		case "skip":
-			if event.Test == "" {
-				seen = true
-			}
-		}
-	}
-	return seen && !ran
-}
-
-// verifyNoTestRan reports whether gate output shows that no package ran a
-// test (SOH-676): every package line is `ok … [no tests to run]` or
-// `? … [no test files]`, or the output carries `testing: warning: no tests
-// to run`, and no `ok …` line without `[no tests to run]` exists. A run
-// where at least one package ran tests is not a no-run.
-func verifyNoTestRan(output string) bool {
-	ran := false
-	noTest := false
-	for _, line := range strings.Split(output, "\n") {
-		trimmed := strings.TrimSpace(strings.TrimSuffix(line, "\r"))
-		if strings.Contains(trimmed, "testing: warning: no tests to run") {
-			noTest = true
-			continue
-		}
-		isOK := strings.HasPrefix(trimmed, "ok ") || strings.HasPrefix(trimmed, "ok\t")
-		isUnknown := strings.HasPrefix(trimmed, "? ") || strings.HasPrefix(trimmed, "?\t")
-		if !isOK && !isUnknown {
-			continue
-		}
-		if strings.Contains(trimmed, "[no tests to run]") || strings.Contains(trimmed, "[no test files]") {
-			noTest = true
-			continue
-		}
-		if isOK {
-			ran = true
-		}
-	}
-	if ran {
-		return false
-	}
-	return noTest
 }
 
 // verifyReportText reads the settled report's text for the SOH-670 skip

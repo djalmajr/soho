@@ -356,7 +356,7 @@ func TestVerifyHardAndSoftConflictsTakeDistinctNames(t *testing.T) {
 		sd := t.TempDir()
 		run := func(first int) {
 			t.Helper()
-			items, _ := runVerifyItems(sd, agent, body, []briefverify.Verify{v, v}, first, child, verifyCoreCtx(), env)
+			items, _ := runVerifyItems(sd, agent, body, []briefverify.Verify{v, v}, first, child, verifyCoreCtx(), env, false)
 			for _, item := range items {
 				if status, reason := verifyItemFields(t, item.(*jsonjs.Object)); status != "verified" {
 					t.Fatalf("%s: %s %q", agent, status, reason)
