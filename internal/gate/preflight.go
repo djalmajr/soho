@@ -242,12 +242,18 @@ func acquireQueueSlot(ctx context.Context, workdir string, stderr io.Writer) (fu
 			return nil, err
 		}
 	}
+	return waitForSlot(ctx, opts, project, 2*time.Second, stderr)
+}
+
+// waitForSlot queues one ticket of the gate and waits for its turn, with the
+// waiting lines on stderr.
+func waitForSlot(ctx context.Context, opts queuepkg.Options, project string, poll time.Duration, stderr io.Writer) (func(), error) {
 	ticket, err := queuepkg.Enqueue(opts, queuepkg.PriorityNormal, "gate", project)
 	if err != nil {
 		return nil, err
 	}
 	printer := queuepkg.NewMachineWaitPrinter("soho: gate: ")
-	hold, err := queuepkg.Acquire(ctx, opts, ticket, 2*time.Second, func(pos queuepkg.Position) {
+	hold, err := queuepkg.Acquire(ctx, opts, ticket, poll, func(pos queuepkg.Position) {
 		_ = printer.OnWait(stderr, pos)
 	})
 	if err != nil {

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djalmajr/soho/internal/hostpressure"
 	"github.com/djalmajr/soho/internal/platform"
 	queuepkg "github.com/djalmajr/soho/internal/queue"
 	"github.com/djalmajr/soho/internal/testutil"
@@ -326,27 +327,28 @@ func TestSoh540AcquireQueueSlotCancelRemovesTicketReal(t *testing.T) {
 	}
 }
 
-// F4: acquireQueueSlot prints the machine busy line through the
-// shared printer (poll 2s, so one cancel after 100ms sees one line).
+// F4: over several rounds, the wait prints one machine busy line. The machine
+// is a fixed reading, so the load of this computer does not matter.
 func TestGateMachineBusyLineOnce(t *testing.T) {
-	xdg := t.TempDir()
-	t.Setenv("XDG_CONFIG_HOME", xdg)
-	config := filepath.Join(xdg, "soho", "config")
-	if err := os.MkdirAll(filepath.Dir(config), 0o755); err != nil {
-		t.Fatal(err)
+	load, cpus, rounds := 90.0, 10, 0
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	opts := queuepkg.Options{
+		Dir: filepath.Join(t.TempDir(), "q"), Slots: 1,
+		MaxLoadPerCore: 1.5, PressureWait: time.Hour,
+		MachineReader: func() hostpressure.Machine {
+			if rounds++; rounds == 4 {
+				cancel()
+			}
+			return hostpressure.Machine{LoadOneMinute: &load, CPUs: &cpus, Memory: "unknown"}
+		},
 	}
-	qdir := filepath.Join(t.TempDir(), "q")
-	if err := os.WriteFile(config, []byte("queue_dir="+qdir+"\nqueue_max_load_per_core=0.000001\nqueue_pressure_wait_minutes=5\n"), 0o600); err != nil {
-		t.Fatal(err)
-	}
-	ctx, cancel := context.WithCancel(context.Background())
-	go func() { time.Sleep(100 * time.Millisecond); cancel() }()
 	var errBuf strings.Builder
-	if _, err := acquireQueueSlot(ctx, t.TempDir(), &errBuf); err != context.Canceled {
-		t.Fatalf("acquireQueueSlot err=%v, want context.Canceled", err)
+	if _, err := waitForSlot(ctx, opts, t.TempDir(), 5*time.Millisecond, &errBuf); err != context.Canceled {
+		t.Fatalf("waitForSlot err=%v, want context.Canceled", err)
 	}
-	if got := strings.Count(errBuf.String(), "machine busy:"); got != 1 {
-		t.Fatalf("machine busy lines=%d stderr=%q, want exactly one", got, errBuf.String())
+	if got := strings.Count(errBuf.String(), "machine busy:"); got != 1 || rounds < 4 {
+		t.Fatalf("machine busy lines=%d in %d rounds, stderr=%q, want exactly one", got, rounds, errBuf.String())
 	}
 	if !strings.Contains(errBuf.String(), "soho: gate:") {
 		t.Fatalf("stderr=%q, want the gate prefix", errBuf.String())
