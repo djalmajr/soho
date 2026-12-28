@@ -128,7 +128,7 @@ var fallbackKeys = []string{"fallback_edit", "fallback_review"}
 // queueMachineKeys are the SOH-511 queue machine keys: like jobMachineKeys
 // they are read only from the user configuration file and stay out of
 // ConfigScalarKeys, so `soho config` keeps the frozen listing order.
-var queueMachineKeys = []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes"}
+var queueMachineKeys = []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes"}
 
 // nudgeKeys are the SOH-588 stalled-worker nudge keys. Like startupDialogKeys
 // they stay out of ConfigScalarKeys, so `soho config` keeps the row order
@@ -1250,6 +1250,26 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		return err == nil
 	case key == "queue_max_hold_minutes":
 		// 0 disables the max-hold warning/stop; otherwise 1..1440 minutes.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 0 && n <= 1440
+	case key == "queue_max_load_per_core":
+		// Decimal load per CPU; 0 disables the load check. Comma
+		// decimals, NaN, infinities, negatives and absurd magnitudes
+		// are invalid.
+		f, err := strconv.ParseFloat(value, 64)
+		return err == nil && !math.IsNaN(f) && !math.IsInf(f, 0) && f >= 0 && f <= 100
+	case key == "queue_min_memory_percent":
+		// Whole percent 0..90; 0 disables the memory check.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 0 && n <= 90
+	case key == "queue_pressure_wait_minutes":
+		// Whole minutes 0..1440; 0 turns the whole machine check off.
 		if !decimalRE.MatchString(value) {
 			return false
 		}

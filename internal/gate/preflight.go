@@ -228,7 +228,7 @@ func inferredPreflightFailure(workdir string, lookPath func(string) (string, err
 // four queue machine keys like buildQueueRunConfig in the CLI. The
 // returned release frees it; the caller defers it, so success,
 // failure and a signal that ends the supervised run all release.
-func acquireQueueSlot(ctx context.Context, workdir string) (func(), error) {
+func acquireQueueSlot(ctx context.Context, workdir string, stderr io.Writer) (func(), error) {
 	env := platform.EnvFromOS()
 	opts, err := gateQueueOptions(env)
 	if err != nil {
@@ -245,7 +245,16 @@ func acquireQueueSlot(ctx context.Context, workdir string) (func(), error) {
 	if err != nil {
 		return nil, err
 	}
-	hold, err := queuepkg.Acquire(ctx, opts, ticket, 2*time.Second, nil)
+	var warned bool
+	hold, err := queuepkg.Acquire(ctx, opts, ticket, 2*time.Second, func(pos queuepkg.Position) {
+		if pos.Machine.Unknown && !warned {
+			warned = true
+			_, _ = fmt.Fprintf(stderr, "soho: gate: warning: machine pressure %s unavailable; continuing without that check\n", pos.Machine.UnknownWhat)
+		}
+		if pos.Machine.Held {
+			_, _ = fmt.Fprintf(stderr, "soho: gate: machine busy: %s\n", pos.Machine.Reason)
+		}
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -254,8 +263,10 @@ func acquireQueueSlot(ctx context.Context, workdir string) (func(), error) {
 
 // gateQueueOptions resolves queue.Options from the user configuration
 // file alone, with the queue machine defaults (queue_dir empty,
-// queue_slots 1, queue_aging_minutes 60, queue_max_hold_minutes 60)
-// and the same validation and ~ expansion `soho queue run` applies.
+// queue_slots 1, queue_aging_minutes 60, queue_max_hold_minutes 60,
+// queue_max_load_per_core 1.5, queue_min_memory_percent 10,
+// queue_pressure_wait_minutes 5) and the same validation and ~
+// expansion `soho queue run` applies.
 func gateQueueOptions(env platform.Env) (queuepkg.Options, error) {
 	file := core.EffectiveUserConfigFile(platform.Current(), env, core.UserSelection{})
 	pairs, err := core.ReadConfigFilePairs(file)
@@ -263,10 +274,13 @@ func gateQueueOptions(env platform.Env) (queuepkg.Options, error) {
 		return queuepkg.Options{}, fmt.Errorf("queue: cannot read user configuration: %v", err)
 	}
 	values := map[string]string{
-		"queue_dir":              "",
-		"queue_slots":            "1",
-		"queue_aging_minutes":    "60",
-		"queue_max_hold_minutes": "60",
+		"queue_dir":                   "",
+		"queue_slots":                 "1",
+		"queue_aging_minutes":         "60",
+		"queue_max_hold_minutes":      "60",
+		"queue_max_load_per_core":     "1.5",
+		"queue_min_memory_percent":    "10",
+		"queue_pressure_wait_minutes": "5",
 	}
 	seen := map[string]bool{}
 	for _, pair := range pairs {
@@ -291,11 +305,17 @@ func gateQueueOptions(env platform.Env) (queuepkg.Options, error) {
 	slots, _ := strconv.Atoi(values["queue_slots"])
 	agingMin, _ := strconv.Atoi(values["queue_aging_minutes"])
 	maxHoldMin, _ := strconv.Atoi(values["queue_max_hold_minutes"])
+	maxLoad, _ := strconv.ParseFloat(values["queue_max_load_per_core"], 64)
+	minMem, _ := strconv.Atoi(values["queue_min_memory_percent"])
+	pressureMin, _ := strconv.Atoi(values["queue_pressure_wait_minutes"])
 	return queuepkg.Options{
-		Dir:     dir,
-		Slots:   slots,
-		Aging:   time.Duration(agingMin) * time.Minute,
-		MaxHold: time.Duration(maxHoldMin) * time.Minute,
-		Env:     env,
+		Dir:              dir,
+		Slots:            slots,
+		Aging:            time.Duration(agingMin) * time.Minute,
+		MaxHold:          time.Duration(maxHoldMin) * time.Minute,
+		Env:              env,
+		MaxLoadPerCore:   maxLoad,
+		MinMemoryPercent: minMem,
+		PressureWait:     time.Duration(pressureMin) * time.Minute,
 	}, nil
 }

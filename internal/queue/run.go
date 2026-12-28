@@ -13,6 +13,7 @@ import (
 	"unicode"
 
 	"github.com/djalmajr/soho/internal/gitenv"
+	"github.com/djalmajr/soho/internal/hostpressure"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -40,10 +41,18 @@ type RunConfig struct {
 	MaxHold time.Duration // <= 0 disables unless --max-hold overrides
 	Env     platform.Env
 	Cwd     string
+	// Machine checks: 0 disables each; PressureWait 0 turns the
+	// whole check off. MachineReader nil reads the real host.
+	MaxLoadPerCore   float64
+	MinMemoryPercent int
+	PressureWait     time.Duration
+	MachineReader    func() hostpressure.Machine
 }
 
 func (c RunConfig) options() Options {
-	return Options{Dir: c.Dir, Slots: c.Slots, Aging: c.Aging, MaxHold: c.MaxHold, Env: c.env()}
+	return Options{Dir: c.Dir, Slots: c.Slots, Aging: c.Aging, MaxHold: c.MaxHold, Env: c.env(),
+		MaxLoadPerCore: c.MaxLoadPerCore, MinMemoryPercent: c.MinMemoryPercent,
+		PressureWait: c.PressureWait, MachineReader: c.MachineReader}
 }
 
 func (c RunConfig) env() platform.Env {

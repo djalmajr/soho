@@ -16,6 +16,7 @@ soho queue status [--json]
 - A `normal` job that has waited longer than `queue_aging_minutes` (default 60) competes as `e2e`, still by its own arrival time, so an aged waiter is marked `*` in `queue status` and cannot be passed forever by newer `e2e` jobs; `queue_aging_minutes=0` turns aging off.
 - `--label <text>` is only the name shown in `queue status` (and in max-hold warnings); without it, the label is the base name of the command.
 - A nested call from inside a queued command runs directly without queueing again, but only when the inherited slot descriptor proves the slot is really held; the environment variable alone is not proof.
+- A waiter that would get a free slot waits while the machine is over its limits (`queue_max_load_per_core`, `queue_min_memory_percent`): the waiting line says `machine busy: <reason>` instead of the holder text, and the reason, not the changing number, repeats only on change or after 60 seconds. After `queue_pressure_wait_minutes` of machine-refused waiting (time behind other jobs does not count) the job starts anyway with one stderr line saying so. An unreadable machine value never holds a job and warns once per run. See "Machine configuration".
 
 ## Exit codes and signals
 
@@ -39,15 +40,15 @@ The slot is a lock descriptor the command inherits (fd 3), so the slot stays hel
 
 ## `queue status`
 
-Text output is a `SLOT STATE PRIORITY LABEL PROJECT PID SINCE` table (a free slot shows `-` cells), a blank line, then either `waiting: none` or a `POS PRIORITY LABEL PROJECT PID AGE` table in effective order, with an aged waiter's priority marked `*` and a `* aged` footnote when any waiter is aged.
+Text output is a `SLOT STATE PRIORITY LABEL PROJECT PID SINCE` table (a free slot shows `-` cells), a blank line, a `machine:` line with the 1-minute load, its limit and the memory state (with `holding: <reason>` when the machine would hold the next job now), then either `waiting: none` or a `POS PRIORITY LABEL PROJECT PID AGE` table in effective order, with an aged waiter's priority marked `*` and a `* aged` footnote when any waiter is aged.
 
-With `--json`, the output is one object: `schema` (1), `slots`, `holders` (one per slot: `slot`, `held`, and when held also `priority`, `label`, `project`, `pid`, `since` as RFC 3339, `age_seconds`, `max_hold_seconds` and `over_max_hold`), and `waiting` (in effective order: `position`, `priority`, `aged`, `label`, `project`, `pid`, `arrival` as RFC 3339 and `age_seconds`).
+With `--json`, the output is one object: `schema` (1), `slots`, `holders` (one per slot: `slot`, `held`, and when held also `priority`, `label`, `project`, `pid`, `since` as RFC 3339, `age_seconds`, `max_hold_seconds` and `over_max_hold`), `waiting` (in effective order: `position`, `priority`, `aged`, `label`, `project`, `pid`, `arrival` as RFC 3339 and `age_seconds`), and `machine` (`load_one_minute`, `load_limit`, `cpus`, `memory`, `holding` and `reason`; unreadable values are `null`, never zero, and `memory` is `"unknown"` when unreadable).
 
 `queue status` is read-only in both forms — it creates and removes nothing, runs under `SOHO_NOWRITE=1`, on either transport and outside Herdr — and exits 0, or 2 on usage errors, or 1 when the snapshot cannot be read; `queue run` refuses `SOHO_NOWRITE=1` because it writes tickets and slot records, and both commands run before the transport guard, so both work on the legacy TUI and on native Core (`hc`) alike, and `capabilities` reports `"queue":1`.
 
 ## Machine configuration
 
-The four keys are read from the user configuration file only — never the project file, the session layer or the environment — and `soho config get <key>` prints exactly what the queue reads, including the defaults; an invalid value exits 2 naming the key.
+The seven keys are read from the user configuration file only — never the project file, the session layer or the environment — and `soho config get <key>` prints exactly what the queue reads, including the defaults; an invalid value exits 2 naming the key.
 
 | Key | Default | Meaning |
 |---|---|---|
@@ -55,6 +56,11 @@ The four keys are read from the user configuration file only — never the proje
 | `queue_slots` | `1` | How many heavy jobs may hold a slot at once for this user; must be at least 1. |
 | `queue_aging_minutes` | `60` | Minutes a `normal` waiter waits before competing as `e2e`; `0` disables aging. |
 | `queue_max_hold_minutes` | `60` | Minutes a slot may be held before the max-hold warning (or `--stop`); `0` disables it, otherwise 1 to 1440. |
+| `queue_max_load_per_core` | `1.5` | 1-minute load average limit per logical CPU: over the limit means load greater than this times the CPU count; `0` disables the load check, otherwise a decimal from 0 to 100. |
+| `queue_min_memory_percent` | `10` | Minimum `MemAvailable` percent of `MemTotal` on Linux; `0` disables the memory check, otherwise a whole number from 0 to 90. On macOS the system memory-pressure level decides instead (over the limit when it is not normal) and the number only says on or off. |
+| `queue_pressure_wait_minutes` | `5` | Maximum minutes one ticket waits for the machine (only machine-refused time counts); `0` turns the whole machine check off, otherwise a whole number from 0 to 1440. |
+
+The machine values are read with no child process: Linux reads `/proc/loadavg` and `/proc/meminfo`, macOS reads `vm.loadavg` and `kern.memorystatus_vm_pressure_level` through sysctl. `soho pressure --json` reports the same inputs in its `machine` object (`load_one_minute`, `cpus`, `memory`, `memory_available_percent`).
 
 Because the default directory lives under the user's own home, each OS user on the machine has a separate queue and separate slots by default.
 

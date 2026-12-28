@@ -612,29 +612,38 @@ func matchTicket(w Ticket, t *Ticket) bool {
 // TryAcquire tries to take a slot for t under the scan lock. On a busy scan
 // lock it returns (nil, false, nil).
 func TryAcquire(o Options, t *Ticket) (*Hold, bool, error) {
+	hold, ok, err, _, _ := tryAcquire(o, t, 0)
+	return hold, ok, err
+}
+
+// tryAcquire is TryAcquire with the accumulated machine-refused wait
+// (machineWaited) so a waiter that has spent its maximum starts anyway.
+// It also returns the machine evaluation and whether the refusal was the
+// machine's, for Acquire's accumulation and waiting line.
+func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool, error, MachineState, bool) {
 	if t == nil {
-		return nil, false, fmt.Errorf("queue: nil ticket")
+		return nil, false, fmt.Errorf("queue: nil ticket"), MachineState{Memory: "unknown"}, false
 	}
 	r, err := o.resolve()
 	if err != nil {
-		return nil, false, err
+		return nil, false, err, MachineState{Memory: "unknown"}, false
 	}
 	if err := r.ensure(); err != nil {
-		return nil, false, err
+		return nil, false, err, MachineState{Memory: "unknown"}, false
 	}
 	unlock, err := core.TryLockPath(scanLockPath(r.dir))
 	if err != nil {
 		if errors.Is(err, core.ErrWorkerLifecycleBusy) {
-			return nil, false, nil
+			return nil, false, nil, MachineState{Memory: "unknown"}, false
 		}
-		return nil, false, err
+		return nil, false, err, MachineState{Memory: "unknown"}, false
 	}
 	defer unlock()
 
 	r.cleanupStaleTemps()
 	waiters, err := r.scanWaiting(true)
 	if err != nil {
-		return nil, false, err
+		return nil, false, err, MachineState{Memory: "unknown"}, false
 	}
 	ordered := Order(waiters, r.now(), r.aging)
 	rank := -1
@@ -647,7 +656,7 @@ func TryAcquire(o Options, t *Ticket) (*Hold, bool, error) {
 		}
 	}
 	if rank < 0 {
-		return nil, false, fmt.Errorf("queue: ticket %s is not waiting", t.Name)
+		return nil, false, fmt.Errorf("queue: ticket %s is not waiting", t.Name), MachineState{Memory: "unknown"}, false
 	}
 	// Rank counts free slots, not configured slots: try every slot lock
 	// non-blocking and keep the descriptors got, so a waiter of rank k is
@@ -658,7 +667,7 @@ func TryAcquire(o Options, t *Ticket) (*Hold, bool, error) {
 		f, ok, err := trySlotLock(r.dir, n)
 		if err != nil {
 			closeFreeSlots(free)
-			return nil, false, err
+			return nil, false, err, MachineState{Memory: "unknown"}, false
 		}
 		if ok {
 			free = append(free, freeSlot{slot: n, file: f})
@@ -666,20 +675,38 @@ func TryAcquire(o Options, t *Ticket) (*Hold, bool, error) {
 	}
 	if rank >= len(free) {
 		closeFreeSlots(free)
-		return nil, false, nil
+		return nil, false, nil, MachineState{Memory: "unknown"}, false
+	}
+	// The machine check is one more condition of the grant: it runs
+	// only for a waiter that would get a slot now, under the same
+	// scan lock, before the holder record is written. A refused
+	// waiter keeps its ticket and its place.
+	var machine MachineState
+	if r.machineEnabled() {
+		machine = evaluateMachine(r.readMachine(), r.maxLoadPerCore, r.minMemoryPercent, r.pressureWait)
+		if machine.Held && machineWaited < r.pressureWait {
+			closeFreeSlots(free)
+			return nil, false, nil, machine, true
+		}
 	}
 	chosen := free[0]
 	since := r.now().UTC()
 	if err := writeHolderRecordMaxHold(r.dir, chosen.slot, mine, since, r.maxHold); err != nil {
 		closeFreeSlots(free)
-		return nil, false, err
+		return nil, false, err, machine, false
 	}
 	// The ticket is consumed by the acquisition.
 	_ = os.Remove(filepath.Join(waitingDir(r.dir), mine.Name))
 	// Keep the caller's ticket pointing at the (now removed) file.
 	*t = mine
 	closeFreeSlots(free[1:])
-	return &Hold{File: chosen.file, Slot: chosen.slot, Ticket: mine, Since: since, MaxHold: r.maxHold, dir: r.dir}, true, nil
+	hold := &Hold{File: chosen.file, Slot: chosen.slot, Ticket: mine, Since: since, MaxHold: r.maxHold, dir: r.dir}
+	if machine.Held {
+		// The grant waited out the maximum and starts anyway.
+		hold.MachineExceeded = true
+		hold.MachineWaited = machineWaited
+	}
+	return hold, true, nil, machine, false
 }
 
 // Acquire polls TryAcquire every poll until it gets a hold, calling onWait
@@ -694,8 +721,11 @@ func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWa
 	if poll <= 0 {
 		poll = 100 * time.Millisecond
 	}
+	var machineWaited time.Duration
+	var machineSince time.Time // start of the current machine-refused interval
+	warnedUnknown := false
 	for {
-		hold, ok, err := TryAcquire(o, t)
+		hold, ok, err, machine, machineHeld := tryAcquire(o, t, machineWaited)
 		if err != nil {
 			if t != nil {
 				_ = t.Remove()
@@ -703,10 +733,31 @@ func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWa
 			return nil, err
 		}
 		if ok {
+			if machine.Unknown && !warnedUnknown && onWait != nil {
+				warnedUnknown = true
+				if pos, posErr := currentPosition(o, t); posErr == nil {
+					pos.Machine = machine
+					onWait(pos)
+				}
+			}
 			return hold, nil
+		}
+		// Only time refused by the machine counts toward the maximum:
+		// accumulate the interval since the last machine-refused
+		// attempt; a non-machine round flushes the pending interval.
+		now := time.Now()
+		if machineHeld {
+			if !machineSince.IsZero() {
+				machineWaited += now.Sub(machineSince)
+			}
+			machineSince = now
+		} else if !machineSince.IsZero() {
+			machineWaited += now.Sub(machineSince)
+			machineSince = time.Time{}
 		}
 		if onWait != nil {
 			if pos, err := currentPosition(o, t); err == nil {
+				pos.Machine = machine
 				onWait(pos)
 			}
 		}

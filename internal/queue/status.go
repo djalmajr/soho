@@ -34,10 +34,11 @@ func Status(args []string, opts RunConfig, stdout, stderr io.Writer) int {
 	}
 	now := time.Now()
 	aging := opts.Aging
+	machine := runConfigMachineState(opts)
 	if jsonOut {
-		return writeStatusJSON(stdout, snap, now, aging)
+		return writeStatusJSON(stdout, snap, now, aging, machine)
 	}
-	return writeStatusText(stdout, snap, now, aging)
+	return writeStatusText(stdout, snap, now, aging, machine)
 }
 
 // parseStatusArgs parses what follows `soho queue`: the `status`
@@ -114,14 +115,35 @@ type waitingOut struct {
 	AgeSeconds int64  `json:"age_seconds"`
 }
 
+type machineOut struct {
+	LoadOneMinute *float64 `json:"load_one_minute"`
+	LoadLimit     *float64 `json:"load_limit"`
+	CPUs          *int     `json:"cpus"`
+	Memory        string   `json:"memory"`
+	Holding       bool     `json:"holding"`
+	Reason        string   `json:"reason"`
+}
+
 type statusDocument struct {
 	Schema  int          `json:"schema"`
 	Slots   int          `json:"slots"`
 	Holders []holderOut  `json:"holders"`
 	Waiting []waitingOut `json:"waiting"`
+	Machine machineOut   `json:"machine"`
 }
 
-func buildStatus(snap Snapshot, now time.Time, aging time.Duration) statusDocument {
+func buildMachineOut(m MachineState) machineOut {
+	return machineOut{
+		LoadOneMinute: m.Load,
+		LoadLimit:     m.LoadLimit,
+		CPUs:          m.CPUs,
+		Memory:        m.Memory,
+		Holding:       m.Held,
+		Reason:        m.Reason,
+	}
+}
+
+func buildStatus(snap Snapshot, now time.Time, aging time.Duration, machine MachineState) statusDocument {
 	holders := make([]holderOut, 0, len(snap.Holders))
 	for _, h := range snap.Holders {
 		out := holderOut{Slot: h.Slot, Held: h.Held}
@@ -155,11 +177,11 @@ func buildStatus(snap Snapshot, now time.Time, aging time.Duration) statusDocume
 			AgeSeconds: ageSeconds(now, t.Arrival),
 		})
 	}
-	return statusDocument{Schema: 1, Slots: len(snap.Holders), Holders: holders, Waiting: waiting}
+	return statusDocument{Schema: 1, Slots: len(snap.Holders), Holders: holders, Waiting: waiting, Machine: buildMachineOut(machine)}
 }
 
-func writeStatusJSON(stdout io.Writer, snap Snapshot, now time.Time, aging time.Duration) int {
-	doc := buildStatus(snap, now, aging)
+func writeStatusJSON(stdout io.Writer, snap Snapshot, now time.Time, aging time.Duration, machine MachineState) int {
+	doc := buildStatus(snap, now, aging, machine)
 	data, err := json.Marshal(doc)
 	if err != nil {
 		return 1
@@ -168,7 +190,23 @@ func writeStatusJSON(stdout io.Writer, snap Snapshot, now time.Time, aging time.
 	return 0
 }
 
-func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, aging time.Duration) int {
+func formatMachineLine(m MachineState) string {
+	load := "unknown"
+	if m.Load != nil {
+		load = fmt.Sprintf("%.1f", *m.Load)
+	}
+	limit := "unknown"
+	if m.LoadLimit != nil {
+		limit = fmt.Sprintf("%.1f", *m.LoadLimit)
+	}
+	line := fmt.Sprintf("machine: load %s limit %s memory %s", load, limit, m.Memory)
+	if m.Held {
+		line += "; holding: " + m.Reason
+	}
+	return line
+}
+
+func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, aging time.Duration, machine MachineState) int {
 	w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintln(w, "SLOT\tSTATE\tPRIORITY\tLABEL\tPROJECT\tPID\tSINCE")
 	for _, h := range snap.Holders {
@@ -190,6 +228,7 @@ func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, aging time.
 	}
 	_ = w.Flush()
 	_, _ = fmt.Fprintln(stdout)
+	_, _ = fmt.Fprintln(stdout, formatMachineLine(machine))
 	if len(snap.Waiting) == 0 {
 		_, _ = fmt.Fprintln(stdout, "waiting: none")
 		return 0

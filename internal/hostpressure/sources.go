@@ -12,6 +12,7 @@ const (
 	CPUPressurePath    = "/proc/pressure/cpu"
 	MemoryPressurePath = "/proc/pressure/memory"
 	IOPressurePath     = "/proc/pressure/io"
+	LoadAvgPath        = "/proc/loadavg"
 )
 
 // maxSourceBytes bounds every read: a file that needs more than this is
@@ -21,8 +22,22 @@ const maxSourceBytes = 1 << 20
 // Sources holds the texts of successfully read fixed files. A missing key
 // means that measurement is unavailable; it is not read as an empty healthy
 // value. Tests use the same boundary to inject fixtures.
+//
+// The machine fields carry the non-file inputs: LoadAvgText is the
+// /proc/loadavg text (Linux), LoadAvgRaw the raw vm.loadavg sysctl buffer
+// (macOS), MemoryPressureRaw the raw
+// kern.memorystatus_vm_pressure_level sysctl buffer (macOS), and CPUs the
+// logical CPU count. A flag false means the read did not happen.
 type Sources struct {
 	Files map[string]string
+
+	LoadAvgText       string
+	HasLoadAvgText    bool
+	LoadAvgRaw        []byte
+	MemoryPressureRaw []byte
+	HasMemoryPressure bool
+	CPUs              int
+	HasCPUs           bool
 }
 
 // Collect is the OS read boundary. Production binds it to the platform

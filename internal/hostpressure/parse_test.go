@@ -284,7 +284,7 @@ func TestSoh509FromSourcesUnsupportedOSIsSchemaOnly(t *testing.T) {
 	if snap.Schema != 1 || snap.CapturedAt != captureTime || snap.OS != "darwin" {
 		t.Fatalf("envelope=%+v", snap)
 	}
-	want := Snapshot{Schema: 1, CapturedAt: captureTime, OS: "darwin"}
+	want := Snapshot{Schema: 1, CapturedAt: captureTime, OS: "darwin", Machine: Machine{Memory: "unknown"}}
 	if !reflect.DeepEqual(snap, want) {
 		t.Fatalf("unsupported OS=%+v want=%+v", snap, want)
 	}

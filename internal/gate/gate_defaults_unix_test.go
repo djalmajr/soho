@@ -5,6 +5,7 @@ package gate
 import (
 	"context"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -273,7 +274,7 @@ func TestSoh540AcquireQueueSlotCancelRemovesTicketReal(t *testing.T) {
 	done := make(chan acquired, 1)
 	project := t.TempDir()
 	go func() {
-		release, err := acquireQueueSlot(ctx, project)
+		release, err := acquireQueueSlot(ctx, project, io.Discard)
 		done <- acquired{release: release, err: err}
 	}()
 	waiting := filepath.Join(qdir, "waiting")
@@ -322,5 +323,33 @@ func TestSoh540AcquireQueueSlotCancelRemovesTicketReal(t *testing.T) {
 	}
 	if ok {
 		t.Fatal("probe acquired a slot the holder still holds")
+	}
+}
+
+// Machine defaults: gateQueueOptions carries the same machine keys
+// (and defaults) as `soho queue run`, so gate.queue=on gets the same
+// machine rule through the same Acquire.
+func TestGateMachineDefaults(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	config := filepath.Join(xdg, "soho", "config")
+	if err := os.MkdirAll(filepath.Dir(config), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, []byte("queue_dir="+filepath.Join(t.TempDir(), "q")+"\nqueue_max_load_per_core=2.5\nqueue_min_memory_percent=20\nqueue_pressure_wait_minutes=3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := gateQueueOptions(platform.EnvFromOS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.MaxLoadPerCore != 2.5 || opts.MinMemoryPercent != 20 || opts.PressureWait != 3*time.Minute {
+		t.Fatalf("gate machine options=%+v", opts)
+	}
+	if err := os.WriteFile(config, []byte("queue_max_load_per_core=nan\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gateQueueOptions(platform.EnvFromOS()); err == nil {
+		t.Fatal("invalid queue_max_load_per_core accepted by gateQueueOptions")
 	}
 }

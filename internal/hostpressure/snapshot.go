@@ -12,13 +12,27 @@ const SchemaVersion = 1
 // Snapshot is the portable schema. Every numeric field is a pointer so an
 // unavailable measurement is null, never a synthetic healthy zero.
 type Snapshot struct {
-	Schema     int    `json:"schema"`
-	CapturedAt string `json:"captured_at"`
-	OS         string `json:"os"`
-	Memory     Memory `json:"memory"`
-	Swap       Swap   `json:"swap"`
-	SwapIO     SwapIO `json:"swap_io"`
-	PSI        PSI    `json:"psi"`
+	Schema     int     `json:"schema"`
+	CapturedAt string  `json:"captured_at"`
+	OS         string  `json:"os"`
+	Memory     Memory  `json:"memory"`
+	Swap       Swap    `json:"swap"`
+	SwapIO     SwapIO  `json:"swap_io"`
+	PSI        PSI     `json:"psi"`
+	Machine    Machine `json:"machine"`
+}
+
+// Machine holds the queue's machine-pressure inputs: the 1-minute load
+// average, the logical CPU count, and the memory state. Memory is a
+// pressure level on macOS ("normal", "warn" or "critical") and
+// "unknown" where no level exists; on Linux MemoryAvailablePercent
+// (MemAvailable as a percent of MemTotal) carries the memory input
+// instead. Unknown values are null, never zero.
+type Machine struct {
+	LoadOneMinute          *float64 `json:"load_one_minute"`
+	CPUs                   *int     `json:"cpus"`
+	Memory                 string   `json:"memory"`
+	MemoryAvailablePercent *float64 `json:"memory_available_percent"`
 }
 
 // Memory holds /proc/meminfo's MemAvailable and MemTotal, in bytes.
@@ -82,6 +96,30 @@ func FromSources(sources Sources, now time.Time, goos string) Snapshot {
 		Schema:     SchemaVersion,
 		CapturedAt: now.UTC().Format(time.RFC3339),
 		OS:         goos,
+		Machine:    Machine{Memory: "unknown"},
+	}
+	if sources.HasCPUs && sources.CPUs >= 1 {
+		cpus := sources.CPUs
+		snap.Machine.CPUs = &cpus
+	}
+	// Load: raw vm.loadavg (macOS) first, then the /proc/loadavg text.
+	if len(sources.LoadAvgRaw) > 0 {
+		if load, ok := parseLoadAvgRaw(sources.LoadAvgRaw); ok {
+			snap.Machine.LoadOneMinute = &load
+		}
+	} else if sources.HasLoadAvgText {
+		if load, ok := parseLoadAvgText(sources.LoadAvgText); ok {
+			snap.Machine.LoadOneMinute = &load
+		}
+	} else if text, ok := sources.Files[LoadAvgPath]; ok {
+		if load, ok := parseLoadAvgText(text); ok {
+			snap.Machine.LoadOneMinute = &load
+		}
+	}
+	if sources.HasMemoryPressure && len(sources.MemoryPressureRaw) > 0 {
+		if level, ok := parseMemoryPressureRaw(sources.MemoryPressureRaw); ok {
+			snap.Machine.Memory = level
+		}
 	}
 	if goos != "linux" {
 		return snap
@@ -94,6 +132,12 @@ func FromSources(sources Sources, now time.Time, goos string) Snapshot {
 		}
 		if available, ok := fields["MemAvailable"]; ok {
 			snap.Memory.AvailableBytes = int64Ptr(available * 1024)
+		}
+		if total, haveTotal := fields["MemTotal"]; haveTotal && total > 0 {
+			if available, haveAvail := fields["MemAvailable"]; haveAvail {
+				percent := float64(available) / float64(total) * 100
+				snap.Machine.MemoryAvailablePercent = &percent
+			}
 		}
 		snap.Memory.Available = snap.Memory.TotalBytes != nil || snap.Memory.AvailableBytes != nil
 		swapTotal, haveTotal := fields["SwapTotal"]
