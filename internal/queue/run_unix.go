@@ -128,26 +128,9 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	now := time.Now
 	var lastKey string
 	var lastPrint time.Time
-	warnedMachineUnknown := false
+	printer := NewMachineWaitPrinter("soho queue: ")
 	onWait := func(pos Position) {
-		if pos.Machine.Unknown && !warnedMachineUnknown {
-			warnedMachineUnknown = true
-			_, _ = fmt.Fprintf(stderr, "soho queue: warning: machine pressure %s unavailable; continuing without that check\n", pos.Machine.UnknownWhat)
-		}
-		if pos.Machine.Held {
-			key := "machine|" + pos.Machine.Kind
-			rank := pos.Rank
-			if rank > pos.Waiting {
-				rank = pos.Waiting
-			}
-			t := now()
-			if key == lastKey && t.Sub(lastPrint) < 60*time.Second {
-				return
-			}
-			lastKey = key
-			lastPrint = t
-			_, _ = fmt.Fprintf(stderr, "soho queue: %s waiting: position %d of %d; machine busy: %s\n",
-				t.Format("15:04:05"), rank+1, pos.Waiting, pos.Machine.Reason)
+		if printer.OnWait(stderr, pos) {
 			return
 		}
 		holderKey := "free"
@@ -221,9 +204,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	default:
 	}
 
-	if hold.MachineExceeded {
-		_, _ = fmt.Fprintf(stderr, "soho queue: machine busy for %s over queue_pressure_wait_minutes %s; starting anyway\n", hold.MachineWaited, options.PressureWait)
-	}
+	printer.Exceeded(stderr, hold, options.PressureWait)
 	_, _ = fmt.Fprintf(stderr, "soho queue: %s running %s (priority %s)\n", now().Format("15:04:05"), label, req.priority.String())
 	outcome, fg := runModeChild(hold)
 	runtime.KeepAlive(hold)

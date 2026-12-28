@@ -291,6 +291,229 @@ func TestMachineRunWaitingLineAndExpiry(t *testing.T) {
 	}
 }
 
+func TestMachineClampInterval(t *testing.T) {
+	if got := clampMachineInterval(3*time.Second, 50*time.Millisecond); got != time.Second {
+		t.Fatalf("3s pause at 50ms poll clamps to %s, want 1s", got)
+	}
+	if got := clampMachineInterval(10*time.Second, 500*time.Millisecond); got != 1500*time.Millisecond {
+		t.Fatalf("10s pause at 500ms poll clamps to %s, want 1.5s", got)
+	}
+	if got := clampMachineInterval(10*time.Millisecond, 50*time.Millisecond); got != 10*time.Millisecond {
+		t.Fatalf("normal interval %s, want 10ms", got)
+	}
+}
+
+func TestMachineClampIntervalFakeClock(t *testing.T) {
+	qdir, _ := queueDir(t)
+	oldClock := machineClock
+	defer func() { machineClock = oldClock }()
+	base := time.Now()
+	var steps atomic.Int64
+	machineClock = func() time.Time { return base.Add(time.Duration(steps.Add(1)) * time.Hour) }
+	o := machineOptions(qdir, 1, func() hostpressure.Machine { return machineLoad(99, 4) }, 1.5, 0, 2*time.Second)
+	ticket := mustEnqueue(t, o, "machine-paused")
+	hold, err := Acquire(context.Background(), o, ticket, 10*time.Millisecond, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	if !hold.MachineExceeded || hold.MachineWaited != 2*time.Second {
+		t.Fatalf("exceeded=%v waited=%s, want 2s accumulated in 1s clamps, not hours", hold.MachineExceeded, hold.MachineWaited)
+	}
+}
+
+func TestMachineNonHeadNeverStartsAnyway(t *testing.T) {
+	qdir, _ := queueDir(t)
+	o := machineOptions(qdir, 2, func() hostpressure.Machine { return machineLoad(99, 4) }, 1.5, 0, 100*time.Millisecond)
+	head := mustEnqueue(t, o, "machine-head")
+	second := mustEnqueue(t, o, "machine-second")
+	// Both are would-be grants (2 slots), but only the head's
+	// refusal counts: the second never starts, even after a wait
+	// that would exhaust its own maximum.
+	if _, ok, err := TryAcquire(o, second); err != nil || ok {
+		t.Fatalf("second TryAcquire ok=%v err=%v, want refused behind head", ok, err)
+	}
+	if _, ok, err := TryAcquire(o, second); err != nil || ok {
+		t.Fatalf("second TryAcquire again ok=%v err=%v, want refused behind head", ok, err)
+	}
+	if _, ok, err := TryAcquire(o, head); err != nil || ok {
+		t.Fatalf("head TryAcquire ok=%v err=%v, want refused by machine", ok, err)
+	}
+}
+
+func TestMachineHeadOnlySlots(t *testing.T) {
+	for _, slots := range []int{1, 2, 3} {
+		qdir, _ := queueDir(t)
+		var over atomic.Bool
+		over.Store(true)
+		o := machineOptions(qdir, slots, func() hostpressure.Machine {
+			if over.Load() {
+				return machineLoad(99, 4)
+			}
+			return machineLoad(0, 4)
+		}, 1.5, 0, 100*time.Millisecond)
+		head := mustEnqueue(t, o, "head")
+		second := mustEnqueue(t, o, "second")
+		if _, ok, err := TryAcquire(o, second); err != nil || ok {
+			t.Fatalf("slots=%d second ok=%v err=%v, want refused", slots, ok, err)
+		}
+		over.Store(false)
+		if _, ok, err := TryAcquire(o, head); err != nil || !ok {
+			t.Fatalf("slots=%d head ok=%v err=%v, want granted when calm", slots, ok, err)
+		}
+	}
+}
+
+func TestMachineNonHeadTryAcquireExpiryRefused(t *testing.T) {
+	qdir, _ := queueDir(t)
+	o := machineOptions(qdir, 2, func() hostpressure.Machine { return machineLoad(99, 4) }, 1.5, 0, 100*time.Millisecond)
+	head := mustEnqueue(t, o, "expiry-head")
+	second := mustEnqueue(t, o, "expiry-second")
+	// Even with a machineWaited past its own maximum, a non-head
+	// ticket is refused: nobody passes the head.
+	if _, ok, err, _, _, _ := tryAcquire(o, second, 200*time.Millisecond); err != nil || ok {
+		t.Fatalf("non-head tryAcquire ok=%v err=%v, want refused past its own maximum", ok, err)
+	}
+	_ = head
+}
+
+func TestMachineNonHeadWaitsOwnMaximumAfterHead(t *testing.T) {
+	qdir, _ := queueDir(t)
+	o := machineOptions(qdir, 2, func() hostpressure.Machine { return machineLoad(99, 4) }, 1.5, 0, 100*time.Millisecond)
+	head := mustEnqueue(t, o, "ownmax-head")
+	second := mustEnqueue(t, o, "ownmax-second")
+	type result struct {
+		label string
+		hold  *Hold
+		err   error
+	}
+	done := make(chan result, 2)
+	start := time.Now()
+	go func() {
+		h, err := Acquire(context.Background(), o, head, 10*time.Millisecond, nil)
+		done <- result{"head", h, err}
+	}()
+	go func() {
+		h, err := Acquire(context.Background(), o, second, 10*time.Millisecond, nil)
+		done <- result{"second", h, err}
+	}()
+	first := <-done
+	if first.err != nil || first.label != "head" {
+		t.Fatalf("first=%+v, want head first", first)
+	}
+	_ = first.hold.Release()
+	secondRes := <-done
+	if secondRes.err != nil || secondRes.label != "second" {
+		t.Fatalf("second=%+v", secondRes)
+	}
+	_ = secondRes.hold.Release()
+	if elapsed := time.Since(start); elapsed < 190*time.Millisecond {
+		t.Fatalf("second granted after %s, want its own maximum after the head (about 200ms)", elapsed)
+	}
+	if secondRes.hold.MachineWaited < 100*time.Millisecond {
+		t.Fatalf("second MachineWaited=%s, want its own 100ms", secondRes.hold.MachineWaited)
+	}
+}
+
+func TestMachineHeadCancelledNextStartsAtZero(t *testing.T) {
+	qdir, _ := queueDir(t)
+	o := machineOptions(qdir, 1, func() hostpressure.Machine { return machineLoad(99, 4) }, 1.5, 0, 100*time.Millisecond)
+	head := mustEnqueue(t, o, "cancel-head")
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(60 * time.Millisecond); cancel() }()
+	if _, err := Acquire(ctx, o, head, 10*time.Millisecond, nil); err != context.Canceled {
+		t.Fatalf("head Acquire err=%v, want context.Canceled", err)
+	}
+	next := mustEnqueue(t, o, "next-after-cancel")
+	start := time.Now()
+	hold, err := Acquire(context.Background(), o, next, 10*time.Millisecond, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer hold.Release()
+	if time.Since(start) < 90*time.Millisecond {
+		t.Fatalf("next granted after %s, want its own full maximum from zero", time.Since(start))
+	}
+	if !hold.MachineExceeded || hold.MachineWaited < 100*time.Millisecond {
+		t.Fatalf("next exceeded=%v waited=%s", hold.MachineExceeded, hold.MachineWaited)
+	}
+}
+
+func TestMachineRunWaitingLineRepetition(t *testing.T) {
+	qdir, _ := queueDir(t)
+	env := platform.EnvFromOS()
+	env["SOHO_QUEUE_POLL_MS"] = "10"
+	var calls atomic.Int64
+	var over atomic.Bool
+	over.Store(true)
+	cfg := RunConfig{Dir: qdir, Slots: 1, Env: env, MaxLoadPerCore: 1.5, PressureWait: 5 * time.Minute,
+		MachineReader: func() hostpressure.Machine {
+			if !over.Load() {
+				return machineLoad(0, 12)
+			}
+			if calls.Add(1)%2 == 0 {
+				return machineLoad(99.9, 12)
+			}
+			return machineLoad(60.2, 12)
+		}}
+	time.AfterFunc(80*time.Millisecond, func() { over.Store(false) })
+	var out, errBuf bytes.Buffer
+	args := append([]string{"run", "--label", "machine-repeat"}, append([]string{"--"}, payloadArgv("exit", "0")...)...)
+	if code := Run(args, cfg, &out, &errBuf); code != 0 {
+		t.Fatalf("Run code=%d stderr=%q", code, errBuf.String())
+	}
+	if got := strings.Count(errBuf.String(), "machine busy:"); got != 1 {
+		t.Fatalf("machine busy lines=%d stderr=%q, want 1 (same Kind, changing number)", got, errBuf.String())
+	}
+}
+
+func TestMachineAgedBecomesHeadFreshStopsCounting(t *testing.T) {
+	qdir, _ := queueDir(t)
+	now := time.Now().UTC()
+	past := machineOptions(qdir, 1, func() hostpressure.Machine { return machineLoad(99, 4) }, 1.5, 0, 100*time.Millisecond)
+	past.Aging = 60 * time.Minute
+	past.Now = func() time.Time { return now.Add(-2 * time.Hour) }
+	aged := mustEnqueue(t, past, "aged-head")
+	o := machineOptions(qdir, 1, func() hostpressure.Machine { return machineLoad(99, 4) }, 1.5, 0, 100*time.Millisecond)
+	o.Aging = 60 * time.Minute
+	o.Now = func() time.Time { return now }
+	fresh, err := Enqueue(o, PriorityE2E, "fresh-e2e", "proj")
+	if err != nil {
+		t.Fatal(err)
+	}
+	type result struct {
+		label string
+		hold  *Hold
+		err   error
+	}
+	done := make(chan result, 2)
+	go func() {
+		h, err := Acquire(context.Background(), o, aged, 10*time.Millisecond, nil)
+		done <- result{"aged-head", h, err}
+	}()
+	go func() {
+		h, err := Acquire(context.Background(), o, fresh, 10*time.Millisecond, nil)
+		done <- result{"fresh-e2e", h, err}
+	}()
+	first := <-done
+	if first.err != nil || first.label != "aged-head" || !first.hold.MachineExceeded {
+		t.Fatalf("first=%+v, want the aged head to start anyway first", first)
+	}
+	agedDone := time.Now()
+	_ = first.hold.Release()
+	second := <-done
+	if second.err != nil || second.label != "fresh-e2e" {
+		t.Fatalf("second=%+v, want fresh-e2e after the head releases", second)
+	}
+	_ = second.hold.Release()
+	// The fresh ticket counted from zero once it became head: it
+	// waited its own maximum after the aged hold released.
+	if second.hold.MachineWaited < 100*time.Millisecond {
+		t.Fatalf("fresh MachineWaited=%s, want its own 100ms maximum", second.hold.MachineWaited)
+	}
+	_ = agedDone
+}
+
 func TestMachineStatusJSONAndText(t *testing.T) {
 	qdir, _ := queueDir(t)
 	cfg := RunConfig{Dir: qdir, Slots: 1, Env: platform.EnvFromOS(),
@@ -390,4 +613,41 @@ func TestMachineAgedWaiterStillOrderedUnderMachineCheck(t *testing.T) {
 		t.Fatalf("aged grant ok=%v err=%v, want granted first", ok, err)
 	}
 	_ = hold.Release()
+}
+
+// TestMachineWaitObserve pins what counts toward the maximum: a round with a
+// busy scan lock (no rank) keeps the count, and only another ticket ahead
+// takes it back to zero.
+func TestMachineWaitObserve(t *testing.T) {
+	t.Parallel()
+	start := time.Unix(1000, 0)
+	at := func(seconds int) time.Time { return start.Add(time.Duration(seconds) * time.Second) }
+	const poll = 2 * time.Second
+	type round struct {
+		rank    int
+		held    bool
+		seconds int
+	}
+	for _, tt := range []struct {
+		name   string
+		rounds []round
+		want   time.Duration
+	}{
+		{"refused rounds add up", []round{{0, true, 0}, {0, true, 2}, {0, true, 4}}, 4 * time.Second},
+		{"a busy scan lock keeps the count", []round{{0, true, 0}, {0, true, 2}, {-1, false, 4}, {0, true, 6}}, 6 * time.Second},
+		{"many busy rounds add one limited interval", []round{{0, true, 0}, {-1, false, 2}, {-1, false, 4}, {-1, false, 6}, {-1, false, 8}, {0, true, 10}}, 6 * time.Second},
+		{"another ticket ahead starts again", []round{{0, true, 0}, {0, true, 2}, {1, false, 4}, {0, true, 6}, {0, true, 8}}, 2 * time.Second},
+		{"behind another ticket nothing counts", []round{{1, false, 0}, {1, false, 2}, {1, false, 4}}, 0},
+		{"a round that waits for a slot ends the interval", []round{{0, true, 0}, {0, false, 2}, {0, false, 4}, {0, true, 6}, {0, true, 8}}, 4 * time.Second},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			var w machineWait
+			for _, r := range tt.rounds {
+				w.observe(r.rank, r.held, at(r.seconds), poll)
+			}
+			if w.total != tt.want {
+				t.Errorf("total = %v, want %v", w.total, tt.want)
+			}
+		})
+	}
 }

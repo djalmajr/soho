@@ -326,6 +326,33 @@ func TestSoh540AcquireQueueSlotCancelRemovesTicketReal(t *testing.T) {
 	}
 }
 
+// F4: acquireQueueSlot prints the machine busy line through the
+// shared printer (poll 2s, so one cancel after 100ms sees one line).
+func TestGateMachineBusyLineOnce(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	config := filepath.Join(xdg, "soho", "config")
+	if err := os.MkdirAll(filepath.Dir(config), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	qdir := filepath.Join(t.TempDir(), "q")
+	if err := os.WriteFile(config, []byte("queue_dir="+qdir+"\nqueue_max_load_per_core=0.000001\nqueue_pressure_wait_minutes=5\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	ctx, cancel := context.WithCancel(context.Background())
+	go func() { time.Sleep(100 * time.Millisecond); cancel() }()
+	var errBuf strings.Builder
+	if _, err := acquireQueueSlot(ctx, t.TempDir(), &errBuf); err != context.Canceled {
+		t.Fatalf("acquireQueueSlot err=%v, want context.Canceled", err)
+	}
+	if got := strings.Count(errBuf.String(), "machine busy:"); got != 1 {
+		t.Fatalf("machine busy lines=%d stderr=%q, want exactly one", got, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "soho: gate:") {
+		t.Fatalf("stderr=%q, want the gate prefix", errBuf.String())
+	}
+}
+
 // Machine defaults: gateQueueOptions carries the same machine keys
 // (and defaults) as `soho queue run`, so gate.queue=on gets the same
 // machine rule through the same Acquire.

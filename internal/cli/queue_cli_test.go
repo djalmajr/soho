@@ -73,7 +73,7 @@ func TestQueueMachineKeys(t *testing.T) {
 	env, cwd := commandFixture(t)
 	userFile := platform.UserConfigPath(platform.Current(), env)
 	queueDir := filepath.Join(t.TempDir(), "myqueue")
-	writeConfigFile(t, userFile, "queue_dir="+queueDir+"\nqueue_slots=2\nqueue_aging_minutes=7\nqueue_max_hold_minutes=5\n")
+	writeConfigFile(t, userFile, "queue_dir="+queueDir+"\nqueue_slots=2\nqueue_aging_minutes=7\nqueue_max_hold_minutes=5\nqueue_pressure_wait_minutes=0\n")
 	writeConfigFile(t, filepath.Join(cwd, ".agents", "soho.conf"), "queue_dir=/project/ignored\nqueue_slots=9\nqueue_aging_minutes=99\nqueue_max_hold_minutes=99\n")
 
 	for key, want := range map[string]string{
@@ -226,7 +226,7 @@ func TestQueueStatusNowriteHCAndUsage(t *testing.T) {
 func TestQueueMaxHoldCLIUsageErrors(t *testing.T) {
 	env, cwd := commandFixture(t)
 	queueDir := filepath.Join(t.TempDir(), "queue")
-	writeConfigFile(t, platform.UserConfigPath(platform.Current(), env), "queue_dir="+queueDir+"\nqueue_max_hold_minutes=0\n")
+	writeConfigFile(t, platform.UserConfigPath(platform.Current(), env), "queue_dir="+queueDir+"\nqueue_max_hold_minutes=0\nqueue_pressure_wait_minutes=0\n")
 
 	// Windows keeps exiting 2 for every queue form.
 	if runtime.GOOS == "windows" {

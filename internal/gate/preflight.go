@@ -225,7 +225,8 @@ func inferredPreflightFailure(workdir string, lookPath func(string) (string, err
 // acquireQueueSlot takes the host-wide heavy slot the gate's main
 // command runs under when gate.queue=on (SOH-540): the same slot
 // `soho queue run` takes, resolved from the user configuration file's
-// four queue machine keys like buildQueueRunConfig in the CLI. The
+// queue machine keys like buildQueueRunConfig in the CLI, with the
+// same machine-wait lines through queuepkg.MachineWaitPrinter. The
 // returned release frees it; the caller defers it, so success,
 // failure and a signal that ends the supervised run all release.
 func acquireQueueSlot(ctx context.Context, workdir string, stderr io.Writer) (func(), error) {
@@ -245,19 +246,14 @@ func acquireQueueSlot(ctx context.Context, workdir string, stderr io.Writer) (fu
 	if err != nil {
 		return nil, err
 	}
-	var warned bool
+	printer := queuepkg.NewMachineWaitPrinter("soho: gate: ")
 	hold, err := queuepkg.Acquire(ctx, opts, ticket, 2*time.Second, func(pos queuepkg.Position) {
-		if pos.Machine.Unknown && !warned {
-			warned = true
-			_, _ = fmt.Fprintf(stderr, "soho: gate: warning: machine pressure %s unavailable; continuing without that check\n", pos.Machine.UnknownWhat)
-		}
-		if pos.Machine.Held {
-			_, _ = fmt.Fprintf(stderr, "soho: gate: machine busy: %s\n", pos.Machine.Reason)
-		}
+		_ = printer.OnWait(stderr, pos)
 	})
 	if err != nil {
 		return nil, err
 	}
+	printer.Exceeded(stderr, hold, opts.PressureWait)
 	return func() { _ = hold.Release() }, nil
 }
 
