@@ -54,6 +54,76 @@ func TestOnceFilterNeverRuns(t *testing.T) {
 	}
 }
 
+// The key has the names as the disk writes them. On a disk that opens a file
+// by another spelling too, Git sees no change in these renames.
+func TestOnceRenameOfOnlyTheSpellingIsAnotherKey(t *testing.T) {
+	for _, tc := range []struct{ name, tracked, from, to string }{
+		{"case of a file", "casa.txt", "casa.txt", "Casa.txt"},
+		{"case of a folder", "pasta/a.txt", "pasta", "Pasta"},
+		{"form of an accent", "caf\u00e9.txt", "caf\u00e9.txt", "cafe\u0301.txt"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := initRepo(t)
+			file := filepath.Join(repo, filepath.FromSlash(tc.tracked))
+			if err := os.MkdirAll(filepath.Dir(file), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			if err := os.WriteFile(file, []byte("x\n"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			git(t, repo, "add", "-A")
+			git(t, repo, "commit", "-q", "-m", "name")
+			state := filepath.Join(t.TempDir(), "state")
+			script := counterScript(t, filepath.Join(t.TempDir(), "count"), 0)
+			if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 {
+				t.Fatalf("first %v", r)
+			}
+			rename := func(from, to string) {
+				if err := os.Rename(filepath.Join(repo, from), filepath.Join(repo, to)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			rename(tc.from, tc.to)
+			if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 || strings.Contains(r.err, "already passed") || strings.Contains(r.err, "cannot verify") {
+				t.Fatalf("after the rename %v, want a run", r)
+			}
+			rename(tc.to, tc.from)
+			if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 || !strings.Contains(r.err, "already passed") {
+				t.Fatalf("after going back %v, want already passed", r)
+			}
+		})
+	}
+}
+
+// A run again that is ended halfway leaves no old pass behind.
+func TestOnceAgainRemovesTheOldPassBeforeTheRun(t *testing.T) {
+	repo := initRepo(t)
+	state := filepath.Join(t.TempDir(), "state")
+	found := filepath.Join(t.TempDir(), "records")
+	script := filepath.Join(t.TempDir(), "look.sh")
+	body := "#!/bin/sh\nfind '" + state + "' -name '*.json' > '" + found + "'\n"
+	if err := os.WriteFile(script, []byte(body), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("shell script")
+	}
+	if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 {
+		t.Fatalf("first %v", r)
+	}
+	var out, errOut testBuf
+	env := platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": state, "PATH": testutilHostPath()}
+	if code := Run(Options{Env: env, Cwd: repo, Stdout: &out, Stderr: &errOut, Argv: []string{script}, Again: "look", AllowWrite: true}); code != 0 {
+		t.Fatalf("again code=%d err=%q", code, errOut.String())
+	}
+	if strings.Contains(errOut.String(), "already passed") {
+		t.Fatalf("again did not run: %q", errOut.String())
+	}
+	if data, err := os.ReadFile(found); err != nil || len(data) != 0 {
+		t.Fatalf("records during the second run: %q (%v), want none", data, err)
+	}
+}
+
 // E2: another line ending is another key, with or without text=auto.
 func TestOnceLineEndingIsAnotherKey(t *testing.T) {
 	repo := initRepo(t)

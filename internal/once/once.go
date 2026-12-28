@@ -201,6 +201,11 @@ func Run(opts Options) int {
 		fmt.Fprintf(opts.Stderr, "%s\n", alreadyPassedLine(rec))
 		return 0
 	}
+	// An old pass leaves before the run and not after it: a run that is ended
+	// halfway must not leave it behind.
+	if err := removeRecord(dir, info.Key); err != nil {
+		fmt.Fprintf(opts.Stderr, "soho once: could not remove the old record for this content (%s)\n", sanitize(err.Error()))
+	}
 	started := now()
 	code := runPayload(opts.Argv, absCwd, opts.Env.List(), opts.Stdout, opts.Stderr)
 	elapsed := now().Sub(started)
@@ -637,6 +642,7 @@ func hashEntries(env platform.Env, root string, paths, gitlinks []string, depth 
 	for _, g := range gitlinks {
 		gitlinkSet[g] = true
 	}
+	names := diskNames{dirs: map[string]map[string]bool{}}
 	// At most four readers: per-file work runs in a small pool, in
 	// sorted order, so the result does not depend on scheduling.
 	type job struct {
@@ -658,6 +664,9 @@ func hashEntries(env platform.Env, root string, paths, gitlinks []string, depth 
 			defer wg.Done()
 			for j := range jobs {
 				entry, err := hashPath(env, root, j.path, gitlinkSet[j.path], depth)
+				if err == nil && entry.Kind != "absent" {
+					entry.Path, err = names.spelling(root, j.path)
+				}
 				if err != nil {
 					errOnce.Do(func() { firstErr = err })
 					continue
@@ -675,6 +684,68 @@ func hashEntries(env platform.Env, root string, paths, gitlinks []string, depth 
 		return nil, firstErr
 	}
 	return results, nil
+}
+
+// diskNames gives a path as the disk writes it. A file system that does not
+// tell upper from lower case, or two forms of the same accent, opens a file by
+// another spelling too, and Git goes on listing the one it knew.
+type diskNames struct {
+	mu   sync.Mutex
+	dirs map[string]map[string]bool
+}
+
+func (d *diskNames) spelling(root, listed string) (string, error) {
+	path, folder := strings.CutSuffix(listed, "/")
+	parts := strings.Split(path, "/")
+	dir := root
+	for i, part := range parts {
+		name, err := d.entry(dir, part)
+		if err != nil {
+			return "", fmt.Errorf("content %s: %v", listed, err)
+		}
+		parts[i], dir = name, filepath.Join(dir, name)
+	}
+	if folder {
+		parts = append(parts, "")
+	}
+	return strings.Join(parts, "/"), nil
+}
+
+func (d *diskNames) entry(dir, name string) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	names, ok := d.dirs[dir]
+	if !ok {
+		list, err := os.ReadDir(dir)
+		if err != nil {
+			return "", err
+		}
+		names = make(map[string]bool, len(list))
+		for _, e := range list {
+			names[e.Name()] = true
+		}
+		d.dirs[dir] = names
+	}
+	if names[name] {
+		return name, nil
+	}
+	want, err := os.Lstat(filepath.Join(dir, name))
+	if err != nil {
+		return "", err
+	}
+	found := ""
+	for n := range names {
+		if info, err := os.Lstat(filepath.Join(dir, n)); err == nil && os.SameFile(want, info) {
+			if found != "" {
+				return "", fmt.Errorf("two names on the disk for %s", name)
+			}
+			found = n
+		}
+	}
+	if found == "" {
+		return "", fmt.Errorf("no name on the disk for %s", name)
+	}
+	return found, nil
 }
 
 func hashPath(env platform.Env, root, rel string, isGitlink bool, depth int) (contentEntry, error) {
