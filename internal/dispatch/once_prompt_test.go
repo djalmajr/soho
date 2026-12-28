@@ -38,6 +38,7 @@ func TestOncePromptLines(t *testing.T) {
 		{"edit without Verify", "implementer", "# Goal\nrun\n", ctx(nil), onceVerifyPromptLine, 0},
 		{"read-only with Worktree", "reviewer", worktreeBrief, ctx(nil), onceListPromptLine, 1},
 		{"read-only without Worktree", "reviewer", "# Goal\nrun\n", ctx(nil), onceListPromptLine, 0},
+		{"validator with Worktree gets no line", "validator", worktreeBrief, ctx(nil), onceListPromptLine, 0},
 		{"edit with Verify, verify_once off", "implementer", verifyBrief, ctx(map[string]core.ConfigEntry{"verify_once": {Value: "off"}}), onceVerifyPromptLine, 0},
 		{"read-only, verify_once off", "reviewer", worktreeBrief, ctx(map[string]core.ConfigEntry{"verify_once": {Value: "off"}}), onceListPromptLine, 0},
 		{"edit with Verify, invalid verify_once counts as on", "implementer", verifyBrief, ctx(map[string]core.ConfigEntry{"verify_once": {Value: "bogus"}}), onceVerifyPromptLine, 1},

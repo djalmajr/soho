@@ -480,34 +480,65 @@ func runVerifyItem(dir, logDir, agent string, n int, v briefverify.Verify, timeo
 	return runVerifyItemGate(dir, logDir, n, v, timeout)
 }
 
-// runVerifyItemOnce runs one Verify: line, reusing a `soho once` pass
-// when reuse is allowed and the line is eligible, and recording a
-// verified run so the next check reuses it. A lookup doubt runs the
-// line as today; a recording error changes nothing in the item.
+// runVerifyItemOnce runs one Verify: or Hard verify: line, reusing a
+// `soho once` pass when reuse is allowed and the line is eligible, and
+// recording a verified run so the next check reuses it. A failed
+// ok / exit 0 line removes every pass of the same base, Hard
+// included; a not-run line takes nothing away. A lookup doubt runs
+// the line as today; a recording error changes nothing in the item.
 func runVerifyItemOnce(dir, logDir, agent string, n int, v briefverify.Verify, timeout time.Duration, child *verifyCore, ctx *core.Config, env platform.Env, reuse bool) *jsonjs.Object {
 	if token := verifyShellSyntax(v.Command); token != "" {
 		return verifyItem(v, "not-run", verifyShellSyntaxReason+token+")")
 	}
-	if !reuse || !verifyReuseEligible(v) {
+	if !verifyReuseEligible(v) {
 		return runVerifyItem(dir, logDir, agent, n, v, timeout, child)
 	}
 	opts := verifyOnceOptions(env, dir, v.Command)
-	if rec, doubt := once.LookupReuse(opts); rec != nil && !doubt {
-		if data, err := json.Marshal(rec); err == nil {
-			_ = platform.AtomicWrite(filepath.Join(logDir, strconv.Itoa(n)+".reused.json"), string(data)+"\n")
+	if reuse {
+		if rec, doubt := once.LookupReuse(opts); rec != nil && !doubt {
+			if data, err := json.Marshal(rec); err == nil {
+				_ = platform.AtomicWrite(filepath.Join(logDir, strconv.Itoa(n)+".reused.json"), string(data)+"\n")
+			}
+			item := jsonjs.O("line", v.Line, "command", v.Command, "status", "verified", "reused", true, "passed_at", rec.Started, "reused_from", rec.Worktree)
+			return item
 		}
-		item := jsonjs.O("line", v.Line, "command", v.Command, "status", "verified", "reused", true, "passed_at", rec.Started, "reused_from", rec.Worktree)
-		return item
 	}
 	before, _ := once.ComputeKeyCreatingSalt(opts)
 	started := time.Now()
 	item := runVerifyItem(dir, logDir, agent, n, v, timeout, child)
-	if before != nil {
-		if status, ok := item.Get("status"); ok && status == "verified" {
+	if before == nil {
+		return item
+	}
+	status, _ := item.Get("status")
+	switch status {
+	case "verified":
+		if reuse && verifyChildRecords(child, env, opts.EnvNames) {
 			_ = once.WritePass(opts, before, started)
 		}
+	case "failed":
+		_ = once.RemoveByBaseFor(env, before.Base)
 	}
 	return item
+}
+
+// verifyChildRecords reports whether a verified run on the Core child
+// path may be recorded: the child runs in the daemon's environment
+// with only the wait's PATH, so a project once.env declaration (whose
+// values the child cannot be proved to have) or a child that ran
+// without the wait's PATH leaves no record.
+func verifyChildRecords(child *verifyCore, env platform.Env, envNames string) bool {
+	if child == nil {
+		return true
+	}
+	if child.path == "" || child.path != env.Get("PATH") {
+		return false
+	}
+	for _, name := range strings.Split(envNames, ",") {
+		if strings.TrimSpace(name) != "" {
+			return false
+		}
+	}
+	return true
 }
 
 // verifyGateUsageExit is the exit code the gate uses for its own usage and

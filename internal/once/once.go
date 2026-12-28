@@ -214,8 +214,9 @@ func Run(opts Options) int {
 		return 0
 	}
 	// An old pass leaves before the run and not after it: a run that is ended
-	// halfway must not leave it behind.
-	if err := removeRecord(dir, info.Key); err != nil {
+	// halfway must not leave it behind. Every pass of this base leaves, not
+	// only the one with this PATH.
+	if err := RemoveByBase(dir, info.Base); err != nil {
 		fmt.Fprintf(opts.Stderr, "soho once: could not remove the old record for this content (%s)\n", sanitize(err.Error()))
 	}
 	started := now()
@@ -227,7 +228,7 @@ func Run(opts Options) int {
 		var noTest bool
 		code, noTest = runPayloadTee(opts.Argv, absCwd, opts.Env.List(), opts.Stdout, opts.Stderr)
 		if code == 0 && noTest {
-			fmt.Fprintln(opts.Stderr, "soho once: no test matched -run; not recorded")
+			fmt.Fprintln(opts.Stderr, "soho once: no test ran; not recorded")
 			return 0
 		}
 	} else {
@@ -235,8 +236,9 @@ func Run(opts Options) int {
 	}
 	elapsed := now().Sub(started)
 	if code != 0 {
-		// A later failure removes the pass (D1): the next call must run.
-		if err := removeRecord(dir, info.Key); err != nil {
+		// A failure removes every pass of this content, whatever PATH
+		// recorded it: the next call must run.
+		if err := RemoveByBase(dir, info.Base); err != nil {
 			fmt.Fprintf(opts.Stderr, "soho once: could not remove the old record for this content (%s)\n", sanitize(err.Error()))
 		}
 		return code
@@ -260,7 +262,7 @@ func Run(opts Options) int {
 		Files: info.Files, Started: started.UTC().Format(time.RFC3339Nano),
 		Duration: elapsed.Milliseconds(), Exit: 0, Host: host, Again: opts.Again,
 	}
-	if err := writeRecord(dir, record); err != nil {
+	if err := writeRecord(dir, record, maxAge); err != nil {
 		fmt.Fprintf(opts.Stderr, "soho once: could not record the pass (%s)\n", sanitize(err.Error()))
 	}
 	return 0
@@ -455,7 +457,14 @@ type contentParts struct {
 	envNames  []string
 	files     []FileHash
 	salt      []byte
+	// programHashes caches each program's bytes for this call: a
+	// --list run keys many records against the same program.
+	programHashes map[string]string
 }
+
+// readProgramFile is the program-byte reader of a key computation;
+// tests count it to prove the cheap scan reads no program.
+var readProgramFile = hashFile
 
 func computeContent(opts Options, repo repoInfo, cwd string, createSalt bool) (*contentParts, error) {
 	tree, err := hashContent(opts.Env, repo)
@@ -555,9 +564,16 @@ func (c *contentParts) key(opts Options, rawArgv []string, cwd string) (*KeyInfo
 	writeField(osVersion)
 	writeField(runtime.GOARCH)
 	writeField(program)
-	programHash, err := hashFile(programAbs)
-	if err != nil {
-		return nil, fmt.Errorf("program %s: %v", program, err)
+	programHash, cached := c.programHashes[programAbs]
+	if !cached {
+		programHash, err = readProgramFile(programAbs)
+		if err != nil {
+			return nil, fmt.Errorf("program %s: %v", program, err)
+		}
+		if c.programHashes == nil {
+			c.programHashes = map[string]string{}
+		}
+		c.programHashes[programAbs] = programHash
 	}
 	writeField(programHash)
 	// PATH and declared variables: hashed values only, never stored.
@@ -1566,7 +1582,11 @@ func WritePass(opts Options, before *KeyInfo, started time.Time) error {
 		Files: before.Files, Started: started.UTC().Format(time.RFC3339Nano),
 		Duration: elapsed.Milliseconds(), Exit: 0, Host: host,
 	}
-	return writeRecord(dir, record)
+	maxAge := time.Duration(opts.MaxAgeDays) * 24 * time.Hour
+	if opts.MaxAgeDays <= 0 {
+		maxAge = DefaultMaxAgeDays * 24 * time.Hour
+	}
+	return writeRecord(dir, record, maxAge)
 }
 
 // LookupReuse answers whether a record with the same base as opts'
@@ -1608,33 +1628,42 @@ func LookupReuse(opts Options) (rec *Record, doubt bool) {
 		}
 		return nil, true
 	}
+	// A file that cannot be read does not count, and that is all: a
+	// cut, forged, future, linked or oversized record is skipped and
+	// the scan goes on, as --list does. Only a doubt about the present
+	// content (above) makes the caller run. Among several matching
+	// records the newest one wins.
+	var best *Record
+	var bestStarted time.Time
 	for _, entry := range entries {
 		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
 			continue
 		}
 		rec, err := loadRecordFile(filepath.Join(dir, entry.Name()))
 		if err != nil {
-			return nil, true
-		}
-		if rec.Schema != Schema {
 			continue
 		}
-		if rec.Key == "" || rec.Base == "" || rec.Exit != 0 || rec.Started == "" || len(rec.Argv) == 0 {
-			return nil, true
+		if rec.Schema != Schema || rec.Key == "" || rec.Base == "" || rec.Exit != 0 || rec.Started == "" || len(rec.Argv) == 0 {
+			continue
 		}
 		started, err := time.Parse(time.RFC3339Nano, rec.Started)
 		if err != nil || started.After(now()) {
-			return nil, true
+			continue
+		}
+		// Cheap comparisons before any digest: tree, folder, system
+		// and arguments. The program bytes were already read once,
+		// for info.
+		if rec.Tree != info.Tree || rec.Dir != info.Dir || rec.OS != info.OS || rec.Arch != info.Arch || !slicesEqual(rec.Argv, info.Argv) || rec.Key+".json" != entry.Name() {
+			continue
 		}
 		if now().Sub(started) > maxAge || rec.Base != info.Base {
 			continue
 		}
-		if rec.Dir != info.Dir || !slicesEqual(rec.Argv, info.Argv) || rec.Key+".json" != entry.Name() {
-			return nil, true
+		if best == nil || started.After(bestStarted) {
+			best, bestStarted = rec, started
 		}
-		return rec, false
 	}
-	return nil, false
+	return best, false
 }
 
 func slicesEqual(a, b []string) bool {
@@ -1724,6 +1753,12 @@ func listPasses(opts Options) ([]ListPass, int, error) {
 		if started.After(now()) || now().Sub(started) > maxAge {
 			continue
 		}
+		// Cheap comparisons before any digest: tree, folder and
+		// system. Only a survivor is keyed, so records of other
+		// contents never read a program's bytes.
+		if rec.Tree != parts.tree || rec.Dir != parts.relDir || rec.OS != runtime.GOOS || rec.Arch != runtime.GOARCH {
+			continue
+		}
 		// The content is read once above; each record's argv is
 		// keyed against it, so only a same-base, same-folder record
 		// would be reused now.
@@ -1770,7 +1805,11 @@ func runList(opts Options) int {
 		if p.Dir != "." && p.Dir != "" {
 			where += "/" + p.Dir
 		}
-		line := fmt.Sprintf("soho once: %s (%s, %s) %s", p.Started, formatDuration(p.Duration), sanitize(where), sanitize(p.Command))
+		when := p.Started
+		if parsed, err := time.Parse(time.RFC3339Nano, p.Started); err == nil {
+			when = parsed.Local().Format("15:04")
+		}
+		line := fmt.Sprintf("soho once: passed at %s (%s, %s) %s", when, formatDuration(p.Duration), sanitize(where), sanitize(p.Command))
 		if p.OtherPath {
 			line += " (other PATH)"
 		}
@@ -1811,6 +1850,9 @@ func loadRecordFile(path string) (*Record, error) {
 	return &rec, nil
 }
 
+// recordNameRE is the form of a record file name: a 64-digit hex key.
+var recordNameRE = regexp.MustCompile(`^[0-9a-f]{64}\.json$`)
+
 // removeRecord deletes one record file; a missing file is not an error.
 func removeRecord(dir, key string) error {
 	err := os.Remove(filepath.Join(dir, key+".json"))
@@ -1820,7 +1862,77 @@ func removeRecord(dir, key string) error {
 	return nil
 }
 
-func writeRecord(dir string, rec Record) error {
+// RemoveByBase deletes every record file whose base matches, whatever
+// PATH recorded it. A record is data: only entry names from the
+// directory listing are ever removed, never a path taken from a
+// record. Unreadable or forged files are skipped.
+func RemoveByBase(dir, base string) error {
+	if base == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var firstErr error
+	for _, entry := range entries {
+		if entry.IsDir() || !recordNameRE.MatchString(entry.Name()) {
+			continue
+		}
+		rec, err := loadRecordFile(filepath.Join(dir, entry.Name()))
+		if err != nil || rec.Schema != Schema || rec.Base != base {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// RemoveByBaseFor resolves the record directory from env and removes
+// every record of base.
+func RemoveByBaseFor(env platform.Env, base string) error {
+	if base == "" {
+		return nil
+	}
+	dir, err := defaultRecordDir(env)
+	if err != nil {
+		return err
+	}
+	return RemoveByBase(dir, base)
+}
+
+// pruneOldRecords removes record files whose change time is older than
+// maxAge, best effort: only regular files of the current user, only
+// names of the form of a record. Errors never change the result.
+func pruneOldRecords(dir string, maxAge time.Duration) {
+	if maxAge <= 0 {
+		maxAge = DefaultMaxAgeDays * 24 * time.Hour
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, entry := range entries {
+		if entry.IsDir() || !recordNameRE.MatchString(entry.Name()) {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(dir, entry.Name()))
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !ownedByCurrentUser(info) {
+			continue
+		}
+		if now.Sub(info.ModTime()) > maxAge {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
+
+func writeRecord(dir string, rec Record, maxAge time.Duration) error {
 	if err := ensureRecordDir(dir); err != nil {
 		return err
 	}
@@ -1853,5 +1965,6 @@ func writeRecord(dir string, rec Record) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	pruneOldRecords(dir, maxAge)
 	return nil
 }

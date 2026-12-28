@@ -158,6 +158,10 @@ func oncePromptLineFor(briefRaw, role string, ctx *core.Config, env platform.Env
 	if raw := core.Cfg(ctx, "verify_once", "on", env); raw == "off" {
 		return ""
 	}
+	// The validator's work is to run the commands itself.
+	if role == "validator" {
+		return ""
+	}
 	if cwd, err := os.Getwd(); err == nil && core.RoleIsEdit(role, env, cwd) {
 		if verifies, _ := briefverify.Parse(briefRaw); len(verifies) > 0 {
 			return onceVerifyPromptLine

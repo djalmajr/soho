@@ -177,30 +177,51 @@ func runPayloadTee(argv []string, cwd string, envList []string, stdout, stderr i
 		}
 	}()
 	det := newTeeDetector(argv)
+	activity := make(chan struct{}, 8)
+	signalActivity := func() {
+		select {
+		case activity <- struct{}{}:
+		default:
+		}
+	}
 	pumpDone := make(chan struct{}, 2)
-	go func() { pumpTee(outR, stdout, det); pumpDone <- struct{}{} }()
-	go func() { pumpTee(errR, stderr, det); pumpDone <- struct{}{} }()
+	go func() { pumpTee(outR, stdout, det, signalActivity); pumpDone <- struct{}{} }()
+	go func() { pumpTee(errR, stderr, det, signalActivity); pumpDone <- struct{}{} }()
 	waitErr := cmd.Wait()
 	close(done)
 	<-forwardDone
-	// The process has ended; give descendants at most 2s to close
-	// their copies of the streams, then close the reads ourselves.
-	timer := time.NewTimer(2 * time.Second)
+	// The process has ended; the 2s count only while nothing
+	// arrives: a descendant that keeps a stream open holds the call
+	// back only while it keeps writing, plus 2s of quiet after its
+	// last byte, then the reads close ourselves.
+	deadline := time.Now().Add(2 * time.Second)
 	pumps := 2
 	for pumps > 0 {
-		select {
-		case <-pumpDone:
-			pumps--
-		case <-timer.C:
+		remaining := time.Until(deadline)
+		if remaining <= 0 {
 			_ = outR.Close()
 			_ = errR.Close()
 			for pumps > 0 {
 				<-pumpDone
 				pumps--
 			}
+			break
+		}
+		select {
+		case <-pumpDone:
+			pumps--
+		case <-activity:
+			deadline = time.Now().Add(2 * time.Second)
+		case <-time.After(remaining):
+			_ = outR.Close()
+			_ = errR.Close()
+			for pumps > 0 {
+				<-pumpDone
+				pumps--
+			}
+			pumps = 0
 		}
 	}
-	timer.Stop()
 	if cmd.ProcessState != nil {
 		if ws, ok := cmd.ProcessState.Sys().(syscall.WaitStatus); ok && ws.Signaled() {
 			return 128 + int(ws.Signal()), false

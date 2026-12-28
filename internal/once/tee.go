@@ -1,7 +1,6 @@
 package once
 
 import (
-	"bufio"
 	"encoding/json"
 	"io"
 	"strings"
@@ -81,34 +80,59 @@ const teeLineKeep = 8192
 
 // pumpTee copies r to w as it arrives, feeding complete lines to d.
 // A line longer than teeLineKeep keeps only its first bytes for the
-// detection; every byte is forwarded.
-func pumpTee(r io.Reader, w io.Writer, d *teeDetector) {
-	reader := bufio.NewReaderSize(r, 4096)
+// detection; every byte is forwarded. activity, when set, is called
+// on each chunk that arrives, before it is written. Read returns as
+// soon as any byte is available, so a stream with no newline yet
+// still forwards (and resets the caller's idle clock).
+func pumpTee(r io.Reader, w io.Writer, d *teeDetector, activity func()) {
+	buf := make([]byte, 4096)
 	kept := make([]byte, 0, 1024)
 	for {
-		chunk, err := reader.ReadSlice('\n')
-		if len(chunk) > 0 {
-			_, _ = w.Write(chunk)
-			if len(kept) < teeLineKeep {
-				if room := teeLineKeep - len(kept); len(chunk) > room {
-					kept = append(kept, chunk[:room]...)
-				} else {
-					kept = append(kept, chunk...)
-				}
+		n, err := r.Read(buf)
+		if n > 0 {
+			if activity != nil {
+				activity()
 			}
-			if err == nil {
+			_, _ = w.Write(buf[:n])
+			rest := buf[:n]
+			for {
+				i := indexByte(rest, '\n')
+				if i < 0 {
+					break
+				}
+				if len(kept) < teeLineKeep {
+					if room := teeLineKeep - len(kept); i+1 > room {
+						kept = append(kept, rest[:room]...)
+					} else {
+						kept = append(kept, rest[:i+1]...)
+					}
+				}
 				d.feed(string(kept))
 				kept = kept[:0]
+				rest = rest[i+1:]
+			}
+			if len(rest) > 0 && len(kept) < teeLineKeep {
+				if room := teeLineKeep - len(kept); len(rest) > room {
+					kept = append(kept, rest[:room]...)
+				} else {
+					kept = append(kept, rest...)
+				}
 			}
 		}
 		if err != nil {
-			if err == bufio.ErrBufferFull {
-				continue
-			}
 			if len(kept) > 0 {
 				d.feed(string(kept))
 			}
 			return
 		}
 	}
+}
+
+func indexByte(b []byte, c byte) int {
+	for i, v := range b {
+		if v == c {
+			return i
+		}
+	}
+	return -1
 }

@@ -2,6 +2,7 @@ package wait
 
 import (
 	"bytes"
+	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -242,5 +243,180 @@ func TestVerifyNoReuseCases(t *testing.T) { // E3: exit 3, text, verify_once=off
 	}
 	if verifyOnceRuns(t, counter) <= before {
 		t.Fatalf("verify_once=off did not run: runs=%d before=%d", verifyOnceRuns(t, counter), before)
+	}
+}
+
+// TestVerifyFailureRemovesBase: a failed ok line takes every pass of
+// the base away, Verify and Hard alike (E1).
+func TestVerifyFailureRemovesBase(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX counter script")
+	}
+	repo := verifyOnceRepo(t)
+	state := filepath.Join(t.TempDir(), "state")
+	counter := filepath.Join(t.TempDir(), "count")
+	// Same argv for the pass and the failure: the script exits 1
+	// only while a marker file sits beside it, so both share a base.
+	scriptDir := t.TempDir()
+	script := filepath.Join(scriptDir, "pathfail.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nif [ -f \"$(dirname \"$0\")/fail\" ]; then exit 1; fi\nprintf x >> "+counter+"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	marker := filepath.Join(scriptDir, "fail")
+	env := verifyOnceEnv(t, state)
+	verifyOnceRecord(t, env, repo, script)
+	sd := t.TempDir()
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	v := briefverify.Verify{Line: 1, Command: script, Expect: "exit", ExitCode: 0}
+	// A same-base record the lookup skips on the cheap Dir check:
+	// the run happens, fails, and takes it away too.
+	recDir := filepath.Join(state, "soho", "once")
+	entries, err := os.ReadDir(recDir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var good *once.Record
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") {
+			data, _ := os.ReadFile(filepath.Join(recDir, e.Name()))
+			var rec once.Record
+			if json.Unmarshal(data, &rec) == nil {
+				good = &rec
+			}
+		}
+	}
+	if good == nil {
+		t.Fatal("no good record written")
+	}
+	planted := *good
+	planted.Key = strings.Repeat("e", 64)
+	planted.Dir = "sub"
+	data, _ := json.Marshal(planted)
+	if err := os.WriteFile(filepath.Join(recDir, planted.Key+".json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// With the good record gone the lookup misses (the planted one
+	// is skipped on the Dir check), so the line runs.
+	if err := os.Remove(filepath.Join(recDir, good.Key+".json")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(marker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	items, _ := runVerifyItems(sd, "worker", verifyBrief(repo, ""), []briefverify.Verify{v}, 1, nil, ctx, env, true)
+	if itemField(t, items[0], "status") != "failed" {
+		t.Fatalf("item=%v, want failed", items[0])
+	}
+	if _, err := os.Stat(filepath.Join(recDir, planted.Key+".json")); !os.IsNotExist(err) {
+		t.Fatalf("same-base planted record survived a failed Verify line (err=%v)", err)
+	}
+	if rec, _ := once.LookupReuse(once.Options{Env: env, Cwd: repo, Argv: []string{script}, MaxAgeDays: once.DefaultMaxAgeDays}); rec != nil {
+		t.Fatalf("after Verify failure: rec=%v, want no reuse", rec)
+	}
+	// Hard: record again, then a failed Hard line takes it away.
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	verifyOnceRecord(t, env, repo, script)
+	if err := os.WriteFile(marker, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	items, _ = runVerifyItems(sd, "worker", verifyBrief(repo, ""), []briefverify.Verify{v}, 1, nil, ctx, env, false)
+	if itemField(t, items[0], "status") != "failed" {
+		t.Fatalf("Hard item=%v, want failed", items[0])
+	}
+	if rec, _ := once.LookupReuse(once.Options{Env: env, Cwd: repo, Argv: []string{script}, MaxAgeDays: once.DefaultMaxAgeDays}); rec != nil {
+		t.Fatalf("after Hard failure: rec=%v, want no reuse", rec)
+	}
+	// A not-run line takes nothing away.
+	if err := os.Remove(marker); err != nil {
+		t.Fatal(err)
+	}
+	verifyOnceRecord(t, env, repo, script)
+	shell := briefverify.Verify{Line: 1, Command: script + " && true", Expect: "exit", ExitCode: 0}
+	items, _ = runVerifyItems(sd, "worker", verifyBrief(repo, ""), []briefverify.Verify{shell}, 1, nil, ctx, env, true)
+	if itemField(t, items[0], "status") != "not-run" {
+		t.Fatalf("shell item=%v, want not-run", items[0])
+	}
+	if rec, _ := once.LookupReuse(once.Options{Env: env, Cwd: repo, Argv: []string{script}, MaxAgeDays: once.DefaultMaxAgeDays}); rec == nil {
+		t.Fatal("not-run line removed the pass")
+	}
+}
+
+// TestVerifyChildRecordsNothingWithoutProof: on the Core child path a
+// verified line leaves no record when the child ran without the wait's
+// PATH, or when the project declares once.env (E3).
+func TestVerifyChildRecordsNothingWithoutProof(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX counter script")
+	}
+	repo := verifyOnceRepo(t)
+	state := filepath.Join(t.TempDir(), "state")
+	counter := filepath.Join(t.TempDir(), "count")
+	script := verifyOnceCounter(t, counter)
+	env := verifyOnceEnv(t, state)
+	sd := t.TempDir()
+	ctx := &core.Config{Entries: map[string]core.ConfigEntry{}}
+	v := briefverify.Verify{Line: 1, Command: script, Expect: "exit", ExitCode: 0}
+	runChild := func(child *verifyCore) {
+		t.Helper()
+		items, _ := runVerifyItems(sd, "worker", verifyBrief(repo, ""), []briefverify.Verify{v}, 1, child, ctx, env, true)
+		if itemField(t, items[0], "status") != "verified" {
+			t.Fatalf("child item=%v, want verified", items[0])
+		}
+	}
+	childWithPath := func(path string) *verifyCore {
+		fake := &fakeVerifyRunner{address: "t1", resultExit: 0}
+		return &verifyCore{runner: fake, runtime: &fakeVerifyRuntime{runner: fake}, launcher: "soho", stateDir: sd, path: path}
+	}
+	// Without the wait's PATH: no record.
+	runChild(childWithPath(""))
+	if rec, _ := once.LookupReuse(once.Options{Env: env, Cwd: repo, Argv: []string{script}, MaxAgeDays: once.DefaultMaxAgeDays}); rec != nil {
+		t.Fatalf("child without PATH recorded: %v", rec)
+	}
+	// With the wait's PATH and no once.env: records.
+	runChild(childWithPath(env["PATH"]))
+	if rec, _ := once.LookupReuse(once.Options{Env: env, Cwd: repo, Argv: []string{script}, MaxAgeDays: once.DefaultMaxAgeDays}); rec == nil {
+		t.Fatal("child with PATH and no once.env did not record")
+	}
+	// With once.env declared: no record, even with the PATH. A
+	// fresh repo, so the reuse lookup cannot answer first.
+	repo2 := verifyOnceRepo(t)
+	counter2 := filepath.Join(t.TempDir(), "count2")
+	script2 := verifyOnceCounter(t, counter2)
+	if err := os.MkdirAll(filepath.Join(repo2, ".agents"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo2, ".agents", "soho.conf"), []byte("once_env=FOO\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	fake := &fakeVerifyRunner{address: "t1", resultExit: 0}
+	child2 := &verifyCore{runner: fake, runtime: &fakeVerifyRuntime{runner: fake}, launcher: "soho", stateDir: sd, path: env["PATH"]}
+	v2 := briefverify.Verify{Line: 1, Command: script2, Expect: "exit", ExitCode: 0}
+	items, _ := runVerifyItems(sd, "worker", verifyBrief(repo2, ""), []briefverify.Verify{v2}, 1, child2, ctx, env, true)
+	if itemField(t, items[0], "status") != "verified" {
+		t.Fatalf("child with once.env item=%v, want verified", items[0])
+	}
+	if rec, _ := once.LookupReuse(once.Options{Env: env, Cwd: repo2, Argv: []string{script2}, EnvNames: "FOO", MaxAgeDays: once.DefaultMaxAgeDays}); rec != nil {
+		t.Fatalf("child with once.env declared recorded: %v", rec)
+	}
+}
+
+func TestVerifyChildRecordsDecision(t *testing.T) {
+	child := &verifyCore{path: "/usr/bin"}
+	if !verifyChildRecords(child, platform.Env{"PATH": "/usr/bin"}, "") {
+		t.Fatal("same PATH, no declaration: want record")
+	}
+	if verifyChildRecords(child, platform.Env{"PATH": "/usr/bin"}, "FOO") {
+		t.Fatal("once.env declared: want no record")
+	}
+	if verifyChildRecords(&verifyCore{path: ""}, platform.Env{"PATH": "/usr/bin"}, "") {
+		t.Fatal("no PATH handed: want no record")
+	}
+	if verifyChildRecords(&verifyCore{path: "/other"}, platform.Env{"PATH": "/usr/bin"}, "") {
+		t.Fatal("different PATH: want no record")
+	}
+	if !verifyChildRecords(nil, platform.Env{}, "") {
+		t.Fatal("gate path: want record")
 	}
 }

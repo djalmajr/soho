@@ -2,12 +2,15 @@ package once
 
 import (
 	"bytes"
+	"encoding/hex"
 	"encoding/json"
 	"os"
 	"os/exec"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil"
@@ -94,7 +97,7 @@ func TestOnceGoTestNoRunNotRecorded(t *testing.T) {
 		return runResult{code, out.String(), errOut.String()}
 	}
 	argv := []string{script, "test", "./x/", "-run", "Nothing"}
-	if r := run(argv); r.code != 0 || !strings.Contains(r.err, "no test matched -run") || !strings.Contains(r.out, "[no tests to run]") {
+	if r := run(argv); r.code != 0 || !strings.Contains(r.err, "soho once: no test ran; not recorded") || !strings.Contains(r.out, "[no tests to run]") {
 		t.Fatalf("no-run %v, want stderr note and copied output", r)
 	}
 	if r := run(argv); r.code != 0 || strings.Contains(r.err, "already passed") {
@@ -121,8 +124,8 @@ func TestOnceListShowsReusableOnly(t *testing.T) {
 	if r := run(false, false, []string{script}); r.code != 0 {
 		t.Fatalf("first run %v", r)
 	}
-	if r := run(true, false, nil); r.code != 0 || !strings.Contains(r.out, script) {
-		t.Fatalf("list %v, want the pass", r)
+	if r := run(true, false, nil); r.code != 0 || !strings.Contains(r.out, script) || !strings.Contains(r.out, "soho once: passed at ") {
+		t.Fatalf("list %v, want the pass in local time", r)
 	}
 	if r := run(true, true, nil); r.code != 0 {
 		t.Fatalf("list json code=%d out=%q", r.code, r.out)
@@ -146,5 +149,289 @@ func TestOnceListShowsReusableOnly(t *testing.T) {
 	}
 	if r := run(true, false, nil); r.code != 0 || !strings.Contains(r.out, "no recorded passes") {
 		t.Fatalf("list after change %v, want no recorded passes", r)
+	}
+}
+
+// TestOnceFailureRemovesEveryBase: passes recorded with two PATHs are
+// both taken away by a failure with a third PATH, and by a failing
+// --again (F1.1).
+func TestOnceFailureRemovesEveryBase(t *testing.T) {
+	repo := initRepo(t)
+	state := filepath.Join(t.TempDir(), "state")
+	counter := filepath.Join(t.TempDir(), "count")
+	// Same argv for every call: the script exits 3 only when PATH
+	// carries a /fail/ entry, so a failure with a third PATH shares
+	// the base of the two passes.
+	script := filepath.Join(t.TempDir(), "pathfail.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\ncase \"$PATH\" in */fail*) exit 3;; esac\nprintf x >> "+counter+"\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	run := func(path string, again string) runResult {
+		env := platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": state, "PATH": path}
+		var out, errOut bytes.Buffer
+		code := Run(Options{Env: env, Cwd: repo, Stdout: &out, Stderr: &errOut, Argv: []string{script}, Again: again, AllowWrite: true, MaxAgeDays: DefaultMaxAgeDays})
+		return runResult{code, out.String(), errOut.String()}
+	}
+	pathA := testutil.HostPath()
+	pathB := pathA + string(os.PathListSeparator) + filepath.Join(t.TempDir(), "b")
+	pathC := pathA + string(os.PathListSeparator) + filepath.Join(t.TempDir(), "fail")
+	if r := run(pathA, ""); r.code != 0 {
+		t.Fatalf("pass A %v", r)
+	}
+	if r := run(pathB, ""); r.code != 0 {
+		t.Fatalf("pass B %v", r)
+	}
+	if r := run(pathC, ""); r.code != 3 {
+		t.Fatalf("failure C code=%d, want 3 (%v)", r.code, r)
+	}
+	if rec, doubt := LookupReuse(Options{Env: platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": state, "PATH": pathA}, Cwd: repo, Argv: []string{script}, MaxAgeDays: DefaultMaxAgeDays}); rec != nil || doubt {
+		t.Fatalf("after failure: rec=%v doubt=%v, want no reuse", rec, doubt)
+	}
+	// --again that fails takes the pass away too.
+	if r := run(pathA, ""); r.code != 0 {
+		t.Fatalf("re-pass %v", r)
+	}
+	// A --again run with the failing PATH: still the same argv, so
+	// the base is the same and the pass leaves.
+	if r := run(pathC, "again"); r.code != 3 {
+		t.Fatalf("--again failure code=%d, want 3 (%v)", r.code, r)
+	}
+	if rec, _ := LookupReuse(Options{Env: platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": state, "PATH": pathA}, Cwd: repo, Argv: []string{script}, MaxAgeDays: DefaultMaxAgeDays}); rec != nil {
+		t.Fatalf("after failing --again: rec=%v, want no reuse", rec)
+	}
+}
+
+// TestLookupReuseSkipsBadFiles: a cut file, a link and a record from
+// the future do not stop the good record being reused (E2).
+func TestLookupReuseSkipsBadFiles(t *testing.T) {
+	repo := initRepo(t)
+	state := filepath.Join(t.TempDir(), "state")
+	script := filepath.Join(t.TempDir(), "ok.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": state, "PATH": testutil.HostPath()}
+	var out, errOut bytes.Buffer
+	if code := Run(Options{Env: env, Cwd: repo, Stdout: &out, Stderr: &errOut, Argv: []string{script}, AllowWrite: true, MaxAgeDays: DefaultMaxAgeDays}); code != 0 {
+		t.Fatalf("first run code=%d err=%q", code, errOut.String())
+	}
+	dir := filepath.Join(state, "soho", "once")
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var good *Record
+	for _, e := range entries {
+		if strings.HasSuffix(e.Name(), ".json") {
+			data, _ := os.ReadFile(filepath.Join(dir, e.Name()))
+			var rec Record
+			if json.Unmarshal(data, &rec) == nil {
+				good = &rec
+			}
+		}
+	}
+	if good == nil {
+		t.Fatal("no good record written")
+	}
+	if err := os.WriteFile(filepath.Join(dir, strings.Repeat("a", 64)+".json"), []byte(`{"schema":3,"key":"cut`), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(dir, good.Key+".json"), filepath.Join(dir, strings.Repeat("b", 64)+".json")); err != nil {
+		t.Fatal(err)
+	}
+	future := *good
+	future.Key = strings.Repeat("c", 64)
+	future.Started = time.Now().Add(24 * time.Hour).UTC().Format(time.RFC3339Nano)
+	data, _ := json.Marshal(future)
+	if err := os.WriteFile(filepath.Join(dir, future.Key+".json"), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	rec, doubt := LookupReuse(Options{Env: env, Cwd: repo, Argv: []string{script}, MaxAgeDays: DefaultMaxAgeDays})
+	if doubt || rec == nil || rec.Key != good.Key {
+		t.Fatalf("LookupReuse rec=%v doubt=%v, want the good record", rec, doubt)
+	}
+	var listOut bytes.Buffer
+	if code := Run(Options{Env: env, Cwd: repo, Stdout: &listOut, Stderr: &errOut, List: true, AllowWrite: true, MaxAgeDays: DefaultMaxAgeDays}); code != 0 || strings.Count(listOut.String(), "soho once: passed at") != 1 {
+		t.Fatalf("list code=%d out=%q, want exactly the good pass", code, listOut.String())
+	}
+}
+
+// TestLookupReuseNewestWinsOtherWorktree: two good records of one
+// base, the newest in another worktree (F2.1).
+func TestLookupReuseNewestWinsOtherWorktree(t *testing.T) {
+	repo := initRepo(t)
+	state := filepath.Join(t.TempDir(), "state")
+	script := filepath.Join(t.TempDir(), "ok.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	other := filepath.Join(t.TempDir(), "other")
+	git(t, repo, "worktree", "add", "-q", other, "HEAD")
+	run := func(cwd, path string) {
+		t.Helper()
+		env := platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": state, "PATH": path}
+		var out, errOut bytes.Buffer
+		if code := Run(Options{Env: env, Cwd: cwd, Stdout: &out, Stderr: &errOut, Argv: []string{script}, AllowWrite: true, MaxAgeDays: DefaultMaxAgeDays}); code != 0 {
+			t.Fatalf("run in %s code=%d err=%q", cwd, code, errOut.String())
+		}
+	}
+	run(repo, testutil.HostPath())
+	run(other, testutil.HostPath()+string(os.PathListSeparator)+filepath.Join(t.TempDir(), "alt"))
+	otherResolved, err := filepath.EvalSymlinks(other)
+	if err != nil {
+		t.Fatal(err)
+	}
+	rec, doubt := LookupReuse(Options{Env: platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": state, "PATH": testutil.HostPath()}, Cwd: repo, Argv: []string{script}, MaxAgeDays: DefaultMaxAgeDays})
+	if doubt || rec == nil || rec.Worktree != otherResolved {
+		t.Fatalf("LookupReuse rec=%v doubt=%v, want the newest (other worktree %s)", rec, doubt, otherResolved)
+	}
+}
+
+// TestListReadsNoProgramForOtherContents: 10,000 records of other
+// contents, --list reads the bytes of no program (E4).
+func TestListReadsNoProgramForOtherContents(t *testing.T) {
+	repo := initRepo(t)
+	state := filepath.Join(t.TempDir(), "state")
+	dir := filepath.Join(state, "soho", "once")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// A real program, so without the cheap prefilter every record
+	// would key it and read its bytes.
+	script := filepath.Join(t.TempDir(), "ok.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	now := time.Now().UTC().Format(time.RFC3339Nano)
+	for i := 0; i < 10000; i++ {
+		name := strings.Repeat("0", 60) + hex.EncodeToString([]byte{byte(i >> 8), byte(i)}) + ".json"
+		rec := Record{Schema: Schema, Key: strings.TrimSuffix(name, ".json"), Base: "other", Tree: "other-tree", Dir: ".", Argv: []string{script}, OS: runtime.GOOS, Arch: runtime.GOARCH, Started: now, Exit: 0}
+		data, _ := json.Marshal(rec)
+		if err := os.WriteFile(filepath.Join(dir, name), data, 0o600); err != nil {
+			t.Fatal(err)
+		}
+	}
+	reads := 0
+	old := readProgramFile
+	readProgramFile = func(path string) (string, error) { reads++; return old(path) }
+	defer func() { readProgramFile = old }()
+	env := platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": state, "PATH": testutil.HostPath()}
+	var out, errOut bytes.Buffer
+	if code := Run(Options{Env: env, Cwd: repo, Stdout: &out, Stderr: &errOut, List: true, AllowWrite: true, MaxAgeDays: DefaultMaxAgeDays}); code != 0 || !strings.Contains(out.String(), "no recorded passes") {
+		t.Fatalf("list code=%d out=%q", code, out.String())
+	}
+	if reads != 0 {
+		t.Fatalf("program reads=%d, want 0", reads)
+	}
+}
+
+// TestWriteRecordPrunesOldFiles: a record file older than the age
+// limit leaves with the next write; a file with another name stays (E5).
+func TestWriteRecordPrunesOldFiles(t *testing.T) {
+	repo := initRepo(t)
+	state := filepath.Join(t.TempDir(), "state")
+	script := filepath.Join(t.TempDir(), "ok.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": state, "PATH": testutil.HostPath()}
+	run := func(argv []string) {
+		t.Helper()
+		var out, errOut bytes.Buffer
+		if code := Run(Options{Env: env, Cwd: repo, Stdout: &out, Stderr: &errOut, Argv: argv, AllowWrite: true, MaxAgeDays: DefaultMaxAgeDays}); code != 0 {
+			t.Fatalf("run %v code=%d err=%q", argv, code, errOut.String())
+		}
+	}
+	run([]string{script})
+	dir := filepath.Join(state, "soho", "once")
+	old := time.Now().Add(-30 * 24 * time.Hour)
+	oldRec := filepath.Join(dir, strings.Repeat("d", 64)+".json")
+	if err := os.WriteFile(oldRec, []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	keep := filepath.Join(dir, "keep.txt")
+	if err := os.WriteFile(keep, []byte("keep"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(oldRec, old, old); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Chtimes(keep, old, old); err != nil {
+		t.Fatal(err)
+	}
+	run([]string{script, "second"})
+	if _, err := os.Stat(oldRec); !os.IsNotExist(err) {
+		t.Fatalf("old record file still present (err=%v)", err)
+	}
+	if _, err := os.Stat(keep); err != nil {
+		t.Fatalf("keep.txt gone: %v", err)
+	}
+}
+
+// slowWriter waits 3 seconds before its first Write, then keeps all
+// bytes.
+type slowWriter struct {
+	once bool
+	data []byte
+}
+
+func (w *slowWriter) Write(p []byte) (int, error) {
+	if !w.once {
+		w.once = true
+		time.Sleep(3 * time.Second)
+	}
+	w.data = append(w.data, p...)
+	return len(p), nil
+}
+
+// TestOnceTeeSlowReaderGetsEveryByte: a reader that waits 3 seconds
+// before reading gets all 200 KB (E6).
+func TestOnceTeeSlowReaderGetsEveryByte(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script")
+	}
+	repo := initRepo(t)
+	state := filepath.Join(t.TempDir(), "state")
+	script := filepath.Join(t.TempDir(), "big.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nhead -c 200000 /dev/zero | tr '\\0' 'a'\nprintf 'ok  \\texample/x\\t0.01s\\n'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": state, "PATH": testutil.HostPath()}
+	var errOut bytes.Buffer
+	slow := &slowWriter{}
+	code := Run(Options{Env: env, Cwd: repo, Stdout: slow, Stderr: &errOut, Argv: []string{script, "test", "./x/", "-run", "TestA"}, AllowWrite: true, MaxAgeDays: DefaultMaxAgeDays})
+	if code != 0 {
+		t.Fatalf("code=%d err=%q", code, errOut.String())
+	}
+	if len(slow.data) < 200000 {
+		t.Fatalf("got %d bytes, want at least 200000", len(slow.data))
+	}
+}
+
+// TestOnceTeeTricklingDescendant: a descendant that writes one byte
+// every second for 5 seconds after the main command exits holds the
+// call back only while it writes, and every byte arrives (E6).
+func TestOnceTeeTricklingDescendant(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script")
+	}
+	repo := initRepo(t)
+	state := filepath.Join(t.TempDir(), "state")
+	script := filepath.Join(t.TempDir(), "trickle.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\n(for i in 1 2 3 4 5; do printf 'x'; sleep 1; done) &\nprintf 'ok  \\texample/x\\t0.01s\\n'\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	env := platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": state, "PATH": testutil.HostPath()}
+	var out, errOut bytes.Buffer
+	start := time.Now()
+	code := Run(Options{Env: env, Cwd: repo, Stdout: &out, Stderr: &errOut, Argv: []string{script, "test", "./x/", "-run", "TestA"}, AllowWrite: true, MaxAgeDays: DefaultMaxAgeDays})
+	if code != 0 {
+		t.Fatalf("code=%d err=%q", code, errOut.String())
+	}
+	if n := strings.Count(out.String(), "x"); n < 5 {
+		t.Fatalf("got %d x bytes, want 5: %q", n, out.String())
+	}
+	if time.Since(start) < 5*time.Second {
+		t.Fatalf("returned in %v, before the descendant finished", time.Since(start))
 	}
 }
