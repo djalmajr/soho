@@ -52,7 +52,12 @@ func makeSubmodule(t *testing.T, repo, name string) string {
 	git(t, src, "commit", "-q", "-m", "sub initial")
 	git(t, repo, "-c", "protocol.file.allow=always", "submodule", "add", "-q", src, name)
 	git(t, repo, "commit", "-q", "-m", "add submodule")
-	return filepath.Join(repo, name)
+	// The clone does not take the identity of its source, and a CI runner has
+	// no global one.
+	sub := filepath.Join(repo, name)
+	git(t, sub, "config", "user.email", "once@example.invalid")
+	git(t, sub, "config", "user.name", "Once Test")
+	return sub
 }
 
 func runOnceArgs(t *testing.T, repo, state string, argv []string, again string, extra platform.Env) runResult {
