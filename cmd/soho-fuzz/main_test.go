@@ -182,3 +182,32 @@ func TestSearchProblem(t *testing.T) {
 		})
 	}
 }
+
+// TestEndedByDeadline reads the end of a search that Go fails for its own
+// deadline, and the failures that look like it.
+func TestEndedByDeadline(t *testing.T) {
+	t.Parallel()
+	const progress = "fuzz: elapsed: 18s, execs: 90685 (5344/sec), new interesting: 140 (total: 152)\nfuzz: elapsed: 20s, execs: 102079 (5580/sec), new interesting: 152 (total: 164)\n"
+	const deadline = "--- FAIL: FuzzA (20.04s)\n    context deadline exceeded\nFAIL\n"
+	for _, tt := range []struct {
+		name, output string
+		want         bool
+	}{
+		{"only the deadline", progress + deadline, true},
+		{"only the deadline, on Windows", strings.ReplaceAll(progress+deadline, "\n", "\r\n"), true},
+		{"before the time", progress + strings.Replace(deadline, "20.04s", "19.99s", 1), false},
+		{"another target", progress + strings.Replace(deadline, "FuzzA", "FuzzAB", 1), false},
+		{"an input was written", progress + strings.Replace(deadline, "exceeded\n", "exceeded\n    Failing input written to testdata/fuzz/FuzzA/1\n", 1), false},
+		{"another reason first", progress + strings.Replace(deadline, "    context", "    a_test.go:9: wrong\n    context", 1), false},
+		{"the target says the same words", progress + strings.Replace(deadline, "    context", "    a_test.go:9: context", 1), false},
+		{"another failure before", "--- FAIL: FuzzB (20.10s)\n    wrong\n" + deadline, false},
+		{"a panic after", progress + deadline + "panic: wrong\n", false},
+		{"passed", progress + "PASS\n", false},
+	} {
+		t.Run(tt.name, func(t *testing.T) {
+			if got := endedByDeadline(tt.output, "FuzzA", 20*time.Second); got != tt.want {
+				t.Errorf("endedByDeadline = %v, want %v", got, tt.want)
+			}
+		})
+	}
+}
