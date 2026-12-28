@@ -72,7 +72,7 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 		if err != nil {
 			platform.Die("config get: "+err.Error(), 2)
 		}
-	case key == "queue_dir" || key == "queue_slots" || key == "queue_aging_minutes" || key == "queue_max_hold_minutes" || key == "queue_max_load_per_core" || key == "queue_min_memory_percent" || key == "queue_pressure_wait_minutes":
+	case key == "queue_dir" || key == "queue_slots" || key == "queue_aging_minutes" || key == "queue_max_hold_minutes" || key == "queue_max_load_per_core" || key == "queue_min_memory_percent" || key == "queue_pressure_wait_minutes" || key == "queue_nice":
 		values, err := queueMachineValues(env)
 		if err != nil {
 			var platformExit *platform.ExitError
@@ -151,6 +151,7 @@ func queueMachineValues(env platform.Env) (map[string]string, error) {
 		"queue_max_load_per_core":     "1.5",
 		"queue_min_memory_percent":    "10",
 		"queue_pressure_wait_minutes": "5",
+		"queue_nice":                  "10",
 	}
 	for _, pair := range pairs {
 		if _, known := values[pair.Key]; known {
@@ -176,7 +177,7 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho queue: %v\n", err)
 		return queue.RunConfig{}, 2
 	}
-	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes"} {
+	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes", "queue_nice"} {
 		if !core.ConfigValueOk(key, values[key], nil, "") {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho queue: invalid %s %q\n", key, values[key])
 			return queue.RunConfig{}, 2
@@ -196,11 +197,13 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 	maxLoad, _ := strconv.ParseFloat(values["queue_max_load_per_core"], 64)
 	minMem, _ := strconv.Atoi(values["queue_min_memory_percent"])
 	pressureMin, _ := strconv.Atoi(values["queue_pressure_wait_minutes"])
+	nice, _ := strconv.Atoi(values["queue_nice"])
 	return queue.RunConfig{
 		Dir:              dir,
 		Slots:            slots,
 		Aging:            time.Duration(agingMin) * time.Minute,
 		MaxHold:          time.Duration(maxHoldMin) * time.Minute,
+		Nice:             &nice,
 		Env:              env,
 		MaxLoadPerCore:   maxLoad,
 		MinMemoryPercent: minMem,

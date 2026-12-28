@@ -573,3 +573,8 @@ inventory_name=
 queue_max_load_per_core=1.5
 queue_min_memory_percent=10
 queue_pressure_wait_minutes=5
+# Nice delta over the caller's own value when `soho queue run` starts the
+# command (0 to 19, default 10, 0 turns it off), so queued jobs keep the
+# sessions of the machine fast. The command never runs through the `nice`
+# program, so its exit code stays its own.
+queue_nice=10

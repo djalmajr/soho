@@ -5,8 +5,29 @@ import (
 	"testing"
 )
 
+func TestQueueNiceKnownAndValidated(t *testing.T) {
+	if !ConfigKeyOk("queue_nice") {
+		t.Fatal("ConfigKeyOk(queue_nice) = false, want a known machine key")
+	}
+	for _, scalar := range ConfigScalarKeys {
+		if scalar == "queue_nice" {
+			t.Fatal("queue_nice joined ConfigScalarKeys; machine keys stay out of the frozen listing")
+		}
+	}
+	for _, v := range []string{"0", "1", "10", "19"} {
+		if !ConfigValueOk("queue_nice", v, nil, "") {
+			t.Fatalf("ConfigValueOk(queue_nice, %q) = false, want valid", v)
+		}
+	}
+	for _, v := range []string{"", "-1", "20", "1.5", "high"} {
+		if ConfigValueOk("queue_nice", v, nil, "") {
+			t.Fatalf("ConfigValueOk(queue_nice, %q) = true, want invalid", v)
+		}
+	}
+}
+
 func TestQueueMachineKeysKnownAndValidated(t *testing.T) {
-	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes"} {
+	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes", "queue_nice"} {
 		if !ConfigKeyOk(key) {
 			t.Fatalf("ConfigKeyOk(%q) = false, want a known machine key", key)
 		}
@@ -31,6 +52,7 @@ func TestQueueMachineKeysKnownAndValidated(t *testing.T) {
 		"queue_max_load_per_core":     {"0", "1", "1.5", ".5", "100"},
 		"queue_min_memory_percent":    {"0", "1", "10", "90"},
 		"queue_pressure_wait_minutes": {"0", "1", "5", "1440"},
+		"queue_nice":                 {"0", "1", "10", "19"},
 	}
 	for key, values := range valid {
 		for _, v := range values {
@@ -47,6 +69,7 @@ func TestQueueMachineKeysKnownAndValidated(t *testing.T) {
 		"queue_max_load_per_core":     {"", "-1", "1,5", "nan", "inf", "+Inf", "999999999999999999999", "101"},
 		"queue_min_memory_percent":    {"", "-1", "91", "1.5", "soon"},
 		"queue_pressure_wait_minutes": {"", "-1", "1441", "1.5"},
+		"queue_nice":                 {"", "-1", "20", "1.5"},
 	}
 	for key, values := range invalid {
 		for _, v := range values {
