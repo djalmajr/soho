@@ -11,6 +11,10 @@ import (
 
 // osVersion has no standard-library source on Windows; the key still
 // carries the OS and architecture, and the version field stays empty.
+// armSignalGuard is a no-op on Windows: there is no signal
+// disposition to restore during key computation.
+func armSignalGuard() (stop func()) { return func() {} }
+
 func osVersion() (string, error) { return "", nil }
 
 func ownedByCurrentUser(info os.FileInfo) bool { return true }

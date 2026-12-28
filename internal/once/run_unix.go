@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"strings"
 	"syscall"
+	"time"
 )
 
 // osVersion returns the kernel release (uname -r).
@@ -31,6 +32,37 @@ func ownedByCurrentUser(info os.FileInfo) bool {
 		return false
 	}
 	return st.Uid == uint32(os.Getuid())
+}
+
+// armSignalGuard makes a signal during key computation end the
+// process at once by that signal (128+signal to the parent): the
+// first INT/TERM/HUP restores the default disposition and re-raises
+// it, instead of letting the process continue hashing. There is no
+// temporary file to clean up, so dying is the whole cleanup. The
+// returned stop function disarms the guard before the payload runs
+// (runPayload has its own forwarding).
+func armSignalGuard() (stop func()) {
+	ch := make(chan os.Signal, 1)
+	signal.Notify(ch, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	done := make(chan struct{})
+	go func() {
+		select {
+		case sig := <-ch:
+			signal.Stop(ch)
+			if s, ok := sig.(syscall.Signal); ok {
+				signal.Reset(s)
+				_ = syscall.Kill(syscall.Getpid(), s)
+			}
+			// Fallback if the signal somehow does not kill us.
+			time.Sleep(200 * time.Millisecond)
+			os.Exit(128 + int(sig.(syscall.Signal)))
+		case <-done:
+		}
+	}()
+	return func() {
+		close(done)
+		signal.Stop(ch)
+	}
 }
 
 func enforcePrivateDir(dir string) {

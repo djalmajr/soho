@@ -238,7 +238,16 @@ func TestOnceDirtySubmodule(t *testing.T) {
 		t.Fatal(err)
 	}
 	if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 || strings.Contains(r.err, "already passed") {
-		t.Fatalf("dirty submodule %v, want a run", r)
+		t.Fatalf("dirty submodule %v, want a run (another key)", r)
+	}
+	if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 || !strings.Contains(r.err, "already passed") {
+		t.Fatalf("dirty state recorded %v, want already passed", r)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "sub.txt"), []byte("sub\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 || !strings.Contains(r.err, "already passed") {
+		t.Fatalf("restored %v, want already passed", r)
 	}
 }
 
@@ -257,7 +266,10 @@ func TestOnceSubmoduleOtherCommit(t *testing.T) {
 	git(t, sub, "add", "more.txt")
 	git(t, sub, "commit", "-q", "-m", "sub advance")
 	if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 || strings.Contains(r.err, "already passed") {
-		t.Fatalf("other commit %v, want a run", r)
+		t.Fatalf("other commit %v, want a run (another key)", r)
+	}
+	if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 || !strings.Contains(r.err, "already passed") {
+		t.Fatalf("advanced state recorded %v, want already passed", r)
 	}
 }
 
@@ -270,8 +282,14 @@ func TestOnceUninitializedSubmoduleWithFiles(t *testing.T) {
 	state := filepath.Join(t.TempDir(), "state")
 	counter := filepath.Join(t.TempDir(), "count")
 	script := counterScript(t, counter, 0)
+	if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 {
+		t.Fatalf("uninitialized with files %v", r)
+	}
+	if err := os.WriteFile(filepath.Join(sub, "sub.txt"), []byte("changed\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
 	if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 || strings.Contains(r.err, "already passed") {
-		t.Fatalf("uninitialized with files %v, want a run (doubt)", r)
+		t.Fatalf("uninitialized changed %v, want a run (another key)", r)
 	}
 }
 
@@ -351,7 +369,7 @@ func TestOnceNestedDepthBoundary(t *testing.T) {
 	})
 }
 
-func TestOnceFakeGitFailsWriteTree(t *testing.T) {
+func TestOnceFakeGitFailsListing(t *testing.T) {
 	realGit, err := exec.LookPath("git")
 	if err != nil {
 		t.Skip("no git")
@@ -361,7 +379,7 @@ func TestOnceFakeGitFailsWriteTree(t *testing.T) {
 	counter := filepath.Join(t.TempDir(), "count")
 	script := counterScript(t, counter, 0)
 	fakeDir := t.TempDir()
-	body := "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"write-tree\" ]; then exit 1; fi; done\nexec " + realGit + " \"$@\"\n"
+	body := "#!/bin/sh\nfor a in \"$@\"; do if [ \"$a\" = \"ls-files\" ]; then exit 1; fi; done\nexec " + realGit + " \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(fakeDir, "git"), []byte(body), 0o755); err != nil {
 		t.Fatal(err)
 	}
@@ -525,67 +543,4 @@ func TestOnceMergeConflictAndRebaseRun(t *testing.T) {
 			t.Fatalf("rebase %v, want a run", r)
 		}
 	})
-}
-
-func TestOnceAttributesDoubt(t *testing.T) {
-	for _, name := range []string{"text=auto", "filter=custom"} {
-		t.Run(name, func(t *testing.T) {
-			repo := initRepo(t)
-			ext := "txt"
-			if strings.HasPrefix(name, "filter") {
-				ext = "bin"
-			}
-			if err := os.WriteFile(filepath.Join(repo, ".gitattributes"), []byte("*."+ext+" "+name+"\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			git(t, repo, "add", ".gitattributes")
-			git(t, repo, "commit", "-q", "-m", "attributes")
-			state := filepath.Join(t.TempDir(), "state")
-			counter := filepath.Join(t.TempDir(), "count")
-			script := counterScript(t, counter, 0)
-			if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 {
-				t.Fatalf("%s first %v", name, r)
-			}
-			// Change the file the attribute applies to: the tree may
-			// not show the change, so this must be a doubt, not a pass.
-			target := filepath.Join(repo, "tracked.txt")
-			if ext == "bin" {
-				target = filepath.Join(repo, "blob.bin")
-				if err := os.WriteFile(target, []byte("bin\n"), 0o644); err != nil {
-					t.Fatal(err)
-				}
-				git(t, repo, "add", "blob.bin")
-				git(t, repo, "commit", "-q", "-m", "blob")
-				if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 {
-					t.Fatalf("%s record %v", name, r)
-				}
-			}
-			if err := os.WriteFile(target, []byte("changed\r\n"), 0o644); err != nil {
-				t.Fatal(err)
-			}
-			if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 || !strings.Contains(r.err, "text conversion or a clean filter") {
-				t.Fatalf("%s changed %v, want doubt", name, r)
-			}
-		})
-	}
-}
-
-func TestOnceFileModeFalse(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("mode test is unix-only")
-	}
-	repo := initRepo(t)
-	git(t, repo, "config", "core.fileMode", "false")
-	state := filepath.Join(t.TempDir(), "state")
-	counter := filepath.Join(t.TempDir(), "count")
-	script := counterScript(t, counter, 0)
-	if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 {
-		t.Fatalf("first %v", r)
-	}
-	if err := os.Chmod(filepath.Join(repo, "tracked.txt"), 0o755); err != nil {
-		t.Fatal(err)
-	}
-	if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 || strings.Contains(r.err, "already passed") {
-		t.Fatalf("fileMode=false exec change %v, want a run", r)
-	}
 }

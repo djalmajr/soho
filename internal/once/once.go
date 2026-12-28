@@ -1,7 +1,7 @@
 // Package once implements `soho once`: it runs a command only when it has
 // not already passed on this exact content. The content key is a SHA-256
-// over a versioned, length-prefixed encoding of the working tree (from a
-// temporary Git index and object folder), the call's folder and argument
+// over a versioned, length-prefixed encoding of the working tree (a
+// hash of the bytes on the disk, listed by Git), the call's folder and argument
 // list, the operating system, the resolved program, PATH and the
 // declared environment variables (hashed with a local salt; values are
 // never stored or printed) and the declared files. A pass is recorded
@@ -11,7 +11,6 @@
 package once
 
 import (
-	"bytes"
 	"crypto/rand"
 	"crypto/sha256"
 	"encoding/binary"
@@ -27,6 +26,7 @@ import (
 	"sort"
 	"strconv"
 	"strings"
+	"sync"
 	"time"
 
 	"github.com/djalmajr/soho/internal/gitenv"
@@ -36,15 +36,15 @@ import (
 // DefaultMaxAgeDays is the record age limit when once_max_age_days is unset.
 const DefaultMaxAgeDays = 14
 
-// Schema is the record format version.
-const Schema = 1
+// Schema is the record format version. Records of schema 1 (the
+// temporary-index tree) never answer: a doubt runs and heals.
+const Schema = 2
 
 const recordLimit = 1 << 20
 const saltMinBytes = 16
 const saltBytes = 32
 
 var envNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
-var hexRE = regexp.MustCompile(`^[a-f0-9]{40}$|^[a-f0-9]{64}$`)
 
 // Options carries one `soho once` invocation.
 type Options struct {
@@ -173,7 +173,9 @@ func Run(opts Options) int {
 	if repo.bare {
 		return notRepo(opts, absCwd, "bare repository")
 	}
+	stopSignals := armSignalGuard()
 	info, err := computeKey(opts, repo, absCwd, !opts.Check && opts.AllowWrite)
+	stopSignals()
 	if err != nil {
 		if opts.Check {
 			return checkAnswer(opts, "", "cannot verify this content: "+sanitize(err.Error()))
@@ -209,7 +211,9 @@ func Run(opts Options) int {
 		}
 		return code
 	}
+	stopSignals = armSignalGuard()
 	again, err2 := computeKey(opts, repo, absCwd, true)
+	stopSignals()
 	if err2 != nil {
 		fmt.Fprintf(opts.Stderr, "soho once: could not re-verify the content after the run; not recorded\n")
 		return 0
@@ -323,11 +327,10 @@ func sanitize(s string) string {
 // --- repository discovery and tree ---
 
 type repoInfo struct {
-	top     string
-	common  string
-	objects string
-	commit  string
-	bare    bool
+	top    string
+	common string
+	commit string
+	bare   bool
 }
 
 type gitRunner struct {
@@ -396,9 +399,6 @@ func discoverRepo(env platform.Env, cwd string) (repoInfo, bool, error) {
 		return repoInfo{}, false, err
 	}
 	info.common = strings.TrimSpace(common)
-	// Objects live under the common directory (linked worktrees keep
-	// their own .git/worktrees/<name> git dir, but share objects).
-	info.objects = filepath.Join(info.common, "objects")
 	if head, err := r.run("rev-parse", "--verify", "HEAD^{commit}"); err == nil {
 		info.commit = strings.TrimSpace(head)
 	}
@@ -421,14 +421,8 @@ func computeKey(opts Options, repo repoInfo, cwd string, createSalt bool) (*KeyI
 	if err != nil {
 		return nil, err
 	}
-	if err := checkAttributes(opts.Env, repo); err != nil {
-		return nil, err
-	}
-	tree, modeHash, gitlinks, err := computeTree(opts.Env, repo)
+	tree, err := hashContent(opts.Env, repo)
 	if err != nil {
-		return nil, err
-	}
-	if err := checkNested(opts.Env, repo, gitlinks); err != nil {
 		return nil, err
 	}
 	dir, err := filepath.Rel(repo.top, cwd)
@@ -487,7 +481,6 @@ func computeKey(opts Options, repo repoInfo, cwd string, createSalt bool) (*KeyI
 	}
 	writeField("once-key-v1")
 	writeField(tree)
-	writeField(modeHash)
 	writeField(relDir)
 	writeField(strconv.Itoa(len(argv)))
 	for _, arg := range argv {
@@ -540,343 +533,295 @@ func envHash(salt []byte, name, value string) []byte {
 }
 
 // gitlink is one commit pointer (mode 160000) of a tree.
-type gitlink struct {
-	Path   string // slash path relative to the repository top
-	Commit string
+// hashContent hashes the files on the disk. Git only gives the list
+// (`git ls-files -z --cached --others --exclude-standard`, with
+// GIT_OPTIONAL_LOCKS=0 and fsmonitor off); every byte is read from
+// the disk, so no clean filter runs and no index flag or line-ending
+// conversion can hide a change. Submodules and nested repositories
+// are hashed the same way, recursively, up to 8 levels; deeper is a
+// doubt. A file that cannot be read, is special, or changes size
+// while it is read is a doubt.
+const contentMaxDepth = 8
+
+// contentEntry is one hashed path of a repository.
+type contentEntry struct {
+	Path string
+	Kind string // "file", "link", "gitlink", "nested"
+	Exec string // "exec" or "plain" for files on Unix, "" otherwise
+	Size int64
+	Hash string
 }
 
-// computeTree freezes the working tree in a temporary index and object
-// folder and returns its write-tree identity, a fingerprint of the
-// executable bits on disk (so a mode change counts even when
-// core.fileMode=false hides it from Git), and the commit pointers of
-// the frozen tree. The repository gains no object, ref or index change.
-func computeTree(env platform.Env, repo repoInfo) (string, string, []gitlink, error) {
-	tmp, err := os.MkdirTemp("", "soho-once-")
+// hashContent returns the hex SHA-256 of the sorted, length-prefixed
+// entries of the repository at repo.top.
+func hashContent(env platform.Env, repo repoInfo) (string, error) {
+	return hashRepoContent(env, repo.top, 0)
+}
+
+// hashRepoContent hashes one repository's files on disk.
+func hashRepoContent(env platform.Env, root string, depth int) (string, error) {
+	if depth > contentMaxDepth {
+		return "", fmt.Errorf("nested repository at %s is deeper than %d levels", root, contentMaxDepth)
+	}
+	paths, gitlinks, err := listRepoPaths(env, root)
 	if err != nil {
-		return "", "", nil, err
+		return "", err
 	}
-	defer os.RemoveAll(tmp)
-	objects := filepath.Join(tmp, "objects")
-	if err := os.MkdirAll(objects, 0o700); err != nil {
-		return "", "", nil, err
-	}
-	r := &gitRunner{
-		env: env, cwd: repo.top,
-		extra: map[string]string{
-			"GIT_INDEX_FILE":                   filepath.Join(tmp, "index"),
-			"GIT_OBJECT_DIRECTORY":             objects,
-			"GIT_ALTERNATE_OBJECT_DIRECTORIES": repo.objects,
-		},
-	}
-	if repo.commit != "" {
-		if _, err := r.run("read-tree", "HEAD"); err != nil {
-			return "", "", nil, err
-		}
-	} else {
-		if _, err := r.run("read-tree", "--empty"); err != nil {
-			return "", "", nil, err
-		}
-	}
-	// assume-unchanged / skip-worktree entries hide disk changes from
-	// `add -A`: clear those flags in the temporary index only, so the
-	// frozen tree follows the disk (D2.1).
-	if listed, err := r.run("ls-files", "-v", "-z"); err == nil {
-		var flagged []string
-		for _, entry := range strings.Split(listed, "\x00") {
-			if len(entry) < 3 {
-				continue
-			}
-			flag := entry[0]
-			if flag == 'S' || (flag >= 'a' && flag <= 'z') {
-				flagged = append(flagged, entry[2:])
-			}
-		}
-		if len(flagged) > 0 {
-			args := append([]string{"update-index", "--no-assume-unchanged", "--no-skip-worktree", "--"}, flagged...)
-			if _, err := r.run(args...); err != nil {
-				return "", "", nil, err
-			}
-		}
-	} else {
-		return "", "", nil, err
-	}
-	if _, err := r.run("add", "-A"); err != nil {
-		return "", "", nil, err
-	}
-	listed, err := r.run("ls-files", "-s", "-z")
+	entries, err := hashEntries(env, root, paths, gitlinks, depth)
 	if err != nil {
-		return "", "", nil, err
+		return "", err
 	}
-	var gitlinks []gitlink
-	var modeLines []string
+	kept := entries[:0]
+	for _, e := range entries {
+		if e.Kind != "absent" {
+			kept = append(kept, e)
+		}
+	}
+	entries = kept
+	h := sha256.New()
+	writeField := func(v string) {
+		var b [8]byte
+		binary.BigEndian.PutUint64(b[:], uint64(len(v)))
+		h.Write(b[:])
+		h.Write([]byte(v))
+	}
+	writeField(strconv.Itoa(len(entries)))
+	for _, e := range entries {
+		writeField(e.Path)
+		writeField(e.Kind)
+		writeField(e.Exec)
+		writeField(strconv.FormatInt(e.Size, 10))
+		writeField(e.Hash)
+	}
+	return hex.EncodeToString(h.Sum(nil)), nil
+}
+
+// listRepoPaths returns the sorted, deduplicated file list of a
+// repository plus the paths of its commit pointers (mode 160000).
+func listRepoPaths(env platform.Env, root string) ([]string, []string, error) {
+	r := &gitRunner{env: env, cwd: root}
+	out, err := r.run("-c", "core.fsmonitor=false", "ls-files", "-z", "--cached", "--others", "--exclude-standard")
+	if err != nil {
+		return nil, nil, err
+	}
+	seen := map[string]bool{}
+	var paths []string
+	for _, p := range strings.Split(out, "\x00") {
+		if p == "" || seen[p] {
+			continue
+		}
+		seen[p] = true
+		paths = append(paths, p)
+	}
+	sort.Strings(paths)
+	listed, err := r.run("-c", "core.fsmonitor=false", "ls-files", "-s", "-z")
+	if err != nil {
+		return nil, nil, err
+	}
+	var gitlinks []string
 	for _, entry := range strings.Split(listed, "\x00") {
 		if entry == "" {
 			continue
 		}
 		meta, path, ok := strings.Cut(entry, "\t")
-		if !ok {
-			continue
+		if ok && strings.HasPrefix(meta, "160000 ") {
+			gitlinks = append(gitlinks, path)
 		}
-		fields := strings.Fields(meta)
-		if len(fields) < 2 {
-			continue
-		}
-		if fields[0] == "160000" {
-			gitlinks = append(gitlinks, gitlink{Path: path, Commit: fields[1]})
-			continue
-		}
-		if runtime.GOOS != "windows" {
-			info, err := os.Stat(filepath.Join(repo.top, filepath.FromSlash(path)))
-			if err != nil {
-				return "", "", nil, fmt.Errorf("tracked file %s: %v", path, err)
+	}
+	sort.Strings(gitlinks)
+	return paths, gitlinks, nil
+}
+
+func hashEntries(env platform.Env, root string, paths, gitlinks []string, depth int) ([]contentEntry, error) {
+	gitlinkSet := map[string]bool{}
+	for _, g := range gitlinks {
+		gitlinkSet[g] = true
+	}
+	// At most four readers: per-file work runs in a small pool, in
+	// sorted order, so the result does not depend on scheduling.
+	type job struct {
+		index int
+		path  string
+	}
+	jobs := make(chan job)
+	results := make([]contentEntry, len(paths))
+	var firstErr error
+	var errOnce sync.Once
+	var wg sync.WaitGroup
+	workers := 4
+	if len(paths) < workers {
+		workers = len(paths)
+	}
+	for w := 0; w < workers; w++ {
+		wg.Add(1)
+		go func() {
+			defer wg.Done()
+			for j := range jobs {
+				entry, err := hashPath(env, root, j.path, gitlinkSet[j.path], depth)
+				if err != nil {
+					errOnce.Do(func() { firstErr = err })
+					continue
+				}
+				results[j.index] = entry
 			}
-			bit := "plain"
-			if info.Mode().Perm()&0o111 != 0 {
-				bit = "exec"
-			}
-			modeLines = append(modeLines, path+":"+bit)
-		}
+		}()
 	}
-	modeHash := ""
-	if len(modeLines) > 0 {
-		sum := sha256.Sum256([]byte(strings.Join(modeLines, "\n")))
-		modeHash = hex.EncodeToString(sum[:])
+	for i, p := range paths {
+		jobs <- job{i, p}
 	}
-	tree, err := r.run("write-tree")
-	if err != nil {
-		return "", "", nil, err
+	close(jobs)
+	wg.Wait()
+	if firstErr != nil {
+		return nil, firstErr
 	}
-	tree = strings.TrimSpace(tree)
-	if !hexRE.MatchString(tree) {
-		return "", "", nil, fmt.Errorf("invalid tree identity %q", tree)
-	}
-	return tree, modeHash, gitlinks, nil
+	return results, nil
 }
 
-// checkAttributes doubts the content when a file that changed on disk
-// carries a text conversion or a clean filter (D2.3): the frozen tree
-// then does not show the change, so the content is unknown rather
-// than keyed. Only changed files are read (via `git check-attr`);
-// an untouched repository with attributes still keys normally.
-func checkAttributes(env platform.Env, repo repoInfo) error {
-	r := &gitRunner{env: env, cwd: repo.top}
-	status, err := r.run("status", "--porcelain", "-z", "--untracked-files=normal", "--ignored=no")
+func hashPath(env platform.Env, root, rel string, isGitlink bool, depth int) (contentEntry, error) {
+	trimmed := strings.TrimSuffix(rel, "/")
+	full := filepath.Join(root, filepath.FromSlash(trimmed))
+	if isGitlink || strings.HasSuffix(rel, "/") {
+		return hashNested(env, root, trimmed, rel, depth)
+	}
+	info, err := os.Lstat(full)
+	if os.IsNotExist(err) {
+		// A path of the list that is not on the disk gives nothing:
+		// signal it with a sentinel Kind and drop it in the caller.
+		return contentEntry{Kind: "absent"}, nil
+	}
 	if err != nil {
-		return err
+		return contentEntry{}, fmt.Errorf("content %s: %v", rel, err)
 	}
-	var changed []string
-	for _, entry := range strings.Split(status, "\x00") {
-		if len(entry) <= 3 {
-			continue
-		}
-		changed = append(changed, entry[3:])
-	}
-	if len(changed) == 0 {
-		return nil
-	}
-	cmd := exec.Command("git", "check-attr", "--stdin", "-z", "text", "filter")
-	cmd.Dir = repo.top
-	clean := gitenv.Scrub(map[string]string(env))
-	clean["GIT_OPTIONAL_LOCKS"] = "0"
-	cmd.Env = envListOf(clean)
-	in, err := cmd.StdinPipe()
-	if err != nil {
-		return err
-	}
-	out, err := cmd.StdoutPipe()
-	if err != nil {
-		return err
-	}
-	var stderr bytes.Buffer
-	cmd.Stderr = &stderr
-	if err := cmd.Start(); err != nil {
-		return err
-	}
-	var input bytes.Buffer
-	for _, p := range changed {
-		input.WriteString(p)
-		input.WriteByte(0)
-	}
-	_, _ = in.Write(input.Bytes())
-	_ = in.Close()
-	data, readErr := io.ReadAll(out)
-	waitErr := cmd.Wait()
-	if readErr != nil || waitErr != nil {
-		msg := strings.TrimSpace(stderr.String())
-		if msg == "" {
-			msg = waitErr.Error()
-		}
-		return fmt.Errorf("git check-attr: %s", msg)
-	}
-	// -z output is one path, attr, value triple per (file, attribute).
-	tokens := strings.Split(string(data), "\x00")
-	for i := 0; i+2 < len(tokens); i += 3 {
-		path, attr, value := tokens[i], tokens[i+1], tokens[i+2]
-		if (attr == "text" || attr == "filter") && value != "unset" && value != "unspecified" {
-			return fmt.Errorf("changed file %s uses text conversion or a clean filter", path)
-		}
-	}
-	return nil
-}
-
-func envListOf(env map[string]string) []string {
-	keys := make([]string, 0, len(env))
-	for k := range env {
-		keys = append(keys, k)
-	}
-	sort.Strings(keys)
-	out := make([]string, 0, len(keys))
-	for _, k := range keys {
-		out = append(out, k+"="+env[k])
-	}
-	return out
-}
-
-// nestedChecker checks submodules and nested repositories recursively.
-// A parent tree names only a commit pointer, so each nested repository
-// must be clean, on the pointer's commit, and itself checked, up to
-// 8 levels deep.
-type nestedChecker struct {
-	env     platform.Env
-	visited map[string]bool
-}
-
-const nestedMaxDepth = 8
-
-func checkNested(env platform.Env, repo repoInfo, gitlinks []gitlink) error {
-	c := &nestedChecker{env: env, visited: map[string]bool{}}
-	for _, link := range gitlinks {
-		if err := c.checkRepo(filepath.Join(repo.top, filepath.FromSlash(link.Path)), 1, link.Commit); err != nil {
-			return err
-		}
-	}
-	// Nested repositories under untracked folders are not gitlinks:
-	// walk for .git directories and check each one.
-	return filepath.WalkDir(repo.top, func(path string, d os.DirEntry, err error) error {
+	switch {
+	case info.Mode()&os.ModeSymlink != 0:
+		target, err := os.Readlink(full)
 		if err != nil {
-			return err
+			return contentEntry{}, fmt.Errorf("content %s: %v", rel, err)
 		}
-		if d.IsDir() && d.Name() == ".git" {
-			return filepath.SkipDir
+		sum := sha256.Sum256([]byte(target))
+		return contentEntry{Path: rel, Kind: "link", Size: int64(len(target)), Hash: hex.EncodeToString(sum[:])}, nil
+	case info.IsDir():
+		return contentEntry{}, fmt.Errorf("content %s: a folder in the place of a file", rel)
+	case !info.Mode().IsRegular():
+		return contentEntry{}, fmt.Errorf("content %s: special file", rel)
+	default:
+		execBit := ""
+		if runtime.GOOS != "windows" {
+			if info.Mode().Perm()&0o111 != 0 {
+				execBit = "exec"
+			} else {
+				execBit = "plain"
+			}
 		}
-		if !d.IsDir() || path == repo.top {
-			return nil
+		hash, size, err := hashDiskFile(full)
+		if err != nil {
+			return contentEntry{}, fmt.Errorf("content %s: %v", rel, err)
 		}
-		if _, err := os.Lstat(filepath.Join(path, ".git")); err != nil {
-			return nil
-		}
-		if err := c.checkRepo(path, 1, ""); err != nil {
-			return err
-		}
-		return filepath.SkipDir
-	})
+		return contentEntry{Path: rel, Kind: "file", Exec: execBit, Size: size, Hash: hash}, nil
+	}
 }
 
-func (c *nestedChecker) checkRepo(path string, depth int, pointer string) error {
-	if depth > nestedMaxDepth {
-		return fmt.Errorf("nested repository at %s is deeper than %d levels", path, nestedMaxDepth)
-	}
-	key := path
-	if resolved, err := filepath.EvalSymlinks(path); err == nil {
-		key = resolved
-	}
-	if c.visited[key] {
-		return nil
-	}
-	c.visited[key] = true
-	info, err := os.Lstat(path)
+// hashDiskFile streams a file's bytes into SHA-256 and returns its
+// size; a size change while reading is a doubt.
+func hashDiskFile(path string) (string, int64, error) {
+	before, err := os.Stat(path)
 	if err != nil {
-		return fmt.Errorf("nested repository %s: %v", path, err)
+		return "", 0, err
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return "", 0, err
+	}
+	defer f.Close()
+	h := sha256.New()
+	if _, err := io.Copy(h, f); err != nil {
+		return "", 0, err
+	}
+	after, err := os.Stat(path)
+	if err != nil {
+		return "", 0, err
+	}
+	if after.Size() != before.Size() {
+		return "", 0, fmt.Errorf("file changed size while reading")
+	}
+	return hex.EncodeToString(h.Sum(nil)), before.Size(), nil
+}
+
+// hashNested hashes a submodule or nested repository under a path:
+// a repository of its own is hashed with hashRepoContent, any other
+// folder is read file by file.
+func hashNested(env platform.Env, root, rel, listed string, depth int) (contentEntry, error) {
+	full := filepath.Join(root, filepath.FromSlash(rel))
+	if depth+1 > contentMaxDepth {
+		return contentEntry{}, fmt.Errorf("nested repository at %s is deeper than %d levels", rel, contentMaxDepth)
+	}
+	info, err := os.Lstat(full)
+	if os.IsNotExist(err) {
+		return contentEntry{Kind: "absent"}, nil
+	}
+	if err != nil {
+		return contentEntry{}, fmt.Errorf("nested %s: %v", rel, err)
 	}
 	if !info.IsDir() {
-		return fmt.Errorf("nested repository %s is not a directory", path)
+		return contentEntry{}, fmt.Errorf("nested %s is not a directory", rel)
 	}
-	if _, err := os.Lstat(filepath.Join(path, ".git")); err != nil {
-		// Not a repository of its own (an uninitialized submodule):
-		// unknown only if it has files.
-		hasFiles := false
-		_ = filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
-			if err == nil && !d.IsDir() {
-				hasFiles = true
-			}
-			return nil
-		})
-		if hasFiles {
-			return fmt.Errorf("uninitialized submodule at %s has files", path)
+	if _, err := os.Lstat(filepath.Join(full, ".git")); err == nil {
+		hash, err := hashRepoContent(env, full, depth+1)
+		if err != nil {
+			return contentEntry{}, err
 		}
-		return nil
+		kind := "nested"
+		if listed == rel {
+			kind = "gitlink"
+		}
+		return contentEntry{Path: listed, Kind: kind, Hash: hash}, nil
 	}
-	r := &gitRunner{env: c.env, cwd: path}
-	head, err := r.run("rev-parse", "--verify", "HEAD^{commit}")
-	if err != nil {
-		return fmt.Errorf("nested repository %s: %v", path, err)
-	}
-	if pointer != "" && strings.TrimSpace(head) != pointer {
-		return fmt.Errorf("nested repository %s is on another commit than its pointer", path)
-	}
-	out, err := r.run("status", "--porcelain", "-z", "--untracked-files=normal", "--ignored=no")
-	if err != nil {
-		return fmt.Errorf("nested repository %s: %v", path, err)
-	}
-	// Untracked folders that are themselves repositories are not
-	// dirt: they are checked recursively below.
-	for _, entry := range strings.Split(out, "\x00") {
-		if len(entry) <= 3 || !strings.HasPrefix(entry, "?? ") {
-			if entry != "" {
-				return fmt.Errorf("nested repository %s is dirty", path)
-			}
-			continue
-		}
-		full := filepath.Join(path, filepath.FromSlash(entry[3:]))
-		info, err := os.Lstat(full)
-		if err != nil || !info.IsDir() {
-			return fmt.Errorf("nested repository %s is dirty", path)
-		}
-		if _, err := os.Lstat(filepath.Join(full, ".git")); err != nil {
-			return fmt.Errorf("nested repository %s is dirty", path)
-		}
-	}
-	// Recurse into its commit pointers.
-	listed, err := r.run("ls-files", "-s", "-z")
-	if err != nil {
-		return fmt.Errorf("nested repository %s: %v", path, err)
-	}
-	for _, entry := range strings.Split(listed, "\x00") {
-		if entry == "" {
-			continue
-		}
-		meta, subPath, ok := strings.Cut(entry, "\t")
-		if !ok || !strings.HasPrefix(meta, "160000 ") {
-			continue
-		}
-		fields := strings.Fields(meta)
-		commit := ""
-		if len(fields) >= 2 {
-			commit = fields[1]
-		}
-		if err := c.checkRepo(filepath.Join(path, filepath.FromSlash(subPath)), depth+1, commit); err != nil {
-			return err
-		}
-	}
-	// And into nested repositories under untracked folders.
-	return filepath.WalkDir(path, func(p string, d os.DirEntry, err error) error {
+	// Not a repository of its own: read file by file.
+	var files []string
+	err = filepath.WalkDir(full, func(p string, d os.DirEntry, err error) error {
 		if err != nil {
 			return err
 		}
 		if d.IsDir() && d.Name() == ".git" {
 			return filepath.SkipDir
 		}
-		if !d.IsDir() || p == path {
+		if d.IsDir() {
 			return nil
 		}
-		if _, err := os.Lstat(filepath.Join(p, ".git")); err != nil {
-			return nil
-		}
-		if err := c.checkRepo(p, depth+1, ""); err != nil {
+		relPath, err := filepath.Rel(full, p)
+		if err != nil {
 			return err
 		}
-		return filepath.SkipDir
+		files = append(files, relPath)
+		return nil
 	})
+	if err != nil {
+		return contentEntry{}, err
+	}
+	sort.Strings(files)
+	h := sha256.New()
+	writeField := func(v string) {
+		var b [8]byte
+		binary.BigEndian.PutUint64(b[:], uint64(len(v)))
+		h.Write(b[:])
+		h.Write([]byte(v))
+	}
+	writeField(strconv.Itoa(len(files)))
+	for _, relPath := range files {
+		entry, err := hashPath(env, full, filepath.ToSlash(relPath), false, depth)
+		if err != nil {
+			return contentEntry{}, err
+		}
+		if entry.Kind == "absent" {
+			continue
+		}
+		writeField(entry.Path)
+		writeField(entry.Kind)
+		writeField(entry.Exec)
+		writeField(strconv.FormatInt(entry.Size, 10))
+		writeField(entry.Hash)
+	}
+	return contentEntry{Path: listed, Kind: "nested", Hash: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
 func stripNice(argv []string) []string {
