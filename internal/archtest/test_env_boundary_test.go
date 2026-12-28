@@ -54,6 +54,8 @@ var testEnvExceptions = []testEnvException{
 	{"internal/cli/job_private_launch_test.go", "managedCLIHelperMain", "Environ", "Managed subprocess fixture dispatches explicit roles and forwards or inspects its fixture-owned launch environment."},
 	{"internal/cli/mutation_copy_prepare_test.go", "TestMutationCopyPrepareSignalHelper", "Getenv", "Re-executed mutation-copy --prepare child reads only the source and destination explicitly supplied by the parent signal fixture."},
 	{"internal/cli/mutation_copy_prepare_test.go", "TestMutationCopyPrepareSignalHelper", "Environ", "Re-executed mutation-copy --prepare child forwards the controlled environment its parent signal fixture built."},
+	{"internal/gocacheprog/gocacheprog_test.go", "TestGocacheprogHelper", "Getenv", "Re-executed GOCACHEPROG child reads only the private and shared directories explicitly supplied by the parent integration fixture."},
+	{"internal/gocacheprog/gocacheprog_test.go", "TestGocacheprogGoBuildReusesSharedAndWritesPrivateOnly", "Getenv", "Reads only PATH to give the fixture go subprocesses the toolchain directory."},
 	{"internal/cli/procs_stop_test.go", "TestProcsStopExitChild", "Getenv", "Select the short-lived process role explicitly supplied by the procs stop fixture."},
 	{"internal/cli/procs_test.go", "TestProcFixtureHelper", "Getenv", "Read the role and two arguments explicitly assigned by native process fixtures."},
 	{"internal/cli/procs_test.go", "runProcsHelperRole", "Environ", "Forward the controlled child environment when the explicitly selected process role starts its descendant."},
