@@ -43,7 +43,7 @@ var knownCommands = map[string]bool{
 	"send": true, "stats": true, "release": true, "accept": true, "clean": true, "setup": true,
 	"doctor": true, "explain": true, "init": true, "title": true, "regrid": true,
 	"roster": true, "friction": true, "feedback": true, "tab-label": true,
-	"layout-plan": true, "env": true, "mutation-guard": true, "mutation-copy": true, "gate": true, "review-snapshot": true, "review-context": true,
+	"layout-plan": true, "env": true, "mutation-guard": true, "mutation-copy": true, "mutation-run": true, "gocacheprog": true, "gate": true, "review-snapshot": true, "review-context": true,
 	"reopen": true, "compact": true, "metrics": true, "copies": true, "gc": true,
 	"procs": true, "install": true, "update": true, "promote": true, "validate": true,
 	"collaborate": true, "capabilities": true, "hook": true, "job": true, "inventory": true,
@@ -350,6 +350,12 @@ func Run(args []string, env platform.Env) (code int) {
 		}
 		return runMutationGuard(args[1:], decisionEnv)
 	}
+	// gocacheprog is the internal GOCACHEPROG child: go starts it as a
+	// subprocess, so it runs before configuration, transport and NOWRITE
+	// gates, exactly like mutation-guard.
+	if command == "gocacheprog" {
+		return runGocacheprog(args[1:])
+	}
 	// gate needs no Herdr context and no configuration: like mutation-guard
 	// it runs before the project is read and before the transport guard. It
 	// writes its four artifacts, so SOHO_NOWRITE=1 refuses it.
@@ -630,6 +636,9 @@ func Run(args []string, env platform.Env) (code int) {
 	if command == "mutation-copy" {
 		return runMutationCopy(args[1:], decisionEnv)
 	}
+	if command == "mutation-run" {
+		return runMutationRun(args[1:], decisionEnv)
+	}
 	if command == "config" || command == "session" {
 		if command == "config" {
 			if len(args) > 1 && args[1] == "set" {
@@ -862,7 +871,7 @@ func hcCommandAllowed(command string) bool {
 		// hc keys accepts single characters and "space", so /model and
 		// /thinking are typed one key at a time on the worker's terminal.
 		return true
-	case "mutation-copy", "review-snapshot", "session", "review-context":
+	case "mutation-copy", "mutation-run", "review-snapshot", "session", "review-context":
 		return true
 	case "", "help", "-h", "--help":
 		return true
