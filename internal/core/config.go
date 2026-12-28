@@ -222,6 +222,14 @@ const (
 // set and config get accept it, spelled with its dot.
 var testLayersCIKeys = []string{"test_layers.ci"}
 
+// onceKeys are the `soho once` keys: once_max_age_days (the record age
+// limit, read from the user file only), once.env and once.files (the
+// project declarations that join the content key, read from the project
+// file only). Like loopKeys they stay out of ConfigScalarKeys, so `soho
+// config` keeps the frozen listing order; config set and config get
+// accept them.
+var onceKeys = []string{"once_max_age_days", "once.env", "once.files"}
+
 // gateKeys are the SOH-604/SOH-540 gate keys: gate.preflight (the commands
 // `soho gate` runs before the long suite) and gate.queue (whether the
 // gate's main command takes the host-wide queue slot). Like testLayersCIKeys
@@ -235,6 +243,7 @@ var gateKeys = []string{"gate.preflight", "gate.queue"}
 var queueHeavyKeys = []string{"queue.heavy"}
 
 var testLayerNameRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
+var onceEnvNameRE = regexp.MustCompile(`^[A-Za-z_][A-Za-z0-9_]*$`)
 
 // KnownKinds mirrors kinds.KnownKinds as the active worker catalog; the
 // retired Cursor and Gemini CLI entries left both lists in 0.5.0, and
@@ -1043,6 +1052,11 @@ func ConfigKeyOk(key string) bool {
 			return true
 		}
 	}
+	for _, scalar := range onceKeys {
+		if scalar == key {
+			return true
+		}
+	}
 	for _, scalar := range queueMachineKeys {
 		if scalar == key {
 			return true
@@ -1216,6 +1230,44 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// Command prefixes the lint treats as heavy (SOH-1026): a comma
 		// list of word sequences; empty items and shell syntax refuse.
 		return QueueHeavyValueOk(value)
+	case key == "once_max_age_days":
+		// The `soho once` record age limit: 1 to 365 days.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 1 && n <= 365
+	case key == "once.env":
+		// Comma-separated environment variable names that join the key;
+		// the empty value means none. Values are never stored or printed.
+		if strings.TrimSpace(value) == "" {
+			return true
+		}
+		for _, part := range strings.Split(value, ",") {
+			if !onceEnvNameRE.MatchString(strings.TrimSpace(part)) {
+				return false
+			}
+		}
+		return true
+	case key == "once.files":
+		// Comma-separated relative paths inside the repository whose
+		// content joins the key; the empty value means none. A `..`
+		// segment or an absolute path is refused.
+		if strings.TrimSpace(value) == "" {
+			return true
+		}
+		for _, part := range strings.Split(value, ",") {
+			p := strings.TrimSpace(part)
+			if p == "" || filepath.IsAbs(p) || strings.HasPrefix(p, "/") {
+				return false
+			}
+			for _, segment := range strings.Split(filepath.ToSlash(filepath.Clean(filepath.FromSlash(p))), "/") {
+				if segment == ".." || segment == "" {
+					return false
+				}
+			}
+		}
+		return true
 	case key == "nudge_idle_seconds":
 		// A positive integer: the nudge needs a nonzero stop threshold (SOH-588).
 		_, err := strconv.ParseInt(value, 10, 64)
