@@ -645,10 +645,15 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 		}
 		result.MissingMessage += finding
 	}
+	heavyPrefixes := core.QueueHeavy(ctx)
 	lintVerifyCommands := func(kind string, lines []briefverify.Verify) {
 		for _, v := range lines {
-			if briefverify.IsUnfilteredSuite(v.Command) {
+			queued := briefverify.IsQueuedOrGated(v.Command)
+			if !queued && briefverify.IsUnfilteredSuite(v.Command) {
 				result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: %s line %d runs a whole suite (%s); name the packages or add a -run filter", brief, kind, v.Line, v.Command))
+			} else if !queued && currentPlatform() != "win32" && briefverify.IsHeavyCommand(v.Command, heavyPrefixes) {
+				safe := text.QuoteControls(v.Command)
+				result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s: %s line %d runs a heavy command outside the queue (%s); leave it to CI or write: soho queue run --label <name> -- %s", brief, kind, v.Line, safe, safe))
 			}
 			// SOH-730: Verify lines run without a shell, so a quote passes into
 			// the argument itself. Like the whole-suite warning above it only

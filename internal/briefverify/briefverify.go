@@ -150,6 +150,177 @@ func IsUnfilteredSuite(command string) bool {
 	return whole
 }
 
+// unwrapProgramFields strips the launchers the heavy list reads through:
+// npx, bunx, pnpm exec, pnpm dlx and nice -n <N> (also nice -<N> and
+// nice --adjustment=<N>) count as the program itself.
+func unwrapProgramFields(fields []string) []string {
+	for len(fields) > 0 {
+		switch {
+		case fields[0] == "npx" || fields[0] == "bunx":
+			if len(fields) < 2 {
+				return fields[1:]
+			}
+			fields = fields[1:]
+		case fields[0] == "pnpm" && len(fields) >= 3 && (fields[1] == "exec" || fields[1] == "dlx"):
+			fields = fields[2:]
+		case fields[0] == "nice":
+			rest := fields[1:]
+			if len(rest) >= 2 && rest[0] == "-n" {
+				fields = rest[2:]
+			} else if len(rest) >= 1 && len(rest[0]) > 1 && rest[0][0] == '-' && rest[0][1] >= '0' && rest[0][1] <= '9' {
+				fields = rest[1:]
+			} else if len(rest) >= 1 && strings.HasPrefix(rest[0], "--adjustment=") {
+				fields = rest[1:]
+			} else {
+				return fields
+			}
+		default:
+			return fields
+		}
+	}
+	return fields
+}
+
+// hasHeavyPositional reports whether args carry a file argument: a token
+// that is not a flag. A flag written as --name=value carries its value; a
+// flag in the small value-taking set also consumes the next token.
+var heavyValueFlags = map[string]bool{
+	"--project": true, "--config": true, "--reporter": true, "--shard": true,
+	"--timeout": true, "--cwd": true, "-c": true,
+}
+
+func hasHeavyPositional(args []string) bool {
+	for i := 0; i < len(args); i++ {
+		tok := args[i]
+		if tok == "" {
+			continue
+		}
+		if strings.HasPrefix(tok, "-") {
+			if !strings.Contains(tok, "=") && heavyValueFlags[tok] && i+1 < len(args) {
+				i++
+			}
+			continue
+		}
+		return true
+	}
+	return false
+}
+
+// IsHeavyCommand reports whether command is a heavy command: what
+// IsUnfilteredSuite already finds, cargo test / nextest run / clippy / build
+// with --workspace or --all, playwright test or e2e run with no file,
+// e2e explore, tear test, or a command whose first words match one of the
+// project-declared custom prefixes (compared word by word). Launchers
+// (npx, bunx, pnpm exec, pnpm dlx, nice -n <N>) count as the program itself.
+func IsHeavyCommand(command string, custom [][]string) bool {
+	fields := strings.Fields(command)
+	if len(fields) == 0 {
+		return false
+	}
+	if IsUnfilteredSuite(command) {
+		return true
+	}
+	program := unwrapProgramFields(fields)
+	if len(program) == 0 {
+		return false
+	}
+	for _, prefix := range custom {
+		if len(prefix) == 0 || len(prefix) > len(program) {
+			continue
+		}
+		match := true
+		for i, word := range prefix {
+			if program[i] != word {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	switch program[0] {
+	case "cargo":
+		if len(program) >= 2 && (program[1] == "test" || program[1] == "clippy" || program[1] == "build") {
+			for _, tok := range program[2:] {
+				if tok == "--workspace" || strings.HasPrefix(tok, "--workspace=") || tok == "--all" || tok == "--all-packages" {
+					return true
+				}
+			}
+		}
+		if len(program) >= 3 && program[1] == "nextest" && program[2] == "run" {
+			for _, tok := range program[3:] {
+				if tok == "--workspace" || strings.HasPrefix(tok, "--workspace=") || tok == "--all" || tok == "--all-packages" {
+					return true
+				}
+			}
+		}
+	case "playwright":
+		if len(program) >= 2 && program[1] == "test" && !hasHeavyPositional(program[2:]) {
+			return true
+		}
+	case "e2e":
+		if len(program) >= 2 && program[1] == "explore" {
+			return true
+		}
+		if len(program) >= 2 && program[1] == "run" && !hasHeavyPositional(program[2:]) {
+			return true
+		}
+	case "tear":
+		if len(program) >= 2 && program[1] == "test" {
+			return true
+		}
+	}
+	return false
+}
+
+// IsQueuedOrGated reports whether command is already inside a queue or
+// gate wrapper: it starts with `soho queue run` or `soho gate`, or a
+// `soho queue run … --` separator appears anywhere in it.
+func IsQueuedOrGated(command string) bool {
+	fields := strings.Fields(command)
+	for i := 0; i+1 < len(fields); i++ {
+		if fields[i] != "soho" {
+			continue
+		}
+		if fields[i+1] == "gate" && i == 0 {
+			return true
+		}
+		if fields[i+1] == "queue" && i+2 < len(fields) && fields[i+2] == "run" {
+			if i == 0 {
+				return true
+			}
+			for _, tok := range fields[i+3:] {
+				if tok == "--" {
+					return true
+				}
+			}
+		}
+	}
+	return false
+}
+
+// UnwrapQueueGate returns the payload after the first `--` of a
+// `soho queue run` or `soho gate` wrapper, or command unchanged when it
+// carries no such wrapper.
+func UnwrapQueueGate(command string) string {
+	fields := strings.Fields(command)
+	for i := 0; i+1 < len(fields); i++ {
+		if fields[i] != "soho" {
+			continue
+		}
+		if fields[i+1] == "gate" || (fields[i+1] == "queue" && i+2 < len(fields) && fields[i+2] == "run") {
+			for j := i + 2; j < len(fields); j++ {
+				if fields[j] == "--" && j+1 < len(fields) {
+					return strings.Join(fields[j+1:], " ")
+				}
+			}
+			return command
+		}
+	}
+	return command
+}
+
 // briefFenceMask is the fenced code block detection of internal/dispatch's
 // briefFenceMask, reproduced here so the parser stays a leaf package stage b
 // can import as well: a line belongs to a block when it is a fence line

@@ -92,3 +92,7 @@ The native Team panel shows the assignment, phase, round, revision and delivery 
 - The round limit and the escalations bound the cycle; they do not bound what the two agents can agree to — the scope is the assignment's owned files, and scope expansion goes back to the orchestrator.
 - Snapshots and revision checks do not lock the author's files or isolate the agents at the operating-system level. A concurrent edit between a check and a write remains possible; the orchestrator must coordinate changes to the owned files until finalization.
 - An interrupted lock or an orphan snapshot needs explicit inspection. The cycle does not automatically remove stale locks, replay messages or repair interrupted state.
+
+## Heavy `Verify:` lines
+
+Write a heavy command (an unfiltered whole suite, `cargo test`/`cargo nextest run`/`cargo clippy`/`cargo build` with `--workspace` or `--all`, `playwright test` or `e2e run` with no file, `e2e explore`, `tear test`, or a prefix the project declares in `queue.heavy`) as `Verify: soho queue run --label <name> -- <command> → ok`, or leave it to CI. Outside the queue the lint only warns; the composed prompt then gives the shell tool a 2-hour limit, and a wait in the queue is not a failure.

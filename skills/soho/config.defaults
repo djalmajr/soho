@@ -208,6 +208,11 @@ verify_timeout_seconds=300
 # Layers the project proves only in CI, as a comma-separated list of layer names.
 # test_layers.ci=e2e,coverage
 
+# Command prefixes the brief lint treats as heavy (project file only): a comma-separated
+# list of word sequences, compared word by word, e.g. queue.heavy=make e2e, scripts/full.sh.
+# An empty item or shell syntax is invalid.
+# queue.heavy=
+
 # Default approvals for roles that do not set one: auto. Choices: ask | edits | auto | full | unsandboxed.
 # unsandboxed is the owner's explicit choice to run without a sandbox where mapped; doctor warns about this key, role.<role>.approvals and lane.<lane>.approvals.
 approvals=auto

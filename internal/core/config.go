@@ -229,6 +229,11 @@ var testLayersCIKeys = []string{"test_layers.ci"}
 // listing order; config set and config get accept them, spelled with dots.
 var gateKeys = []string{"gate.preflight", "gate.queue"}
 
+// queueHeavyKeys is the queue.heavy key: the comma-separated command
+// prefixes the brief lint and the prompt treat as heavy. Like gateKeys it
+// is project-only and stays out of ConfigScalarKeys.
+var queueHeavyKeys = []string{"queue.heavy"}
+
 var testLayerNameRE = regexp.MustCompile(`^[a-z0-9_-]+$`)
 
 // KnownKinds mirrors kinds.KnownKinds as the active worker catalog; the
@@ -858,6 +863,53 @@ func GateQueueOn(ctx *Config) bool {
 	return gateProjectValue(ctx, "gate_queue") == "on"
 }
 
+// ParseQueueHeavy parses a queue.heavy value: a comma-separated list of
+// command prefixes, each a sequence of words compared word by word. The
+// empty value parses to no prefixes. An empty item (a leading, trailing or
+// doubled comma) or shell syntax in a word refuses the whole value.
+func ParseQueueHeavy(value string) ([][]string, bool) {
+	if strings.TrimSpace(value) == "" {
+		return nil, true
+	}
+	var prefixes [][]string
+	for _, part := range strings.Split(value, ",") {
+		words := strings.Fields(part)
+		if len(words) == 0 {
+			return nil, false
+		}
+		for _, word := range words {
+			if strings.ContainsAny(word, ";|&$`\"'<>(){}[]*?~#\\") {
+				return nil, false
+			}
+		}
+		prefixes = append(prefixes, words)
+	}
+	return prefixes, true
+}
+
+// QueueHeavyValueOk reports whether a queue.heavy value is the comma
+// list of command prefixes ParseQueueHeavy accepts.
+func QueueHeavyValueOk(value string) bool {
+	_, ok := ParseQueueHeavy(value)
+	return ok
+}
+
+// QueueHeavyRaw returns the project-layer queue.heavy value as written,
+// never a user, session, environment or default value.
+func QueueHeavyRaw(ctx *Config) string {
+	return gateProjectValue(ctx, "queue_heavy")
+}
+
+// QueueHeavy returns the queue.heavy prefixes of the project layer only;
+// an absent or invalid value reads as no prefixes.
+func QueueHeavy(ctx *Config) [][]string {
+	prefixes, ok := ParseQueueHeavy(QueueHeavyRaw(ctx))
+	if !ok {
+		return nil
+	}
+	return prefixes
+}
+
 func CfgSource(ctx *Config, key string, env platform.Env) string {
 	if env.Get("SOHO_"+strings.ToUpper(key)) != "" {
 		return "env"
@@ -959,6 +1011,11 @@ func ConfigKeyOk(key string) bool {
 		}
 	}
 	for _, scalar := range gateKeys {
+		if scalar == key {
+			return true
+		}
+	}
+	for _, scalar := range queueHeavyKeys {
 		if scalar == key {
 			return true
 		}
@@ -1132,6 +1189,10 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 	case key == "gate.queue":
 		// Whether `soho gate` takes the queue slot (SOH-540).
 		return value == "on" || value == "off"
+	case key == "queue.heavy" || key == "queue_heavy":
+		// Command prefixes the lint treats as heavy (SOH-1026): a comma
+		// list of word sequences; empty items and shell syntax refuse.
+		return QueueHeavyValueOk(value)
 	case key == "nudge_idle_seconds":
 		// A positive integer: the nudge needs a nonzero stop threshold (SOH-588).
 		_, err := strconv.ParseInt(value, 10, 64)

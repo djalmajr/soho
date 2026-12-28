@@ -161,6 +161,72 @@ func TestIsUnfilteredSuite(t *testing.T) {
 	}
 }
 
+func TestHeavyCommand(t *testing.T) {
+	cases := []struct {
+		command string
+		custom  [][]string
+		want    bool
+	}{
+		{"go test ./...", nil, true},
+		{"go test -race ./...", nil, true},
+		{"go test ./internal/wait/", nil, false},
+		{"cargo clippy --workspace", nil, true},
+		{"cargo clippy --all", nil, true},
+		{"cargo test --workspace", nil, true},
+		{"cargo test -p x name", nil, false},
+		{"cargo test", nil, false},
+		{"cargo build --workspace", nil, true},
+		{"cargo build -p x", nil, false},
+		{"cargo nextest run --workspace", nil, true},
+		{"cargo nextest run -p x", nil, false},
+		{"nice -n 15 cargo test --workspace", nil, true},
+		{"nice -n 15 go test ./...", nil, true},
+		{"npx e2e explore \"x\"", nil, true},
+		{"e2e run tests/a.e2e.ts", nil, false},
+		{"e2e run", nil, true},
+		{"e2e explore", nil, true},
+		{"playwright test tests/a.spec.ts", nil, false},
+		{"playwright test", nil, true},
+		{"tear test", nil, true},
+		{"tear test --seed 1", nil, true},
+		{"bunx playwright test", nil, true},
+		{"pnpm exec cargo clippy --workspace", nil, true},
+		{"pnpm dlx e2e run", nil, true},
+		{"make e2e", [][]string{{"make", "e2e"}}, true},
+		{"make e2e-docs", [][]string{{"make", "e2e"}}, false},
+		{"make e2e extra", [][]string{{"make", "e2e"}}, true},
+		{"scripts/full.sh", [][]string{{"scripts/full.sh"}}, true},
+		{"scripts/full.sh", nil, false},
+		{"go vet ./...", nil, false},
+	}
+	for _, tc := range cases {
+		if got := IsHeavyCommand(tc.command, tc.custom); got != tc.want {
+			t.Errorf("IsHeavyCommand(%q, %v) = %v, want %v", tc.command, tc.custom, got, tc.want)
+		}
+	}
+}
+
+func TestQueuedOrGatedAndUnwrap(t *testing.T) {
+	if !IsQueuedOrGated("soho queue run --label a -- go test ./...") {
+		t.Error("queue run with -- must count as queued")
+	}
+	if !IsQueuedOrGated("soho gate p 5m -- go test ./...") {
+		t.Error("soho gate must count as gated")
+	}
+	if IsQueuedOrGated("go test ./...") {
+		t.Error("plain go test must not count as queued")
+	}
+	if got := UnwrapQueueGate("soho queue run --label a -- cargo test --workspace"); got != "cargo test --workspace" {
+		t.Errorf("UnwrapQueueGate(queue) = %q", got)
+	}
+	if got := UnwrapQueueGate("soho gate p 5m -- go test ./..."); got != "go test ./..." {
+		t.Errorf("UnwrapQueueGate(gate) = %q", got)
+	}
+	if got := UnwrapQueueGate("cargo clippy --workspace"); got != "cargo clippy --workspace" {
+		t.Errorf("UnwrapQueueGate(plain) = %q", got)
+	}
+}
+
 // SOH-944: Hard verify: has the grammar of Verify:, and neither kind reads
 // the lines of the other.
 func TestParseHard(t *testing.T) {
