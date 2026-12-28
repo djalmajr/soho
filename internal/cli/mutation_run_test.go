@@ -574,7 +574,7 @@ func TestMutationRunPrivateSymlinkRefused(t *testing.T) {
 		t.Fatal(err)
 	}
 	code, _, errOut := runMutationRunIn(t, env, root, copyDir, "--", goBin, "build", ".")
-	if code != 2 || !strings.Contains(errOut, "link") {
+	if code != 2 || !strings.Contains(errOut, "private Go cache folder is a link") {
 		t.Fatalf("code=%d stderr=%q want refusal 2 for a symlinked private folder", code, errOut)
 	}
 	entries, _ := os.ReadDir(outside)
