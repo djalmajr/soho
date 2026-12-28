@@ -603,6 +603,91 @@ func TestRetiredSlotStillBlocksLock(t *testing.T) {
 	_ = screen.Release()
 }
 
+// TestRetiredSlotFirstNumberAboveTheCount: the slot with the number of
+// queue_slots itself, the first one that no longer counts, still blocks.
+func TestRetiredSlotFirstNumberAboveTheCount(t *testing.T) {
+	qdir, _ := queueDir(t)
+	o3 := Options{Dir: qdir, Slots: 3, Env: platform.EnvFromOS()}
+	h0 := mustAcquire(t, o3, enqueueSpec(t, o3, "slot0", EnqueueSpec{}))
+	h1 := mustAcquire(t, o3, enqueueSpec(t, o3, "slot1", EnqueueSpec{}))
+	screen := mustAcquire(t, o3, enqueueSpec(t, o3, "screen-holder", EnqueueSpec{Locks: []string{"screen"}}))
+	if screen.Slot != 2 {
+		t.Fatalf("screen holder slot = %d, want 2", screen.Slot)
+	}
+	_ = h0.Release()
+	_ = h1.Release()
+	cfg := RunConfig{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o2 := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	mustNotAcquire(t, o2, enqueueSpec(t, o2, "screen-waiter", EnqueueSpec{Locks: []string{"screen"}}))
+	var out, errBuf strings.Builder
+	if code := Status([]string{"status", "--json"}, cfg, &out, &errBuf); code != 0 {
+		t.Fatalf("status code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), `"slot":2`) || !strings.Contains(out.String(), "screen-holder") {
+		t.Fatalf("status = %s, want the holder of slot 2", out.String())
+	}
+	snap, err := Read(o2)
+	if err != nil || len(snap.Holders) != 3 || !snap.Holders[2].Held {
+		t.Fatalf("holders = %+v err=%v, want slot 2 held", snap.Holders, err)
+	}
+	_ = screen.Release()
+}
+
+// TestIdentityThroughALinkBelowTheRoot: a link from outside to a folder
+// inside a worktree, a repository whose .git is a link, and a link into a
+// mutation copy give the identity of the real folder.
+func TestIdentityThroughALinkBelowTheRoot(t *testing.T) {
+	base := t.TempDir()
+	check := func(name, real string) {
+		t.Helper()
+		link := filepath.Join(base, "link-"+name)
+		if err := os.Symlink(real, link); err != nil {
+			t.Fatal(err)
+		}
+		repo, wt := ResolveIdentity(real)
+		lrepo, lwt := ResolveIdentity(link)
+		if repo == "" || repo != lrepo || wt != lwt {
+			t.Fatalf("%s: real = %q %q, through the link = %q %q", name, repo, wt, lrepo, lwt)
+		}
+	}
+	root := filepath.Join(base, "repo")
+	sub := filepath.Join(root, "a", "b")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	runGit(t, root, "init", "-q")
+	rootRepo, rootWt := ResolveIdentity(root)
+	if repo, wt := ResolveIdentity(sub); repo != rootRepo || wt != rootWt {
+		t.Fatalf("subfolder = %q %q, root = %q %q", repo, wt, rootRepo, rootWt)
+	}
+	check("sub", sub)
+
+	moved := filepath.Join(base, "gitlink")
+	inside := filepath.Join(moved, "x")
+	if err := os.MkdirAll(inside, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(root, ".git"), filepath.Join(moved, ".git")); err != nil {
+		t.Fatal(err)
+	}
+	if repo, wt := ResolveIdentity(inside); repo != rootRepo || wt != fileIdentity(moved) {
+		t.Fatalf(".git link = %q %q, want %q %q", repo, wt, rootRepo, fileIdentity(moved))
+	}
+
+	copyRoot := filepath.Join(base, "copy")
+	copySub := filepath.Join(copyRoot, "c")
+	if err := os.MkdirAll(copySub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(copyRoot+".soho-origin", []byte("project="+root+"/.git\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if repo, wt := ResolveIdentity(copySub); repo != rootRepo || wt != fileIdentity(copyRoot) {
+		t.Fatalf("copy = %q %q, want %q %q", repo, wt, rootRepo, fileIdentity(copyRoot))
+	}
+	check("copy", copySub)
+}
+
 func TestLockRunWaitingLineNamesLock(t *testing.T) {
 	qdir, _ := queueDir(t)
 	p := projectDir(t)

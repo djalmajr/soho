@@ -73,6 +73,12 @@ func ResolveIdentity(cwd string) (repo, worktree string) {
 		return "", ""
 	}
 	abs = filepath.Clean(abs)
+	// The walks below go up the text of the path, so a link into the
+	// middle of a worktree must be resolved before them. A folder that
+	// is gone or cannot be read keeps its text.
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = real
+	}
 	// Mutation-copy marker first: a sibling <root>.soho-origin file
 	// naming project= attributes the copy to that repository.
 	for dir := abs; ; dir = filepath.Dir(dir) {
@@ -86,7 +92,7 @@ func ResolveIdentity(cwd string) (repo, worktree string) {
 	}
 	for dir := abs; ; dir = filepath.Dir(dir) {
 		gitPath := filepath.Join(dir, ".git")
-		info, err := os.Lstat(gitPath)
+		info, err := os.Stat(gitPath)
 		if err == nil {
 			if info.IsDir() {
 				return identityOrPath(gitPath), identityOrPath(dir)
