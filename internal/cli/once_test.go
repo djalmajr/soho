@@ -62,7 +62,7 @@ func TestOnceCLINowriteCheckAndRun(t *testing.T) {
 	if out, err := gitCmd.CombinedOutput(); err != nil {
 		t.Fatalf("git add: %s: %v", out, err)
 	}
-	gitCmd = exec.Command("git", "commit", "-q", "-m", "initial")
+	gitCmd = exec.Command("git", "-c", "user.email=once@example.invalid", "-c", "user.name=Once Test", "commit", "-q", "-m", "initial")
 	gitCmd.Dir = cwd
 	if out, err := gitCmd.CombinedOutput(); err != nil {
 		t.Fatalf("git commit: %s: %v", out, err)
