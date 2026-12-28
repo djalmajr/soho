@@ -95,6 +95,40 @@ func TestOnceRenameOfOnlyTheSpellingIsAnotherKey(t *testing.T) {
 	}
 }
 
+// An ignored folder with a tracked file becomes a link to a folder with the
+// same file: Git still lists the file, and says nothing about the link.
+func TestOnceIgnoredFolderThatBecomesALink(t *testing.T) {
+	repo := initRepo(t)
+	if err := os.WriteFile(filepath.Join(repo, ".gitignore"), []byte("pasta\n"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	other := t.TempDir()
+	for _, dir := range []string{filepath.Join(repo, "pasta"), other} {
+		if err := os.MkdirAll(dir, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.WriteFile(filepath.Join(dir, "a.txt"), []byte("x\n"), 0o644); err != nil {
+			t.Fatal(err)
+		}
+	}
+	git(t, repo, "add", "-f", ".gitignore", "pasta/a.txt")
+	git(t, repo, "commit", "-q", "-m", "ignored folder")
+	state := filepath.Join(t.TempDir(), "state")
+	script := counterScript(t, filepath.Join(t.TempDir(), "count"), 0)
+	if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 {
+		t.Fatalf("first %v", r)
+	}
+	if err := os.RemoveAll(filepath.Join(repo, "pasta")); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(other, filepath.Join(repo, "pasta")); err != nil {
+		t.Skipf("symlink unavailable: %v", err)
+	}
+	if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 || strings.Contains(r.err, "already passed") {
+		t.Fatalf("with the link %v, want a run", r)
+	}
+}
+
 // A run again that is ended halfway leaves no old pass behind.
 func TestOnceAgainRemovesTheOldPassBeforeTheRun(t *testing.T) {
 	repo := initRepo(t)

@@ -642,7 +642,7 @@ func hashEntries(env platform.Env, root string, paths, gitlinks []string, depth 
 	for _, g := range gitlinks {
 		gitlinkSet[g] = true
 	}
-	names := diskNames{dirs: map[string]map[string]bool{}}
+	names := diskNames{dirs: map[string]map[string]bool{}, links: map[string]string{}}
 	// At most four readers: per-file work runs in a small pool, in
 	// sorted order, so the result does not depend on scheduling.
 	type job struct {
@@ -688,10 +688,12 @@ func hashEntries(env platform.Env, root string, paths, gitlinks []string, depth 
 
 // diskNames gives a path as the disk writes it. A file system that does not
 // tell upper from lower case, or two forms of the same accent, opens a file by
-// another spelling too, and Git goes on listing the one it knew.
+// another spelling too, and Git goes on listing the one it knew. A folder of
+// the path that is a link shows its target: Git hides it when it is ignored.
 type diskNames struct {
-	mu   sync.Mutex
-	dirs map[string]map[string]bool
+	mu    sync.Mutex
+	dirs  map[string]map[string]bool
+	links map[string]string
 }
 
 func (d *diskNames) spelling(root, listed string) (string, error) {
@@ -703,12 +705,42 @@ func (d *diskNames) spelling(root, listed string) (string, error) {
 		if err != nil {
 			return "", fmt.Errorf("content %s: %v", listed, err)
 		}
-		parts[i], dir = name, filepath.Join(dir, name)
+		dir = filepath.Join(dir, name)
+		if i < len(parts)-1 {
+			target, err := d.link(dir)
+			if err != nil {
+				return "", fmt.Errorf("content %s: %v", listed, err)
+			}
+			if target != "" {
+				name += "\x00link\x00" + target
+			}
+		}
+		parts[i] = name
 	}
 	if folder {
 		parts = append(parts, "")
 	}
 	return strings.Join(parts, "/"), nil
+}
+
+// link gives the target of dir, or "" when dir is no link.
+func (d *diskNames) link(dir string) (string, error) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	target, ok := d.links[dir]
+	if !ok {
+		info, err := os.Lstat(dir)
+		if err != nil {
+			return "", err
+		}
+		if info.Mode()&os.ModeSymlink != 0 {
+			if target, err = os.Readlink(dir); err != nil {
+				return "", err
+			}
+		}
+		d.links[dir] = target
+	}
+	return target, nil
 }
 
 func (d *diskNames) entry(dir, name string) (string, error) {
