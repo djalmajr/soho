@@ -63,10 +63,13 @@ type RunConfig struct {
 	// content, printing the `soho once` line to stdout when it
 	// did. The caller (the CLI) supplies it over the once
 	// package, so this package never imports it; nil disables
-	// the --once look-ups. OnceRun runs argv through the same
-	// rules and records a pass; nil runs argv directly.
-	OnceLookup func(argv []string, cwd string, env platform.Env, stdout, stderr io.Writer) bool
-	OnceRun    func(argv []string, cwd string, env platform.Env, stdout, stderr io.Writer) int
+	// the --once look-ups. OnceProgram gives the path of this
+	// soho program, so a --once run with no pass starts
+	// `<program> once -- <command>` through the same child
+	// path as any other command; nil or an error makes that
+	// run end 125 with one line.
+	OnceLookup  func(argv []string, cwd string, env platform.Env, stdout, stderr io.Writer) bool
+	OnceProgram func() (string, error)
 }
 
 func (c RunConfig) options() Options {

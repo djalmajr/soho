@@ -22,6 +22,113 @@ import (
 
 const queueUnsupported = false
 
+// onceCommandMode reads a command written as `soho once`:
+// it returns the mode of the flags before `--` ("check",
+// "list", "again" or "run"), the command after `--`, and
+// whether argv has that shape at all.
+func onceCommandMode(argv []string) (mode string, cmd []string, ok bool) {
+	if len(argv) < 2 || filepath.Base(argv[0]) != "soho" || argv[1] != "once" {
+		return "", nil, false
+	}
+	mode = "run"
+	for i, arg := range argv[2:] {
+		if arg == "--" {
+			if i+3 >= len(argv) {
+				return "", nil, false
+			}
+			return mode, append([]string(nil), argv[i+3:]...), true
+		}
+		switch arg {
+		case "--check":
+			mode = "check"
+		case "--list":
+			mode = "list"
+		case "--again":
+			mode = "again"
+		}
+	}
+	// `soho once --list` has no command.
+	return mode, nil, mode == "list"
+}
+
+// usualSuffixForHolder renders `; "<label>" usually takes <usual>,
+// <elapsed> so far` for a running holder with a usual time.
+func usualSuffixForHolder(h Holder, at time.Time) string {
+	if !h.Held || h.Ticket.UsualWallMs <= 0 {
+		return ""
+	}
+	soFar := "0s"
+	if !h.Since.IsZero() {
+		soFar = formatWall(int64(at.Sub(h.Since) / time.Millisecond))
+	}
+	return fmt.Sprintf("; %q usually takes %s, %s so far", sanitizeForLine(h.Ticket.Label), formatWall(h.Ticket.UsualWallMs), soFar)
+}
+
+// usualSuffixForReason adds the usual-time suffix to a waiting-for
+// reason that names a running job (a lock, repository, worktree
+// or alone holder, or the newest start of a gap). A reason that
+// names an earlier waiter, or nobody, gets nothing, and so does a label
+// that two running jobs have: the reason does not say which one it is.
+func usualSuffixForReason(reason string, holders []Holder, at time.Time) string {
+	label := reasonHolderLabel(reason)
+	if label == "" {
+		return ""
+	}
+	suffix, found := "", false
+	for _, h := range holders {
+		if h.Held && sanitizeForLine(h.Ticket.Label) == label {
+			if found {
+				return ""
+			}
+			suffix, found = usualSuffixForHolder(h, at), true
+		}
+	}
+	return suffix
+}
+
+func reasonHolderLabel(reason string) string {
+	if strings.HasPrefix(reason, "waiting for lock ") || strings.HasPrefix(reason, "waiting for repository") || strings.HasPrefix(reason, "waiting for worktree") {
+		if i := strings.Index(reason, `held by "`); i >= 0 {
+			rest := reason[i+len(`held by "`):]
+			if j := strings.Index(rest, `"`); j >= 0 {
+				return rest[:j]
+			}
+		}
+		return ""
+	}
+	if strings.HasPrefix(reason, `waiting for alone job "`) {
+		rest := strings.TrimPrefix(reason, `waiting for alone job "`)
+		if j := strings.Index(rest, `"`); j >= 0 {
+			return rest[:j]
+		}
+		return ""
+	}
+	if strings.HasPrefix(reason, "starts in ") {
+		if i := strings.Index(reason, `, after "`); i >= 0 {
+			rest := reason[i+len(`, after "`):]
+			if j := strings.Index(rest, `"`); j >= 0 {
+				return rest[:j]
+			}
+		}
+	}
+	return ""
+}
+
+// onceWrappedArgv is the command a --once run starts with no
+// pass: this soho program running `once` over argv as written.
+func onceWrappedArgv(program string, argv []string) []string {
+	out := make([]string, 0, len(argv)+3)
+	out = append(out, program, "once", "--")
+	return append(out, argv...)
+}
+
+func (c RunConfig) onceProgram() (string, error) {
+	if c.OnceProgram == nil {
+		return "", fmt.Errorf("queue: no once program configured")
+	}
+	return c.OnceProgram()
+}
+
 // queueEntryStats is the weight, short flag and usual time of
 // one job entering the line from cwd, resolved through the queue
 // directory of the run.
@@ -80,12 +187,12 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	// measure is set only after a slot is acquired: a nested call
 	// that runs directly is not measured.
 	var measure *measureConfig
-	runModeChild := func(hold *Hold) (childOutcome, bool) {
+	runModeChild := func(r runRequest, hold *Hold) (childOutcome, bool) {
 		fg := foregroundMode()
 		if fg {
 			signal.Notify(sigCh, syscall.SIGQUIT)
 		}
-		outcome := runChildNice(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg, maxHoldLimit, opts.niceDelta(), measure)
+		outcome := runChildNice(r, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg, maxHoldLimit, opts.niceDelta(), measure)
 		if fg {
 			signal.Reset(syscall.SIGQUIT)
 		}
@@ -116,7 +223,20 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 
 	if env.Get("SOHO_QUEUE_HELD") == "1" && heldSlotVerified(opts) {
 		_, _ = fmt.Fprintf(stderr, "soho queue: already holding a slot; running %s directly\n", label)
-		outcome, fg := runModeChild(nil)
+		// A nested --once starts `<this soho> once -- <command>`
+		// directly, with no slot and no measurement of its own.
+		if req.once {
+			program, err := opts.onceProgram()
+			if err != nil || program == "" {
+				_, _ = fmt.Fprintln(stderr, "soho queue: cannot run --once: the soho program path is not known")
+				return 125
+			}
+			nested := req
+			nested.argv = onceWrappedArgv(program, req.argv)
+			outcome, fg := runModeChild(nested, nil)
+			return finishOutcome(outcome, fg)
+		}
+		outcome, fg := runModeChild(req, nil)
 		return finishOutcome(outcome, fg)
 	}
 
@@ -143,15 +263,14 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 		return 1
 	}
 
-	ctx, cancel := context.WithCancel(context.Background())
+	var ctx context.Context
+	var cancel context.CancelFunc
 	if req.hasMaxWait {
 		// The deadline counts from the arrival; a turn won in the
 		// same round Acquire tries still wins over the deadline.
-		var deadlineCtx context.Context
-		var deadlineCancel context.CancelFunc
-		deadlineCtx, deadlineCancel = context.WithDeadline(context.Background(), ticket.Arrival.Add(req.maxWait))
-		ctx = deadlineCtx
-		cancel = deadlineCancel
+		ctx, cancel = context.WithDeadline(context.Background(), ticket.Arrival.Add(req.maxWait))
+	} else {
+		ctx, cancel = context.WithCancel(context.Background())
 	}
 	var waitingSig atomic.Int32
 	stopWatcher := make(chan struct{})
@@ -212,8 +331,14 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 			}
 			if len(pos.BlockedBy) > 1 && slotFull {
 				parts := make([]string, len(pos.BlockedBy))
+				said := map[string]bool{"": true}
 				for j, r := range pos.BlockedBy {
 					parts[j] = compactBlockedBy(r)
+					// Once for each job, also when two reasons name it.
+					if usual := usualSuffixForReason(r, pos.Holders, now()); !said[usual] {
+						said[usual] = true
+						parts[j] += usual
+					}
 				}
 				holderText := strings.Join(parts, "; ")
 				waiting := pos.Waiting
@@ -234,7 +359,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 			}
 			if !isSlotFullReason(pos.BlockedBy[0]) {
 				holderKey := "blocked|" + reasonKey(pos.BlockedBy[0])
-				holderText := compactBlockedBy(pos.BlockedBy[0])
+				holderText := compactBlockedBy(pos.BlockedBy[0]) + usualSuffixForReason(pos.BlockedBy[0], pos.Holders, now())
 				waiting := pos.Waiting
 				rank := pos.Rank
 				if rank > waiting {
@@ -267,13 +392,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 			}
 			holderKey = fmt.Sprintf("%s|%s|%d|%s", sanitizeForLine(h.Ticket.Label), sanitizeForLine(h.Ticket.Project), h.Ticket.PID, since)
 			holderText = fmt.Sprintf("slot held by %s (%s, pid %d)%s", sanitizeForLine(h.Ticket.Label), sanitizeForLine(h.Ticket.Project), h.Ticket.PID, since)
-			if h.Ticket.UsualWallMs > 0 {
-				soFar := "0s"
-				if !h.Since.IsZero() {
-					soFar = formatWall(int64(now().Sub(h.Since) / time.Millisecond))
-				}
-				holderText += fmt.Sprintf("; %q usually takes %s, %s so far", sanitizeForLine(h.Ticket.Label), formatWall(h.Ticket.UsualWallMs), soFar)
-			}
+			holderText += usualSuffixForHolder(h, now())
 			break
 		}
 		waiting := pos.Waiting
@@ -343,28 +462,53 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 		_ = hold.Release()
 		return 0
 	}
-	// --once with no pass runs through the caller's once runner,
-	// which records the pass; the hold is kept while it runs.
-	if req.once && opts.OnceRun != nil {
-		code := opts.OnceRun(req.argv, cwd, opts.env(), stdout, stderr)
-		runtime.KeepAlive(hold)
-		_ = hold.Release()
-		return code
+	// The old form `queue run -- soho once -- <command>`: a reuse
+	// at the turn, a --check or a --list is not measured; --again
+	// always is. The look-up decides the reuse, on the command
+	// after `--`.
+	skipMeasure := false
+	if !req.once {
+		if mode, cmd, ok := onceCommandMode(req.argv); ok {
+			switch mode {
+			case "check", "list":
+				skipMeasure = true
+			case "run":
+				if opts.OnceLookup != nil && opts.OnceLookup(cmd, cwd, opts.env(), io.Discard, io.Discard) {
+					// Silent: the command itself says that it reuses.
+					skipMeasure = true
+				}
+			}
+		}
+	}
+	// --once with no pass starts `<this soho> once -- <command>`
+	// by the same child path as any other command, measured like
+	// any other.
+	effectiveReq := req
+	if req.once {
+		program, err := opts.onceProgram()
+		if err != nil || program == "" {
+			_ = hold.Release()
+			_, _ = fmt.Fprintln(stderr, "soho queue: cannot run --once: the soho program path is not known")
+			return 125
+		}
+		effectiveReq.argv = onceWrappedArgv(program, req.argv)
 	}
 
 	writeTurn(TurnRunning)
 	printer.Exceeded(stderr, hold, options.PressureWait)
 	_, _ = fmt.Fprintf(stderr, "soho queue: %s running %s (priority %s)\n", now().Format("15:04:05"), label, req.priority.String())
-	measureDir := opts.Dir
-	if measureDir == "" {
-		if d, err := DefaultDir(opts.env()); err == nil {
-			measureDir = d
+	if !skipMeasure {
+		measureDir := opts.Dir
+		if measureDir == "" {
+			if d, err := DefaultDir(opts.env()); err == nil {
+				measureDir = d
+			}
+		}
+		measure = &measureConfig{
+			dir: measureDir, repo: resolveRepoPath(cwd), label: req.label,
 		}
 	}
-	measure = &measureConfig{
-		dir: measureDir, repo: resolveRepoPath(cwd), label: req.label,
-	}
-	outcome, fg := runModeChild(hold)
+	outcome, fg := runModeChild(effectiveReq, hold)
 	runtime.KeepAlive(hold)
 	_ = hold.Release()
 	// The sampler stops and the record is written only after the slot

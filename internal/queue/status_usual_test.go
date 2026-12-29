@@ -130,4 +130,99 @@ func mustQueueDir(t *testing.T) string {
 	return dir
 }
 
+// runWaitingLine acquires a holder with spec and runs one waiter
+// in-process until its waiting line appears, then releases. When
+// repo is set, the holder carries repo as both repository and
+// worktree, the identity Run resolves from the same cwd.
+func runWaitingLine(t *testing.T, holderSpec EnqueueSpec, waiterArgs []string, repo string) string {
+	t.Helper()
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	if repo == "cwd" {
+		holderSpec.Repo, holderSpec.Worktree = ResolveIdentity(p)
+	}
+	now := time.Now().UTC()
+	o := Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS(), Now: func() time.Time { return now.Add(-2 * time.Minute) }}
+	ticket, err := EnqueueWith(o, PriorityNormal, "reason-holder", "proj", holderSpec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, err := Acquire(context.Background(), o, ticket, 10*time.Millisecond, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	env := platform.EnvFromOS()
+	env["SOHO_QUEUE_POLL_MS"] = "50"
+	var out, errBuf lockedBuffer
+	done := make(chan int, 1)
+	go func() {
+		done <- Run(waiterArgs, RunConfig{Dir: qdir, Slots: 1, Env: env, Cwd: p}, &out, &errBuf)
+	}()
+	deadline := time.Now().Add(5 * time.Second)
+	for !strings.Contains(errBuf.String(), "waiting:") && time.Now().Before(deadline) {
+		time.Sleep(10 * time.Millisecond)
+	}
+	_ = hold.Release()
+	if code := <-done; code != 0 {
+		t.Fatalf("waiter code=%d stderr=%q", code, errBuf.String())
+	}
+	return errBuf.String()
+}
+
+func TestWaitingLineUsualReasons(t *testing.T) {
+	usual := int64(60000)
+	cases := []struct {
+		name   string
+		holder EnqueueSpec
+		waiter []string
+		repo   string
+		want   string
+	}{
+		{"lock", EnqueueSpec{UsualWallMs: usual, Locks: []string{"screen"}},
+			[]string{"run", "--label", "w-lock", "--lock", "screen", "--", "true"}, "",
+			`lock screen held by "reason-holder"`},
+		{"repository", EnqueueSpec{UsualWallMs: usual},
+			[]string{"run", "--label", "w-repo", "--", "true"}, "cwd",
+			`"reason-holder" usually takes 1m0s, 2m0s so far`},
+		{"worktree", EnqueueSpec{UsualWallMs: usual},
+			[]string{"run", "--label", "w-wt", "--", "true"}, "cwd",
+			`"reason-holder" usually takes 1m0s, 2m0s so far`},
+		{"alone", EnqueueSpec{UsualWallMs: usual, Alone: true},
+			[]string{"run", "--label", "w-alone", "--", "true"}, "",
+			`alone job "reason-holder"`},
+		{"several reasons", EnqueueSpec{UsualWallMs: usual, Locks: []string{"screen"}},
+			[]string{"run", "--label", "w-multi", "--lock", "screen", "--", "true"}, "",
+			`lock screen held by "reason-holder"`},
+	}
+	for _, tc := range cases {
+		stderr := runWaitingLine(t, tc.holder, tc.waiter, tc.repo)
+		if !strings.Contains(stderr, tc.want) || !strings.Contains(stderr, `"reason-holder" usually takes 1m0s, 2m0s so far`) {
+			t.Fatalf("%s: stderr=%q, want %q and the usual suffix", tc.name, stderr, tc.want)
+		}
+	}
+	// Two reasons that name one job say it once.
+	stderr := runWaitingLine(t, EnqueueSpec{UsualWallMs: usual, Locks: []string{"screen", "phone"}},
+		[]string{"run", "--label", "w-two", "--lock", "screen", "--lock", "phone", "--", "true"}, "")
+	for _, line := range strings.Split(stderr, "\n") {
+		if strings.Contains(line, "waiting:") && (strings.Count(line, "usually takes") != 1 || !strings.Contains(line, "lock phone") || !strings.Contains(line, "lock screen")) {
+			t.Fatalf("line=%q, want the two locks and the usual time once", line)
+		}
+	}
+	// Two running jobs with one label: the reason does not say which.
+	same := []Holder{{Slot: 0, Held: true, Ticket: Ticket{Label: "suite", UsualWallMs: usual}}, {Slot: 1, Held: true, Ticket: Ticket{Label: "suite"}}}
+	if got := usualSuffixForReason(`waiting for lock screen, held by "suite"`, same, time.Now().UTC()); got != "" {
+		t.Fatalf("suffix with two jobs of one label=%q, want empty", got)
+	}
+	if got := usualSuffixForReason(`waiting for lock screen, held by "suite"`, same[:1], time.Now().UTC()); got == "" {
+		t.Fatal("suffix with one job of the label is empty")
+	}
+	// An earlier waiter is not running: no suffix.
+	if got := usualSuffixForReason(`waiting for lock screen, held by earlier waiter "first"`, []Holder{{Slot: 0, Held: true, Ticket: Ticket{Label: "first", UsualWallMs: usual}}}, time.Now().UTC()); got != "" {
+		t.Fatalf("earlier waiter suffix=%q, want empty", got)
+	}
+	if got := usualSuffixForReason(`waiting for earlier job "first"`, nil, time.Now().UTC()); got != "" {
+		t.Fatalf("earlier job suffix=%q, want empty", got)
+	}
+}
+
 var _ = os.Getpid

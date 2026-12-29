@@ -318,8 +318,8 @@ func effectivePriority(t Ticket, now time.Time, aging time.Duration) Priority {
 }
 
 // agedForShort reports whether t has waited the pressure maximum
-// since its arrival, so a short job may not go in front of it.
-// A zero maximum ages every job at once, like the fit bypass.
+// since its arrival. A zero maximum ages every job at once, like
+// the fit bypass.
 func agedForShort(t Ticket, now time.Time, pressureWait time.Duration) bool {
 	if pressureWait <= 0 {
 		return true
@@ -328,10 +328,9 @@ func agedForShort(t Ticket, now time.Time, pressureWait time.Duration) bool {
 }
 
 // Order returns a sorted copy of ts by effective priority (with aging),
-// then short before non-short within the same effective priority
-// (a short job never goes in front of a job that has waited
-// pressureWait since its arrival), then arrival, then PID, then
-// name. The input is not modified.
+// then, inside one effective priority, the jobs that are short or
+// have waited pressureWait first (by arrival among them), then the
+// others by arrival, then PID, then name. The input is not modified.
 func Order(ts []Ticket, now time.Time, aging, pressureWait time.Duration) []Ticket {
 	out := make([]Ticket, len(ts))
 	copy(out, ts)
@@ -340,11 +339,9 @@ func Order(ts []Ticket, now time.Time, aging, pressureWait time.Duration) []Tick
 		if ea, eb := effectivePriority(a, now, aging), effectivePriority(b, now, aging); ea != eb {
 			return ea < eb
 		}
-		if a.Short != b.Short {
-			if a.Short {
-				return !agedForShort(b, now, pressureWait)
-			}
-			return agedForShort(a, now, pressureWait)
+		pa, pb := a.Short || agedForShort(a, now, pressureWait), b.Short || agedForShort(b, now, pressureWait)
+		if pa != pb {
+			return pa
 		}
 		if !a.Arrival.Equal(b.Arrival) {
 			return a.Arrival.Before(b.Arrival)

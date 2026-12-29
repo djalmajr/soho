@@ -115,6 +115,58 @@ func TestShortOrder(t *testing.T) {
 	}
 }
 
+func TestShortOrderEveryPermutation(t *testing.T) {
+	now := time.Unix(1_700_000_000, 0).UTC()
+	// Short early, short late, long fresh and long aged (31m > 30m
+	// maximum), all normal: the first tier is short-or-aged by
+	// arrival, the rest by arrival.
+	base := []Ticket{
+		{Name: "short-early", Priority: PriorityNormal, Arrival: now.Add(-20 * time.Minute), PID: 1, Short: true},
+		{Name: "short-late", Priority: PriorityNormal, Arrival: now.Add(-time.Minute), PID: 2, Short: true},
+		{Name: "long-fresh", Priority: PriorityNormal, Arrival: now.Add(-5 * time.Minute), PID: 3},
+		{Name: "long-aged", Priority: PriorityNormal, Arrival: now.Add(-31 * time.Minute), PID: 4},
+	}
+	want := "long-aged,short-early,short-late,long-fresh"
+	var permute func([]Ticket, int)
+	permute = func(ts []Ticket, i int) {
+		if i == len(ts) {
+			got := Order(ts, now, 0, 30*time.Minute)
+			var names []string
+			for _, tk := range got {
+				names = append(names, tk.Name)
+			}
+			if strings.Join(names, ",") != want {
+				t.Fatalf("permutation %v sorted to %s, want %s", ts, strings.Join(names, ","), want)
+			}
+			return
+		}
+		for j := i; j < len(ts); j++ {
+			ts[i], ts[j] = ts[j], ts[i]
+			permute(ts, i+1)
+			ts[i], ts[j] = ts[j], ts[i]
+		}
+	}
+	permute(append([]Ticket(nil), base...), 0)
+	// A short job that arrived before an aged long job stays in
+	// front of it: the first tier sorts by arrival.
+	got := Order([]Ticket{
+		{Name: "long-aged", Priority: PriorityNormal, Arrival: now.Add(-31 * time.Minute), PID: 4},
+		{Name: "short-early", Priority: PriorityNormal, Arrival: now.Add(-32 * time.Minute), PID: 1, Short: true},
+	}, now, 0, 30*time.Minute)
+	if got[0].Name != "short-early" {
+		t.Fatalf("short before aged=%v, want short-early first", got)
+	}
+	// Equal arrivals: tier, then PID, then name.
+	got = Order([]Ticket{
+		{Name: "b-long", Priority: PriorityNormal, Arrival: now, PID: 2},
+		{Name: "a-short", Priority: PriorityNormal, Arrival: now, PID: 2, Short: true},
+		{Name: "c-aged", Priority: PriorityNormal, Arrival: now, PID: 1},
+	}, now, 0, 0)
+	if got[0].Name != "c-aged" || got[1].Name != "a-short" || got[2].Name != "b-long" {
+		t.Fatalf("equal arrivals=%v, want c-aged (aged, pid 1), a-short (short), b-long", got)
+	}
+}
+
 func TestShortTicketRoundTripAndHostileFields(t *testing.T) {
 	qdir, _ := queueDir(t)
 	o := Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}

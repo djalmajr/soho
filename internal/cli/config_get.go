@@ -224,7 +224,7 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 		ReservePercent:   reserve,
 		StartGap:         time.Duration(startGap) * time.Second,
 		OnceLookup:       queueOnceLookup,
-		OnceRun:          queueOnceRun,
+		OnceProgram:      os.Executable,
 	}, 0
 }
 
@@ -249,20 +249,14 @@ func queueOnceOptions(env platform.Env, cwd string, stdout, stderr io.Writer, ar
 
 // queueOnceLookup is the --once look-up the queue package calls
 // over the once package: a read-only check, captured so a miss
-// prints nothing; a pass flushes the `soho once` line and
-// reports true.
+// prints nothing on either stream; a pass flushes the `soho once`
+// line to stdout and reports true.
 func queueOnceLookup(argv []string, cwd string, env platform.Env, stdout, stderr io.Writer) bool {
 	var buf bytes.Buffer
-	code := once.Run(queueOnceOptions(env, cwd, &buf, stderr, argv, true))
+	code := once.Run(queueOnceOptions(env, cwd, &buf, io.Discard, argv, true))
 	if code != 0 {
 		return false
 	}
 	_, _ = stdout.Write(buf.Bytes())
 	return true
-}
-
-// queueOnceRun runs argv through `soho once`, which records a
-// pass, and returns its exit code.
-func queueOnceRun(argv []string, cwd string, env platform.Env, stdout, stderr io.Writer) int {
-	return once.Run(queueOnceOptions(env, cwd, stdout, stderr, argv, false))
 }
