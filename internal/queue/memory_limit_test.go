@@ -69,7 +69,8 @@ func TestParseRunArgsMemoryMax(t *testing.T) {
 
 // E2: the weight table with a limit. With a kept run that ended
 // with 0, the measured weight stands, never above the limit. With
-// no such run, it is --memory when given, otherwise the limit.
+// no such run, it is --memory when given, otherwise the default or
+// 1.5 times the highest failed peak, never above the limit.
 func TestWeightWithMemoryMax(t *testing.T) {
 	pass := &weightRecord{Schema: 1, Repo: "/r", Label: "x", Runs: []weightRun{
 		{Ended: "2026-12-28T00:00:00Z", WallMs: 2000, CpuMs: 3000, PeakBytes: 100 << 20, Exit: 0},
