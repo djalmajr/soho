@@ -7,6 +7,7 @@ on:
       - Dockerfile
       - Dockerfile.dockerignore
       - go.mod
+      - go.sum
       - cmd/soho/**
       - internal/**
       - skills/**
@@ -18,6 +19,7 @@ on:
       - Dockerfile
       - Dockerfile.dockerignore
       - go.mod
+      - go.sum
       - cmd/soho/**
       - internal/**
       - skills/**
@@ -159,8 +161,8 @@ jobs:
               echo "added $version_dir/$tool_arch/bin to PATH"
               exit 0
             fi
-          done < <(find "$tool_cache/go" -mindepth 1 -maxdepth 1 -type d -name '1.25.*' 2>/dev/null | sort -rV)
-          echo "go is not on PATH and no Go 1.25 toolcache entry for $tool_arch was found" >&2
+          done < <(find "$tool_cache/go" -mindepth 1 -maxdepth 1 -type d -name '1.*' 2>/dev/null | sort -rV | while IFS= read -r d; do v="${d##*/}"; minor="${v#1.}"; minor="${minor%%.*}"; if (( 10#$minor >= 25 )); then printf '%s\n' "$d"; fi; done)
+          echo "go is not on PATH and no Go 1.25 or newer toolcache entry for $tool_arch was found" >&2
           exit 1
       - name: Create the pinned BuildKit builder
         shell: bash
@@ -284,7 +286,7 @@ jobs:
             --output "type=local,dest=${RUNNER_TEMP}/context" .
           set +e
           go run ./container/imagecheck context "$RUNNER_TEMP/context" \
-            --allow go.mod --allow cmd/soho --allow internal --allow skills \
+            --allow go.mod --allow go.sum --allow cmd/soho --allow internal --allow skills \
             --allow container/runners/package.json --allow container/runners/package-lock.json \
             2>&1 | tee "$RUNNER_TEMP/context-scan.log"
           statuses=("${PIPESTATUS[@]}")

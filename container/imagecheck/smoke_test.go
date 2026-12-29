@@ -306,7 +306,7 @@ func TestSmokeUsageAndInvalidSpec(t *testing.T) {
 			var stdout, stderr bytes.Buffer
 			code := runSmoke(args, &stdout, &stderr)
 			if code != 2 {
-				t.Fatalf("exit = %d, want 2 (stderr = %q)", code, stderr)
+				t.Fatalf("exit = %d, want 2 (stderr = %q)", code, stderr.String())
 			}
 			if stdout.Len() != 0 {
 				t.Fatalf("stdout = %q", stdout.String())
@@ -317,7 +317,7 @@ func TestSmokeUsageAndInvalidSpec(t *testing.T) {
 	var stdout, stderr bytes.Buffer
 	code := runSmoke([]string{"--image", "img", "--spec", filepath.Join(dir, "absent.json"), "--dockerfile", df}, &stdout, &stderr)
 	if code != 4 {
-		t.Fatalf("exit = %d, want 4 (stderr = %q)", code, stderr)
+		t.Fatalf("exit = %d, want 4 (stderr = %q)", code, stderr.String())
 	}
 }
 

@@ -115,7 +115,7 @@ ARG SOHO_VERSION
 ENV PATH=/out/go/bin:$PATH GOTOOLCHAIN=local CGO_ENABLED=0 GOFLAGS=-mod=readonly \
     GOCACHE=/tmp/gocache GOPATH=/tmp/gopath
 WORKDIR /src
-COPY go.mod ./
+COPY go.mod go.sum ./
 COPY cmd/soho cmd/soho
 COPY internal internal
 COPY skills/*.go skills/
