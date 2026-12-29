@@ -172,6 +172,36 @@ func helperMain(mode string, args []string) int {
 		_ = gc.Process.Kill()
 		_, _ = gc.Process.Wait()
 		return 0
+	case "term-trap":
+		// pidFile termFile: publish the pid, then record the first
+		// TERM and exit.
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGTERM)
+		if err := writeMarker(args[0], strconv.Itoa(os.Getpid())); err != nil {
+			return 1
+		}
+		<-ch
+		_ = writeMarker(args[1], "term")
+		return 0
+	case "term-trap-parent":
+		// pidFile termFile: run a term-trap grandchild, then exit
+		// at once, leaving the grandchild in the group.
+		gc := exec.Command(os.Args[0], helperFlag+"term-trap", args[0], args[1])
+		gc.Env = os.Environ()
+		if err := gc.Start(); err != nil {
+			return 4
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(args[0]); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				return 5
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return 0
 	case "cpu-busy":
 		// Keep two cores busy for 6 seconds with two shell loop
 		// children: separate OS processes give the ProcessState the

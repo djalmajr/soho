@@ -265,11 +265,15 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	}
 	measure = &measureConfig{
 		dir: measureDir, repo: resolveRepoPath(cwd), label: req.label,
-		memoryBytes: req.memoryBytes, cores: req.cores,
 	}
 	outcome, fg := runModeChild(hold)
 	runtime.KeepAlive(hold)
 	_ = hold.Release()
+	// The record is written only after the slot is free, so a
+	// locked record never holds the next job back.
+	if outcome.measured != nil {
+		recordMeasuredRun(measure, outcome.measured, outcome.code)
+	}
 	return finishOutcome(outcome, fg)
 }
 
@@ -311,7 +315,11 @@ func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigC
 	// command; its stop is bounded and never changes the outcome.
 	var sampler *usageSampler
 	if measure != nil && hold != nil {
-		sampler = newUsageSampler(pid, !fg, defaultProcReader(), sampleInterval)
+		reader := defaultProcReader()
+		if procReaderForTest != nil {
+			reader = procReaderForTest()
+		}
+		sampler = newUsageSampler(pid, !fg, reader, sampleInterval)
 		sampler.start()
 	}
 	done := make(chan struct{})
@@ -596,15 +604,22 @@ func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigC
 	}
 
 	waitErr := cmd.Wait()
-	var peak int64
+	// The end is known now: take its time before anything else, so
+	// the sampler and the forwarder end with the command instead
+	// of forwarding a signal to a PID that is free.
 	var sampleEnd time.Time
 	if sampler != nil {
-		peak = sampler.stop()
 		sampleEnd = time.Now()
 	}
 	close(done)
 	<-forwardDone
 	<-monitorDone
+	// Stop the sampler only after the forwarder is gone; its stop
+	// is bounded and never changes the outcome.
+	var measured *measuredRun
+	if sampler != nil {
+		measured = &measuredRun{peak: sampler.stop(), start: sampleStart, end: sampleEnd, state: cmd.ProcessState}
+	}
 	// Final drain (SOH-737 order (b)): a signal that reached sigCh
 	// after the forwarder exited, or after the monitor's last
 	// drainGrace, is still in the buffer; record it now (the
@@ -637,9 +652,7 @@ func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigC
 		out.maxHoldStopped = true
 		out.code = 124
 	}
-	if sampler != nil {
-		recordMeasuredRun(measure, cmd, out, sampleStart, sampleEnd, peak)
-	}
+	out.measured = measured
 	return out
 }
 
@@ -683,6 +696,19 @@ type childOutcome struct {
 	signal         syscall.Signal
 	signaled       bool
 	maxHoldStopped bool
+	// measured carries what a slotted run used; nil for a nested
+	// direct run. runWithQueue writes the record after the slot is
+	// released, before finishOutcome.
+	measured *measuredRun
+}
+
+// measuredRun is one finished measurement: the sampler's peak, the
+// start and end times, and the reaped ProcessState.
+type measuredRun struct {
+	peak  int64
+	start time.Time
+	end   time.Time
+	state *os.ProcessState
 }
 
 func formatMaxHoldAge(d time.Duration) string {
@@ -810,6 +836,11 @@ func heldSlotVerified(opts RunConfig) bool {
 	}
 	return false
 }
+
+// procReaderForTest, when non-nil, supplies the process-table reader
+// of the next measured run instead of the production one. Test seam
+// only (tests restore it with t.Cleanup); nil in production.
+var procReaderForTest func() procReader
 
 // afterAcquireForTest, when non-nil, runs after a successful Acquire
 // and before the boundary signal check. Test seam only (tests restore

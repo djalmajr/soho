@@ -7,8 +7,13 @@ import (
 	"encoding/json"
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
+	"syscall"
 	"testing"
+	"time"
+
+	"github.com/djalmajr/soho/internal/core"
 )
 
 func findWeightRow(t *testing.T, qdir, label string) weightSummary {
@@ -155,6 +160,129 @@ func TestMeasureStopPastMaxHoldWritesRecord(t *testing.T) {
 	rows, _ := readWeights(qdir)
 	if len(rows) != 1 {
 		t.Fatalf("rows=%v, want one record", rows)
+	}
+}
+
+// E2 (amendment): a record locked by another process does not hold
+// the slot: the first run returns, and a waiter starts, while the
+// record still waits for its lock.
+func TestMeasureRecordLockDoesNotHoldSlot(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	opts := runTestConfig(qdir)
+	opts.Cwd = p
+	if err := os.MkdirAll(weightsDir(qdir), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	lockPath := filepath.Join(weightsDir(qdir), weightRecordName(resolveRepoPath(p), "first")+".lock")
+	unlock, err := core.TryLockPath(lockPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer unlock()
+
+	firstDone := make(chan int, 1)
+	go func() {
+		var out, errBuf bytes.Buffer
+		firstDone <- Run(append([]string{"run", "--label", "first", "--"}, payloadArgv("exit", "0")...), opts, &out, &errBuf)
+	}()
+	// A waiter starts while the first record still waits for its
+	// lock: the slot is free before the record is written.
+	secondDone := make(chan int, 1)
+	go func() {
+		var out, errBuf bytes.Buffer
+		secondDone <- Run(append([]string{"run", "--label", "second", "--"}, payloadArgv("exit", "0")...), opts, &out, &errBuf)
+	}()
+	select {
+	case code := <-secondDone:
+		if code != 0 {
+			t.Fatalf("second run code=%d, want 0", code)
+		}
+	case <-time.After(900 * time.Millisecond):
+		t.Fatal("waiter did not start while the first record waited for the lock: the slot is held by the record")
+	}
+	unlock()
+	select {
+	case code := <-firstDone:
+		if code != 0 {
+			t.Fatalf("first run code=%d, want 0", code)
+		}
+	case <-time.After(2 * time.Second):
+		t.Fatal("first run did not finish after the waiter started")
+	}
+	deadline := time.Now().Add(2 * time.Second)
+	for {
+		rows, _ := readWeights(qdir)
+		for _, r := range rows {
+			if r.Label == "first" {
+				return
+			}
+		}
+		if time.Now().After(deadline) {
+			t.Fatalf("record for first run never appeared after the lock was released: rows=%v", rows)
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+}
+
+// E3 (amendment): no signal is sent after the end of the command is
+// known. With the sampler stuck in a reading, a SIGTERM to soho
+// during the bounded stop reaches only the final drain: the
+// grandchild in the group is not forwarded to.
+func TestMeasureNoSignalAfterEnd(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	opts := runTestConfig(qdir)
+	opts.Cwd = p
+	release := make(chan struct{})
+	procReaderForTest = func() procReader {
+		return func() ([]procInfo, error) {
+			<-release
+			return nil, nil
+		}
+	}
+	oldStopWait := sampleStopWait
+	sampleStopWait = 2 * time.Second
+	t.Cleanup(func() {
+		procReaderForTest = nil
+		sampleStopWait = oldStopWait
+	})
+	pidFile := filepath.Join(p, "trap.pid")
+	termFile := filepath.Join(p, "trap.term")
+	t.Cleanup(func() {
+		if data, err := os.ReadFile(pidFile); err == nil {
+			if pid, err := strconv.Atoi(strings.TrimSpace(string(data))); err == nil {
+				_ = syscall.Kill(pid, syscall.SIGKILL)
+			}
+		}
+	})
+	done := make(chan int, 1)
+	go func() {
+		var out, errBuf bytes.Buffer
+		done <- Run(append([]string{"run", "--label", "trap-job", "--"}, payloadArgv("term-trap-parent", pidFile, termFile)...), opts, &out, &errBuf)
+	}()
+	// Wait until the grandchild is up, then until the parent has
+	// ended: the sampler stop then runs for up to 200 ms with the
+	// forwarder already gone.
+	waitFile(t, pidFile)
+	// The parent ends at once after the pid file; by now Wait has
+	// returned and the sampler stop is blocked on the reader for
+	// up to 2 seconds.
+	time.Sleep(300 * time.Millisecond)
+	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+		t.Fatalf("signal self: %v", err)
+	}
+	close(release)
+	select {
+	case code := <-done:
+		if code != 0 {
+			t.Fatalf("queue run code=%d, want 0 (the signal came after the end)", code)
+		}
+	case <-time.After(5 * time.Second):
+		t.Fatal("queue run did not finish")
+	}
+	if _, err := os.Stat(termFile); !os.IsNotExist(err) {
+		t.Fatal("grandchild recorded a forwarded TERM after the command had ended")
 	}
 }
 

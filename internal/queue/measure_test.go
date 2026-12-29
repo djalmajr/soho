@@ -57,9 +57,10 @@ func TestSamplerBackgroundCountsWholeGroup(t *testing.T) {
 	}
 }
 
-// E1.1: a descendant that leaves the group keeps counting while it
-// has the same start; a reused PID with a different start leaves.
-func TestSamplerSeenKeepsSameStartDropsReuse(t *testing.T) {
+// F4: a descendant counts even when its start is another than the
+// one seen before: a build that starts many short processes reuses
+// a PID inside its own tree.
+func TestSamplerDescendantCountsOnReusedPID(t *testing.T) {
 	s := newUsageSampler(10, false, scriptedReader(
 		[]procInfo{
 			{PID: 10, PPID: 1, PGID: 10, RSS: 100, Start: "a"},
@@ -67,11 +68,7 @@ func TestSamplerSeenKeepsSameStartDropsReuse(t *testing.T) {
 		},
 		[]procInfo{
 			{PID: 10, PPID: 1, PGID: 10, RSS: 100, Start: "a"},
-			{PID: 11, PPID: 10, PGID: 77, RSS: 200, Start: "b"}, // left the group, same start
-		},
-		[]procInfo{
-			{PID: 10, PPID: 1, PGID: 10, RSS: 100, Start: "a"},
-			{PID: 11, PPID: 10, PGID: 77, RSS: 200, Start: "DIFFERENT"}, // reused PID
+			{PID: 11, PPID: 10, PGID: 77, RSS: 200, Start: "DIFFERENT"}, // reused PID, still a descendant
 		},
 	), time.Hour)
 	s.sample()
@@ -79,15 +76,40 @@ func TestSamplerSeenKeepsSameStartDropsReuse(t *testing.T) {
 		t.Fatalf("after first sample peak=%d, want 300", s.peak)
 	}
 	s.sample()
-	if s.peak != 300 {
-		t.Fatalf("after leaving group peak=%d, want 300 (same start keeps counting)", s.peak)
+	seen, ok := s.seen[11]
+	if !ok || seen.start != "DIFFERENT" {
+		t.Fatalf("seen[11]=%+v ok=%v, want the reused descendant counted with its new start", seen, ok)
 	}
-	if _, ok := s.seen[11]; !ok {
-		t.Fatal("seen lost pid 11 after leaving the group with the same start")
-	}
+}
+
+// F4.1: a stranger with the PID of a seen process and the group of
+// the shell, in foreground mode, does not count; the same start
+// keeps it counting.
+func TestSamplerStrangerDoesNotCount(t *testing.T) {
+	s := newUsageSampler(10, false, scriptedReader(
+		[]procInfo{
+			{PID: 10, PPID: 1, PGID: 10, RSS: 100, Start: "a"},
+			{PID: 11, PPID: 10, PGID: 10, RSS: 200, Start: "b"},
+		},
+		[]procInfo{
+			{PID: 10, PPID: 1, PGID: 10, RSS: 100, Start: "a"},
+			{PID: 11, PPID: 1, PGID: 99, RSS: 200, Start: "DIFFERENT"}, // a stranger, shell's group
+		},
+		[]procInfo{
+			{PID: 10, PPID: 1, PGID: 10, RSS: 100, Start: "a"},
+			{PID: 11, PPID: 1, PGID: 99, RSS: 200, Start: "b"}, // same start as the first sample
+		},
+	), time.Hour)
+	s.sample()
 	s.sample()
 	if _, ok := s.seen[11]; ok {
-		t.Fatal("seen kept pid 11 after its start changed: a reused PID must leave")
+		t.Fatal("seen kept a stranger with a different start and the shell's group")
+	}
+	// A same-start sighting is counted again only through the
+	// descendant/group rules: it is neither, so it stays out.
+	s.sample()
+	if _, ok := s.seen[11]; ok {
+		t.Fatal("seen kept a non-descendant with a start seen two samples ago")
 	}
 }
 
@@ -216,6 +238,28 @@ func TestWeight(t *testing.T) {
 	// Only one declared: the other still comes from the record.
 	if mem, cores := Weight(rec, 200<<20, 0); mem != 200<<20 || cores != 2.25 {
 		t.Fatalf("Weight(rec, memory only) = %d, %v, want declared memory, record cores", mem, cores)
+	}
+}
+
+// E5: one quick failure and no pass: the weight is the default.
+// Then one pass: the weight comes from the measure.
+func TestWeightOnlyFailuresIsDefault(t *testing.T) {
+	failed := &weightRecord{Schema: 1, Repo: "/r", Label: "x", Runs: []weightRun{
+		{Ended: "2026-12-28T00:00:00Z", WallMs: 50, CpuMs: 1, PeakBytes: 1 << 20, Exit: 1},
+	}}
+	if mem, cores := Weight(failed, 0, 0); mem != 4<<30 || cores != 4 {
+		t.Fatalf("Weight(only failures) = %d, %v, want the default 4 GiB, 4", mem, cores)
+	}
+	// A declaration above the default still wins over the floor.
+	if mem, cores := Weight(failed, 8<<30, 0); mem != 8<<30 || cores != 4 {
+		t.Fatalf("Weight(only failures, declared) = %d, %v, want declared memory, default cores", mem, cores)
+	}
+	passed := &weightRecord{Schema: 1, Repo: "/r", Label: "x", Runs: []weightRun{
+		{Ended: "2026-12-28T00:00:00Z", WallMs: 50, CpuMs: 1, PeakBytes: 1 << 20, Exit: 1},
+		{Ended: "2026-12-28T01:00:00Z", WallMs: 2000, CpuMs: 3000, PeakBytes: 100 << 20, Exit: 0},
+	}}
+	if mem, cores := Weight(passed, 0, 0); mem != 150<<20 || cores != 2.25 {
+		t.Fatalf("Weight(failure then pass) = %d, %v, want 150 MiB, 2.25 from the measure", mem, cores)
 	}
 }
 

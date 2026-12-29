@@ -5,7 +5,6 @@ package queue
 import (
 	"os"
 	"strconv"
-	"strings"
 )
 
 // defaultProcReader reads the process table on Linux from /proc, one
@@ -39,29 +38,5 @@ func readProcStat(pid int) (procInfo, bool) {
 	if err != nil {
 		return procInfo{}, false
 	}
-	text := string(data)
-	open, close := strings.IndexByte(text, '('), strings.LastIndexByte(text, ')')
-	if open < 0 || close < open {
-		return procInfo{}, false
-	}
-	rest := strings.Fields(text[close+1:])
-	// rest[0] is field 3 (state); ppid is field 4, pgrp field 5,
-	// starttime field 22, rss field 24.
-	if len(rest) < 24 {
-		return procInfo{}, false
-	}
-	ppid, err1 := strconv.Atoi(rest[1])
-	pgid, err2 := strconv.Atoi(rest[2])
-	startTicks, err3 := strconv.ParseUint(rest[19], 10, 64)
-	rssPages, err4 := strconv.ParseInt(rest[23], 10, 64)
-	if err1 != nil || err2 != nil || err3 != nil || err4 != nil || rssPages < 0 {
-		return procInfo{}, false
-	}
-	return procInfo{
-		PID:   pid,
-		PPID:  ppid,
-		PGID:  pgid,
-		RSS:   rssPages * int64(os.Getpagesize()),
-		Start: strconv.FormatUint(startTicks, 10),
-	}, true
+	return parseProcStat(string(data), os.Getpagesize())
 }

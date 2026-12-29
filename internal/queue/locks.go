@@ -72,6 +72,19 @@ type EnqueueSpec struct {
 // identity as a last resort. Tickets of an older version keep their
 // text identity and never match a dev:ino identity by accident.
 func ResolveIdentity(cwd string) (repo, worktree string) {
+	repoPath, worktreePath := resolveIdentityPaths(cwd)
+	if repoPath == "" {
+		return "", ""
+	}
+	return identityOrPath(repoPath), identityOrPath(worktreePath)
+}
+
+// resolveIdentityPaths is the one walk behind ResolveIdentity and
+// the weight record key: it returns the repository (common Git
+// folder) and the worktree (checkout root) as resolved paths. A
+// mutation-copy marker's project= names the repository; a folder
+// with no Git is a repository and worktree of its own (itself).
+func resolveIdentityPaths(cwd string) (repoPath, worktreePath string) {
 	abs, err := filepath.Abs(cwd)
 	if err != nil {
 		return "", ""
@@ -87,7 +100,7 @@ func ResolveIdentity(cwd string) (repo, worktree string) {
 	// naming project= attributes the copy to that repository.
 	for dir := abs; ; dir = filepath.Dir(dir) {
 		if project := readOriginProject(dir + ".soho-origin"); project != "" {
-			return identityOrPath(project), identityOrPath(dir)
+			return canonicalPath(project), canonicalPath(dir)
 		}
 		parent := filepath.Dir(dir)
 		if parent == dir {
@@ -96,10 +109,9 @@ func ResolveIdentity(cwd string) (repo, worktree string) {
 	}
 	for dir := abs; ; dir = filepath.Dir(dir) {
 		gitPath := filepath.Join(dir, ".git")
-		info, err := os.Stat(gitPath)
-		if err == nil {
+		if info, err := os.Stat(gitPath); err == nil {
 			if info.IsDir() {
-				return identityOrPath(gitPath), identityOrPath(dir)
+				return canonicalPath(gitPath), canonicalPath(dir)
 			}
 			if info.Mode().IsRegular() {
 				if gitdir := readGitdirFile(gitPath); gitdir != "" {
@@ -107,7 +119,7 @@ func ResolveIdentity(cwd string) (repo, worktree string) {
 					if commondir, ok := readCommondir(gitdir); ok && commondir != "" {
 						common = commondir
 					}
-					return identityOrPath(common), identityOrPath(dir)
+					return canonicalPath(common), canonicalPath(dir)
 				}
 			}
 		}
@@ -116,7 +128,7 @@ func ResolveIdentity(cwd string) (repo, worktree string) {
 			break
 		}
 	}
-	return identityOrPath(abs), identityOrPath(abs)
+	return abs, abs
 }
 
 // identityOrPath returns the dev:ino identity of path, or its

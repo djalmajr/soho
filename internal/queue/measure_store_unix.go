@@ -7,7 +7,6 @@ import (
 	"errors"
 	"fmt"
 	"os"
-	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -142,16 +141,17 @@ func recordWeight(dir, repo, label string, run weightRun) {
 // (which carries the descendants that were waited for), and the peak
 // raised to the ProcessState's ru_maxrss floor (bytes on macOS,
 // kilobytes on Linux). Any error is dropped by recordWeight.
-func recordMeasuredRun(m *measureConfig, cmd *exec.Cmd, out childOutcome, start, end time.Time, peak int64) {
-	if m == nil || cmd == nil || cmd.ProcessState == nil {
+func recordMeasuredRun(m *measureConfig, run *measuredRun, exit int) {
+	if m == nil || run == nil || run.state == nil {
 		return
 	}
-	cpuMs := int64((cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime()) / time.Millisecond)
-	wallMs := int64(end.Sub(start) / time.Millisecond)
+	cpuMs := int64((run.state.UserTime() + run.state.SystemTime()) / time.Millisecond)
+	wallMs := int64(run.end.Sub(run.start) / time.Millisecond)
 	if wallMs < 0 {
 		wallMs = 0
 	}
-	if ru, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok {
+	peak := run.peak
+	if ru, ok := run.state.SysUsage().(*syscall.Rusage); ok {
 		floor := ru.Maxrss
 		if runtime.GOOS != "darwin" {
 			floor *= 1024
@@ -161,11 +161,11 @@ func recordMeasuredRun(m *measureConfig, cmd *exec.Cmd, out childOutcome, start,
 		}
 	}
 	recordWeight(m.dir, m.repo, m.label, weightRun{
-		Ended:     end.UTC().Format(time.RFC3339),
+		Ended:     run.end.UTC().Format(time.RFC3339),
 		WallMs:    wallMs,
 		CpuMs:     cpuMs,
 		PeakBytes: peak,
-		Exit:      out.code,
+		Exit:      exit,
 	})
 }
 
@@ -250,47 +250,10 @@ func pruneWeights(wdir string, now time.Time) {
 }
 
 // resolveRepoPath is the key of a record: the resolved path of the
-// common Git folder (the folder itself with no Git; the project= of
-// the marker for a mutation copy). Two worktrees of one repository
-// share a record; a device or inode number is never used.
+// common Git folder from the one identity walk. Two worktrees of
+// one repository share a record; a device or inode number is never
+// used.
 func resolveRepoPath(cwd string) string {
-	abs, err := filepath.Abs(cwd)
-	if err != nil {
-		return ""
-	}
-	abs = filepath.Clean(abs)
-	if real, err := filepath.EvalSymlinks(abs); err == nil {
-		abs = real
-	}
-	for dir := abs; ; dir = filepath.Dir(dir) {
-		if project := readOriginProject(dir + ".soho-origin"); project != "" {
-			return canonicalPath(project)
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-	}
-	for dir := abs; ; dir = filepath.Dir(dir) {
-		gitPath := filepath.Join(dir, ".git")
-		if info, err := os.Stat(gitPath); err == nil {
-			if info.IsDir() {
-				return canonicalPath(gitPath)
-			}
-			if info.Mode().IsRegular() {
-				if gitdir := readGitdirFile(gitPath); gitdir != "" {
-					common := gitdir
-					if commondir, ok := readCommondir(gitdir); ok && commondir != "" {
-						common = commondir
-					}
-					return canonicalPath(common)
-				}
-			}
-		}
-		parent := filepath.Dir(dir)
-		if parent == dir {
-			break
-		}
-	}
-	return abs
+	repoPath, _ := resolveIdentityPaths(cwd)
+	return repoPath
 }

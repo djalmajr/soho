@@ -36,13 +36,11 @@ const (
 )
 
 // measureConfig carries what a slotted run records: the queue dir,
-// the repository key and the label, plus the caller's declaration.
+// the repository key and the label.
 type measureConfig struct {
-	dir         string
-	repo        string
-	label       string
-	memoryBytes int64
-	cores       float64
+	dir   string
+	repo  string
+	label string
 }
 
 // weightRecordName returns the file name of the record for (repo, label):
@@ -181,22 +179,18 @@ func (s *usageSampler) sample() {
 			}
 		}
 	}
-	// A PID seen before keeps counting while it still has the same
-	// start or the same group; when that cannot be told it leaves.
-	// A seen PID whose start changed is a different process (a
-	// reused PID): it leaves even when it now looks like a
-	// descendant or a group member.
+	// A PID that is a descendant now, or a member of the group in
+	// background mode, counts even when its start is another than
+	// the one seen before: a build that starts many short processes
+	// reuses a PID inside its own tree. The start and the group of
+	// a seen PID decide only for a PID in neither of those.
 	s.mu.Lock()
 	for pid, prev := range s.seen {
+		if counted[pid] {
+			continue
+		}
 		e, ok := byPID[pid]
 		if !ok {
-			continue
-		}
-		if e.Start != "" && prev.start != "" && e.Start != prev.start {
-			delete(counted, pid)
-			continue
-		}
-		if counted[pid] {
 			continue
 		}
 		sameStart := e.Start != "" && prev.start != "" && e.Start == prev.start
@@ -212,7 +206,11 @@ func (s *usageSampler) sample() {
 		if !ok || e.RSS < 0 {
 			continue
 		}
-		sum += e.RSS
+		if sum > math.MaxInt64-e.RSS {
+			sum = math.MaxInt64
+		} else {
+			sum += e.RSS
+		}
 		seen[pid] = seenProc{start: e.Start, pgid: e.PGID}
 	}
 	s.mu.Lock()
@@ -328,15 +326,32 @@ func Weight(rec *weightRecord, declaredMemory int64, declaredCores float64) (int
 		}
 		return mem, cores
 	}
+	// A record with only failures says nothing about how much the
+	// job needs: the weight is never less than the default.
+	hasPass := false
 	maxPeak := int64(0)
 	maxCores := 0.0
 	for _, r := range rec.Runs {
+		if r.Exit == 0 {
+			hasPass = true
+		}
 		if r.PeakBytes > maxPeak {
 			maxPeak = r.PeakBytes
 		}
 		if c := r.coresOf(); c > maxCores {
 			maxCores = c
 		}
+	}
+	if !hasPass {
+		mem := declaredMemory
+		if mem < defaultWeightMemory {
+			mem = defaultWeightMemory
+		}
+		cores := declaredCores
+		if cores < defaultWeightCores {
+			cores = defaultWeightCores
+		}
+		return mem, cores
 	}
 	mem := int64(math.Round(float64(maxPeak) * 1.5))
 	if declaredMemory > mem {
@@ -403,7 +418,7 @@ func sortWeightSummaries(rows []weightSummary) {
 }
 
 // formatBytes renders a byte count with one decimal in the largest
-// 1024-based unit that fits (GB, MB, KiB, or plain bytes).
+// 1024-based unit that fits (GB, MB, KB, or plain bytes).
 func formatBytes(n int64) string {
 	switch {
 	case n >= 1<<30:
@@ -411,7 +426,7 @@ func formatBytes(n int64) string {
 	case n >= 1<<20:
 		return fmt.Sprintf("%.1f MB", float64(n)/(1<<20))
 	case n >= 1<<10:
-		return fmt.Sprintf("%.1f KiB", float64(n)/(1<<10))
+		return fmt.Sprintf("%.1f KB", float64(n)/(1<<10))
 	default:
 		return fmt.Sprintf("%d B", n)
 	}
