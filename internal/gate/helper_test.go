@@ -13,6 +13,8 @@ import (
 	"time"
 
 	queuepkg "github.com/djalmajr/soho/internal/queue"
+	"github.com/djalmajr/soho/internal/testutil"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 )
 
 const helperFlag = "--gate-helper="
@@ -22,6 +24,11 @@ const helperFlag = "--gate-helper="
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && strings.HasPrefix(os.Args[1], helperFlag) {
 		os.Exit(helper(strings.TrimPrefix(os.Args[1], helperFlag), os.Args[2:]))
+	}
+	// Under the race detector a program sleeps for 1 second as it exits, and
+	// the bound of a gate here is often 1 second: the helpers do not sleep.
+	if err := os.Setenv("GORACE", fakecli.RaceOptions([]string{"GORACE=" + testutil.HostRaceOptions()})); err != nil {
+		panic(err)
 	}
 	os.Exit(m.Run())
 }
