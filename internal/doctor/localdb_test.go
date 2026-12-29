@@ -21,6 +21,7 @@ func localDBDoctorEnv(t *testing.T) platform.Env {
 	return platform.Env{
 		"HOME":           filepath.Join(root, "home"),
 		"XDG_STATE_HOME": filepath.Join(root, "state"),
+		"LOCALAPPDATA":   filepath.Join(root, "state"),
 		"PATH":           testenv.HostPath(),
 	}
 }

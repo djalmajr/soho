@@ -36,11 +36,26 @@ func TestMain(m *testing.M) {
 func testEnv(t *testing.T) platform.Env {
 	t.Helper()
 	root := t.TempDir()
-	return platform.Env{
-		"HOME":           filepath.Join(root, "home"),
-		"XDG_STATE_HOME": filepath.Join(root, "state"),
-		"PATH":           testenv.HostPath(),
+	env := platform.Env{"HOME": filepath.Join(root, "home"), "PATH": testenv.HostPath()}
+	setState(env, filepath.Join(root, "state"))
+	return env
+}
+
+// setState makes dir the per-user state folder of env, on every system.
+func setState(env platform.Env, dir string) {
+	env["XDG_STATE_HOME"] = dir
+	env["LOCALAPPDATA"] = dir
+}
+
+// helperExe is the absolute path of this test binary: Windows does not run
+// a program that is found relative to the current folder.
+func helperExe(t *testing.T) string {
+	t.Helper()
+	exe, err := os.Executable()
+	if err != nil {
+		t.Fatal(err)
 	}
+	return exe
 }
 
 func openEnv(t *testing.T, env platform.Env) *DB {
@@ -396,7 +411,7 @@ func TestFolderWithoutWritePermission(t *testing.T) {
 
 func TestPathWithSpaces(t *testing.T) {
 	env := testEnv(t)
-	env["XDG_STATE_HOME"] = filepath.Join(t.TempDir(), "state with spaces")
+	setState(env, filepath.Join(t.TempDir(), "state with spaces"))
 	db := openEnv(t, env)
 	if v := pragmaValue(t, db.SQL(), "user_version"); v != "1" {
 		t.Fatalf("user_version = %q, want 1", v)
@@ -634,7 +649,7 @@ func childEnv(t *testing.T, env platform.Env) []string {
 	var filtered []string
 	for _, kv := range out {
 		key, _, _ := strings.Cut(kv, "=")
-		if key == "HOME" || key == "XDG_STATE_HOME" || key == "XDG_DATA_HOME" {
+		if key == "HOME" || key == "XDG_STATE_HOME" || key == "XDG_DATA_HOME" || strings.EqualFold(key, "LOCALAPPDATA") {
 			continue
 		}
 		filtered = append(filtered, kv)
@@ -651,7 +666,7 @@ func childEnv(t *testing.T, env platform.Env) []string {
 func runHelper(t *testing.T, env platform.Env, mode string, args ...string) (string, error) {
 	t.Helper()
 	argv := append([]string{helperFlag + mode}, args...)
-	cmd := exec.Command(os.Args[0], argv...)
+	cmd := exec.Command(helperExe(t), argv...)
 	cmd.Env = childEnv(t, env)
 	var stdout, stderr bytes.Buffer
 	cmd.Stdout = &stdout
@@ -669,7 +684,7 @@ func TestProcessesCreateFromAbsent(t *testing.T) {
 	var errs []error
 	var logs []*bytes.Buffer
 	for i := 0; i < 8; i++ {
-		cmd := exec.Command(os.Args[0], helperFlag+"create")
+		cmd := exec.Command(helperExe(t), helperFlag+"create")
 		cmd.Env = childEnv(t, env)
 		log := &bytes.Buffer{}
 		cmd.Stderr = log
@@ -719,7 +734,7 @@ func TestProcessesClaimEachRowOnce(t *testing.T) {
 	child := childEnv(t, env)
 	for i := 0; i < 8; i++ {
 		go func(i int) {
-			cmd := exec.Command(os.Args[0], helperFlag+"claim", fmt.Sprintf("worker-%d", i))
+			cmd := exec.Command(helperExe(t), helperFlag+"claim", fmt.Sprintf("worker-%d", i))
 			cmd.Env = child
 			var stdout, stderr bytes.Buffer
 			cmd.Stdout = &stdout
@@ -754,12 +769,9 @@ func TestProcessesClaimEachRowOnce(t *testing.T) {
 }
 
 func TestProcessKilledInWriteTransactionLeavesNothing(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("SIGKILL path is Unix; Windows uses TerminateProcess in the same shape")
-	}
 	env := testEnv(t)
 	ready := filepath.Join(t.TempDir(), "ready")
-	cmd := exec.Command(os.Args[0], helperFlag+"kill", ready)
+	cmd := exec.Command(helperExe(t), helperFlag+"kill", ready)
 	cmd.Env = childEnv(t, env)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -803,7 +815,11 @@ func TestDSNPathEscaping(t *testing.T) {
 		t.Fatalf("dsnFor UNC: %s", got)
 	}
 	env := testEnv(t)
-	env["XDG_STATE_HOME"] = filepath.Join(t.TempDir(), "state?x#y%41 z")
+	name := "state?x#y%41 z"
+	if runtime.GOOS == "windows" {
+		name = "state#y%41 z" // a file name cannot hold ? there
+	}
+	setState(env, filepath.Join(t.TempDir(), name))
 	db := openEnv(t, env)
 	if v := pragmaValue(t, db.SQL(), "user_version"); v != "1" {
 		t.Fatalf("user_version = %q, want 1", v)
@@ -979,16 +995,13 @@ func TestApplyMigrationNewerCheckedFirst(t *testing.T) {
 }
 
 func TestTxAgainstHeldWriteLockIsNotCorrupt(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("SIGKILL path is Unix; Windows uses TerminateProcess in the same shape")
-	}
 	env := testEnv(t)
 	db, err := Open(context.Background(), env, "test")
 	if err != nil {
 		t.Fatal(err)
 	}
 	ready := filepath.Join(t.TempDir(), "ready")
-	cmd := exec.Command(os.Args[0], helperFlag+"hold", ready)
+	cmd := exec.Command(helperExe(t), helperFlag+"hold", ready)
 	cmd.Env = childEnv(t, env)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -1028,12 +1041,9 @@ func TestTxAgainstHeldWriteLockIsNotCorrupt(t *testing.T) {
 }
 
 func TestReadRacesLiveWriter(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("SIGKILL path is Unix; Windows uses TerminateProcess in the same shape")
-	}
 	env := testEnv(t)
 	ready := filepath.Join(t.TempDir(), "ready")
-	cmd := exec.Command(os.Args[0], helperFlag+"walwriter", ready)
+	cmd := exec.Command(helperExe(t), helperFlag+"walwriter", ready)
 	cmd.Env = childEnv(t, env)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -1052,30 +1062,23 @@ func TestReadRacesLiveWriter(t *testing.T) {
 		}
 		time.Sleep(20 * time.Millisecond)
 	}
-	var corrupt int
 	for i := 0; i < 20; i++ {
 		err := Read(context.Background(), env, func(ctx context.Context, tx *sql.Tx) error {
 			var n int
 			return tx.QueryRowContext(ctx, "SELECT COUNT(*) FROM rows").Scan(&n)
 		})
-		if err != nil && errors.Is(err, ErrCorrupt) {
-			corrupt++
+		if err != nil && !errors.Is(err, ErrBusy) {
+			t.Errorf("read %d against a live writer: %v", i, err)
 		}
 	}
 	_ = cmd.Process.Kill()
 	_ = cmd.Wait()
-	if corrupt > 0 {
-		t.Fatalf("%d of 20 reads reported ErrCorrupt against a live writer", corrupt)
-	}
 }
 
 func TestProbeDoesNotCheckpointPendingWAL(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("SIGKILL path is Unix; Windows uses TerminateProcess in the same shape")
-	}
 	env := testEnv(t)
 	ready := filepath.Join(t.TempDir(), "ready")
-	cmd := exec.Command(os.Args[0], helperFlag+"walcommit", ready)
+	cmd := exec.Command(helperExe(t), helperFlag+"walcommit", ready)
 	cmd.Env = childEnv(t, env)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
@@ -1284,12 +1287,9 @@ func TestReadDoesNotPrintDriverText(t *testing.T) {
 }
 
 func TestReadPendingWAL(t *testing.T) {
-	if runtime.GOOS == "windows" {
-		t.Skip("SIGKILL path is Unix; Windows uses TerminateProcess in the same shape")
-	}
 	env := testEnv(t)
 	ready := filepath.Join(t.TempDir(), "ready")
-	cmd := exec.Command(os.Args[0], helperFlag+"walcommit", ready)
+	cmd := exec.Command(helperExe(t), helperFlag+"walcommit", ready)
 	cmd.Env = childEnv(t, env)
 	var stderr bytes.Buffer
 	cmd.Stderr = &stderr
