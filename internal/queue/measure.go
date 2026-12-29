@@ -380,20 +380,26 @@ func Weight(rec *weightRecord, declaredMemory int64, declaredCores float64) (int
 // limit. With a kept run that ended with 0, it is the measured
 // weight (Weight), never above the limit. With no such run — no
 // record, or only failures — it is --memory when given, and
-// otherwise the limit itself: the job cannot take more than the
-// limit, so counting the 4 GB default would let a smaller limit
-// overstate it. Cores follow Weight in the no-pass case: declared,
-// else the default. A limit <= 0 leaves the weight alone.
+// otherwise the 4 GB default, or 1.5 times the highest failed peak
+// when that is more, never above the limit: a limit is a ceiling
+// against an accident, not what the job is expected to use, and a
+// job that failed at its limit is known to need that much. Cores
+// follow Weight in the no-pass case: declared, else the default. A
+// limit <= 0 leaves the weight alone.
 func WeightWithLimit(rec *weightRecord, declaredMemory int64, declaredCores float64, limit int64) (int64, float64) {
 	if limit <= 0 {
 		return Weight(rec, declaredMemory, declaredCores)
 	}
 	hasPass := false
+	failedPeak := int64(0)
 	if rec != nil {
 		for _, r := range rec.Runs {
 			if r.Exit == 0 {
 				hasPass = true
 				break
+			}
+			if r.PeakBytes > failedPeak {
+				failedPeak = r.PeakBytes
 			}
 		}
 	}
@@ -406,7 +412,13 @@ func WeightWithLimit(rec *weightRecord, declaredMemory int64, declaredCores floa
 	}
 	mem := declaredMemory
 	if mem <= 0 {
-		mem = limit
+		mem = defaultWeightMemory
+		if peak := int64(math.Round(float64(failedPeak) * 1.5)); peak > mem {
+			mem = peak
+		}
+		if mem > limit {
+			mem = limit
+		}
 	}
 	cores := declaredCores
 	if cores <= 0 {

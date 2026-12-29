@@ -482,6 +482,50 @@ func TestResolveIdentityLinkedWorktree(t *testing.T) {
 	}
 }
 
+// A copy with no .git right below .worktrees/ is a worktree of its own
+// in the repository around it; two copies never share a worktree.
+func TestResolveIdentityCopyBelowWorktrees(t *testing.T) {
+	root := t.TempDir()
+	runGit(t, root, "init", "-q")
+	runGit(t, root, "commit", "-q", "--allow-empty", "-m", "init")
+	mkdir := func(parts ...string) string {
+		dir := filepath.Join(append([]string{root}, parts...)...)
+		if err := os.MkdirAll(dir, 0o700); err != nil {
+			t.Fatal(err)
+		}
+		return dir
+	}
+	one := mkdir(".worktrees", "one")
+	oneDeep := mkdir(".worktrees", "one", "pkg", "deep")
+	two := mkdir(".worktrees", "two")
+	nested := mkdir(".worktrees", "one", ".worktrees", "inner")
+	linked := filepath.Join(root, ".worktrees", "linked")
+	runGit(t, root, "worktree", "add", "-q", linked, "HEAD")
+	linkedDeep := mkdir(".worktrees", "linked", "pkg")
+	inLinked := mkdir(".worktrees", "linked", ".worktrees", "copy")
+	repo := fileIdentity(filepath.Join(root, ".git"))
+	for _, tc := range []struct{ name, cwd, worktree string }{
+		{"copy", one, one},
+		{"below the copy", oneDeep, one},
+		{"another copy", two, two},
+		{"a copy inside a copy", nested, nested},
+		{"a real worktree", linkedDeep, linked},
+		{"a copy inside a real worktree", inLinked, inLinked},
+		{"the .worktrees folder", filepath.Join(root, ".worktrees"), root},
+		{"the checkout", root, root},
+	} {
+		gotRepo, gotWt := ResolveIdentity(tc.cwd)
+		if gotRepo != repo || gotWt != fileIdentity(tc.worktree) {
+			t.Errorf("%s: identity = %q %q, want repository %q and worktree %q", tc.name, gotRepo, gotWt, repo, fileIdentity(tc.worktree))
+		}
+	}
+	// A copy with its own .git keeps being a repository of its own.
+	runGit(t, two, "init", "-q")
+	if gotRepo, gotWt := ResolveIdentity(two); gotRepo != fileIdentity(filepath.Join(two, ".git")) || gotWt != fileIdentity(two) {
+		t.Errorf("copy with .git: identity = %q %q, want its own", gotRepo, gotWt)
+	}
+}
+
 func TestResolveIdentitySubmodule(t *testing.T) {
 	root := t.TempDir()
 	runGit(t, root, "init", "-q")

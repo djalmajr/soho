@@ -74,8 +74,11 @@ type EnqueueSpec struct {
 // ResolveIdentity returns the repository (common Git folder) and the
 // worktree (checkout root) for cwd, reading .git only — no child
 // process. A mutation copy belongs to the repository of its
-// .soho-origin marker and is a worktree of its own. A folder with no
-// Git is a repository and worktree of its own (itself). Identities
+// .soho-origin marker and is a worktree of its own. So is a folder
+// right below a .worktrees folder with no .git of its own (a copy
+// made with rsync, for example): it belongs to the repository around
+// it. A folder with no Git is a repository and worktree of its own
+// (itself). Identities
 // are `<dev>:<ino>` from os.Stat (which follows links), so case
 // spellings, symlinks and Unicode forms of one folder give one
 // answer; when a folder cannot be read, its resolved path is the
@@ -117,11 +120,20 @@ func resolveIdentityPaths(cwd string) (repoPath, worktreePath string) {
 			break
 		}
 	}
+	// copyRoot is the innermost folder right below a .worktrees folder
+	// met on the way up before any .git: a copy with no Git of its own.
+	copyRoot := ""
+	checkout := func(dir string) string {
+		if copyRoot != "" {
+			return canonicalPath(copyRoot)
+		}
+		return canonicalPath(dir)
+	}
 	for dir := abs; ; dir = filepath.Dir(dir) {
 		gitPath := filepath.Join(dir, ".git")
 		if info, err := os.Stat(gitPath); err == nil {
 			if info.IsDir() {
-				return canonicalPath(gitPath), canonicalPath(dir)
+				return canonicalPath(gitPath), checkout(dir)
 			}
 			if info.Mode().IsRegular() {
 				if gitdir := readGitdirFile(gitPath); gitdir != "" {
@@ -129,11 +141,14 @@ func resolveIdentityPaths(cwd string) (repoPath, worktreePath string) {
 					if commondir, ok := readCommondir(gitdir); ok && commondir != "" {
 						common = commondir
 					}
-					return canonicalPath(common), canonicalPath(dir)
+					return canonicalPath(common), checkout(dir)
 				}
 			}
 		}
 		parent := filepath.Dir(dir)
+		if copyRoot == "" && filepath.Base(parent) == ".worktrees" {
+			copyRoot = dir
+		}
 		if parent == dir {
 			break
 		}

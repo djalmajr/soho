@@ -77,6 +77,9 @@ func TestWeightWithMemoryMax(t *testing.T) {
 	failed := &weightRecord{Schema: 1, Repo: "/r", Label: "x", Runs: []weightRun{
 		{Ended: "2026-12-28T00:00:00Z", WallMs: 50, CpuMs: 1, PeakBytes: 1 << 20, Exit: 1},
 	}}
+	failedHigh := &weightRecord{Schema: 1, Repo: "/r", Label: "x", Runs: []weightRun{
+		{Ended: "2026-12-28T00:00:00Z", WallMs: 5000, CpuMs: 1, PeakBytes: 6 << 30, Exit: 137},
+	}}
 	for _, tc := range []struct {
 		name          string
 		rec           *weightRecord
@@ -87,14 +90,19 @@ func TestWeightWithMemoryMax(t *testing.T) {
 		wantCores     float64
 	}{
 		// No record.
-		{"no record, no --memory", nil, 0, 0, 8 << 30, 8 << 30, 4},
+		{"no record, no --memory", nil, 0, 0, 8 << 30, 4 << 30, 4},
+		{"no record, limit below the default", nil, 0, 0, 2 << 30, 2 << 30, 4},
 		{"no record, --memory", nil, 2 << 30, 0, 8 << 30, 2 << 30, 4},
 		{"no record, no limit", nil, 0, 0, 0, 4 << 30, 4},
 		// Only failures: the same rule as no record.
-		{"only failures, no --memory", failed, 0, 0, 8 << 30, 8 << 30, 4},
+		{"only failures, no --memory", failed, 0, 0, 8 << 30, 4 << 30, 4},
+		// A failed run that used a lot: its peak plus 50%, up to the limit.
+		{"failure at the limit", failedHigh, 0, 0, 8 << 30, 8 << 30, 4},
+		{"failure above the default", failedHigh, 0, 0, 16 << 30, 9 << 30, 4},
+		{"failure above the default, --memory", failedHigh, 2 << 30, 0, 16 << 30, 2 << 30, 4},
 		{"only failures, --memory", failed, 2 << 30, 0, 8 << 30, 2 << 30, 4},
 		{"only failures, no limit", failed, 0, 0, 0, 4 << 30, 4},
-		{"only failures, declared cores", failed, 0, 2, 8 << 30, 8 << 30, 2},
+		{"only failures, declared cores", failed, 0, 2, 8 << 30, 4 << 30, 2},
 		// A passing record below the limit: the measured weight.
 		{"record below, no --memory", pass, 0, 0, 512 << 20, 150 << 20, 2.25},
 		{"record below, --memory below measured", pass, 50 << 20, 0, 512 << 20, 150 << 20, 2.25},
