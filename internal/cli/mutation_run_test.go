@@ -250,7 +250,7 @@ func TestMutationRunGoTwoLayersEndToEnd(t *testing.T) {
 	bin := filepath.Join(root, "soho")
 	cmd := exec.Command(goBin, "build", "-o", bin, "github.com/djalmajr/soho/cmd/soho")
 	cmd.Dir = repoRoot
-	cmd.Env = []string{"PATH=" + env["PATH"], "HOME=" + filepath.Join(root, "home"), "GOPROXY=off", "GOTOOLCHAIN=local", "GOCACHE=" + filepath.Join(root, "builder-cache")}
+	cmd.Env = []string{"PATH=" + env["PATH"], "HOME=" + filepath.Join(root, "home"), "GOPROXY=off", "GOTOOLCHAIN=local", "GOCACHE=" + filepath.Join(root, "builder-cache"), "GOMODCACHE=" + testutil.HostGoModCache(t)}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("building soho: %v\n%s", err, out)
 	}
@@ -419,7 +419,7 @@ func buildSohoBinaryForTest(t *testing.T, root string, env platform.Env) string 
 	bin := filepath.Join(root, "soho")
 	cmd := exec.Command(goBin, "build", "-o", bin, "github.com/djalmajr/soho/cmd/soho")
 	cmd.Dir = repoRoot
-	cmd.Env = []string{"PATH=" + env["PATH"], "HOME=" + filepath.Join(root, "home"), "GOPROXY=off", "GOTOOLCHAIN=local", "GOCACHE=" + filepath.Join(root, "builder-cache")}
+	cmd.Env = []string{"PATH=" + env["PATH"], "HOME=" + filepath.Join(root, "home"), "GOPROXY=off", "GOTOOLCHAIN=local", "GOCACHE=" + filepath.Join(root, "builder-cache"), "GOMODCACHE=" + testutil.HostGoModCache(t)}
 	if out, err := cmd.CombinedOutput(); err != nil {
 		t.Fatalf("building soho: %v\n%s", err, out)
 	}
