@@ -5,6 +5,7 @@ package localdb
 import (
 	"context"
 	"database/sql"
+	"database/sql/driver"
 	"errors"
 	"fmt"
 	"io"
@@ -138,16 +139,14 @@ func Open(ctx context.Context, env platform.Env, version string) (*DB, error) {
 			return nil, err
 		}
 	}
-	sqlDB, err := sql.Open("sqlite", dsnFor(path, url.Values{
+	sqlDB := sql.OpenDB(writeConnector{dsnFor(path, url.Values{
 		"_busy_timeout": {"10000"},
 		"_synchronous":  {"NORMAL"},
 		"_foreign_keys": {"on"},
 		"_journal_mode": {"WAL"},
 		"_txlock":       {"immediate"},
-	}))
-	if err != nil {
-		return nil, classifyErr(path, "cannot open the database", err)
-	}
+		"_pragma":       {"journal_size_limit(1048576)"},
+	})})
 	sqlDB.SetMaxOpenConns(1)
 	if err := pingAndMigrate(ctx, sqlDB, path, version); err != nil {
 		_ = sqlDB.Close()
@@ -158,6 +157,30 @@ func Open(ctx context.Context, env platform.Env, version string) (*DB, error) {
 		return nil, err
 	}
 	return &DB{sqlDB: sqlDB, path: path}, nil
+}
+
+// writeConnector opens the connections of Open. They leave the -wal, empty,
+// and the -shm in place when they close. SQLite would delete both, and a
+// reader that arrives at that moment would create them again.
+type writeConnector struct{ dsn string }
+
+func (c writeConnector) Driver() driver.Driver { return &sqlite.Driver{} }
+
+func (c writeConnector) Connect(context.Context) (driver.Conn, error) {
+	conn, err := c.Driver().Open(c.dsn)
+	if err != nil {
+		return nil, err
+	}
+	control, ok := conn.(sqlite.FileControl)
+	if !ok {
+		_ = conn.Close()
+		return nil, errors.New("the SQLite driver has no file control")
+	}
+	if _, err := control.FileControlPersistWAL("main", 1); err != nil {
+		_ = conn.Close()
+		return nil, err
+	}
+	return conn, nil
 }
 
 // Read opens the database read-only, checks its identity in one read
@@ -195,9 +218,10 @@ func Read(ctx context.Context, env platform.Env, fn func(context.Context, *sql.T
 //     would create the -shm, so read gets a private temporary copy.
 //
 // In the first and the last case a write of another process during the call
-// spoils the result, and the call runs again. One window stays open: when
-// the last writer closes between this check and the open with mode=ro,
-// SQLite can leave an empty -wal and -shm, which the next open uses again.
+// spoils the result, and the call runs again. In the second one nothing is
+// created because soho never deletes the two files (writeConnector). Only
+// a file of another program, which that program closes between this check
+// and the open, can get them back, empty.
 func stableRead(ctx context.Context, path string, runs int, pause time.Duration, read func(file string, immutable bool) error) error {
 	for run := 0; run < runs; run++ {
 		if run > 0 && pause > 0 {
@@ -207,45 +231,41 @@ func stableRead(ctx context.Context, path string, runs int, pause time.Duration,
 			case <-time.After(pause):
 			}
 		}
-		before := fileStamps(path)
+		before, hasSHM := stampFiles(path)
 		var err error
 		switch {
-		case before[1].size == 0:
+		case before.walSize == 0:
 			err = read(path, true)
-		case before[2].present:
+		case hasSHM:
 			return read(path, false)
 		default:
 			err = readCopy(path, read)
 		}
-		if fileStamps(path) == before {
+		if after, _ := stampFiles(path); after == before {
 			return err
 		}
 	}
 	return fmt.Errorf("%w: %s: another process kept writing during the read; run soho again", ErrBusy, path)
 }
 
-// fileStamp tells whether a file changed between two looks at it.
-type fileStamp struct {
-	present bool
-	size    int64
-	mtime   int64
+// fileStamps tells whether committed data changed between two looks. An
+// empty -wal has none, so it counts like an absent one.
+type fileStamps struct {
+	size, mtime       int64
+	walSize, walMtime int64
 }
 
-// fileStamps looks at the main file, its -wal and its -shm, in that order.
-// Of the -shm only the presence counts: readers write to it.
-func fileStamps(path string) [3]fileStamp {
-	var stamps [3]fileStamp
-	for i, suffix := range []string{"", "-wal", "-shm"} {
-		info, err := os.Lstat(path + suffix)
-		if err != nil {
-			continue
-		}
-		stamps[i].present = true
-		if suffix != "-shm" {
-			stamps[i].size, stamps[i].mtime = info.Size(), info.ModTime().UnixNano()
-		}
+// stampFiles looks at the main file and its -wal, and tells whether the
+// -shm exists.
+func stampFiles(path string) (stamps fileStamps, hasSHM bool) {
+	if info, err := os.Lstat(path); err == nil {
+		stamps.size, stamps.mtime = info.Size(), info.ModTime().UnixNano()
 	}
-	return stamps
+	if info, err := os.Lstat(path + "-wal"); err == nil && info.Size() > 0 {
+		stamps.walSize, stamps.walMtime = info.Size(), info.ModTime().UnixNano()
+	}
+	_, err := os.Lstat(path + "-shm")
+	return stamps, err == nil
 }
 
 // readCopy calls read with a copy of the main file and its -wal in a new

@@ -1324,8 +1324,8 @@ func TestReadPendingWAL(t *testing.T) {
 	}
 }
 
-// A second process that writes and closes during every run leaves no -wal
-// behind: Read must give up with ErrBusy, never open a file it would create.
+// A second process that writes and closes during every run spoils every run:
+// Read must give up with ErrBusy.
 func TestReadGivesUpWhenFileKeepsChanging(t *testing.T) {
 	env := testEnv(t)
 	db := openEnv(t, env)
@@ -1338,7 +1338,6 @@ func TestReadGivesUpWhenFileKeepsChanging(t *testing.T) {
 	if err := db.Close(); err != nil {
 		t.Fatal(err)
 	}
-	path, _ := Path(env)
 	runs := 0
 	err := Read(context.Background(), env, func(context.Context, *sql.Tx) error {
 		runs++
@@ -1356,11 +1355,6 @@ func TestReadGivesUpWhenFileKeepsChanging(t *testing.T) {
 	})
 	if !errors.Is(err, ErrBusy) || runs != 3 {
 		t.Fatalf("Read = %v after %d runs, want ErrBusy after 3", err, runs)
-	}
-	for _, suffix := range []string{"-wal", "-shm"} {
-		if _, err := os.Lstat(path + suffix); !errors.Is(err, os.ErrNotExist) {
-			t.Fatalf("Read left %s: %v", suffix, err)
-		}
 	}
 }
 
@@ -1473,5 +1467,56 @@ func TestOpenForeignWALWithoutSHMCreatesNothing(t *testing.T) {
 	}
 	if after := folderState(t, filepath.Dir(path)); after != before {
 		t.Fatalf("Open changed the folder of a foreign database:\nbefore %.200s\nafter %.200s", before, after)
+	}
+}
+
+// Close leaves an empty -wal and the -shm. Without them, a read that meets a
+// closing writer would create them again.
+func TestCloseKeepsSidecars(t *testing.T) {
+	env := testEnv(t)
+	db := openEnv(t, env)
+	if err := db.Tx(context.Background(), func(tx *sql.Tx) error {
+		_, err := tx.Exec("CREATE TABLE rows (id INTEGER PRIMARY KEY)")
+		return err
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := db.Close(); err != nil {
+		t.Fatal(err)
+	}
+	path, _ := Path(env)
+	if info, err := os.Lstat(path + "-wal"); err != nil || info.Size() != 0 {
+		t.Fatalf("-wal after Close = %v, %v, want an empty file", info, err)
+	}
+	if _, err := os.Lstat(path + "-shm"); err != nil {
+		t.Fatalf("-shm after Close: %v, want it kept", err)
+	}
+}
+
+// Another connection that opens and closes without a commit changes no
+// data: one run of fn is enough.
+func TestReadIgnoresOpenAndCloseWithoutCommit(t *testing.T) {
+	env := testEnv(t)
+	path := func() string { p, _ := Path(env); return p }()
+	_ = openEnv(t, env).Close()
+	for _, persist := range []bool{true, false} {
+		if !persist {
+			for _, suffix := range []string{"-wal", "-shm"} {
+				if err := os.Remove(path + suffix); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+		runs := 0
+		if err := Read(context.Background(), env, func(context.Context, *sql.Tx) error {
+			runs++
+			w, err := Open(context.Background(), env, "test")
+			if err != nil {
+				return err
+			}
+			return w.Close()
+		}); err != nil || runs != 1 {
+			t.Fatalf("Read = %v after %d runs (sidecars at the start: %v), want one good run", err, runs, persist)
+		}
 	}
 }
