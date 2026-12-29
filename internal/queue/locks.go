@@ -59,6 +59,12 @@ type EnqueueSpec struct {
 	// run; 0 means undeclared.
 	MemoryBytes int64
 	Cores       float64
+	// WeightMemoryBytes and WeightCores are the weight the caller
+	// computed for this job (Weight over its record and its
+	// declaration); 0 means the ticket records no weight and
+	// counts as the default weight.
+	WeightMemoryBytes int64
+	WeightCores       float64
 }
 
 // ResolveIdentity returns the repository (common Git folder) and the
@@ -245,36 +251,47 @@ func holderLabel(h Holder) string {
 	return "-"
 }
 
-// evaluateGrant scans ordered waiters against the busy holders and the
-// number of free slots, applying the passing rules. It returns the
-// index of the first waiter that could start now (or -1), and for
-// every waiter that cannot start, the waiting-for reasons. A blocked
-// waiter still claims what it asks for: later waiters needing the
-// same lock, repository or worktree are held back by the claim. A
-// waiting --alone job at the head holds back every later waiter;
-// behind the head it holds back nobody. Grantable waiters behind the
-// first grantable one are reported as waiting for the earlier job.
-func evaluateGrant(ordered []Ticket, holders []Holder, freeCount int) (int, map[int][]string) {
+// grantContext carries what one grant round decides with: the
+// slot limit (0 = no limit), whether the scan found no free slot
+// descriptor, the capacity (nil when no dimension is known), the
+// start gap, the pressure maximum that bounds bypass, and the
+// check-3 decision (nil for status, which leaves check 3 out).
+type grantContext struct {
+	now          time.Time
+	limit        int
+	noFreeSlot   bool
+	cap          *capacity
+	gap          time.Duration
+	pressureWait time.Duration
+	fit3         func(w Ticket, committedCores float64) (bool, string)
+}
+
+// evaluateGrant scans ordered waiters against the held holders,
+// applying the passing rules. It returns the index of the first
+// waiter that could start now (or -1), and for every waiter that
+// cannot start, the waiting-for reasons. A blocked waiter still
+// claims what it asks for: later waiters needing the same lock,
+// repository or worktree are held back by the claim. A waiting
+// --alone job at the head holds back every later waiter; behind
+// the head it holds back nobody. Grantable waiters behind the
+// first grantable one are reported as waiting for the earlier
+// job. A waiter that does not fit lets later waiters that fit go
+// in front of it until it has waited the pressure maximum since
+// its arrival (0: nobody goes in front); from then on nobody
+// behind it starts. With the limit reached, the waiting line
+// names the slot and the lock, repository or worktree that also
+// holds the job back.
+func evaluateGrant(ordered []Ticket, holders []Holder, ctx grantContext) (int, map[int][]string) {
 	reasons := map[int][]string{}
-	if freeCount <= 0 {
-		// No slot is free: the slot itself holds every waiter back,
-		// whatever else it asks for.
-		held := holdersHeld(holders)
-		var why []string
-		if len(held) > 0 {
-			why = []string{`waiting for slot, held by "` + sanitizeForLine(holderLabel(held[0])) + `"` + sinceSuffix(held[0].Since)}
-		} else {
-			why = []string{"waiting for a free slot"}
-		}
-		for i := range ordered {
-			reasons[i] = why
-		}
-		return -1, reasons
-	}
+	heldHolders := holdersHeld(holders)
+	heldCount := len(heldHolders)
+	anyFitCheck := ctx.cap != nil && (ctx.cap.MemoryOK || ctx.cap.CoresOK)
 	firstGrantable := -1
 	granted := 0
+	var grantedTickets []Ticket
 	headAlone := len(ordered) > 0 && ordered[0].Alone
-	heldHolders := holdersHeld(holders)
+	agedFitBlocker := -1
+	now := ctx.now
 	for i, w := range ordered {
 		var why []string
 		add := func(s string) {
@@ -318,22 +335,59 @@ func evaluateGrant(ordered []Ticket, holders []Holder, freeCount int) (int, map[
 				add(`waiting for worktree, held by earlier waiter "` + sanitizeForLine(earlier.Label) + `"`)
 			}
 		}
-		if w.Alone && (len(heldHolders) > 0 || granted > 0) {
+		if w.Alone && (heldCount > 0 || granted > 0) {
 			add(`waiting for alone job to have every slot free`)
 		}
-		if len(why) == 0 && granted >= freeCount {
-			if len(heldHolders) > 0 {
+		if agedFitBlocker >= 0 {
+			add(`waiting for earlier job "` + sanitizeForLine(ordered[agedFitBlocker].Label) + `"`)
+		}
+		if slotBlocked := ctx.noFreeSlot || (ctx.limit > 0 && heldCount+granted >= ctx.limit); slotBlocked {
+			if heldCount > 0 {
 				h := heldHolders[0]
 				add(`waiting for slot, held by "` + sanitizeForLine(holderLabel(h)) + `"` + sinceSuffix(h.Since))
-			} else if firstGrantable >= 0 {
-				add(`waiting for earlier job "` + sanitizeForLine(ordered[firstGrantable].Label) + `"`)
 			} else {
 				add(`waiting for a free slot`)
+			}
+		}
+		// A waiter already held back by a claim, the slot limit or
+		// an aged fit-blocker has not passed every other check: the
+		// fit checks do not run for it, and it is not a fit-only
+		// blocker.
+		otherReasons := len(why) > 0
+		fitFailed := false
+		// Fit checks run only while a job is running or would be
+		// granted beside this one: with nobody running a job
+		// starts whatever its weight.
+		if !otherReasons && heldCount+granted > 0 && anyFitCheck {
+			if ok, reason := checkSums(w, heldHolders, grantedTickets, *ctx.cap); !ok {
+				add(reason)
+				fitFailed = true
+			} else if ctx.fit3 != nil {
+				committedCores := 0.0
+				for _, h := range heldHolders {
+					_, co := ticketWeight(h.Ticket)
+					committedCores += co
+				}
+				for _, g := range grantedTickets {
+					_, co := ticketWeight(g)
+					committedCores += co
+				}
+				if ok, reason := ctx.fit3(w, committedCores); !ok {
+					add(reason)
+					fitFailed = true
+				}
+			}
+		}
+		if ctx.gap > 0 && heldCount > 0 && agedFitBlocker < 0 && len(why) == 0 {
+			if ok, reason := gapReason(heldHolders, now, ctx.gap); !ok {
+				add(reason)
+				otherReasons = true
 			}
 		}
 		grantable := len(why) == 0
 		if grantable {
 			granted++
+			grantedTickets = append(grantedTickets, w)
 			if firstGrantable < 0 {
 				firstGrantable = i
 			} else {
@@ -341,9 +395,27 @@ func evaluateGrant(ordered []Ticket, holders []Holder, freeCount int) (int, map[
 			}
 		} else {
 			reasons[i] = why
+			// A fit-only blocker past the pressure maximum holds
+			// back everyone behind it; with no maximum, nobody
+			// ever goes in front of a fit-blocked job.
+			if fitFailed && !otherReasons && agedFitBlocker < 0 &&
+				(ctx.pressureWait == 0 || !now.Before(w.Arrival.Add(ctx.pressureWait))) {
+				agedFitBlocker = i
+			}
 		}
 	}
 	return firstGrantable, reasons
+}
+
+// freeHolders counts the unheld holders of a snapshot.
+func freeHolders(holders []Holder) int {
+	n := 0
+	for _, h := range holders {
+		if !h.Held {
+			n++
+		}
+	}
+	return n
 }
 
 func holdersHeld(holders []Holder) []Holder {

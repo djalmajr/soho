@@ -31,6 +31,54 @@ func TestMachineLinuxLoadAndMemoryPercent(t *testing.T) {
 	if snap.Machine.Memory != "unknown" {
 		t.Fatalf("memory=%q, want unknown on Linux", snap.Machine.Memory)
 	}
+	// The raw totals the fit checks need come from the same meminfo:
+	// MemTotal 16384000 kB and MemAvailable 8192000 kB.
+	if snap.Machine.MemoryTotalBytes == nil || *snap.Machine.MemoryTotalBytes != 16384000*1024 {
+		t.Fatalf("memory_total_bytes=%v, want %d", snap.Machine.MemoryTotalBytes, 16384000*1024)
+	}
+	if snap.Machine.MemoryAvailableBytes == nil || *snap.Machine.MemoryAvailableBytes != 8192000*1024 {
+		t.Fatalf("memory_available_bytes=%v, want %d", snap.Machine.MemoryAvailableBytes, 8192000*1024)
+	}
+}
+
+// TestMachineDarwinTotals: hw.memsize with kern.memorystatus_level
+// (a percentage of the memory available) gives both totals; a
+// missing or out-of-range value leaves both null.
+func TestMachineDarwinTotals(t *testing.T) {
+	memSize := make([]byte, 8)
+	binary.LittleEndian.PutUint64(memSize, 64<<30)
+	level := make([]byte, 4)
+	binary.LittleEndian.PutUint32(level, 25)
+	snap := FromSources(Sources{MemSizeRaw: memSize, HasMemSize: true, MemoryLevelRaw: level, HasMemoryLevel: true, CPUs: 8, HasCPUs: true}, fixtureNow(), "darwin")
+	if snap.Machine.MemoryTotalBytes == nil || *snap.Machine.MemoryTotalBytes != 64<<30 {
+		t.Fatalf("memory_total_bytes=%v, want %d", snap.Machine.MemoryTotalBytes, 64<<30)
+	}
+	if snap.Machine.MemoryAvailableBytes == nil || *snap.Machine.MemoryAvailableBytes != 16<<30 {
+		t.Fatalf("memory_available_bytes=%v, want %d (25%% of 64 GiB)", snap.Machine.MemoryAvailableBytes, 16<<30)
+	}
+	// The kernel's hw.memsize buffer is variable length: a 7-byte
+	// form of the same 64 GiB reads the same.
+	snap = FromSources(Sources{MemSizeRaw: []byte{0, 0, 0, 0, 0x10, 0, 0}, HasMemSize: true, MemoryLevelRaw: level, HasMemoryLevel: true, CPUs: 8, HasCPUs: true}, fixtureNow(), "darwin")
+	if snap.Machine.MemoryTotalBytes == nil || *snap.Machine.MemoryTotalBytes != 64<<30 {
+		t.Fatalf("seven-byte memory_total_bytes=%v, want %d", snap.Machine.MemoryTotalBytes, 64<<30)
+	}
+	for _, tc := range []struct {
+		name string
+		src  Sources
+	}{
+		{"level missing", Sources{MemSizeRaw: memSize, HasMemSize: true}},
+		{"size missing", Sources{MemoryLevelRaw: level, HasMemoryLevel: true}},
+		{"level over 100", Sources{MemSizeRaw: memSize, HasMemSize: true, MemoryLevelRaw: func() []byte { b := make([]byte, 4); binary.LittleEndian.PutUint32(b, 101); return b }(), HasMemoryLevel: true}},
+		{"size zero", Sources{MemSizeRaw: make([]byte, 8), HasMemSize: true, MemoryLevelRaw: level, HasMemoryLevel: true}},
+		{"size empty", Sources{MemSizeRaw: nil, HasMemSize: true, MemoryLevelRaw: level, HasMemoryLevel: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			snap := FromSources(tc.src, fixtureNow(), "darwin")
+			if snap.Machine.MemoryTotalBytes != nil || snap.Machine.MemoryAvailableBytes != nil {
+				t.Fatalf("totals=%v/%v, want both null", snap.Machine.MemoryTotalBytes, snap.Machine.MemoryAvailableBytes)
+			}
+		})
+	}
 }
 
 func TestMachineLoadAvgTextVariants(t *testing.T) {

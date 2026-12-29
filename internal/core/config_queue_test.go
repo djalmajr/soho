@@ -27,7 +27,7 @@ func TestQueueNiceKnownAndValidated(t *testing.T) {
 }
 
 func TestQueueMachineKeysKnownAndValidated(t *testing.T) {
-	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes", "queue_nice"} {
+	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes", "queue_nice", "queue_reserve_percent", "queue_start_gap_seconds"} {
 		if !ConfigKeyOk(key) {
 			t.Fatalf("ConfigKeyOk(%q) = false, want a known machine key", key)
 		}
@@ -46,13 +46,15 @@ func TestQueueMachineKeysKnownAndValidated(t *testing.T) {
 	}
 	valid := map[string][]string{
 		"queue_dir":                   {"", absolute, "~/queue", "~", `~\queue`},
-		"queue_slots":                 {"1", "2", "16"},
+		"queue_slots":                 {"0", "1", "2", "16"},
 		"queue_aging_minutes":         {"0", "1", "60", "1440"},
 		"queue_max_hold_minutes":      {"0", "1", "60", "1440"},
 		"queue_max_load_per_core":     {"0", "1", "1.5", ".5", "100"},
 		"queue_min_memory_percent":    {"0", "1", "10", "90"},
 		"queue_pressure_wait_minutes": {"0", "1", "5", "1440"},
 		"queue_nice":                  {"0", "1", "10", "19"},
+		"queue_reserve_percent":       {"0", "1", "20", "90"},
+		"queue_start_gap_seconds":     {"0", "1", "30", "600"},
 	}
 	for key, values := range valid {
 		for _, v := range values {
@@ -63,13 +65,15 @@ func TestQueueMachineKeysKnownAndValidated(t *testing.T) {
 	}
 	invalid := map[string][]string{
 		"queue_dir":                   {"relative/path", "queue", "./queue"},
-		"queue_slots":                 {"", "0", "-1", "1.5", "two"},
+		"queue_slots":                 {"", "-1", "1.5", "two"},
 		"queue_aging_minutes":         {"", "-1", "1.5", "soon"},
 		"queue_max_hold_minutes":      {"", "-1", "1441", "1.5"},
 		"queue_max_load_per_core":     {"", "-1", "1,5", "nan", "inf", "+Inf", "999999999999999999999", "101"},
 		"queue_min_memory_percent":    {"", "-1", "91", "1.5", "soon"},
 		"queue_pressure_wait_minutes": {"", "-1", "1441", "1.5"},
 		"queue_nice":                  {"", "-1", "20", "1.5"},
+		"queue_reserve_percent":       {"", "-1", "91", "1.5", "soon"},
+		"queue_start_gap_seconds":     {"", "-1", "601", "1.5", "soon"},
 	}
 	for key, values := range invalid {
 		for _, v := range values {

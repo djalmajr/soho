@@ -28,11 +28,18 @@ type Snapshot struct {
 // "unknown" where no level exists; on Linux MemoryAvailablePercent
 // (MemAvailable as a percent of MemTotal) carries the memory input
 // instead. Unknown values are null, never zero.
+//
+// MemoryTotalBytes and MemoryAvailableBytes carry the raw memory
+// totals the queue's fit checks need: MemTotal and MemAvailable on
+// Linux, and hw.memsize with kern.memorystatus_level (a percentage
+// of the memory available) on macOS. Swap never counts.
 type Machine struct {
 	LoadOneMinute          *float64 `json:"load_one_minute"`
 	CPUs                   *int     `json:"cpus"`
 	Memory                 string   `json:"memory"`
 	MemoryAvailablePercent *float64 `json:"memory_available_percent"`
+	MemoryTotalBytes       *int64   `json:"memory_total_bytes"`
+	MemoryAvailableBytes   *int64   `json:"memory_available_bytes"`
 }
 
 // Memory holds /proc/meminfo's MemAvailable and MemTotal, in bytes.
@@ -121,6 +128,17 @@ func FromSources(sources Sources, now time.Time, goos string) Snapshot {
 			snap.Machine.Memory = level
 		}
 	}
+	// macOS totals: hw.memsize with kern.memorystatus_level, a
+	// percentage of the memory available. A level outside 0 to 100
+	// or a non-positive size leaves both totals unknown.
+	if sources.HasMemSize && len(sources.MemSizeRaw) > 0 && sources.HasMemoryLevel && len(sources.MemoryLevelRaw) > 0 {
+		if total, ok := parseMemSizeRaw(sources.MemSizeRaw); ok {
+			if level, ok := parseMemoryLevelRaw(sources.MemoryLevelRaw); ok && level >= 0 && level <= 100 {
+				snap.Machine.MemoryTotalBytes = int64Ptr(total)
+				snap.Machine.MemoryAvailableBytes = int64Ptr(total * int64(level) / 100)
+			}
+		}
+	}
 	if goos != "linux" {
 		return snap
 	}
@@ -129,9 +147,11 @@ func FromSources(sources Sources, now time.Time, goos string) Snapshot {
 		fields := parseKBFields(text, meminfoKeys...)
 		if total, ok := fields["MemTotal"]; ok {
 			snap.Memory.TotalBytes = int64Ptr(total * 1024)
+			snap.Machine.MemoryTotalBytes = int64Ptr(total * 1024)
 		}
 		if available, ok := fields["MemAvailable"]; ok {
 			snap.Memory.AvailableBytes = int64Ptr(available * 1024)
+			snap.Machine.MemoryAvailableBytes = int64Ptr(available * 1024)
 		}
 		if total, haveTotal := fields["MemTotal"]; haveTotal && total > 0 {
 			if available, haveAvail := fields["MemAvailable"]; haveAvail {

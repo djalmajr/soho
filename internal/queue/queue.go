@@ -56,7 +56,7 @@ var ErrUnsupported = errors.New("queue is not supported on this platform")
 // Options configures queue operations.
 type Options struct {
 	Dir      string
-	Slots    int           // < 1 is treated as 1
+	Slots    int           // 0 = no limit; < 0 is treated as 0
 	Aging    time.Duration // <= 0 disables aging
 	MaxHold  time.Duration // <= 0 records no max hold
 	Env      platform.Env
@@ -70,9 +70,19 @@ type Options struct {
 	MaxLoadPerCore   float64
 	MinMemoryPercent int
 	PressureWait     time.Duration
+	// ReservePercent is the part of the memory and of the cores
+	// that stays free for the sessions (0 to 90; the configured
+	// default is 20): a job fits only inside what is left.
+	ReservePercent int
+	// StartGap is the minimum time between two starts while a job
+	// runs (queue_start_gap_seconds; the configured default is 30s).
+	StartGap time.Duration
 	// MachineReader supplies the machine reading; nil reads the real
 	// host through hostpressure. Tests inject a fake.
 	MachineReader func() hostpressure.Machine
+	// ProcReader supplies the process-table reading check 3 uses;
+	// nil reads the real host. Tests inject a fake.
+	ProcReader procReader
 }
 
 // Ticket is one waiter's place in the queue.
@@ -93,6 +103,12 @@ type Ticket struct {
 	// and --cores) for this run; 0 means undeclared.
 	MemoryBytes int64
 	Cores       float64
+	// WeightMemoryBytes and WeightCores are the weight the caller
+	// computed for this job (Weight over its record and its
+	// declaration); 0 means no weight recorded, and the ticket
+	// then counts as the default weight.
+	WeightMemoryBytes int64
+	WeightCores       float64
 
 	dir string
 }
@@ -169,6 +185,11 @@ type ticketJSON struct {
 	// them reads as undeclared, and an older reader ignores them.
 	MemoryBytes int64   `json:"memory_bytes,omitempty"`
 	Cores       float64 `json:"cores,omitempty"`
+	// WeightMemoryBytes and WeightCores are new fields: an older
+	// record without them reads with no weight (the default), and
+	// an older reader ignores them.
+	WeightMemoryBytes int64   `json:"weight_memory_bytes,omitempty"`
+	WeightCores       float64 `json:"weight_cores,omitempty"`
 }
 
 type holderJSON struct {
@@ -180,21 +201,23 @@ type holderJSON struct {
 
 func (t ticketJSON) toTicket(name, dir string) Ticket {
 	return Ticket{
-		Name:        name,
-		Priority:    t.Priority,
-		Arrival:     time.Unix(0, t.ArrivalNS).UTC(),
-		PID:         t.PID,
-		Identity:    t.Identity,
-		Label:       t.Label,
-		Project:     t.Project,
-		Locks:       sanitizeLocks(t.Locks),
-		Alone:       t.Alone,
-		Parallel:    t.Parallel,
-		Repo:        t.Repo,
-		Worktree:    t.Worktree,
-		MemoryBytes: t.MemoryBytes,
-		Cores:       t.Cores,
-		dir:         dir,
+		Name:              name,
+		Priority:          t.Priority,
+		Arrival:           time.Unix(0, t.ArrivalNS).UTC(),
+		PID:               t.PID,
+		Identity:          t.Identity,
+		Label:             t.Label,
+		Project:           t.Project,
+		Locks:             sanitizeLocks(t.Locks),
+		Alone:             t.Alone,
+		Parallel:          t.Parallel,
+		Repo:              t.Repo,
+		Worktree:          t.Worktree,
+		MemoryBytes:       t.MemoryBytes,
+		Cores:             t.Cores,
+		WeightMemoryBytes: t.WeightMemoryBytes,
+		WeightCores:       t.WeightCores,
+		dir:               dir,
 	}
 }
 
@@ -213,19 +236,21 @@ func sanitizeLocks(locks []string) []string {
 
 func ticketFromTicket(t Ticket) ticketJSON {
 	return ticketJSON{
-		Priority:    t.Priority,
-		ArrivalNS:   t.Arrival.UnixNano(),
-		PID:         t.PID,
-		Identity:    t.Identity,
-		Label:       t.Label,
-		Project:     t.Project,
-		Locks:       append([]string(nil), t.Locks...),
-		Alone:       t.Alone,
-		Parallel:    t.Parallel,
-		Repo:        t.Repo,
-		Worktree:    t.Worktree,
-		MemoryBytes: t.MemoryBytes,
-		Cores:       t.Cores,
+		Priority:          t.Priority,
+		ArrivalNS:         t.Arrival.UnixNano(),
+		PID:               t.PID,
+		Identity:          t.Identity,
+		Label:             t.Label,
+		Project:           t.Project,
+		Locks:             append([]string(nil), t.Locks...),
+		Alone:             t.Alone,
+		Parallel:          t.Parallel,
+		Repo:              t.Repo,
+		Worktree:          t.Worktree,
+		MemoryBytes:       t.MemoryBytes,
+		Cores:             t.Cores,
+		WeightMemoryBytes: t.WeightMemoryBytes,
+		WeightCores:       t.WeightCores,
 	}
 }
 
@@ -272,7 +297,10 @@ type resolvedOptions struct {
 	maxLoadPerCore   float64
 	minMemoryPercent int
 	pressureWait     time.Duration
+	reservePercent   int
+	startGap         time.Duration
 	machineReader    func() hostpressure.Machine
+	procReader       procReader
 }
 
 func (o Options) resolve() (resolvedOptions, error) {
@@ -285,8 +313,8 @@ func (o Options) resolve() (resolvedOptions, error) {
 		dir = d
 	}
 	slots := o.Slots
-	if slots < 1 {
-		slots = 1
+	if slots < 0 {
+		slots = 0
 	}
 	now := o.Now
 	if now == nil {
@@ -300,6 +328,17 @@ func (o Options) resolve() (resolvedOptions, error) {
 			return id, liveness
 		}
 	}
+	reserve := o.ReservePercent
+	if reserve < 0 {
+		reserve = 0
+	}
+	if reserve > 90 {
+		reserve = 90
+	}
+	proc := o.ProcReader
+	if proc == nil {
+		proc = defaultProcReader()
+	}
 	return resolvedOptions{
 		dir:              dir,
 		slots:            slots,
@@ -311,7 +350,10 @@ func (o Options) resolve() (resolvedOptions, error) {
 		maxLoadPerCore:   o.MaxLoadPerCore,
 		minMemoryPercent: o.MinMemoryPercent,
 		pressureWait:     o.PressureWait,
+		reservePercent:   reserve,
+		startGap:         o.StartGap,
 		machineReader:    o.MachineReader,
+		procReader:       proc,
 	}, nil
 }
 

@@ -104,10 +104,10 @@ func TestQueueMachineKeys(t *testing.T) {
 	}
 
 	// Invalid user values exit 2 naming the key.
-	writeConfigFile(t, userFile, "queue_slots=0\n")
+	writeConfigFile(t, userFile, "queue_slots=-1\n")
 	code, _, errOut := runIn(t, []string{"queue", "run", "--", "true"}, env, cwd)
 	if code != 2 || !strings.Contains(errOut, "queue_slots") {
-		t.Fatalf("queue run with queue_slots=0 code=%d err=%q, want 2 naming queue_slots", code, errOut)
+		t.Fatalf("queue run with queue_slots=-1 code=%d err=%q, want 2 naming queue_slots", code, errOut)
 	}
 	writeConfigFile(t, userFile, "queue_dir=relative/queue\n")
 	code, _, errOut = runIn(t, []string{"queue", "run", "--", "true"}, env, cwd)
@@ -130,10 +130,12 @@ func TestQueueMachineKeys(t *testing.T) {
 		t.Fatal(err)
 	}
 	for key, want := range map[string]string{
-		"queue_dir":              "\n",
-		"queue_slots":            "1\n",
-		"queue_aging_minutes":    "60\n",
-		"queue_max_hold_minutes": "60\n",
+		"queue_dir":               "\n",
+		"queue_slots":             "0\n",
+		"queue_aging_minutes":     "60\n",
+		"queue_max_hold_minutes":  "60\n",
+		"queue_reserve_percent":   "20\n",
+		"queue_start_gap_seconds": "30\n",
 	} {
 		code, out, errOut := runIn(t, []string{"config", "get", key}, env, cwd)
 		if code != 0 || out != want || errOut != "" {
@@ -142,9 +144,13 @@ func TestQueueMachineKeys(t *testing.T) {
 	}
 
 	// config set refuses invalid values and accepts valid ones.
-	code, _, errOut = runIn(t, []string{"config", "set", "queue_slots=0"}, env, cwd)
+	code, _, errOut = runIn(t, []string{"config", "set", "queue_slots=-1"}, env, cwd)
 	if code != 2 {
-		t.Fatalf("config set queue_slots=0 code=%d err=%q, want refusal at 2", code, errOut)
+		t.Fatalf("config set queue_slots=-1 code=%d err=%q, want refusal at 2", code, errOut)
+	}
+	code, _, errOut = runIn(t, []string{"config", "set", "queue_slots=0"}, env, cwd)
+	if code != 0 {
+		t.Fatalf("config set queue_slots=0 code=%d err=%q, want accepted", code, errOut)
 	}
 	code, _, errOut = runIn(t, []string{"config", "set", "queue_slots=3"}, env, cwd)
 	if code != 0 {

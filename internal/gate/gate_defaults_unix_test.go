@@ -445,6 +445,9 @@ func TestGateMachineDefaults(t *testing.T) {
 	if opts.MaxLoadPerCore != 2.5 || opts.MinMemoryPercent != 20 || opts.PressureWait != 3*time.Minute {
 		t.Fatalf("gate machine options=%+v", opts)
 	}
+	if opts.Slots != 0 || opts.ReservePercent != 20 || opts.StartGap != 30*time.Second {
+		t.Fatalf("gate defaults slots=%d reserve=%d gap=%s, want 0, 20, 30s", opts.Slots, opts.ReservePercent, opts.StartGap)
+	}
 	if err := os.WriteFile(config, []byte("queue_max_load_per_core=nan\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}

@@ -14,6 +14,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djalmajr/soho/internal/hostpressure"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/testutil"
 )
@@ -44,9 +45,30 @@ func mustNotAcquire(t *testing.T, o Options, tk *Ticket) {
 	}
 }
 
+// fitOptions is the Options of a lock test with a fake machine that
+// never holds a job back: 64 GiB of memory and 16 cores, all of it
+// available, and an empty process table. Lock, alone and parallel
+// rules are what these tests exercise; the machine is not.
+func fitOptions(qdir string, slots int) Options {
+	return Options{Dir: qdir, Slots: slots, Env: platform.EnvFromOS(),
+		MachineReader: func() hostpressure.Machine {
+			return hostpressure.Machine{
+				LoadOneMinute:        fp(0),
+				CPUs:                 ip(16),
+				Memory:               "normal",
+				MemoryTotalBytes:     ip64(64 << 30),
+				MemoryAvailableBytes: ip64(64 << 30),
+			}
+		},
+		ProcReader: func() ([]procInfo, error) { return nil, nil },
+	}
+}
+
+func ip64(v int64) *int64 { return &v }
+
 func TestLockSharedNameSerializes(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 3, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 3)
 	a := enqueueSpec(t, o, "A", EnqueueSpec{Locks: []string{"screen"}})
 	b := enqueueSpec(t, o, "B", EnqueueSpec{Locks: []string{"screen"}})
 	c := enqueueSpec(t, o, "C", EnqueueSpec{})
@@ -63,7 +85,7 @@ func TestLockSharedNameSerializes(t *testing.T) {
 
 func TestLockTwoNamesSharedOne(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 3, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 3)
 	a := enqueueSpec(t, o, "A", EnqueueSpec{Locks: []string{"a", "b"}})
 	b := enqueueSpec(t, o, "B", EnqueueSpec{Locks: []string{"b", "c"}})
 	ha := mustAcquire(t, o, a)
@@ -77,7 +99,7 @@ func TestLockTwoNamesSharedOne(t *testing.T) {
 
 func TestLockDuplicateInOneCall(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 1)
 	tk := enqueueSpec(t, o, "dup", EnqueueSpec{Locks: []string{"screen", "screen"}})
 	if len(tk.Locks) != 1 || tk.Locks[0] != "screen" {
 		t.Fatalf("dedupe locks = %v, want [screen]", tk.Locks)
@@ -131,7 +153,7 @@ func TestLockParseValidation(t *testing.T) {
 
 func TestAloneWaitsForAllSlots(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	h1 := mustAcquire(t, o, enqueueSpec(t, o, "H1", EnqueueSpec{}))
 	alone := enqueueSpec(t, o, "alone", EnqueueSpec{Alone: true})
 	mustNotAcquire(t, o, alone) // one slot still busy
@@ -144,7 +166,7 @@ func TestAloneWaitsForAllSlots(t *testing.T) {
 
 func TestAloneHeadBlocksAll(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	holder := mustAcquire(t, o, enqueueSpec(t, o, "holder", EnqueueSpec{}))
 	alone := enqueueSpec(t, o, "alone-first", EnqueueSpec{Alone: true})
 	later := enqueueSpec(t, o, "later", EnqueueSpec{})
@@ -161,7 +183,7 @@ func TestAloneHeadBlocksAll(t *testing.T) {
 
 func TestAloneBehindHeadPasses(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 3, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 3)
 	holder := mustAcquire(t, o, enqueueSpec(t, o, "holder", EnqueueSpec{Locks: []string{"screen"}}))
 	head := enqueueSpec(t, o, "head", EnqueueSpec{Locks: []string{"screen"}})
 	alone := enqueueSpec(t, o, "alone-second", EnqueueSpec{Alone: true})
@@ -183,7 +205,7 @@ func TestAloneBehindHeadPasses(t *testing.T) {
 
 func TestAloneHolderBlocksAll(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	h := mustAcquire(t, o, enqueueSpec(t, o, "alone-holder", EnqueueSpec{Alone: true}))
 	mustNotAcquire(t, o, enqueueSpec(t, o, "other", EnqueueSpec{}))
 	_ = h.Release()
@@ -191,7 +213,7 @@ func TestAloneHolderBlocksAll(t *testing.T) {
 
 func TestParallelSameRepoSerializesWithoutParallel(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	a := enqueueSpec(t, o, "A", EnqueueSpec{Repo: "/repo", Worktree: "/repo/wt-a"})
 	b := enqueueSpec(t, o, "B", EnqueueSpec{Repo: "/repo", Worktree: "/repo/wt-b"})
 	ha := mustAcquire(t, o, a)
@@ -203,7 +225,7 @@ func TestParallelSameRepoSerializesWithoutParallel(t *testing.T) {
 
 func TestParallelBothParallelDifferentWorktrees(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	a := enqueueSpec(t, o, "A", EnqueueSpec{Repo: "/repo", Worktree: "/repo/wt-a", Parallel: true})
 	b := enqueueSpec(t, o, "B", EnqueueSpec{Repo: "/repo", Worktree: "/repo/wt-b", Parallel: true})
 	ha := mustAcquire(t, o, a)
@@ -214,7 +236,7 @@ func TestParallelBothParallelDifferentWorktrees(t *testing.T) {
 
 func TestParallelOneParallelOnlyStillSerializes(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	a := enqueueSpec(t, o, "A", EnqueueSpec{Repo: "/repo", Worktree: "/repo/wt-a", Parallel: true})
 	b := enqueueSpec(t, o, "B", EnqueueSpec{Repo: "/repo", Worktree: "/repo/wt-b"})
 	ha := mustAcquire(t, o, a)
@@ -224,7 +246,7 @@ func TestParallelOneParallelOnlyStillSerializes(t *testing.T) {
 
 func TestParallelSameWorktreeNever(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	a := enqueueSpec(t, o, "A", EnqueueSpec{Repo: "/repo", Worktree: "/repo/wt", Parallel: true})
 	b := enqueueSpec(t, o, "B", EnqueueSpec{Repo: "/repo", Worktree: "/repo/wt", Parallel: true})
 	ha := mustAcquire(t, o, a)
@@ -234,7 +256,7 @@ func TestParallelSameWorktreeNever(t *testing.T) {
 
 func TestPassHeldBackDoesNotBlockUnrelated(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 3, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 3)
 	h := mustAcquire(t, o, enqueueSpec(t, o, "holder", EnqueueSpec{Locks: []string{"screen"}}))
 	blocked := enqueueSpec(t, o, "blocked", EnqueueSpec{Locks: []string{"screen"}})
 	free := enqueueSpec(t, o, "free", EnqueueSpec{})
@@ -248,7 +270,7 @@ func TestPassHeldBackDoesNotBlockUnrelated(t *testing.T) {
 
 func TestPassTakenClaimBlocksLater(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 3, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 3)
 	h := mustAcquire(t, o, enqueueSpec(t, o, "holder", EnqueueSpec{Locks: []string{"screen"}}))
 	blocked := enqueueSpec(t, o, "blocked", EnqueueSpec{Locks: []string{"screen"}})
 	second := enqueueSpec(t, o, "second", EnqueueSpec{Locks: []string{"screen"}})
@@ -262,7 +284,7 @@ func TestPassTakenClaimBlocksLater(t *testing.T) {
 
 func TestPassChainTakenClaims(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 3, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 3)
 	h := mustAcquire(t, o, enqueueSpec(t, o, "holder-a", EnqueueSpec{Locks: []string{"a"}}))
 	w1 := enqueueSpec(t, o, "w-ab", EnqueueSpec{Locks: []string{"a", "b"}})
 	w2 := enqueueSpec(t, o, "w-bc", EnqueueSpec{Locks: []string{"b", "c"}})
@@ -282,7 +304,7 @@ func TestPassChainTakenClaims(t *testing.T) {
 
 func TestPassTakenLockFromBlockedRepoWaiter(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	// Holder of repository R1; A is blocked by that repository and
 	// asks for lock x; B asks only for lock x from another
 	// repository. B must be held back by A's taken claim, not by
@@ -302,7 +324,7 @@ func TestPassTakenLockFromBlockedRepoWaiter(t *testing.T) {
 
 func TestPassHeldBackJobHoldsBackNothingElse(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	h := mustAcquire(t, o, enqueueSpec(t, o, "holder", EnqueueSpec{Locks: []string{"screen"}}))
 	blocked := enqueueSpec(t, o, "blocked", EnqueueSpec{Locks: []string{"screen"}})
 	other := enqueueSpec(t, o, "other", EnqueueSpec{Locks: []string{"device"}})
@@ -316,7 +338,7 @@ func TestPassHeldBackJobHoldsBackNothingElse(t *testing.T) {
 
 func TestLockLeavesWithSlotAfterRecordRemoval(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	h := mustAcquire(t, o, enqueueSpec(t, o, "holder", EnqueueSpec{Locks: []string{"screen"}}))
 	// Supervisor exits normally: record removed, lock file meta kept.
 	if err := os.Remove(slotRecordPath(qdir, h.Slot)); err != nil {
@@ -347,7 +369,7 @@ func TestLockLeavesWithSlotAfterRecordRemoval(t *testing.T) {
 
 func TestLockOldRecordWithoutFields(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	// A holder with a lock, then an old-format ticket (no new fields).
 	h := mustAcquire(t, o, enqueueSpec(t, o, "holder", EnqueueSpec{Locks: []string{"screen"}}))
 	// Hand-write an old ticket JSON matching its file name.
@@ -367,7 +389,7 @@ func TestLockOldRecordWithoutFields(t *testing.T) {
 
 func TestLockNewRecordReadableByOldReader(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 1)
 	tk := enqueueSpec(t, o, "new", EnqueueSpec{Locks: []string{"screen"}, Alone: true, Parallel: true, Repo: "/repo", Worktree: "/wt"})
 	raw, err := os.ReadFile(filepath.Join(waitingDir(qdir), tk.Name))
 	if err != nil {
@@ -533,7 +555,7 @@ func TestIdentityCaseAndSymlinkOneFolder(t *testing.T) {
 	}
 	// A text (older-version) identity never matches a dev:ino one.
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	old := enqueueSpec(t, o, "old-text", EnqueueSpec{Repo: "/some/.git", Worktree: "/some"})
 	newID := enqueueSpec(t, o, "new-id", EnqueueSpec{Repo: repoReal, Worktree: wtReal})
 	h1 := mustAcquire(t, o, old)
@@ -561,7 +583,7 @@ func TestIdentityRemovedFolderKeepsIdentity(t *testing.T) {
 	// The enqueued identity survives removal: two tickets carrying
 	// the stored identity still conflict with each other.
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	a := enqueueSpec(t, o, "a", EnqueueSpec{Repo: repo, Worktree: wt})
 	b := enqueueSpec(t, o, "b", EnqueueSpec{Repo: repo, Worktree: wt})
 	ha := mustAcquire(t, o, a)
@@ -571,7 +593,7 @@ func TestIdentityRemovedFolderKeepsIdentity(t *testing.T) {
 
 func TestRetiredSlotStillBlocksLock(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o3 := Options{Dir: qdir, Slots: 3, Env: platform.EnvFromOS()}
+	o3 := fitOptions(qdir, 3)
 	h0 := mustAcquire(t, o3, enqueueSpec(t, o3, "slot0", EnqueueSpec{}))
 	h1 := mustAcquire(t, o3, enqueueSpec(t, o3, "slot1", EnqueueSpec{}))
 	screen := mustAcquire(t, o3, enqueueSpec(t, o3, "screen-holder", EnqueueSpec{Locks: []string{"screen"}}))
@@ -582,16 +604,15 @@ func TestRetiredSlotStillBlocksLock(t *testing.T) {
 	_ = h0.Release()
 	_ = h1.Release()
 	// Shrink: only slot 0 is configured now. The retired slot 2 is
-	// never granted, but its lock still blocks a screen waiter,
-	// and a job without the lock starts on slot 0.
-	o1 := Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}
+	// never granted, but its lock still blocks a screen waiter, and
+	// its held slot still counts toward the limit of 1: a job without
+	// the lock waits too, and starts on slot 0 only once the retired
+	// holder ends.
+	o1 := fitOptions(qdir, 1)
 	waiter := enqueueSpec(t, o1, "screen-waiter", EnqueueSpec{Locks: []string{"screen"}})
 	mustNotAcquire(t, o1, waiter)
-	plain := mustAcquire(t, o1, enqueueSpec(t, o1, "plain", EnqueueSpec{}))
-	if plain.Slot != 0 {
-		t.Fatalf("plain job slot = %d, want configured slot 0", plain.Slot)
-	}
-	_ = plain.Release()
+	plain := enqueueSpec(t, o1, "plain", EnqueueSpec{})
+	mustNotAcquire(t, o1, plain) // one held slot, limit 1
 	// Status with the shrunk count shows the retired holder.
 	var out, errBuf strings.Builder
 	if code := Status([]string{"status", "--json"}, RunConfig{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}, &out, &errBuf); code != 0 {
@@ -600,14 +621,24 @@ func TestRetiredSlotStillBlocksLock(t *testing.T) {
 	if !strings.Contains(out.String(), `"slot":2`) || !strings.Contains(out.String(), `"locks":["screen"]`) {
 		t.Fatalf("status after shrink = %s, want retired slot 2 holder with screen", out.String())
 	}
-	_ = screen.Release()
+	if err := screen.Release(); err != nil {
+		t.Fatal(err)
+	}
+	if err := waiter.Remove(); err != nil {
+		t.Fatal(err)
+	}
+	h := mustAcquire(t, o1, plain)
+	if h.Slot != 0 {
+		t.Fatalf("plain job slot = %d, want configured slot 0", h.Slot)
+	}
+	_ = h.Release()
 }
 
 // TestRetiredSlotFirstNumberAboveTheCount: the slot with the number of
 // queue_slots itself, the first one that no longer counts, still blocks.
 func TestRetiredSlotFirstNumberAboveTheCount(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o3 := Options{Dir: qdir, Slots: 3, Env: platform.EnvFromOS()}
+	o3 := fitOptions(qdir, 3)
 	h0 := mustAcquire(t, o3, enqueueSpec(t, o3, "slot0", EnqueueSpec{}))
 	h1 := mustAcquire(t, o3, enqueueSpec(t, o3, "slot1", EnqueueSpec{}))
 	screen := mustAcquire(t, o3, enqueueSpec(t, o3, "screen-holder", EnqueueSpec{Locks: []string{"screen"}}))
@@ -617,7 +648,7 @@ func TestRetiredSlotFirstNumberAboveTheCount(t *testing.T) {
 	_ = h0.Release()
 	_ = h1.Release()
 	cfg := RunConfig{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
-	o2 := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o2 := fitOptions(qdir, 2)
 	mustNotAcquire(t, o2, enqueueSpec(t, o2, "screen-waiter", EnqueueSpec{Locks: []string{"screen"}}))
 	var out, errBuf strings.Builder
 	if code := Status([]string{"status", "--json"}, cfg, &out, &errBuf); code != 0 {
@@ -713,7 +744,7 @@ func TestLockRunWaitingLineNamesLock(t *testing.T) {
 
 func TestLockStatusJSONAndText(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	// Holder and waiter with the same lock; waiter enqueued after holder.
 	h := mustAcquire(t, o, enqueueSpec(t, o, "web: e2e", EnqueueSpec{Locks: []string{"screen"}}))
 	defer func() { _ = h.Release() }()
@@ -756,10 +787,11 @@ func TestLockStatusJSONAndText(t *testing.T) {
 
 func TestRetiredSlotFileAboveLimitAndSymlink(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 1)
 	// A held lock file far above the configured count is shown
-	// while held and never granted, but does not block an
-	// unrelated job on slot 0.
+	// while held and never granted, and it counts toward the
+	// limit: with one held slot and a limit of 1, an unrelated
+	// job waits too, and starts on slot 0 once the file frees.
 	high := slotLockPath(qdir, 999)
 	f, err := os.OpenFile(high, os.O_RDWR|os.O_CREATE, 0o600)
 	if err != nil {
@@ -782,7 +814,12 @@ func TestRetiredSlotFileAboveLimitAndSymlink(t *testing.T) {
 	if !found {
 		t.Fatalf("holders = %+v, want held slot 999", snap.Holders)
 	}
-	h := mustAcquire(t, o, enqueueSpec(t, o, "plain", EnqueueSpec{}))
+	plain := enqueueSpec(t, o, "plain", EnqueueSpec{})
+	mustNotAcquire(t, o, plain) // one held slot, limit 1
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_UN); err != nil {
+		t.Fatal(err)
+	}
+	h := mustAcquire(t, o, plain)
 	if h.Slot != 0 {
 		t.Fatalf("plain slot = %d, want 0", h.Slot)
 	}
@@ -810,7 +847,11 @@ func TestRunWaitingLineSlotFullOldText(t *testing.T) {
 	holder := startQueueRun(t, p, qdir, 1,
 		append([]string{"run", "--label", "holder"}, append([]string{"--"}, payloadArgv("sleep", pidFile)...)...)...)
 	_ = waitFile(t, pidFile)
-	waiter := startQueueRun(t, p, qdir, 1,
+	// The waiter runs from a different project, so it conflicts
+	// with the holder on nothing: only the slot-full holder line
+	// names it, byte for byte.
+	other := projectDir(t)
+	waiter := startQueueRun(t, other, qdir, 1,
 		append([]string{"run", "--label", "waiter"}, append([]string{"--"}, payloadArgv("exit", "0")...)...)...)
 	_ = waitForWaiting(t, Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}, "waiter")
 	time.Sleep(400 * time.Millisecond)
@@ -839,7 +880,7 @@ func TestRunWaitingLineSlotFullOldText(t *testing.T) {
 
 func TestReadableRecordIgnoresStaleSlotMetaLocks(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 2, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 2)
 	first := mustAcquire(t, o, enqueueSpec(t, o, "first-screen", EnqueueSpec{Locks: []string{"screen"}}))
 	if err := first.Release(); err != nil { // lock-file meta keeps screen
 		t.Fatal(err)
@@ -874,7 +915,7 @@ func TestReadableRecordIgnoresStaleSlotMetaLocks(t *testing.T) {
 
 func TestRecordLockNamesRevalidated(t *testing.T) {
 	qdir, _ := queueDir(t)
-	o := Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}
+	o := fitOptions(qdir, 1)
 	now := time.Now().UTC()
 	if err := writeHolderRecord(qdir, 0, Ticket{
 		Priority: PriorityNormal, Arrival: now.Add(-time.Minute), PID: os.Getpid(),

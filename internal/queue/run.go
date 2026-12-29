@@ -30,10 +30,10 @@ var maxHoldWarnRepeat = 15 * time.Minute
 var maxHoldStopGrace = 10 * time.Second
 
 // RunConfig carries the resolved machine values for one `queue run`:
-// Dir empty selects DefaultDir, Slots < 1 is treated as 1 by Options,
-// Aging <= 0 disables aging, Env is the caller's environment (empty
-// selects the process environment), and Cwd empty selects the process
-// working directory. cli.go builds it from the user configuration file.
+// Dir empty selects DefaultDir, Slots 0 means no limit, Aging <= 0
+// disables aging, Env is the caller's environment (empty selects the
+// process environment), and Cwd empty selects the process working
+// directory. cli.go builds it from the user configuration file.
 type RunConfig struct {
 	Dir     string
 	Slots   int
@@ -51,12 +51,21 @@ type RunConfig struct {
 	MinMemoryPercent int
 	PressureWait     time.Duration
 	MachineReader    func() hostpressure.Machine
+	// ReservePercent is the part of the memory and of the cores
+	// that stays free for the sessions (0 to 90). StartGap is the
+	// minimum time between two starts while a job runs.
+	ReservePercent int
+	StartGap       time.Duration
+	// ProcReader supplies the process-table reading check 3 uses;
+	// nil reads the real host.
+	ProcReader procReader
 }
 
 func (c RunConfig) options() Options {
 	return Options{Dir: c.Dir, Slots: c.Slots, Aging: c.Aging, MaxHold: c.MaxHold, Env: c.env(),
 		MaxLoadPerCore: c.MaxLoadPerCore, MinMemoryPercent: c.MinMemoryPercent,
-		PressureWait: c.PressureWait, MachineReader: c.MachineReader}
+		PressureWait: c.PressureWait, MachineReader: c.MachineReader,
+		ReservePercent: c.ReservePercent, StartGap: c.StartGap, ProcReader: c.ProcReader}
 }
 
 func (c RunConfig) env() platform.Env {

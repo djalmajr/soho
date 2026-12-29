@@ -111,21 +111,36 @@ func evaluateMachine(m hostpressure.Machine, maxLoadPerCore float64, minMemoryPe
 	return state
 }
 
-// machineStateFor reads the machine once through the resolved reader
-// and evaluates it. It is the read-only status path.
-func machineStateFor(r resolvedOptions) MachineState {
-	if !r.machineEnabled() {
-		m := r.readMachine()
-		return evaluateMachine(m, r.maxLoadPerCore, r.minMemoryPercent, 0)
+// mergeFitUnknown folds the fit checks' unreadable values into a
+// machine state: a memory total or available value that could not
+// be read turns only check 3 (and, without a total, checks 1 and
+// 2) off, and an unreadable CPU count turns check 2 off. The
+// warning prints once per run, through the same path as the
+// machine check's own unknown values.
+func mergeFitUnknown(state *MachineState, memUnknown, cpuUnknown bool) {
+	loadUnknown := state.Unknown && (state.UnknownWhat == "load" || state.UnknownWhat == "load and memory")
+	memUnknownNow := state.Unknown && (state.UnknownWhat == "memory" || state.UnknownWhat == "load and memory")
+	loadUnknown = loadUnknown || cpuUnknown
+	memUnknownNow = memUnknownNow || memUnknown
+	state.Unknown = loadUnknown || memUnknownNow
+	switch {
+	case loadUnknown && memUnknownNow:
+		state.UnknownWhat = "load and memory"
+	case loadUnknown:
+		state.UnknownWhat = "load"
+	case memUnknownNow:
+		state.UnknownWhat = "memory"
 	}
-	return evaluateMachine(r.readMachine(), r.maxLoadPerCore, r.minMemoryPercent, r.pressureWait)
 }
 
-// runConfigMachineState evaluates the machine for a RunConfig (status).
-func runConfigMachineState(c RunConfig) MachineState {
+// runConfigMachineAndCapacity reads the machine once for a RunConfig
+// (status) and returns its evaluation and the fit capacity. Status
+// leaves check 3 out, so the capacity alone decides what is free.
+func runConfigMachineAndCapacity(c RunConfig) (MachineState, capacity) {
 	r, err := c.options().resolve()
 	if err != nil {
-		return MachineState{Memory: "unknown"}
+		return MachineState{Memory: "unknown"}, capacity{}
 	}
-	return machineStateFor(r)
+	m := r.readMachine()
+	return evaluateMachine(m, r.maxLoadPerCore, r.minMemoryPercent, r.pressureWait), capacityFromMachine(m, r.reservePercent)
 }

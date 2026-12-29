@@ -21,6 +21,20 @@ import (
 
 const queueUnsupported = false
 
+// queueWeightFor is the weight of one job entering the line from
+// cwd, resolved through the queue directory of the run.
+func queueWeightFor(opts RunConfig, cwd, label string, mem int64, cores float64) (int64, float64) {
+	dir := opts.Dir
+	if dir == "" {
+		d, err := DefaultDir(opts.env())
+		if err != nil {
+			return Weight(nil, mem, cores)
+		}
+		dir = d
+	}
+	return WeightForCwd(dir, cwd, label, mem, cores)
+}
+
 func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int {
 	env := opts.env()
 	cwd := opts.Cwd
@@ -107,10 +121,12 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	options := opts.options()
 	options.MaxHold = maxHoldLimit
 	repo, worktree := ResolveIdentity(cwd)
+	weightMem, weightCores := queueWeightFor(opts, cwd, req.label, req.memoryBytes, req.cores)
 	ticket, err := EnqueueWith(options, req.priority, req.label, project, EnqueueSpec{
 		Locks: req.locks, Alone: req.alone, Parallel: req.parallel,
 		Repo: repo, Worktree: worktree,
 		MemoryBytes: req.memoryBytes, Cores: req.cores,
+		WeightMemoryBytes: weightMem, WeightCores: weightCores,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "soho queue: %v\n", err)
@@ -163,25 +179,59 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 		// A lock, repository, worktree or alone blocker names the
 		// reason first. A plain slot-full wait (no free slot, or the
 		// free slots are taken by earlier jobs) falls through to
-		// the original holder line below, byte for byte.
-		if len(pos.BlockedBy) > 0 && !isSlotFullReason(pos.BlockedBy[0]) {
-			holderKey := "blocked|" + pos.BlockedBy[0]
-			holderText := compactBlockedBy(pos.BlockedBy[0])
-			waiting := pos.Waiting
-			rank := pos.Rank
-			if rank > waiting {
-				rank = waiting
+		// the original holder line below, byte for byte. When the
+		// limit is reached and another blocker also holds the job
+		// back, every reason is named: the slot and the lock, the
+		// repository or the worktree.
+		if len(pos.BlockedBy) > 0 {
+			slotFull := false
+			for _, r := range pos.BlockedBy {
+				if isSlotFullReason(r) {
+					slotFull = true
+					break
+				}
 			}
-			key := fmt.Sprintf("%d|%d|%s", rank, waiting, holderKey)
-			t := now()
-			if key == lastKey && t.Sub(lastPrint) < 60*time.Second {
+			if len(pos.BlockedBy) > 1 && slotFull {
+				parts := make([]string, len(pos.BlockedBy))
+				for j, r := range pos.BlockedBy {
+					parts[j] = compactBlockedBy(r)
+				}
+				holderText := strings.Join(parts, "; ")
+				waiting := pos.Waiting
+				rank := pos.Rank
+				if rank > waiting {
+					rank = waiting
+				}
+				key := fmt.Sprintf("%d|%d|%s", rank, waiting, "blocked|"+strings.Join(pos.BlockedBy, "\x00"))
+				t := now()
+				if key == lastKey && t.Sub(lastPrint) < 60*time.Second {
+					return
+				}
+				lastKey = key
+				lastPrint = t
+				_, _ = fmt.Fprintf(stderr, "soho queue: %s waiting: position %d of %d; %s\n",
+					t.Format("15:04:05"), rank+1, waiting, holderText)
 				return
 			}
-			lastKey = key
-			lastPrint = t
-			_, _ = fmt.Fprintf(stderr, "soho queue: %s waiting: position %d of %d; %s\n",
-				t.Format("15:04:05"), rank+1, waiting, holderText)
-			return
+			if !isSlotFullReason(pos.BlockedBy[0]) {
+				holderKey := "blocked|" + pos.BlockedBy[0]
+				holderText := compactBlockedBy(pos.BlockedBy[0])
+				waiting := pos.Waiting
+				rank := pos.Rank
+				if rank > waiting {
+					rank = waiting
+				}
+				key := fmt.Sprintf("%d|%d|%s", rank, waiting, holderKey)
+				t := now()
+				if key == lastKey && t.Sub(lastPrint) < 60*time.Second {
+					return
+				}
+				lastKey = key
+				lastPrint = t
+				_, _ = fmt.Fprintf(stderr, "soho queue: %s waiting: position %d of %d; %s\n",
+					t.Format("15:04:05"), rank+1, waiting, holderText)
+				return
+			}
 		}
 		holderKey := "free"
 		holderText := "slot is free"

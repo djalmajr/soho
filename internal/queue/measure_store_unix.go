@@ -249,6 +249,52 @@ func pruneWeights(wdir string, now time.Time) {
 	}
 }
 
+// readWeightRecord reads the one (repo, label) record, or nil when
+// the folder, the file or the record cannot be trusted. It never
+// creates anything.
+func readWeightRecord(dir, repo, label string) *weightRecord {
+	if dir == "" || repo == "" || label == "" {
+		return nil
+	}
+	wdir := weightsDir(dir)
+	info, err := os.Lstat(wdir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil
+	}
+	path := filepath.Join(wdir, weightRecordName(repo, label))
+	fi, err := os.Lstat(path)
+	if err != nil || !fi.Mode().IsRegular() {
+		return nil
+	}
+	if uid, ok := core.ScratchOwnerOf(fi); !ok || uid != os.Getuid() {
+		return nil
+	}
+	data, err := readRegularFile(path, fi)
+	if err != nil {
+		return nil
+	}
+	var rec weightRecord
+	if json.Unmarshal(data, &rec) != nil || !validateWeightRecord(rec) {
+		return nil
+	}
+	return &rec
+}
+
+// WeightFor is the weight of one job entering the line: Weight over
+// its (repository path, label) record in dir and the caller's
+// declaration. An unreadable record counts as no record.
+func WeightFor(dir, repoPath, label string, declaredMemory int64, declaredCores float64) (int64, float64) {
+	return Weight(readWeightRecord(dir, repoPath, label), declaredMemory, declaredCores)
+}
+
+// WeightForCwd is the weight of one job entering the line from
+// cwd: Weight over its (repository path, label) record in dir and
+// the caller's declaration, the same path `soho queue run` uses.
+// An unreadable record counts as no record.
+func WeightForCwd(dir, cwd, label string, declaredMemory int64, declaredCores float64) (int64, float64) {
+	return WeightFor(dir, resolveRepoPath(cwd), label, declaredMemory, declaredCores)
+}
+
 // resolveRepoPath is the key of a record: the resolved path of the
 // common Git folder from the one identity walk. Two worktrees of
 // one repository share a record; a device or inode number is never

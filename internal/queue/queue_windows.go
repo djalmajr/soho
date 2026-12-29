@@ -29,6 +29,26 @@ func EnqueueWith(o Options, p Priority, label, project string, spec EnqueueSpec)
 	return nil, ErrUnsupported
 }
 
+// WeightFor is unsupported on Windows: the queue never runs there,
+// so the declared values or the defaults stand.
+func WeightFor(dir, repoPath, label string, declaredMemory int64, declaredCores float64) (int64, float64) {
+	return Weight(nil, declaredMemory, declaredCores)
+}
+
+// WeightForCwd is unsupported on Windows: the queue never runs
+// there, so the declared values or the defaults stand.
+func WeightForCwd(dir, cwd, label string, declaredMemory int64, declaredCores float64) (int64, float64) {
+	return Weight(nil, declaredMemory, declaredCores)
+}
+
+// defaultProcReader is unsupported on Windows: check 3 never runs
+// there, so the reading always fails.
+func defaultProcReader() procReader {
+	return func() ([]procInfo, error) {
+		return nil, ErrUnsupported
+	}
+}
+
 // Remove is unsupported on Windows.
 func (t *Ticket) Remove() error {
 	return ErrUnsupported
