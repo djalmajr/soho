@@ -1115,7 +1115,7 @@ func TestDispatchCompactSigKILLKeepsTheInterruptedMarker(t *testing.T) {
 	code := waitpkg.CmdStatus([]string{"worker"}, ctx, env, root)
 	platform.Stdout, platform.Stderr = oldOut, oldErr
 	if code != 9 {
-		t.Fatalf("status code = %d out=%q err=%q; want the interrupted exit 9", code, out, errOut)
+		t.Fatalf("status code = %d out=%q err=%q; want the interrupted exit 9", code, out.String(), errOut.String())
 	}
 	want := fmt.Sprintf("worker\tcompact-interrupted\t\tbrief was not sent: %s\t-\t-\n", filepath.Join(root, "brief.md"))
 	if out.String() != want {

@@ -7,6 +7,7 @@ import (
 	"database/sql"
 	"errors"
 	"fmt"
+	"io"
 	"io/fs"
 	"net/url"
 	"os"
@@ -160,21 +161,16 @@ func Open(ctx context.Context, env platform.Env, version string) (*DB, error) {
 }
 
 // Read opens the database read-only, checks its identity in one read
-// transaction, runs fn in one read transaction, and closes. It never
-// creates a file, a folder, or a migration, and returns ErrAbsent when
-// there is no file or when the file is a zero-byte or unmigrated database.
-// It works under SOHO_NOWRITE=1.
+// transaction, runs fn in one read transaction, and closes. It creates and
+// changes nothing in the state folder (stableRead has the details), and
+// returns ErrAbsent when there is no file or when the file is a zero-byte
+// or unmigrated database. It works under SOHO_NOWRITE=1.
 //
-// A run that starts with no -wal file uses immutable=1: mode=ro alone
-// would create -wal and -shm files. It reads the main file alone, so a
-// writer that starts during the read makes the snapshot stale. Read
-// therefore compares the size, the modification time and the presence of
-// -wal from before the open with those after fn, and when they differ the
-// result of fn does not count, also when fn gave no error, and the read
-// runs again. After 3 such runs it returns ErrBusy. An error of SQLite or
-// of ctx that fn returns is reported as Read reports its own. fn can run
-// more than once: it must be idempotent and
-// must not keep state between runs. Read closes the connection in every
+// When another process writes during the read, the result of fn does not
+// count, also when fn gave no error, and the read runs again; after 3 such
+// runs Read returns ErrBusy. So fn can run more than once: it must not keep
+// state between runs. An error of SQLite or of ctx that fn returns is
+// reported as Read reports its own. Read closes the connection in every
 // path, including when fn panics.
 func Read(ctx context.Context, env platform.Env, fn func(context.Context, *sql.Tx) error) error {
 	path, err := Path(env)
@@ -184,16 +180,25 @@ func Read(ctx context.Context, env platform.Env, fn func(context.Context, *sql.T
 	if err := checkReadOnlyFile(path); err != nil {
 		return err
 	}
-	return stableRead(ctx, path, 3, 0, func(immutable bool) error {
-		return readOnce(ctx, path, immutable, fn)
+	return stableRead(ctx, path, 3, 0, func(file string, immutable bool) error {
+		return readOnce(ctx, path, file, immutable, fn)
 	})
 }
 
-// stableRead calls read until the main file stayed the same during the
-// call, at most runs times with pause between them. read gets immutable
-// when no -wal file exists; with one, mode=ro gives a consistent snapshot
-// and one call is enough.
-func stableRead(ctx context.Context, path string, runs int, pause time.Duration, read func(immutable bool) error) error {
+// stableRead calls read with a file and an open mode that create nothing
+// in the state folder, at most runs times with pause between them:
+//
+//   - no pending -wal: the file itself, immutable;
+//   - a -wal and its -shm: the file itself with mode=ro, which gives a
+//     consistent snapshot, so one call is enough;
+//   - a -wal without -shm, as a crash cleanup or a copy leaves it: SQLite
+//     would create the -shm, so read gets a private temporary copy.
+//
+// In the first and the last case a write of another process during the call
+// spoils the result, and the call runs again. One window stays open: when
+// the last writer closes between this check and the open with mode=ro,
+// SQLite can leave an empty -wal and -shm, which the next open uses again.
+func stableRead(ctx context.Context, path string, runs int, pause time.Duration, read func(file string, immutable bool) error) error {
 	for run := 0; run < runs; run++ {
 		if run > 0 && pause > 0 {
 			select {
@@ -202,27 +207,86 @@ func stableRead(ctx context.Context, path string, runs int, pause time.Duration,
 			case <-time.After(pause):
 			}
 		}
-		before, _ := os.Stat(path)
-		_, walErr := os.Lstat(path + "-wal")
-		immutable := errors.Is(walErr, fs.ErrNotExist)
-		err := read(immutable)
-		if !immutable {
-			return err
+		before := fileStamps(path)
+		var err error
+		switch {
+		case before[1].size == 0:
+			err = read(path, true)
+		case before[2].present:
+			return read(path, false)
+		default:
+			err = readCopy(path, read)
 		}
-		after, _ := os.Stat(path)
-		changed := after != nil && before != nil && (after.Size() != before.Size() || !after.ModTime().Equal(before.ModTime()))
-		if _, walErr := os.Lstat(path + "-wal"); errors.Is(walErr, fs.ErrNotExist) && !changed {
+		if fileStamps(path) == before {
 			return err
 		}
 	}
 	return fmt.Errorf("%w: %s: another process kept writing during the read; run soho again", ErrBusy, path)
 }
 
-// readOnce opens path read-only, checks its identity in one snapshot, and
+// fileStamp tells whether a file changed between two looks at it.
+type fileStamp struct {
+	present bool
+	size    int64
+	mtime   int64
+}
+
+// fileStamps looks at the main file, its -wal and its -shm, in that order.
+// Of the -shm only the presence counts: readers write to it.
+func fileStamps(path string) [3]fileStamp {
+	var stamps [3]fileStamp
+	for i, suffix := range []string{"", "-wal", "-shm"} {
+		info, err := os.Lstat(path + suffix)
+		if err != nil {
+			continue
+		}
+		stamps[i].present = true
+		if suffix != "-shm" {
+			stamps[i].size, stamps[i].mtime = info.Size(), info.ModTime().UnixNano()
+		}
+	}
+	return stamps
+}
+
+// readCopy calls read with a copy of the main file and its -wal in a new
+// temporary folder that only this user can open, and removes the folder.
+func readCopy(path string, read func(file string, immutable bool) error) error {
+	dir, err := os.MkdirTemp("", "soho-localdb-*")
+	if err != nil {
+		return fmt.Errorf("localdb: %s: cannot make a temporary copy to read: %w; run soho again", path, err)
+	}
+	defer func() { _ = os.RemoveAll(dir) }()
+	file := filepath.Join(dir, "soho.db")
+	for _, suffix := range []string{"", "-wal"} {
+		if err := copyFile(path+suffix, file+suffix); err != nil {
+			return fmt.Errorf("localdb: %s: cannot make a temporary copy to read: %w; run soho again", path, err)
+		}
+	}
+	return read(file, false)
+}
+
+func copyFile(from, to string) error {
+	in, err := os.Open(from)
+	if err != nil {
+		return err
+	}
+	defer func() { _ = in.Close() }()
+	out, err := os.OpenFile(to, os.O_WRONLY|os.O_CREATE|os.O_EXCL, 0o600)
+	if err != nil {
+		return err
+	}
+	if _, err := io.Copy(out, in); err != nil {
+		_ = out.Close()
+		return err
+	}
+	return out.Close()
+}
+
+// readOnce opens file, which is path or a copy of it, read-only, checks its identity in one snapshot, and
 // runs fn in one read transaction. The connection is closed and the
 // transaction rolled back on every path, including when fn panics.
-func readOnce(ctx context.Context, path string, immutable bool, fn func(context.Context, *sql.Tx) error) error {
-	db, err := openReadOnlyConn(ctx, path, immutable)
+func readOnce(ctx context.Context, path, file string, immutable bool, fn func(context.Context, *sql.Tx) error) error {
+	db, err := openReadOnlyConn(ctx, path, file, immutable)
 	if err != nil {
 		return err
 	}
@@ -283,11 +347,10 @@ func checkReadOnlyFile(path string) error {
 	return nil
 }
 
-// openReadOnlyConn opens path read-only on a single connection. With
-// immutable, it reads the main file alone and creates no -wal or -shm
-// files; without it, mode=ro reads a pending -wal without creating
-// anything new.
-func openReadOnlyConn(ctx context.Context, path string, immutable bool) (*sql.DB, error) {
+// openReadOnlyConn opens file read-only on a single connection. With
+// immutable it reads the main file alone and creates no -wal or -shm;
+// without it, SQLite creates the ones that are missing. Errors name path.
+func openReadOnlyConn(ctx context.Context, path, file string, immutable bool) (*sql.DB, error) {
 	params := url.Values{
 		"mode":          {"ro"},
 		"_busy_timeout": {"10000"},
@@ -297,7 +360,7 @@ func openReadOnlyConn(ctx context.Context, path string, immutable bool) (*sql.DB
 	if immutable {
 		params.Set("immutable", "1")
 	}
-	db, err := sql.Open("sqlite", dsnFor(path, params))
+	db, err := sql.Open("sqlite", dsnFor(file, params))
 	if err != nil {
 		return nil, classifyErr(path, "cannot open the database", err)
 	}
@@ -540,8 +603,8 @@ func narrowFile(path string) error {
 // be creating the same file, so it waits up to about 2 seconds for a read
 // that no write crossed.
 func probeIdentity(ctx context.Context, path string) error {
-	return stableRead(ctx, path, 100, 20*time.Millisecond, func(immutable bool) error {
-		db, err := openReadOnlyConn(ctx, path, immutable)
+	return stableRead(ctx, path, 100, 20*time.Millisecond, func(file string, immutable bool) error {
+		db, err := openReadOnlyConn(ctx, path, file, immutable)
 		if err != nil {
 			return err
 		}

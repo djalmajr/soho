@@ -1387,3 +1387,91 @@ func TestReadClassifiesErrorOfFn(t *testing.T) {
 		t.Fatalf("read of an absent table = %v, want an error without the name", err)
 	}
 }
+
+// leaveWALWithoutSHM puts at the path of env a copy of a database whose last
+// commit is only in its -wal, without the -shm.
+func leaveWALWithoutSHM(t *testing.T, env platform.Env, applicationID int) string {
+	t.Helper()
+	source := filepath.Join(t.TempDir(), "source.db")
+	w, err := sql.Open("sqlite", "file:"+source+"?_journal_mode=WAL")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = w.Close() }()
+	w.SetMaxOpenConns(1)
+	for _, q := range []string{
+		"CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+		"PRAGMA application_id = " + strconv.Itoa(applicationID),
+		"PRAGMA user_version = 1",
+		"PRAGMA wal_checkpoint(TRUNCATE)",
+		"INSERT INTO meta (key, value) VALUES ('only', 'in the -wal')",
+	} {
+		if _, err := w.Exec(q); err != nil {
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	path, _ := Path(env)
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	for _, suffix := range []string{"", "-wal"} {
+		if err := copyFile(source+suffix, path+suffix); err != nil {
+			t.Fatal(err)
+		}
+	}
+	return path
+}
+
+// folderState gives the name and the bytes of every file in the folder.
+func folderState(t *testing.T, dir string) string {
+	t.Helper()
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var state strings.Builder
+	for _, e := range entries {
+		data, err := os.ReadFile(filepath.Join(dir, e.Name()))
+		if err != nil {
+			t.Fatal(err)
+		}
+		fmt.Fprintf(&state, "%s %x\n", e.Name(), data)
+	}
+	return state.String()
+}
+
+func TestReadWALWithoutSHMCreatesNothing(t *testing.T) {
+	env := testEnv(t)
+	env["SOHO_NOWRITE"] = "1"
+	tmp := t.TempDir()
+	t.Setenv("TMPDIR", tmp)
+	t.Setenv("TMP", tmp)
+	t.Setenv("TEMP", tmp)
+	path := leaveWALWithoutSHM(t, env, ApplicationID)
+	before := folderState(t, filepath.Dir(path))
+	var value string
+	err := Read(context.Background(), env, func(ctx context.Context, tx *sql.Tx) error {
+		return tx.QueryRowContext(ctx, "SELECT value FROM meta WHERE key = 'only'").Scan(&value)
+	})
+	if err != nil || value != "in the -wal" {
+		t.Fatalf("Read = %q, %v, want the row of the -wal", value, err)
+	}
+	if after := folderState(t, filepath.Dir(path)); after != before {
+		t.Fatalf("Read changed the state folder:\nbefore %.200s\nafter %.200s", before, after)
+	}
+	if left := folderState(t, tmp); left != "" {
+		t.Fatalf("Read left files in the temporary folder: %.200s", left)
+	}
+}
+
+func TestOpenForeignWALWithoutSHMCreatesNothing(t *testing.T) {
+	env := testEnv(t)
+	path := leaveWALWithoutSHM(t, env, 12345)
+	before := folderState(t, filepath.Dir(path))
+	if _, err := Open(context.Background(), env, "test"); !errors.Is(err, ErrForeign) {
+		t.Fatalf("Open = %v, want ErrForeign", err)
+	}
+	if after := folderState(t, filepath.Dir(path)); after != before {
+		t.Fatalf("Open changed the folder of a foreign database:\nbefore %.200s\nafter %.200s", before, after)
+	}
+}

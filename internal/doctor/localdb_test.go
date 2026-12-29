@@ -144,7 +144,7 @@ func TestDoctorLocalDBDamagedPage(t *testing.T) {
 	}
 	before, _ := os.ReadFile(path)
 	out, s := runDoctorLocalDB(env)
-	want := "warn   local database: " + path + ": quick_check failed; keep a copy of the file first, then move it away and run soho again\n"
+	want := "warn   localdb: database file is corrupt: " + path + ": cannot read the database: the database file is damaged; keep a copy of the file first, then move it away and run soho again\n"
 	if out != want || s.Warn != 1 {
 		t.Fatalf("damaged: out=%q warn=%d, want %q", out, s.Warn, want)
 	}
@@ -169,5 +169,25 @@ func TestDoctorLocalDBNewer(t *testing.T) {
 	want := "warn   localdb: database file is of a newer soho version: " + path + ": format version 2 is newer than this soho supports (1); upgrade soho and run it again\n"
 	if out != want || s.Warn != 1 {
 		t.Fatalf("newer: out=%q warn=%d, want %q", out, s.Warn, want)
+	}
+}
+
+// quick_check finds nothing wrong in a file without the meta table: the
+// warning gives the real cause and does not blame quick_check.
+func TestDoctorLocalDBMissingMeta(t *testing.T) {
+	env := localDBDoctorEnv(t)
+	db, err := localdb.Open(context.Background(), env, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := db.SQL().Exec("DROP TABLE meta"); err != nil {
+		t.Fatal(err)
+	}
+	_ = db.Close()
+	path, _ := localdb.Path(env)
+	out, s := runDoctorLocalDB(env)
+	want := "warn   localdb: database file is corrupt: " + path + ": the meta table is missing; keep a copy of the file first, then move it away and run soho again\n"
+	if out != want || s.Warn != 1 {
+		t.Fatalf("missing meta: out=%q warn=%d, want %q", out, s.Warn, want)
 	}
 }

@@ -50,9 +50,6 @@ func doctorLocalDB(env platform.Env, s *Say) {
 	if errors.Is(err, localdb.ErrAbsent) {
 		return
 	}
-	if errors.Is(err, localdb.ErrCorrupt) {
-		err = damaged
-	}
 	if err != nil {
 		s.Warning(err.Error())
 		return

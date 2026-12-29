@@ -86,7 +86,7 @@ func TestWarnShortTimeoutCases(t *testing.T) {
 		t.Cleanup(func() { platform.Stderr = oldErr })
 		core.WarnShortTimeout("wait", "", 45)
 		if !strings.Contains(stderr.String(), "wait: --timeout is in milliseconds; 45 is under a second") {
-			t.Fatalf("stderr=%q", stderr)
+			t.Fatalf("stderr=%q", stderr.String())
 		}
 	})
 }
