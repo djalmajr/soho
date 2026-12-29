@@ -216,6 +216,13 @@ func TestWaitingLineUsualReasons(t *testing.T) {
 	if got := usualSuffixForReason(`waiting for lock screen, held by "suite"`, same[:1], time.Now().UTC()); got == "" {
 		t.Fatal("suffix with one job of the label is empty")
 	}
+	// The line of several reasons, for two jobs named three times.
+	started := time.Now()
+	two := []Holder{{Slot: 0, Held: true, Since: started, Ticket: Ticket{Label: "suite", UsualWallMs: usual}}, {Slot: 1, Held: true, Since: started, Ticket: Ticket{Label: "build", UsualWallMs: 2 * usual}}}
+	line := joinReasons([]string{`waiting for lock screen, held by "suite" since 14:02`, `waiting for repository, held by "build"`, `waiting for slot, held by "suite" since 14:02`}, two, started.Add(3*time.Second))
+	if want := `lock screen held by "suite" since 14:02; "suite" usually takes 1m0s, 3s so far; repository held by "build"; "build" usually takes 2m0s, 3s so far; slot held by "suite" since 14:02`; line != want {
+		t.Fatalf("line=%q\nwant %q", line, want)
+	}
 	// Each reason that names a running job, also with a quote in the label;
 	// a clock that went back gives no negative time.
 	quoted := []Holder{{Slot: 0, Held: true, Since: time.Now().Add(time.Hour), Ticket: Ticket{Label: `a"b`, UsualWallMs: usual}}}

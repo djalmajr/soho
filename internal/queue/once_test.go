@@ -191,17 +191,11 @@ func TestOnceRealProgramMeasuredAndReused(t *testing.T) {
 	if runs := readWeightRuns(t, qdir, resolveRepoPath(p), "once-real"); len(runs) != 1 {
 		t.Fatalf("weight runs after reuse=%+v, want still one", runs)
 	}
-	// A command that cannot start is no run; one that fails is.
-	if code := Run([]string{"run", "--once", "--label", "once-missing", "--", "soho-no-such-program-xyz"}, cfg, &out, &errBuf); code != 125 {
-		t.Fatalf("missing command code=%d err=%q, want 125", code, errBuf.String())
+	// A run that fails is measured too, whatever its code.
+	if code := Run([]string{"run", "--once", "--label", "once-fails", "--", "sh", "-c", "exit 125"}, cfg, &out, &errBuf); code != 125 {
+		t.Fatalf("failing command code=%d err=%q, want 125", code, errBuf.String())
 	}
-	if _, err := os.Stat(filepath.Join(qdir, "weights", weightRecordName(resolveRepoPath(p), "once-missing"))); !os.IsNotExist(err) {
-		t.Fatalf("a command that did not start has a record (err=%v)", err)
-	}
-	if code := Run([]string{"run", "--once", "--label", "once-fails", "--", "sh", "-c", "exit 3"}, cfg, &out, &errBuf); code != 3 {
-		t.Fatalf("failing command code=%d err=%q, want 3", code, errBuf.String())
-	}
-	if runs := readWeightRuns(t, qdir, resolveRepoPath(p), "once-fails"); len(runs) != 1 || runs[0].Exit != 3 {
+	if runs := readWeightRuns(t, qdir, resolveRepoPath(p), "once-fails"); len(runs) != 1 || runs[0].Exit != 125 {
 		t.Fatalf("weight runs of a failure=%+v, want it measured", runs)
 	}
 }

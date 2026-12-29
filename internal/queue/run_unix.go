@@ -88,6 +88,22 @@ func usualSuffixForReason(reason string, holders []Holder, at time.Time) string 
 	return suffix
 }
 
+// joinReasons is the text of a line with several reasons. The usual time
+// comes once for each job, also when two reasons name it: one reading of the
+// clock for the whole line keeps the two texts equal.
+func joinReasons(reasons []string, holders []Holder, at time.Time) string {
+	parts := make([]string, len(reasons))
+	said := map[string]bool{"": true}
+	for i, r := range reasons {
+		parts[i] = compactBlockedBy(r)
+		if usual := usualSuffixForReason(r, holders, at); !said[usual] {
+			said[usual] = true
+			parts[i] += usual
+		}
+	}
+	return strings.Join(parts, "; ")
+}
+
 // onceWrappedArgv is the command a --once run starts with no
 // pass: this soho program running `once` over argv as written.
 func onceWrappedArgv(program string, argv []string) []string {
@@ -321,17 +337,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 				}
 			}
 			if len(pos.BlockedBy) > 1 && slotFull {
-				parts := make([]string, len(pos.BlockedBy))
-				said := map[string]bool{"": true}
-				for j, r := range pos.BlockedBy {
-					parts[j] = compactBlockedBy(r)
-					// Once for each job, also when two reasons name it.
-					if usual := usualSuffixForReason(r, pos.Holders, now()); !said[usual] {
-						said[usual] = true
-						parts[j] += usual
-					}
-				}
-				holderText := strings.Join(parts, "; ")
+				holderText := joinReasons(pos.BlockedBy, pos.Holders, now())
 				waiting := pos.Waiting
 				rank := pos.Rank
 				if rank > waiting {
@@ -510,11 +516,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	// next job back.
 	if outcome.measured != nil {
 		outcome.measured.peak = outcome.measured.sampler.stop()
-		// Under --once, 125 is the answer of `soho once` to a command
-		// that it could not start: nothing ran, so nothing is measured.
-		if !req.once || outcome.code != 125 {
-			recordMeasuredRun(measure, outcome.measured, outcome.code)
-		}
+		recordMeasuredRun(measure, outcome.measured, outcome.code)
 	}
 	return finishOutcome(outcome, fg)
 }
