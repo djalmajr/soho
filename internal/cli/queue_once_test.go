@@ -25,11 +25,13 @@ func TestQueueOnceCLI(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(cwd, "a.txt"), []byte("a\n"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if out, err := exec.Command("git", "add", "a.txt").CombinedOutput(); err != nil {
-		t.Fatalf("git add: %s: %v", out, err)
-	}
-	if out, err := exec.Command("git", "commit", "-q", "-m", "initial").CombinedOutput(); err != nil {
-		t.Fatalf("git commit: %s: %v", out, err)
+	for _, args := range [][]string{{"add", "a.txt"}, {"commit", "-q", "-m", "initial"}} {
+		// The host may have no author for a commit.
+		git := exec.Command("git", append([]string{"-c", "user.name=test", "-c", "user.email=test@example.invalid"}, args...)...)
+		git.Dir = cwd
+		if out, err := git.CombinedOutput(); err != nil {
+			t.Fatalf("git %v: %s: %v", args, out, err)
+		}
 	}
 	runBin := func(args ...string) (int, string, string) {
 		t.Helper()

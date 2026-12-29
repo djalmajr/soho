@@ -56,14 +56,21 @@ func TestPayloadGroupUnderTheQueue(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "--payload-group-helper", "/bin/sh", "-c", script, "sh", terms, pidFile)
 			cmd.Env = append(testenv.CleanEnv(t), tc.env...)
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			// Descriptor 3 is given in each case: the host that runs the
+			// tests may have left a file of its own there.
+			third, other, err := os.Pipe()
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer third.Close()
+			defer other.Close()
 			if tc.slot {
-				slot, err := os.Create(filepath.Join(dir, "slot"))
-				if err != nil {
+				if third, err = os.Create(filepath.Join(dir, "slot")); err != nil {
 					t.Fatal(err)
 				}
-				defer slot.Close()
-				cmd.ExtraFiles = []*os.File{slot}
+				defer third.Close()
 			}
+			cmd.ExtraFiles = []*os.File{third}
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}
