@@ -18,7 +18,7 @@ func TestQueueOnceCLI(t *testing.T) {
 		t.Skip("queue is not supported on Windows")
 	}
 	env, cwd := commandFixture(t)
-	bin := buildSohoBinaryForTest(t, t.TempDir(), env)
+	bin := buildSohoBinaryForTest(t)
 	queueDir := filepath.Join(t.TempDir(), "queue")
 	writeConfigFile(t, platform.UserConfigPath(platform.Current(), env),
 		"queue_dir="+queueDir+"\nqueue_slots=1\nqueue_pressure_wait_minutes=0\n")
