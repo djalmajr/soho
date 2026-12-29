@@ -232,7 +232,7 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 // look-up or run from the same sources as `soho once`: the user
 // configuration for the age, the project file for env/files.
 func queueOnceOptions(env platform.Env, cwd string, stdout, stderr io.Writer, argv []string, check bool) once.Options {
-	envNames, files := onceProjectDecls(env, cwd)
+	envNames, files := core.OnceProjectDecls(env, cwd)
 	return once.Options{
 		Env:        env,
 		Cwd:        cwd,
@@ -240,7 +240,7 @@ func queueOnceOptions(env platform.Env, cwd string, stdout, stderr io.Writer, ar
 		Stderr:     stderr,
 		Argv:       argv,
 		Check:      check,
-		MaxAgeDays: onceMaxAgeDays(env),
+		MaxAgeDays: core.OnceMaxAgeDays(env),
 		EnvNames:   envNames,
 		Files:      files,
 		AllowWrite: env.Get("SOHO_NOWRITE") != "1",
