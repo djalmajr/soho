@@ -375,7 +375,7 @@ func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigC
 		// applies: a program built while the job waited still
 		// runs. systemd-run becomes the command: same PID, group,
 		// fd 3, nice, environment and streams as a direct start.
-		resolved, err := resolveCommandForLimit(req.argv[0], cwd, baseEnv)
+		resolved, err := resolveCommandForLimit(req.argv[0], cwd)
 		if err != nil {
 			_, _ = fmt.Fprintf(stderr, "soho queue: cannot run %s: %v\n", req.argv[0], err)
 			return childOutcome{code: 125}

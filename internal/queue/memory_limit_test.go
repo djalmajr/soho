@@ -7,6 +7,7 @@ import (
 	"errors"
 	"fmt"
 	"os"
+	"os/exec"
 	"path/filepath"
 	"regexp"
 	"runtime"
@@ -144,18 +145,18 @@ func TestMemoryMaxResolveCommandPath(t *testing.T) {
 	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
 		t.Fatal(err)
 	}
-	env := []string{"PATH=" + dir + string(os.PathListSeparator) + "/usr/bin"}
-	if got, err := resolveCommandForLimit("myprog", dir, env); err != nil || got != script {
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+"/usr/bin")
+	if got, err := resolveCommandForLimit("myprog", dir); err != nil || got != script {
 		t.Fatalf("resolveCommandForLimit(PATH) = %q, %v, want %q", got, err, script)
 	}
 	link := filepath.Join(dir, "linked")
 	if err := os.Symlink(script, link); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := resolveCommandForLimit("linked", dir, env); err != nil || got != link {
+	if got, err := resolveCommandForLimit("linked", dir); err != nil || got != link {
 		t.Fatalf("resolveCommandForLimit(link) = %q, %v, want %q", got, err, link)
 	}
-	if got, err := resolveCommandForLimit("./myprog", dir, env); err != nil || got != script {
+	if got, err := resolveCommandForLimit("./myprog", dir); err != nil || got != script {
 		t.Fatalf("resolveCommandForLimit(./) = %q, %v, want %q", got, err, script)
 	}
 	for _, tc := range []struct {
@@ -165,7 +166,7 @@ func TestMemoryMaxResolveCommandPath(t *testing.T) {
 		{"myprog/x", dir, "fork/exec myprog/x: not a directory"},
 		{"./missing", dir, "fork/exec ./missing: no such file or directory"},
 	} {
-		if _, err := resolveCommandForLimit(tc.name, tc.cwd, env); err == nil || err.Error() != tc.want {
+		if _, err := resolveCommandForLimit(tc.name, tc.cwd); err == nil || err.Error() != tc.want {
 			t.Fatalf("resolveCommandForLimit(%q) err=%v, want %q", tc.name, err, tc.want)
 		}
 	}
@@ -173,10 +174,10 @@ func TestMemoryMaxResolveCommandPath(t *testing.T) {
 	if err := os.WriteFile(plain, []byte("x"), 0o644); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := resolveCommandForLimit(plain, dir, env); err == nil || err.Error() != "fork/exec "+plain+": permission denied" {
+	if _, err := resolveCommandForLimit(plain, dir); err == nil || err.Error() != "fork/exec "+plain+": permission denied" {
 		t.Fatalf("resolveCommandForLimit(not executable) err=%v, want permission denied", err)
 	}
-	if _, err := resolveCommandForLimit(dir, dir, env); err == nil || err.Error() != "fork/exec "+dir+": permission denied" {
+	if _, err := resolveCommandForLimit(dir, dir); err == nil || err.Error() != "fork/exec "+dir+": permission denied" {
 		t.Fatalf("resolveCommandForLimit(folder) err=%v, want permission denied", err)
 	}
 }
@@ -363,6 +364,42 @@ func TestMemoryMaxMissingCommandMessagesEqual(t *testing.T) {
 		}
 		if cannotRunLine(plainErr.String()) == "" || cannotRunLine(plainErr.String()) != cannotRunLine(limitedErr.String()) {
 			t.Fatalf("cannot-run for %q: no limit %q, limit %q, want equal", cmd, plainErr.String(), limitedErr.String())
+		}
+	}
+}
+
+// The command found with a limit is the one that a start with no limit
+// runs, and the refusal has the same text: PATH with an empty, a relative
+// and a trailing entry, and a file that only the group may run.
+func TestMemoryMaxFindsWhatAPlainStartFinds(t *testing.T) {
+	cwd := t.TempDir()
+	t.Chdir(cwd)
+	script := []byte("#!/bin/sh\nexit 0\n")
+	if err := os.MkdirAll(filepath.Join(cwd, "sub"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	for name, mode := range map[string]os.FileMode{"here-prog": 0o755, "sub/sub-prog": 0o755, "group-prog": 0o010} {
+		if err := os.WriteFile(filepath.Join(cwd, name), script, 0o755); err != nil {
+			t.Fatal(err)
+		}
+		if err := os.Chmod(filepath.Join(cwd, name), mode); err != nil {
+			t.Fatal(err)
+		}
+	}
+	sep := string(os.PathListSeparator)
+	for _, path := range []string{"/usr/bin" + sep + "/bin", "." + sep + "/usr/bin", sep + "/usr/bin", "/usr/bin" + sep, "sub" + sep + "/usr/bin"} {
+		t.Setenv("PATH", path)
+		for _, name := range []string{"true", "here-prog", "sub-prog", "./here-prog", "./group-prog", "./none"} {
+			if os.Getuid() == 0 && name == "./group-prog" {
+				continue
+			}
+			plain := exec.Command(name)
+			plain.Dir = cwd
+			plainErr := plain.Run()
+			_, limitErr := resolveCommandForLimit(name, cwd)
+			if fmt.Sprint(plainErr) != fmt.Sprint(limitErr) {
+				t.Errorf("PATH=%q %s: with a limit %v, with none %v", path, name, limitErr, plainErr)
+			}
 		}
 	}
 }

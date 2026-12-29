@@ -196,8 +196,9 @@ func TestMemoryMaxLinuxLateCommand(t *testing.T) {
 	if err := os.MkdirAll(lateDir, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	pathEnv := baseEnv.Clone()
-	pathEnv["PATH"] = lateDir + string(os.PathListSeparator) + baseEnv.Get("PATH")
+	t.Setenv("PATH", lateDir+string(os.PathListSeparator)+baseEnv.Get("PATH"))
+	pathEnv := platform.EnvFromOS()
+	pathEnv["SOHO_QUEUE_POLL_MS"] = "50"
 	code, errText := late(t, []string{"run", "--memory-max", "1G", "--label", "late-path", "--", "lateprog"}, pathEnv, func() {
 		if err := os.WriteFile(filepath.Join(lateDir, "lateprog"), []byte(script), 0o755); err != nil {
 			t.Fatal(err)

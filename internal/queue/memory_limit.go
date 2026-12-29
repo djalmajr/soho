@@ -4,7 +4,6 @@ package queue
 
 import (
 	"context"
-	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -216,52 +215,32 @@ func planMemoryLimit(req runRequest, env []string) memoryLimitPlan {
 	return plan
 }
 
-// resolveCommandForLimit finds the command at its start, from the
-// caller's environment: a name with a separator is a path (relative
-// to cwd), a bare name is searched in PATH. The result is an
-// absolute path to an executable regular file. Its errors are the
-// ones exec.Command would give at Start — fork/exec for a path,
-// exec: "name" for a bare name — so a missing command says the
-// same with and without a limit.
-func resolveCommandForLimit(name, cwd string, env []string) (string, error) {
-	if strings.ContainsRune(name, os.PathSeparator) {
-		candidate := name
-		if !filepath.IsAbs(candidate) {
-			candidate = filepath.Join(cwd, candidate)
-		}
-		return checkExecutableForLimit(name, candidate)
+// resolveCommandForLimit finds the command at its start and gives its
+// absolute path. The search is the one of exec.Command itself, so the same
+// program is found, or refused with the same text, with and without a
+// limit: an empty or a relative entry of PATH included. What exec.Command
+// leaves to the start (a path that is missing, a folder, no permission) is
+// asked here, because systemd-run would answer it with its own text and
+// code.
+func resolveCommandForLimit(name, cwd string) (string, error) {
+	cmd := exec.Command(name)
+	if cmd.Err != nil {
+		return "", cmd.Err
 	}
-	for _, dir := range strings.Split(envValue(env, "PATH"), string(os.PathListSeparator)) {
-		if dir == "" {
-			continue
-		}
-		candidate := filepath.Join(dir, name)
-		if !filepath.IsAbs(candidate) {
-			candidate = filepath.Join(cwd, candidate)
-		}
-		if path, err := checkExecutableForLimit(name, candidate); err == nil {
-			return path, nil
+	path := cmd.Path
+	if !filepath.IsAbs(path) {
+		path = filepath.Join(cwd, path)
+	}
+	err := syscall.Access(path, 1) // X_OK
+	if err == nil {
+		if info, statErr := os.Stat(path); statErr == nil && info.IsDir() {
+			err = syscall.EACCES
 		}
 	}
-	return "", fmt.Errorf("exec: %q: executable file not found in $PATH", name)
-}
-
-// checkExecutableForLimit names the command as written in its error, as
-// exec.Command does, and keeps the reason of the system.
-func checkExecutableForLimit(name, candidate string) (string, error) {
-	cleaned := filepath.Clean(candidate)
-	info, err := os.Stat(cleaned)
 	if err != nil {
-		var pathErr *os.PathError
-		if errors.As(err, &pathErr) {
-			err = pathErr.Err
-		}
 		return "", &os.PathError{Op: "fork/exec", Path: name, Err: err}
 	}
-	if info.IsDir() || info.Mode()&0o111 == 0 {
-		return "", &os.PathError{Op: "fork/exec", Path: name, Err: syscall.EACCES}
-	}
-	return cleaned, nil
+	return path, nil
 }
 
 // checkMemoryLimitOOM runs after the slot is free and before soho
