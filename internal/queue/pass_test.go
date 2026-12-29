@@ -412,3 +412,26 @@ func TestDoesNotDelayGrantedCountsAsRunning(t *testing.T) {
 		t.Fatal("doesNotDelay(big 7, granted 4) = false, want true")
 	}
 }
+
+// A holder that uses more than its weight frees all of that when it
+// ends, and a set that the big job does not fit beside says nothing.
+// Available 12, reserve 4, growth 3 (the holder without a process):
+// 5 are free now. The big one (7) fits only after the grown holder ends,
+// when 5 + 5 = 10 are free, and then the small one (1) fits too. With
+// its weight alone, 5 + 2 = 7 would be free, and the pass denied.
+func TestDoesNotDelayGrownHolderFreesItsUse(t *testing.T) {
+	c := capacity{MemoryBytes: 12 << 30, Cores: 6.4, ReserveBytes: 4 << 30, MemoryOK: true, CoresOK: true}
+	held := []Holder{
+		{Held: true, Ticket: Ticket{PID: 201, WeightMemoryBytes: 2 << 30, WeightCores: 1}},
+		{Held: true, Ticket: Ticket{PID: 202, WeightMemoryBytes: 3 << 30, WeightCores: 1}},
+	}
+	uses := map[int]int64{201: 5 << 30}
+	available := int64(12 << 30)
+	big := Ticket{WeightMemoryBytes: 7 << 30, WeightCores: 1}
+	if !doesNotDelay(big, Ticket{WeightMemoryBytes: 1 << 30, WeightCores: 1}, held, nil, c, 0, time.Now(), uses, &available, true) {
+		t.Fatal("pass denied, want allowed: the grown holder frees 5 GiB when it ends")
+	}
+	if doesNotDelay(big, Ticket{WeightMemoryBytes: 4 << 30, WeightCores: 1}, held, nil, c, 0, time.Now(), uses, &available, true) {
+		t.Fatal("pass allowed, want denied: 7 + 4 is more than the 10 GiB free after the grown holder ends")
+	}
+}

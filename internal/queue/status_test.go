@@ -834,6 +834,18 @@ func TestStatusCheck3ReadingFails(t *testing.T) {
 	if reads != 1 {
 		t.Fatalf("process-table reads = %d, want exactly 1", reads)
 	}
+	// The JSON still gives the available memory, which was read.
+	out.Reset()
+	if code := Status([]string{"status", "--json"}, cfg, &out, &errBuf); code != 0 {
+		t.Fatalf("status json code=%d err=%q", code, errBuf.String())
+	}
+	var doc statusDocument
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if got := derefInt64(doc.Capacity.AvailableMemoryBytes); got != 12<<30 || doc.Capacity.StartableMemoryBytes != nil {
+		t.Fatalf("available = %d, startable = %d; want 12 GiB and unknown", got, derefInt64(doc.Capacity.StartableMemoryBytes))
+	}
 }
 
 func derefInt64(p *int64) int64 {
