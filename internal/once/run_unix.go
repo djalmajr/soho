@@ -8,10 +8,13 @@ import (
 	"os"
 	"os/exec"
 	"os/signal"
+	"slices"
 	"strings"
 	"sync/atomic"
 	"syscall"
 	"time"
+
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 // osVersion returns the kernel release (uname -r).
@@ -72,10 +75,71 @@ func enforcePrivateDir(dir string) {
 	}
 }
 
+// payloadGroup says how a command shares signals with soho once.
+//
+//   - own: the command has a process group of its own, and soho sends it
+//     every signal that soho gets.
+//   - terminal: soho is in the foreground of a terminal. The command stays
+//     in the same group, or the terminal would stop it when it reads. The
+//     terminal sends Ctrl-C and Ctrl-\ to it directly; only a SIGTERM or a
+//     SIGHUP sent to soho alone is passed on, to the command alone.
+//   - queue: soho queue run started soho as the head of a group and sends
+//     its signals to the group, the last SIGKILL of --stop too. The command
+//     stays in the group and gets each of them once, from the queue.
+type payloadGroup int
+
+const (
+	groupOwn payloadGroup = iota
+	groupTerminal
+	groupQueue
+)
+
+// terminalForeground is a seam: the tests answer for the terminal that they
+// may run in.
+var terminalForeground = platform.TerminalForeground
+
+func choosePayloadGroup(envList []string) payloadGroup {
+	if terminalForeground() {
+		return groupTerminal
+	}
+	if slices.Contains(envList, "SOHO_QUEUE_HELD=1") && syscall.Getpgrp() == os.Getpid() {
+		return groupQueue
+	}
+	return groupOwn
+}
+
+func (g payloadGroup) prepare(cmd *exec.Cmd) {
+	if g == groupOwn {
+		cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	}
+}
+
+func (g payloadGroup) signals() []os.Signal {
+	if g == groupTerminal {
+		return []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP, syscall.SIGQUIT}
+	}
+	return []os.Signal{syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP}
+}
+
+func (g payloadGroup) forward(pid int, s os.Signal) {
+	sig, ok := s.(syscall.Signal)
+	if !ok || pid <= 1 {
+		return
+	}
+	switch g {
+	case groupOwn:
+		_ = syscall.Kill(-pid, sig)
+	case groupTerminal:
+		if sig == syscall.SIGTERM || sig == syscall.SIGHUP {
+			_ = syscall.Kill(pid, sig)
+		}
+	}
+}
+
 // runPayload starts argv[0] directly (no shell) in cwd with the given
 // environment, stdin inherited and stdout/stderr on the caller's streams.
 // It returns the payload's exit code, 128+signal when killed and 125 when
-// it cannot start. Signals to soho are forwarded to the child's group.
+// it cannot start. payloadGroup says who gets the signals.
 func runPayload(argv []string, cwd string, envList []string, stdout, stderr io.Writer) int {
 	cmd := exec.Command(argv[0], argv[1:]...)
 	cmd.Dir = cwd
@@ -83,9 +147,10 @@ func runPayload(argv []string, cwd string, envList []string, stdout, stderr io.W
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	group := choosePayloadGroup(envList)
+	group.prepare(cmd)
 	sigCh := make(chan os.Signal, 4)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(sigCh, group.signals()...)
 	defer signal.Stop(sigCh)
 	if err := cmd.Start(); err != nil {
 		fmt.Fprintf(stderr, "soho once: cannot run %s: %v\n", argv[0], err)
@@ -99,9 +164,7 @@ func runPayload(argv []string, cwd string, envList []string, stdout, stderr io.W
 		for {
 			select {
 			case s := <-sigCh:
-				if sig, ok := s.(syscall.Signal); ok && pid > 1 {
-					_ = syscall.Kill(-pid, sig)
-				}
+				group.forward(pid, s)
 			case <-done:
 				return
 			}
@@ -147,9 +210,10 @@ func runPayloadTee(argv []string, cwd string, envList []string, stdout, stderr i
 	cmd.Stdin = os.Stdin
 	cmd.Stdout = outW
 	cmd.Stderr = errW
-	cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+	group := choosePayloadGroup(envList)
+	group.prepare(cmd)
 	sigCh := make(chan os.Signal, 4)
-	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
+	signal.Notify(sigCh, group.signals()...)
 	defer signal.Stop(sigCh)
 	if err := cmd.Start(); err != nil {
 		_ = outR.Close()
@@ -175,8 +239,10 @@ func runPayloadTee(argv []string, cwd string, envList []string, stdout, stderr i
 		for {
 			select {
 			case s := <-sigCh:
-				if sig, ok := s.(syscall.Signal); ok && pid > 1 {
-					_ = syscall.Kill(-pid, sig)
+				// A command alone in the terminal has ended: its PID
+				// may be of another process by now.
+				if group != groupTerminal || !ended.Load() {
+					group.forward(pid, s)
 				}
 				if ended.Load() {
 					select {

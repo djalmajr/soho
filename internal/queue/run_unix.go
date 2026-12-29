@@ -18,6 +18,8 @@ import (
 	"syscall"
 	"time"
 	"unsafe"
+
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 const queueUnsupported = false
@@ -1204,13 +1206,7 @@ func prepareChild(cmd *exec.Cmd, hold *Hold, fg bool) {
 // terminal, or soho is a background job). The descriptor is closed
 // after the check; a later terminal change does not switch modes.
 func foregroundMode() bool {
-	f, err := os.OpenFile("/dev/tty", os.O_RDWR, 0)
-	if err != nil {
-		return false
-	}
-	defer f.Close()
-	fg, err := tcgetpgrpFd(f.Fd())
-	return err == nil && fg == syscall.Getpgrp()
+	return platform.TerminalForeground()
 }
 
 // forwardToPid signals only the child process itself. In foreground
@@ -1238,31 +1234,6 @@ func forwardToGroup(pid int, sig os.Signal) {
 		return
 	}
 	_ = syscall.Kill(-pid, s)
-}
-
-func ioctlFd(fd uintptr, req uintptr, arg unsafe.Pointer) error {
-	_, _, errno := syscall.Syscall(syscall.SYS_IOCTL, fd, req, uintptr(arg))
-	if errno != 0 {
-		return errno
-	}
-	return nil
-}
-
-func ttyGetPgrpRequest(goos string) uintptr {
-	if goos == "linux" {
-		return 0x540F // TIOCGPGRP
-	}
-	return 0x40047477 // TIOCGPGRP (BSD)
-}
-
-// tcgetpgrpFd returns the terminal's current foreground process group
-// (TIOCGPGRP) for the terminal behind fd.
-func tcgetpgrpFd(fd uintptr) (int, error) {
-	var g int32
-	if err := ioctlFd(fd, ttyGetPgrpRequest(runtime.GOOS), unsafe.Pointer(&g)); err != nil {
-		return 0, err
-	}
-	return int(g), nil
 }
 
 func childExitCode(cmd *exec.Cmd, waitErr error) int {
