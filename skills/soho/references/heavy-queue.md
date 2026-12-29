@@ -3,11 +3,12 @@
 The queue gives a heavy job — a full test suite, an end-to-end run, a long build — exclusive use of one of a small number of slots on this machine, per OS user and across every project, so two projects' suites never run at the same time by accident (with the default `queue_slots=1`, exactly one heavy job runs at a time for the user).
 
 ```text
-soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] -- <command> [args…]
+soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--cores <N>] -- <command> [args…]
 soho queue status [--json]
+soho queue weights [--json]
 ```
 
-`queue run` waits for its turn, then runs the command directly (no shell) in the caller's directory with stdin, stdout and stderr inherited, and exits with the command's exit code; `queue status` shows who holds a slot and who is waiting, and never writes anything.
+`queue run` waits for its turn, then runs the command directly (no shell) in the caller's directory with stdin, stdout and stderr inherited, and exits with the command's exit code; `queue status` shows who holds a slot and who is waiting, and never writes anything; `queue weights` shows what each repository and label has used in past runs, and never writes anything either.
 
 ## `queue run`: priority, label and order
 
@@ -69,6 +70,18 @@ With `--json`, the output is one object: `schema` (1), `slots`, `holders` (one p
 
 `queue status` is read-only in both forms — it creates and removes nothing, runs under `SOHO_NOWRITE=1`, on either transport and outside Herdr — and exits 0, or 2 on usage errors, or 1 when the snapshot cannot be read; `queue run` refuses `SOHO_NOWRITE=1` because it writes tickets and slot records, and both commands run before the transport guard, so both work on the legacy TUI and on native Core (`hc`) alike, and `capabilities` reports `"queue":1`.
 
+## Usage measurement and weights
+
+A `queue run` that takes a slot of its own measures the command, and keeps the result: the wall time, the processor time (`UserTime` + `SystemTime` of the `ProcessState`, which carries the descendants that were waited for), and the peak of the memory. A nested call that runs directly is not measured. The peak is the highest sum of the resident memory of the command and its descendants, read every 2 seconds and once right after the start; descendants are found by parent PID, and in background mode every process of the command's group counts too. A PID already seen keeps counting while it has the same start or the same group; when that cannot be told, it leaves. The peak is never less than `ru_maxrss` of the `ProcessState` (bytes on macOS, kilobytes on Linux). Shared pages count more than once: the error is to the safe side. The cores used are the processor time over the wall time, with the wall time never less than 1 second.
+
+The process table is read with `/bin/ps -axo pid=,ppid=,pgid=,rss=,lstart=` on macOS (2-second limit, fixed locale) and from `/proc/<pid>/stat` on Linux; never the command line or the environment of a process. The measure never costs the command anything: an error of any kind in the measure or in the record changes no output, no exit code and no signal, and prints nothing; the end of the command waits for the measure for 200 ms at most.
+
+The record's key is the repository and the label. The repository is the resolved path of the common Git folder — the folder itself with no Git, the `project=` of the marker for a mutation copy — not a device or inode number, so two worktrees of one repository share a record. The record is `<queue dir>/weights/<sha256 of repository, NUL, label>.json`, with `schema` 1, `repo`, `label` and `runs` (newest last: `ended` in UTC RFC 3339, `wall_ms`, `cpu_ms`, `peak_bytes`, `exit`). The folder is 0700 and the file 0600, written whole through a temporary file and a rename, only regular files of the user, no links; a lock keeps two writers of one record apart, and when it is not free in 1 second the measure is dropped. Only the 10 newest runs stay; a run that did not end with 0 is kept only when its peak or its cores are above all the others, so ten quick failures do not make a heavy job look light. At a write, records not changed for 90 days leave, and above 500 records the oldest leave.
+
+`--memory <N>M|G` (a whole number, from 1M to 1024G) and `--cores <N>` (from 0.1 to 1024, at most one decimal) say what the caller declares; any other form is a usage error, exit 2. Both go into the ticket and the holder record as `memory_bytes` and `cores`, which an older reader ignores. The weight of a job is the highest value of the kept runs plus 50%, and never less than what was declared; with no record it is what was declared, and with neither it is 4 GB and 4 cores. A measure never replaces a declared value that is higher, because a Docker container runs outside the tree of the command and the measure does not see it. Nothing is held back by the weight in this slice: the next slice uses the numbers.
+
+`soho queue weights [--json]` lists the records: repository, label, number of runs, highest peak, highest cores, longest and last wall time, and the weight. Text is a table, newest first; JSON is `schema` 1 and `weights`, with the number of skipped records in `skipped` (and one line in the text). It only reads, works with `SOHO_NOWRITE=1`, and skips a record it cannot read; text from a record goes to the terminal cleaned, as in `queue status`.
+
 ## Machine configuration
 
 The eight keys are read from the user configuration file only — never the project file, the session layer or the environment — and `soho config get <key>` prints exactly what the queue reads, including the defaults; an invalid value exits 2 naming the key.
@@ -112,4 +125,4 @@ Prefer calling `soho queue run` directly in briefs instead of through a wrapper.
 
 ## Platforms
 
-The queue is supported on macOS and Linux; on Windows both subcommands print `soho queue: not supported on Windows yet` and exit 2, with Windows support tracked separately.
+The queue is supported on macOS and Linux; on Windows all three subcommands print `soho queue: not supported on Windows yet` and exit 2, with Windows support tracked separately.

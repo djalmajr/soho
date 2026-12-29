@@ -139,6 +139,58 @@ func helperMain(mode string, args []string) int {
 	case "exit":
 		code, _ := strconv.Atoi(args[0])
 		return code
+	case "mem-holder":
+		// pidFile: hold 200 MiB resident, publish the pid, sleep.
+		blob := make([]byte, 200<<20)
+		for i := range blob {
+			blob[i] = byte(i)
+		}
+		if err := writeMarker(args[0], strconv.Itoa(os.Getpid())); err != nil {
+			return 1
+		}
+		time.Sleep(6 * time.Second)
+		return 0
+	case "mem-parent":
+		// pidFile: run a mem-holder grandchild, then sleep past the
+		// first sampler readings, then end it.
+		gc := exec.Command(os.Args[0], helperFlag+"mem-holder", args[0])
+		gc.Env = os.Environ()
+		if err := gc.Start(); err != nil {
+			return 4
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(args[0]); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				return 5
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(5500 * time.Millisecond)
+		_ = gc.Process.Kill()
+		_, _ = gc.Process.Wait()
+		return 0
+	case "cpu-busy":
+		// Keep two cores busy for 6 seconds with two shell loop
+		// children: separate OS processes give the ProcessState the
+		// waited descendants' time, and the kernel accounts each
+		// child on its own core.
+		children := make([]*exec.Cmd, 0, 2)
+		for i := 0; i < 2; i++ {
+			c := exec.Command("/bin/sh", "-c", "while :; do :; done")
+			if err := c.Start(); err != nil {
+				return 4
+			}
+			children = append(children, c)
+		}
+		time.Sleep(6 * time.Second)
+		for _, c := range children {
+			_ = c.Process.Kill()
+			_, _ = c.Process.Wait()
+		}
+		return 0
 	case "record-sleep":
 		// startFile endFile ms
 		if err := writeMarker(args[0], strconv.FormatInt(time.Now().UnixNano(), 10)); err != nil {

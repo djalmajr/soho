@@ -19,7 +19,7 @@ import (
 
 // QueueUsage is the one-line usage printed (to stderr, exit 2) for every
 // malformed `soho queue` invocation; it lists both subcommands.
-const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] -- <command> [args…] | soho queue status [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
+const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--cores <N>] -- <command> [args…] | soho queue status [--json] | soho queue weights [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
 
 // maxHoldWarnRepeat is how often the over-limit warning repeats while a
 // payload still holds the slot. Tests shorten it (restored with cleanup).
@@ -81,15 +81,17 @@ func (c RunConfig) envList() []string {
 }
 
 type runRequest struct {
-	priority   Priority
-	label      string
-	argv       []string
-	maxHold    time.Duration
-	hasMaxHold bool
-	stop       bool
-	locks      []string
-	alone      bool
-	parallel   bool
+	priority    Priority
+	label       string
+	argv        []string
+	maxHold     time.Duration
+	hasMaxHold  bool
+	stop        bool
+	locks       []string
+	alone       bool
+	parallel    bool
+	memoryBytes int64
+	cores       float64
 }
 
 // effectiveMaxHold resolves the per-call --max-hold override over the
@@ -153,6 +155,8 @@ func parseRunArgs(args []string) (runRequest, string) {
 	var locks []string
 	alone := false
 	parallel := false
+	var memoryBytes int64
+	var cores float64
 	sep := -1
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
@@ -203,6 +207,34 @@ func parseRunArgs(args []string) (runRequest, string) {
 			locks = append(locks, v)
 		case arg == "--stop":
 			stop = true
+		case arg == "--memory" || strings.HasPrefix(arg, "--memory="):
+			v := strings.TrimPrefix(arg, "--memory=")
+			if arg == "--memory" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--memory needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			n, problem := parseMemoryValue(v)
+			if problem != "" {
+				return runRequest{}, problem
+			}
+			memoryBytes = n
+		case arg == "--cores" || strings.HasPrefix(arg, "--cores="):
+			v := strings.TrimPrefix(arg, "--cores=")
+			if arg == "--cores" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--cores needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			n, problem := parseCoresValue(v)
+			if problem != "" {
+				return runRequest{}, problem
+			}
+			cores = n
 		case arg == "--max-hold" || strings.HasPrefix(arg, "--max-hold="):
 			v := strings.TrimPrefix(arg, "--max-hold=")
 			if arg == "--max-hold" {
@@ -236,7 +268,7 @@ func parseRunArgs(args []string) (runRequest, string) {
 		return runRequest{}, problem
 	}
 	normalized, _ := NormalizeLocks(locks)
-	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop, locks: normalized, alone: alone, parallel: parallel}, ""
+	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop, locks: normalized, alone: alone, parallel: parallel, memoryBytes: memoryBytes, cores: cores}, ""
 }
 
 // Run executes `soho queue run …` (args are what follows `queue`) and
@@ -249,6 +281,9 @@ func Run(args []string, opts RunConfig, stdout, stderr io.Writer) int {
 	if queueUnsupported {
 		_, _ = io.WriteString(stderr, "soho queue: not supported on Windows yet\n")
 		return 2
+	}
+	if len(args) > 0 && args[0] == "weights" {
+		return weightsCmd(args, opts, stdout, stderr)
 	}
 	req, problem := parseRunArgs(args)
 	if problem == "help" {

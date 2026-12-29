@@ -60,12 +60,15 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	// terminal stops the whole job (soho included) and fg resumes
 	// it, exactly as without the queue. SIGQUIT's catch is reset when the
 	// child is done, on every path including a start failure.
+	// measure is set only after a slot is acquired: a nested call
+	// that runs directly is not measured.
+	var measure *measureConfig
 	runModeChild := func(hold *Hold) (childOutcome, bool) {
 		fg := foregroundMode()
 		if fg {
 			signal.Notify(sigCh, syscall.SIGQUIT)
 		}
-		outcome := runChildNice(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg, maxHoldLimit, opts.niceDelta())
+		outcome := runChildNice(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg, maxHoldLimit, opts.niceDelta(), measure)
 		if fg {
 			signal.Reset(syscall.SIGQUIT)
 		}
@@ -107,6 +110,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	ticket, err := EnqueueWith(options, req.priority, req.label, project, EnqueueSpec{
 		Locks: req.locks, Alone: req.alone, Parallel: req.parallel,
 		Repo: repo, Worktree: worktree,
+		MemoryBytes: req.memoryBytes, Cores: req.cores,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "soho queue: %v\n", err)
@@ -253,6 +257,16 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	writeTurn(TurnRunning)
 	printer.Exceeded(stderr, hold, options.PressureWait)
 	_, _ = fmt.Fprintf(stderr, "soho queue: %s running %s (priority %s)\n", now().Format("15:04:05"), label, req.priority.String())
+	measureDir := opts.Dir
+	if measureDir == "" {
+		if d, err := DefaultDir(opts.env()); err == nil {
+			measureDir = d
+		}
+	}
+	measure = &measureConfig{
+		dir: measureDir, repo: resolveRepoPath(cwd), label: req.label,
+		memoryBytes: req.memoryBytes, cores: req.cores,
+	}
 	outcome, fg := runModeChild(hold)
 	runtime.KeepAlive(hold)
 	_ = hold.Release()
@@ -274,10 +288,10 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 // forwarded to that group; the terminal is likewise untouched.
 // runChild runs the payload with no priority change.
 func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool, maxHold time.Duration) childOutcome {
-	return runChildNice(req, cwd, baseEnv, hold, sigCh, stdout, stderr, fg, maxHold, 0)
+	return runChildNice(req, cwd, baseEnv, hold, sigCh, stdout, stderr, fg, maxHold, 0, nil)
 }
 
-func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool, maxHold time.Duration, nice int) childOutcome {
+func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool, maxHold time.Duration, nice int, measure *measureConfig) childOutcome {
 	cmd := exec.Command(req.argv[0], req.argv[1:]...)
 	cmd.Dir = cwd
 	cmd.Env = envWithHeld(baseEnv)
@@ -285,12 +299,21 @@ func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigC
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	prepareChild(cmd, hold, fg)
+	sampleStart := time.Now()
 	if err := startWithNice(cmd, nice); err != nil {
 		_, _ = fmt.Fprintf(stderr, "soho queue: cannot run %s: %v\n", req.argv[0], err)
 		return childOutcome{code: 125}
 	}
 	runtime.KeepAlive(hold)
 	pid := cmd.Process.Pid
+	// Measure only a command that runs with a slot of its own: a
+	// nested direct run has hold == nil. The sampler ends with the
+	// command; its stop is bounded and never changes the outcome.
+	var sampler *usageSampler
+	if measure != nil && hold != nil {
+		sampler = newUsageSampler(pid, !fg, defaultProcReader(), sampleInterval)
+		sampler.start()
+	}
 	done := make(chan struct{})
 	forwardDone := make(chan struct{})
 	// Grace interruption (SOH-697): the max-hold monitor sets
@@ -573,6 +596,12 @@ func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigC
 	}
 
 	waitErr := cmd.Wait()
+	var peak int64
+	var sampleEnd time.Time
+	if sampler != nil {
+		peak = sampler.stop()
+		sampleEnd = time.Now()
+	}
 	close(done)
 	<-forwardDone
 	<-monitorDone
@@ -607,6 +636,9 @@ func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigC
 	} else if maxHoldStopped.Load() {
 		out.maxHoldStopped = true
 		out.code = 124
+	}
+	if sampler != nil {
+		recordMeasuredRun(measure, cmd, out, sampleStart, sampleEnd, peak)
 	}
 	return out
 }

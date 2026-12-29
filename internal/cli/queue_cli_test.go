@@ -18,8 +18,8 @@ func TestQueueCLIHelpAndRefusals(t *testing.T) {
 	if code != 0 || errOut != "" {
 		t.Fatalf("queue --help code=%d err=%q, want 0 silent stderr", code, errOut)
 	}
-	if !strings.Contains(out, "soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] -- <command> [args…]") || !strings.Contains(out, "soho queue status [--json]") {
-		t.Fatalf("queue --help out=%q, want the queue usage block listing both forms", out)
+	if !strings.Contains(out, "soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--cores <N>] -- <command> [args…]") || !strings.Contains(out, "soho queue status [--json]") || !strings.Contains(out, "soho queue weights [--json]") {
+		t.Fatalf("queue --help out=%q, want the queue usage block listing all forms", out)
 	}
 	// SOH-687: the CLI help (internal/cli/usage.go), not only
 	// queue.QueueUsage, carries the background-foregrounding sentence.
@@ -297,5 +297,65 @@ func TestQueueMaxHoldCLIUsageErrors(t *testing.T) {
 	code, _, errOut := runIn(t, []string{"queue", "run", "--max-hold", "1s", "--stop", "--", "true"}, env, cwd)
 	if code != 0 {
 		t.Fatalf("queue run --max-hold 1s --stop code=%d err=%q, want 0", code, errOut)
+	}
+}
+
+// E6/E7 (CLI level): --memory and --cores usage errors exit 2 with
+// the exact text; `queue weights` is read-only under SOHO_NOWRITE=1.
+func TestQueueWeightsAndDeclaredUsage(t *testing.T) {
+	env, cwd := commandFixture(t)
+	queueDir := filepath.Join(t.TempDir(), "queue")
+	writeConfigFile(t, platform.UserConfigPath(platform.Current(), env), "queue_dir="+queueDir+"\nqueue_pressure_wait_minutes=0\n")
+
+	if runtime.GOOS == "windows" {
+		for _, args := range [][]string{
+			{"queue", "weights"},
+			{"queue", "weights", "--json"},
+			{"queue", "run", "--memory", "6", "--", "true"},
+		} {
+			code, _, errOut := runIn(t, args, env, cwd)
+			if code != 2 || !strings.Contains(errOut, "not supported on Windows") {
+				t.Fatalf("windows %v code=%d err=%q, want unsupported at 2", args, code, errOut)
+			}
+		}
+		return
+	}
+
+	for _, tc := range []struct {
+		args []string
+		want string
+	}{
+		{[]string{"queue", "run", "--memory", "6", "--", "true"}, `soho queue: invalid --memory "6": must be a whole number followed by M or G, from 1M to 1024G`},
+		{[]string{"queue", "run", "--memory", "1025G", "--", "true"}, `soho queue: invalid --memory "1025G"`},
+		{[]string{"queue", "run", "--cores", "1.25", "--", "true"}, `soho queue: invalid --cores "1.25"`},
+		{[]string{"queue", "run", "--cores", "0", "--", "true"}, `soho queue: invalid --cores "0"`},
+		{[]string{"queue", "run", "--memory"}, "soho queue: --memory needs a value"},
+	} {
+		code, _, errOut := runIn(t, tc.args, env, cwd)
+		if code != 2 || !strings.Contains(errOut, tc.want) {
+			t.Fatalf("%v code=%d err=%q, want 2 with %q", tc.args, code, errOut, tc.want)
+		}
+	}
+	code, _, errOut := runIn(t, []string{"queue", "run", "--memory", "6G", "--cores", "1.5", "--", "true"}, env, cwd)
+	if code != 0 {
+		t.Fatalf("valid --memory/--cores run code=%d err=%q, want 0", code, errOut)
+	}
+
+	nowrite := platform.Env{}
+	for k, v := range env {
+		nowrite[k] = v
+	}
+	nowrite["SOHO_NOWRITE"] = "1"
+	code, out, errOut := runIn(t, []string{"queue", "weights"}, nowrite, cwd)
+	if code != 0 || !strings.Contains(out, "REPOSITORY") {
+		t.Fatalf("NOWRITE queue weights code=%d out=%q err=%q, want 0 with the header", code, out, errOut)
+	}
+	code, out, errOut = runIn(t, []string{"queue", "weights", "--json"}, nowrite, cwd)
+	if code != 0 || !strings.Contains(out, `"schema":1`) || !strings.Contains(out, `"skipped":0`) || !strings.Contains(out, `"label":"true"`) {
+		t.Fatalf("NOWRITE queue weights --json code=%d out=%q err=%q, want the measured true run listed", code, out, errOut)
+	}
+	code, _, errOut = runIn(t, []string{"queue", "weights", "--bogus"}, nowrite, cwd)
+	if code != 2 || !strings.Contains(errOut, "usage: soho queue") {
+		t.Fatalf("queue weights --bogus code=%d err=%q, want usage at 2", code, errOut)
 	}
 }

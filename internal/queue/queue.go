@@ -89,6 +89,10 @@ type Ticket struct {
 	Parallel bool
 	Repo     string
 	Worktree string
+	// MemoryBytes and Cores are the caller's declaration (--memory
+	// and --cores) for this run; 0 means undeclared.
+	MemoryBytes int64
+	Cores       float64
 
 	dir string
 }
@@ -161,6 +165,10 @@ type ticketJSON struct {
 	Parallel bool     `json:"parallel,omitempty"`
 	Repo     string   `json:"repo,omitempty"`
 	Worktree string   `json:"worktree,omitempty"`
+	// MemoryBytes and Cores are new fields: an older record without
+	// them reads as undeclared, and an older reader ignores them.
+	MemoryBytes int64   `json:"memory_bytes,omitempty"`
+	Cores       float64 `json:"cores,omitempty"`
 }
 
 type holderJSON struct {
@@ -172,19 +180,21 @@ type holderJSON struct {
 
 func (t ticketJSON) toTicket(name, dir string) Ticket {
 	return Ticket{
-		Name:     name,
-		Priority: t.Priority,
-		Arrival:  time.Unix(0, t.ArrivalNS).UTC(),
-		PID:      t.PID,
-		Identity: t.Identity,
-		Label:    t.Label,
-		Project:  t.Project,
-		Locks:    sanitizeLocks(t.Locks),
-		Alone:    t.Alone,
-		Parallel: t.Parallel,
-		Repo:     t.Repo,
-		Worktree: t.Worktree,
-		dir:      dir,
+		Name:        name,
+		Priority:    t.Priority,
+		Arrival:     time.Unix(0, t.ArrivalNS).UTC(),
+		PID:         t.PID,
+		Identity:    t.Identity,
+		Label:       t.Label,
+		Project:     t.Project,
+		Locks:       sanitizeLocks(t.Locks),
+		Alone:       t.Alone,
+		Parallel:    t.Parallel,
+		Repo:        t.Repo,
+		Worktree:    t.Worktree,
+		MemoryBytes: t.MemoryBytes,
+		Cores:       t.Cores,
+		dir:         dir,
 	}
 }
 
@@ -203,17 +213,19 @@ func sanitizeLocks(locks []string) []string {
 
 func ticketFromTicket(t Ticket) ticketJSON {
 	return ticketJSON{
-		Priority:  t.Priority,
-		ArrivalNS: t.Arrival.UnixNano(),
-		PID:       t.PID,
-		Identity:  t.Identity,
-		Label:     t.Label,
-		Project:   t.Project,
-		Locks:     append([]string(nil), t.Locks...),
-		Alone:     t.Alone,
-		Parallel:  t.Parallel,
-		Repo:      t.Repo,
-		Worktree:  t.Worktree,
+		Priority:    t.Priority,
+		ArrivalNS:   t.Arrival.UnixNano(),
+		PID:         t.PID,
+		Identity:    t.Identity,
+		Label:       t.Label,
+		Project:     t.Project,
+		Locks:       append([]string(nil), t.Locks...),
+		Alone:       t.Alone,
+		Parallel:    t.Parallel,
+		Repo:        t.Repo,
+		Worktree:    t.Worktree,
+		MemoryBytes: t.MemoryBytes,
+		Cores:       t.Cores,
 	}
 }
 

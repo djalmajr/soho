@@ -55,6 +55,10 @@ type EnqueueSpec struct {
 	Parallel bool
 	Repo     string
 	Worktree string
+	// MemoryBytes and Cores are the caller's declaration for this
+	// run; 0 means undeclared.
+	MemoryBytes int64
+	Cores       float64
 }
 
 // ResolveIdentity returns the repository (common Git folder) and the

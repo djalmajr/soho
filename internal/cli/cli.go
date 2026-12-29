@@ -372,12 +372,12 @@ func Run(args []string, env platform.Env) (code int) {
 	// queue needs no Herdr context and no configuration: like gate it runs
 	// before the project is read and before the transport guard, so it
 	// works outside Herdr on either transport. `run` writes tickets and
-	// slot records, so SOHO_NOWRITE=1 refuses it; `status` never writes
-	// and is admitted under NOWRITE in both forms. Its machine keys are
-	// read from the user configuration file only (buildQueueRunConfig).
+	// slot records, so SOHO_NOWRITE=1 refuses it; `status` and `weights`
+	// never write and are admitted under NOWRITE in both forms. Its
+	// machine keys are read from the user configuration file only.
 	if command == "queue" {
 		isStatus := len(args) > 1 && args[1] == "status"
-		if decisionEnv.Get("SOHO_NOWRITE") == "1" && !isStatus {
+		if decisionEnv.Get("SOHO_NOWRITE") == "1" && !isStatus && !(len(args) > 1 && args[1] == "weights") {
 			dieNowriteGenericRefusal(command, args)
 		}
 		if len(args) > 1 && (args[1] == "--help" || args[1] == "-h") {

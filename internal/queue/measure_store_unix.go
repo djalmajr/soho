@@ -1,0 +1,296 @@
+//go:build !windows
+
+package queue
+
+import (
+	"encoding/json"
+	"errors"
+	"fmt"
+	"os"
+	"os/exec"
+	"path/filepath"
+	"regexp"
+	"runtime"
+	"sort"
+	"syscall"
+	"time"
+
+	"github.com/djalmajr/soho/internal/core"
+)
+
+// Weights live in <queue dir>/weights, one JSON file per
+// (repository, label), written whole through a temporary file and a
+// rename. Every error in the measure or the record changes nothing:
+// the caller of recordWeight never sees one.
+
+// weightRecordFileRe is the only name shape a record may have; the
+// prune pass never opens or removes anything else.
+var weightRecordFileRe = regexp.MustCompile(`^[0-9a-f]{64}\.json$`)
+
+const weightLockWait = time.Second
+const weightRetentionAge = 90 * 24 * time.Hour
+const weightMaxRecords = 500
+
+func weightsDir(dir string) string { return filepath.Join(dir, "weights") }
+
+// ensureWeightsDir creates the weights folder at 0700, refusing a
+// link, a non-directory or a folder of another user.
+func ensureWeightsDir(dir string) error {
+	info, err := os.Lstat(dir)
+	if errors.Is(err, os.ErrNotExist) {
+		if mkErr := os.Mkdir(dir, 0o700); mkErr != nil && !errors.Is(mkErr, os.ErrExist) {
+			return mkErr
+		}
+		info, err = os.Lstat(dir)
+	}
+	if err != nil {
+		return err
+	}
+	if info.Mode()&os.ModeSymlink != 0 {
+		return fmt.Errorf("queue: %s: refusing symbolic link", dir)
+	}
+	if !info.IsDir() {
+		return fmt.Errorf("queue: %s: not a directory", dir)
+	}
+	if uid, ok := core.ScratchOwnerOf(info); !ok || uid != os.Getuid() {
+		return fmt.Errorf("queue: %s: belongs to another user", dir)
+	}
+	if info.Mode().Perm()&0o077 != 0 {
+		if err := os.Chmod(dir, 0o700); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+// tryWeightsLock takes the per-record lock, waiting at most
+// weightLockWait. A lock that stays busy drops the measure.
+func tryWeightsLock(path string) (func(), bool) {
+	deadline := time.Now().Add(weightLockWait)
+	for {
+		unlock, err := core.TryLockPath(path)
+		if err == nil {
+			return unlock, true
+		}
+		if !errors.Is(err, core.ErrWorkerLifecycleBusy) {
+			return nil, false
+		}
+		if time.Now().After(deadline) {
+			return nil, false
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+}
+
+// recordWeight folds run into the (repo, label) record and prunes.
+// Every failure is swallowed: the command that produced the run keeps
+// its output and exit code byte for byte.
+func recordWeight(dir, repo, label string, run weightRun) {
+	if dir == "" || repo == "" || label == "" {
+		return
+	}
+	wdir := weightsDir(dir)
+	if err := ensureWeightsDir(wdir); err != nil {
+		return
+	}
+	name := weightRecordName(repo, label)
+	unlock, ok := tryWeightsLock(filepath.Join(wdir, name+".lock"))
+	if !ok {
+		return
+	}
+	defer unlock()
+	path := filepath.Join(wdir, name)
+	rec := weightRecord{Schema: 1, Repo: repo, Label: label}
+	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
+		if uid, ok := core.ScratchOwnerOf(info); ok && uid == os.Getuid() {
+			if data, err := readRegularFile(path, info); err == nil {
+				var existing weightRecord
+				if json.Unmarshal(data, &existing) == nil && validateWeightRecord(existing) {
+					rec = existing
+				}
+			}
+		}
+	} else if err == nil {
+		// A link or a non-regular file at the record's name: never
+		// follow it or replace it.
+		return
+	}
+	rec = appendWeightRun(rec, run)
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return
+	}
+	tmp, err := writeTempJSON(wdir, data)
+	if err != nil {
+		return
+	}
+	// Re-check the destination right before publishing: a link that
+	// appeared meanwhile is replaced never, only dropped.
+	if info, err := os.Lstat(path); err == nil && (info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular()) {
+		_ = os.Remove(tmp)
+		return
+	}
+	if err := os.Rename(tmp, path); err != nil {
+		_ = os.Remove(tmp)
+		return
+	}
+	pruneWeights(wdir, time.Now())
+}
+
+// recordMeasuredRun folds one finished command into its record:
+// wall time from start to reap, processor time from the ProcessState
+// (which carries the descendants that were waited for), and the peak
+// raised to the ProcessState's ru_maxrss floor (bytes on macOS,
+// kilobytes on Linux). Any error is dropped by recordWeight.
+func recordMeasuredRun(m *measureConfig, cmd *exec.Cmd, out childOutcome, start, end time.Time, peak int64) {
+	if m == nil || cmd == nil || cmd.ProcessState == nil {
+		return
+	}
+	cpuMs := int64((cmd.ProcessState.UserTime() + cmd.ProcessState.SystemTime()) / time.Millisecond)
+	wallMs := int64(end.Sub(start) / time.Millisecond)
+	if wallMs < 0 {
+		wallMs = 0
+	}
+	if ru, ok := cmd.ProcessState.SysUsage().(*syscall.Rusage); ok {
+		floor := ru.Maxrss
+		if runtime.GOOS != "darwin" {
+			floor *= 1024
+		}
+		if floor > peak {
+			peak = floor
+		}
+	}
+	recordWeight(m.dir, m.repo, m.label, weightRun{
+		Ended:     end.UTC().Format(time.RFC3339),
+		WallMs:    wallMs,
+		CpuMs:     cpuMs,
+		PeakBytes: peak,
+		Exit:      out.code,
+	})
+}
+
+// readWeights lists every readable record, newest first. Records that
+// cannot be read are skipped and counted; a missing weights folder is
+// an empty list, never an error.
+func readWeights(dir string) ([]weightSummary, int) {
+	wdir := weightsDir(dir)
+	info, err := os.Lstat(wdir)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.IsDir() {
+		return nil, 0
+	}
+	entries, err := os.ReadDir(wdir)
+	if err != nil {
+		return nil, 0
+	}
+	var rows []weightSummary
+	skipped := 0
+	for _, e := range entries {
+		if e.IsDir() || !weightRecordFileRe.MatchString(e.Name()) {
+			continue
+		}
+		path := filepath.Join(wdir, e.Name())
+		fi, err := os.Lstat(path)
+		if err != nil || !fi.Mode().IsRegular() {
+			skipped++
+			continue
+		}
+		if uid, ok := core.ScratchOwnerOf(fi); !ok || uid != os.Getuid() {
+			skipped++
+			continue
+		}
+		data, err := readRegularFile(path, fi)
+		if err != nil {
+			skipped++
+			continue
+		}
+		var rec weightRecord
+		if json.Unmarshal(data, &rec) != nil || !validateWeightRecord(rec) {
+			skipped++
+			continue
+		}
+		rows = append(rows, summarizeWeights(rec))
+	}
+	sortWeightSummaries(rows)
+	return rows, skipped
+}
+
+// pruneWeights drops records not changed for 90 days and, above 500
+// records, the oldest ones. Only record-shaped names are touched.
+func pruneWeights(wdir string, now time.Time) {
+	entries, err := os.ReadDir(wdir)
+	if err != nil {
+		return
+	}
+	type aged struct {
+		name string
+		mod  time.Time
+	}
+	var records []aged
+	cutoff := now.Add(-weightRetentionAge)
+	for _, e := range entries {
+		if e.IsDir() || !weightRecordFileRe.MatchString(e.Name()) {
+			continue
+		}
+		info, err := e.Info()
+		if err != nil {
+			continue
+		}
+		if info.ModTime().Before(cutoff) {
+			_ = os.Remove(filepath.Join(wdir, e.Name()))
+			continue
+		}
+		records = append(records, aged{e.Name(), info.ModTime()})
+	}
+	if len(records) > weightMaxRecords {
+		sort.Slice(records, func(i, j int) bool { return records[i].mod.Before(records[j].mod) })
+		for _, r := range records[:len(records)-weightMaxRecords] {
+			_ = os.Remove(filepath.Join(wdir, r.name))
+		}
+	}
+}
+
+// resolveRepoPath is the key of a record: the resolved path of the
+// common Git folder (the folder itself with no Git; the project= of
+// the marker for a mutation copy). Two worktrees of one repository
+// share a record; a device or inode number is never used.
+func resolveRepoPath(cwd string) string {
+	abs, err := filepath.Abs(cwd)
+	if err != nil {
+		return ""
+	}
+	abs = filepath.Clean(abs)
+	if real, err := filepath.EvalSymlinks(abs); err == nil {
+		abs = real
+	}
+	for dir := abs; ; dir = filepath.Dir(dir) {
+		if project := readOriginProject(dir + ".soho-origin"); project != "" {
+			return canonicalPath(project)
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+	}
+	for dir := abs; ; dir = filepath.Dir(dir) {
+		gitPath := filepath.Join(dir, ".git")
+		if info, err := os.Stat(gitPath); err == nil {
+			if info.IsDir() {
+				return canonicalPath(gitPath)
+			}
+			if info.Mode().IsRegular() {
+				if gitdir := readGitdirFile(gitPath); gitdir != "" {
+					common := gitdir
+					if commondir, ok := readCommondir(gitdir); ok && commondir != "" {
+						common = commondir
+					}
+					return canonicalPath(common)
+				}
+			}
+		}
+		parent := filepath.Dir(dir)
+		if parent == dir {
+			break
+		}
+	}
+	return abs
+}

@@ -205,19 +205,21 @@ func EnqueueWith(o Options, p Priority, label, project string, spec EnqueueSpec)
 		name := ticketName(p, arrival, pid)
 		final := filepath.Join(waitingDir(r.dir), name)
 		t := Ticket{
-			Name:     name,
-			Priority: p,
-			Arrival:  arrival,
-			PID:      pid,
-			Identity: identity,
-			Label:    label,
-			Project:  project,
-			Locks:    append([]string(nil), spec.Locks...),
-			Alone:    spec.Alone,
-			Parallel: spec.Parallel,
-			Repo:     spec.Repo,
-			Worktree: spec.Worktree,
-			dir:      r.dir,
+			Name:        name,
+			Priority:    p,
+			Arrival:     arrival,
+			PID:         pid,
+			Identity:    identity,
+			Label:       label,
+			Project:     project,
+			Locks:       append([]string(nil), spec.Locks...),
+			Alone:       spec.Alone,
+			Parallel:    spec.Parallel,
+			Repo:        spec.Repo,
+			Worktree:    spec.Worktree,
+			MemoryBytes: spec.MemoryBytes,
+			Cores:       spec.Cores,
+			dir:         r.dir,
 		}
 		data, err := json.Marshal(ticketFromTicket(t))
 		if err != nil {
