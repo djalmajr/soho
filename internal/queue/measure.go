@@ -48,9 +48,10 @@ type measureConfig struct {
 }
 
 // weightRecordName returns the file name of the record for (repo, label):
-// the hex SHA-256 of repo, a NUL byte and label.
+// the hex SHA-256 of repo, a NUL byte and label, as the JSON of the
+// record keeps them: a byte that is not UTF-8 becomes U+FFFD.
 func weightRecordName(repo, label string) string {
-	sum := sha256.Sum256([]byte(repo + "\x00" + label))
+	sum := sha256.Sum256([]byte(string([]rune(repo + "\x00" + label))))
 	return hex.EncodeToString(sum[:]) + ".json"
 }
 

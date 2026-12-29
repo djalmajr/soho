@@ -104,7 +104,7 @@ func recordWeight(dir, repo, label string, run weightRun) {
 		if uid, ok := core.ScratchOwnerOf(info); ok && uid == os.Getuid() {
 			if data, err := readRegularFile(path, info); err == nil {
 				var existing weightRecord
-				if json.Unmarshal(data, &existing) == nil && validateWeightRecord(existing) {
+				if json.Unmarshal(data, &existing) == nil && validateWeightRecord(existing) && weightRecordName(existing.Repo, existing.Label) == name {
 					rec = existing
 				}
 			}
@@ -204,7 +204,7 @@ func readWeights(dir string) ([]weightSummary, int) {
 			continue
 		}
 		var rec weightRecord
-		if json.Unmarshal(data, &rec) != nil || !validateWeightRecord(rec) {
+		if json.Unmarshal(data, &rec) != nil || !validateWeightRecord(rec) || weightRecordName(rec.Repo, rec.Label) != e.Name() {
 			skipped++
 			continue
 		}

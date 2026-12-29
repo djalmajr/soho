@@ -107,6 +107,37 @@ func TestReadWeightsSkipsBroken(t *testing.T) {
 	}
 }
 
+// A record under the name of another one is not listed, and a run of that
+// name starts a new history.
+func TestWeightRecordUnderAnotherName(t *testing.T) {
+	qdir := t.TempDir()
+	recordWeight(qdir, "/repo", "heavy", testWeightRun())
+	wdir := weightsDir(qdir)
+	light := filepath.Join(wdir, weightRecordName("/repo", "light"))
+	if err := os.Rename(filepath.Join(wdir, weightRecordName("/repo", "heavy")), light); err != nil {
+		t.Fatal(err)
+	}
+	if rows, skipped := readWeights(qdir); len(rows) != 0 || skipped != 1 {
+		t.Fatalf("rows=%v skipped=%d, want no row and one skipped", rows, skipped)
+	}
+	recordWeight(qdir, "/repo", "light", weightRun{Ended: "2026-12-28T01:00:00Z", WallMs: 1000, CpuMs: 100, PeakBytes: 5 << 20})
+	rows, skipped := readWeights(qdir)
+	if len(rows) != 1 || skipped != 0 || rows[0].Label != "light" || rows[0].Runs != 1 || rows[0].PeakBytes != 5<<20 {
+		t.Fatalf("rows=%+v skipped=%d, want the one new run of light", rows, skipped)
+	}
+}
+
+// A label that is not UTF-8 keeps one history too.
+func TestWeightRecordOfALabelThatIsNotUTF8(t *testing.T) {
+	qdir := t.TempDir()
+	for i := 0; i < 2; i++ {
+		recordWeight(qdir, "/repo", "caf\xe9 \xff\xfe", testWeightRun())
+	}
+	if rows, skipped := readWeights(qdir); len(rows) != 1 || skipped != 0 || rows[0].Runs != 2 {
+		t.Fatalf("rows=%+v skipped=%d, want one record with two runs", rows, skipped)
+	}
+}
+
 func TestReadWeightsMissingDir(t *testing.T) {
 	rows, skipped := readWeights(t.TempDir())
 	if rows != nil || skipped != 0 {

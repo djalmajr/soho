@@ -336,12 +336,15 @@ func TestWeightsCommand(t *testing.T) {
 		t.Fatalf("weights created the folder: err=%v", err)
 	}
 
+	long := testWeightRun()
+	long.WallMs, long.CpuMs = 540_000, 0
+	recordWeight(qdir, "/repo", "app: tests", long)
 	recordWeight(qdir, "/repo", "app: tests", testWeightRun())
 	out.Reset()
 	if code := Run([]string{"weights"}, RunConfig{Dir: qdir}, &out, &errBuf); code != 0 {
 		t.Fatalf("weights one code=%d err=%q", code, errBuf.String())
 	}
-	for _, want := range []string{"/repo", "app: tests", "100.0 MB", "1.5", "2s"} {
+	for _, want := range []string{"/repo", "app: tests", "100.0 MB", "1.5", "2s", "LONGEST", "9m0s"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("weights text out=%q, want %q in it", out.String(), want)
 		}

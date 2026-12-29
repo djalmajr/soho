@@ -97,11 +97,11 @@ func writeWeightsJSON(stdout io.Writer, rows []weightSummary, skipped int) int {
 
 func writeWeightsText(stdout io.Writer, rows []weightSummary, skipped int) int {
 	w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "REPOSITORY\tLABEL\tRUNS\tPEAK\tCORES\tLAST\tWEIGHT")
+	_, _ = fmt.Fprintln(w, "REPOSITORY\tLABEL\tRUNS\tPEAK\tCORES\tLAST\tLONGEST\tWEIGHT")
 	for _, r := range rows {
-		_, _ = fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%.1f\t%s\t%s, %.1f cores\n",
+		_, _ = fmt.Fprintf(w, "%s\t%s\t%d\t%s\t%.1f\t%s\t%s\t%s, %.1f cores\n",
 			sanitizeForLine(r.Repo), sanitizeForLine(r.Label), r.Runs,
-			formatBytes(r.PeakBytes), r.Cores, formatWall(r.LastWallMs),
+			formatBytes(r.PeakBytes), r.Cores, formatWall(r.LastWallMs), formatWall(r.LongestWallMs),
 			formatBytes(r.WeightMemory), r.WeightCores)
 	}
 	_ = w.Flush()
