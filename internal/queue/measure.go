@@ -372,6 +372,17 @@ func Weight(rec *weightRecord, declaredMemory int64, declaredCores float64) (int
 	return mem, cores
 }
 
+// WeightWithLimit is Weight with a --memory-max cap: the memory weight
+// is the limit, whatever the record or the declaration says, because
+// the job cannot take more. A limit <= 0 leaves the weight alone.
+func WeightWithLimit(rec *weightRecord, declaredMemory int64, declaredCores float64, limit int64) (int64, float64) {
+	mem, cores := Weight(rec, declaredMemory, declaredCores)
+	if limit > 0 && mem > limit {
+		mem = limit
+	}
+	return mem, cores
+}
+
 // weightSummary is one row of `soho queue weights`.
 type weightSummary struct {
 	Repo          string
@@ -449,11 +460,21 @@ func formatWall(ms int64) string {
 	return (time.Duration(ms) * time.Millisecond).Truncate(time.Second).String()
 }
 
+// parseMemoryMaxValue parses --memory-max with the same form as
+// --memory, naming the flag in its problem.
+func parseMemoryMaxValue(v string) (int64, string) {
+	return parseMemoryValueForFlag(v, "--memory-max")
+}
+
 // parseMemoryValue parses --memory: a whole number followed by M or G,
 // from 1M to 1024G. It returns the byte count and, on a bad form, the
 // problem.
 func parseMemoryValue(v string) (int64, string) {
-	problem := fmt.Sprintf("invalid --memory %q: must be a whole number followed by M or G, from 1M to 1024G", v)
+	return parseMemoryValueForFlag(v, "--memory")
+}
+
+func parseMemoryValueForFlag(v, flag string) (int64, string) {
+	problem := fmt.Sprintf("invalid %s %q: must be a whole number followed by M or G, from 1M to 1024G", flag, v)
 	if len(v) < 2 {
 		return 0, problem
 	}

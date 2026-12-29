@@ -22,17 +22,22 @@ import (
 const queueUnsupported = false
 
 // queueWeightFor is the weight of one job entering the line from
-// cwd, resolved through the queue directory of the run.
-func queueWeightFor(opts RunConfig, cwd, label string, mem int64, cores float64) (int64, float64) {
+// cwd, resolved through the queue directory of the run. A
+// --memory-max limit caps the memory weight at the limit.
+func queueWeightFor(opts RunConfig, cwd, label string, mem int64, cores float64, limit int64) (int64, float64) {
 	dir := opts.Dir
 	if dir == "" {
 		d, err := DefaultDir(opts.env())
 		if err != nil {
-			return Weight(nil, mem, cores)
+			return WeightWithLimit(nil, mem, cores, limit)
 		}
 		dir = d
 	}
-	return WeightForCwd(dir, cwd, label, mem, cores)
+	memWeight, coreWeight := WeightForCwd(dir, cwd, label, mem, cores)
+	if limit > 0 && memWeight > limit {
+		memWeight = limit
+	}
+	return memWeight, coreWeight
 }
 
 func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int {
@@ -48,6 +53,14 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	}
 	label := sanitizeForLine(req.label)
 	maxHoldLimit, _ := req.effectiveMaxHold(opts.MaxHold)
+	// The memory-limit decision (command resolution and the one
+	// probe) happens before the job enters the line, so the weight
+	// below already counts the limit and the fallback line prints
+	// once, before any waiting.
+	plan := planMemoryLimit(req, cwd, opts.envList())
+	if plan.limit > 0 && !plan.applied && plan.resolveErr == nil {
+		_, _ = fmt.Fprintf(stderr, "soho queue: memory limit not applied: %s\n", plan.reason)
+	}
 
 	sigCh := make(chan os.Signal, 4)
 	signal.Notify(sigCh, syscall.SIGINT, syscall.SIGTERM, syscall.SIGHUP)
@@ -82,7 +95,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 		if fg {
 			signal.Notify(sigCh, syscall.SIGQUIT)
 		}
-		outcome := runChildNice(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg, maxHoldLimit, opts.niceDelta(), measure)
+		outcome := runChildNice(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg, maxHoldLimit, opts.niceDelta(), measure, plan)
 		if fg {
 			signal.Reset(syscall.SIGQUIT)
 		}
@@ -121,7 +134,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	options := opts.options()
 	options.MaxHold = maxHoldLimit
 	repo, worktree := ResolveIdentity(cwd)
-	weightMem, weightCores := queueWeightFor(opts, cwd, req.label, req.memoryBytes, req.cores)
+	weightMem, weightCores := queueWeightFor(opts, cwd, req.label, req.memoryBytes, req.cores, req.memoryMaxBytes)
 	ticket, err := EnqueueWith(options, req.priority, req.label, project, EnqueueSpec{
 		Locks: req.locks, Alone: req.alone, Parallel: req.parallel,
 		Repo: repo, Worktree: worktree,
@@ -319,6 +332,9 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	outcome, fg := runModeChild(hold)
 	runtime.KeepAlive(hold)
 	_ = hold.Release()
+	// An over-limit end is reported only after the slot is free and
+	// before finishOutcome ends soho by the command's signal.
+	checkMemoryLimitOOM(plan, opts.envList(), stderr, req.label, outcome.code)
 	// The sampler stops and the record is written only after the slot
 	// is free, so neither a slow reading nor a locked record holds the
 	// next job back.
@@ -344,11 +360,25 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 // forwarded to that group; the terminal is likewise untouched.
 // runChild runs the payload with no priority change.
 func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool, maxHold time.Duration) childOutcome {
-	return runChildNice(req, cwd, baseEnv, hold, sigCh, stdout, stderr, fg, maxHold, 0, nil)
+	return runChildNice(req, cwd, baseEnv, hold, sigCh, stdout, stderr, fg, maxHold, 0, nil, memoryLimitPlan{})
 }
 
-func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool, maxHold time.Duration, nice int, measure *measureConfig) childOutcome {
-	cmd := exec.Command(req.argv[0], req.argv[1:]...)
+func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool, maxHold time.Duration, nice int, measure *measureConfig, plan memoryLimitPlan) childOutcome {
+	if plan.limit > 0 && plan.resolveErr != nil {
+		_, _ = fmt.Fprintf(stderr, "soho queue: cannot run %s: %v\n", req.argv[0], plan.resolveErr)
+		return childOutcome{code: 125}
+	}
+	var cmd *exec.Cmd
+	if plan.limit > 0 && plan.applied {
+		// systemd-run becomes the command: same PID, group, fd 3,
+		// nice, environment and streams as a direct start.
+		argv := append([]string{plan.resolved}, req.argv[1:]...)
+		cmd = exec.Command(plan.systemd, systemdRunArgs(plan.unit, plan.limit, argv)...)
+	} else if plan.resolved != "" {
+		cmd = exec.Command(plan.resolved, req.argv[1:]...)
+	} else {
+		cmd = exec.Command(req.argv[0], req.argv[1:]...)
+	}
 	cmd.Dir = cwd
 	cmd.Env = envWithHeld(baseEnv)
 	cmd.Stdin = os.Stdin
