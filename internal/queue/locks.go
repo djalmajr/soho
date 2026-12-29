@@ -382,7 +382,7 @@ func evaluateGrant(ordered []Ticket, holders []Holder, ctx grantContext) (int, m
 		// the table, and a job that does not fit by the sums says
 		// so also during the gap.
 		if !otherReasons && heldCount+granted > 0 && anyFitCheck {
-			if ok, reason := checkSums(w, heldHolders, grantedTickets, *ctx.cap); !ok {
+			if ok, reason := checkSums(w, heldHolders, grantedTickets, *ctx.cap, now); !ok {
 				add(reason)
 				fitFailed = true
 			}
@@ -396,7 +396,7 @@ func evaluateGrant(ordered []Ticket, holders []Holder, ctx grantContext) (int, m
 		if !otherReasons && len(why) == 0 && anyFitCheck && ctx.fit3 != nil {
 			committedCores := 0.0
 			for _, h := range heldHolders {
-				_, co := ticketWeight(h.Ticket)
+				_, co := holderWeight(h, now)
 				committedCores += co
 			}
 			for _, g := range grantedTickets {

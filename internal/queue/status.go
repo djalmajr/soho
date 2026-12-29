@@ -166,20 +166,20 @@ func buildMachineOut(m MachineState) machineOut {
 
 // heldWeight sums the weights of the held holders, saturating the
 // memory sum.
-func heldWeight(held []Holder) (int64, float64) {
+func heldWeight(held []Holder, now time.Time) (int64, float64) {
 	var mem int64
 	var cores float64
 	for _, h := range held {
-		m, co := ticketWeight(h.Ticket)
+		m, co := holderWeight(h, now)
 		mem = addSaturating(mem, m)
 		cores += co
 	}
 	return mem, cores
 }
 
-func buildCapacityOut(c capacity, held []Holder, reservePercent int) capacityOut {
+func buildCapacityOut(c capacity, held []Holder, reservePercent int, now time.Time) capacityOut {
 	out := capacityOut{ReservePercent: reservePercent}
-	memUsed, coresUsed := heldWeight(held)
+	memUsed, coresUsed := heldWeight(held, now)
 	if c.MemoryOK {
 		mem := c.MemoryBytes
 		out.MemoryBytes = &mem
@@ -271,7 +271,7 @@ func buildStatus(snap Snapshot, now time.Time, opts RunConfig, machine MachineSt
 			WeightCores:       cores,
 		})
 	}
-	return statusDocument{Schema: 1, Slots: opts.Slots, Holders: holders, Waiting: waiting, Machine: buildMachineOut(machine), Capacity: buildCapacityOut(cap, holdersHeld(snap.Holders), opts.ReservePercent)}
+	return statusDocument{Schema: 1, Slots: opts.Slots, Holders: holders, Waiting: waiting, Machine: buildMachineOut(machine), Capacity: buildCapacityOut(cap, holdersHeld(snap.Holders), opts.ReservePercent, now)}
 }
 
 func writeStatusJSON(stdout io.Writer, snap Snapshot, now time.Time, opts RunConfig, machine MachineState, cap capacity) int {
@@ -304,7 +304,7 @@ func formatMachineLine(m MachineState) string {
 // the usable part of the machine, the reserve, and what is free
 // after the held holders' weights. Status leaves check 3 out and
 // says so.
-func formatCapacityLine(c capacity, held []Holder, reservePercent int) string {
+func formatCapacityLine(c capacity, held []Holder, reservePercent int, now time.Time) string {
 	mem := "memory unknown"
 	if c.MemoryOK {
 		mem = fmt.Sprintf("memory %s of %s", formatBytes(c.MemoryBytes), formatBytes(c.TotalBytes))
@@ -316,7 +316,7 @@ func formatCapacityLine(c capacity, held []Holder, reservePercent int) string {
 	line := fmt.Sprintf("capacity: %s, %s (reserve %d%%)", mem, cores, reservePercent)
 	var frees []string
 	if c.MemoryOK || c.CoresOK {
-		memUsed, coresUsed := heldWeight(held)
+		memUsed, coresUsed := heldWeight(held, now)
 		if c.MemoryOK {
 			free := c.MemoryBytes - memUsed
 			if free < 0 {
@@ -382,7 +382,7 @@ func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, opts RunCon
 	}
 	_, _ = fmt.Fprintln(stdout)
 	_, _ = fmt.Fprintln(stdout, formatMachineLine(machine))
-	_, _ = fmt.Fprintln(stdout, formatCapacityLine(cap, holdersHeld(snap.Holders), opts.ReservePercent))
+	_, _ = fmt.Fprintln(stdout, formatCapacityLine(cap, holdersHeld(snap.Holders), opts.ReservePercent, now))
 	if len(snap.Waiting) == 0 {
 		_, _ = fmt.Fprintln(stdout, "waiting: none")
 		return 0

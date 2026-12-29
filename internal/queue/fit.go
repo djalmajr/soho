@@ -97,6 +97,14 @@ func ticketWeight(t Ticket) (int64, float64) {
 	return mem, cores
 }
 
+// holderWeight is the weight a running job counts for at now, in
+// every sum and in the growth it may still do. It is the one place
+// that says so: today it is the weight of its ticket.
+func holderWeight(h Holder, now time.Time) (int64, float64) {
+	_ = now
+	return ticketWeight(h.Ticket)
+}
+
 // maxWeightCores bounds a recorded weight in cores: a job asking
 // for more than a million cores is a hostile number, not a job.
 const maxWeightCores = 1e6
@@ -138,7 +146,7 @@ func fitReason(needMem int64, needCores float64, freeMem int64, freeCores float6
 // that are known. evaluateGrant only calls it while a job is
 // running or would be granted beside this one, so a job with no
 // running job beside it starts whatever its weight.
-func checkSums(w Ticket, held []Holder, granted []Ticket, c capacity) (bool, string) {
+func checkSums(w Ticket, held []Holder, granted []Ticket, c capacity, now time.Time) (bool, string) {
 	needMem, needCores := ticketWeight(w)
 	if !c.MemoryOK && !c.CoresOK {
 		return true, ""
@@ -146,7 +154,7 @@ func checkSums(w Ticket, held []Holder, granted []Ticket, c capacity) (bool, str
 	var usedMem int64
 	var usedCores float64
 	for _, h := range held {
-		m, co := ticketWeight(h.Ticket)
+		m, co := holderWeight(h, now)
 		usedMem = addSaturating(usedMem, m)
 		usedCores += co
 	}
@@ -172,14 +180,14 @@ func checkSums(w Ticket, held []Holder, granted []Ticket, c capacity) (bool, str
 // absent counts as zero use (a stranger, or a PID that is gone).
 // The check is off when the available memory cannot be read.
 // freeCores is the capacity's cores free for the reason text.
-func checkGrowth(w Ticket, held []Holder, uses map[int]int64, availableBytes *int64, reserveBytes int64, freeCores float64, coresOK bool) (bool, string) {
+func checkGrowth(w Ticket, held []Holder, uses map[int]int64, availableBytes *int64, reserveBytes int64, freeCores float64, coresOK bool, now time.Time) (bool, string) {
 	if availableBytes == nil || len(held) == 0 {
 		return true, ""
 	}
 	needMem, needCores := ticketWeight(w)
 	var growth int64
 	for _, h := range held {
-		weight, _ := ticketWeight(h.Ticket)
+		weight, _ := holderWeight(h, now)
 		if use := uses[h.Ticket.PID]; use < weight {
 			growth = addSaturating(growth, weight-use)
 		}

@@ -948,7 +948,7 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 						}
 						uses[h.Ticket.PID] = subtreeRSS(reading, h.Ticket.PID)
 					}
-					return checkGrowth(w, busy, uses, available, c.ReserveBytes, c.Cores-committedCores, c.CoresOK)
+					return checkGrowth(w, busy, uses, available, c.ReserveBytes, c.Cores-committedCores, c.CoresOK, r.now())
 				}
 			}
 		}

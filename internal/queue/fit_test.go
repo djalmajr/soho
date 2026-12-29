@@ -1109,7 +1109,7 @@ func TestFitCapacityFloors(t *testing.T) {
 func TestFitCheckSumsSaturation(t *testing.T) {
 	c := capacityFromMachine(fitMachine(16<<30, 16<<30, 8), 0)
 	held := []Holder{{Slot: 0, Held: true, Ticket: Ticket{WeightMemoryBytes: 1 << 62, WeightCores: 1}}}
-	if ok, _ := checkSums(Ticket{WeightMemoryBytes: 1 << 62, WeightCores: 1}, held, nil, c); ok {
+	if ok, _ := checkSums(Ticket{WeightMemoryBytes: 1 << 62, WeightCores: 1}, held, nil, c, time.Now()); ok {
 		t.Fatal("checkSums with a saturated sum = ok, want blocked")
 	}
 }
