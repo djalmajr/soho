@@ -221,6 +221,8 @@ func EnqueueWith(o Options, p Priority, label, project string, spec EnqueueSpec)
 			Cores:             spec.Cores,
 			WeightMemoryBytes: spec.WeightMemoryBytes,
 			WeightCores:       spec.WeightCores,
+			WeightMemoryGuess: spec.WeightMemoryGuess,
+			WeightCoresGuess:  spec.WeightCoresGuess,
 			Short:             spec.Short,
 			UsualWallMs:       spec.UsualWallMs,
 			dir:               r.dir,
@@ -330,12 +332,22 @@ func (t *Ticket) Remove() error {
 }
 
 // Release removes the holder record, then closes the locked file. It never
-// unlinks the lock file, so every contender keeps sharing one inode.
+// unlinks the lock file, so every contender keeps sharing one inode. It
+// takes the hold's seen mutex first: a seen publish in progress holds
+// it, so Release waits for that write and for nothing else, and then
+// marks the hold released under the same mutex, so no publish can
+// land after this point.
 func (h *Hold) Release() error {
-	if h == nil || h.released {
+	if h == nil {
+		return nil
+	}
+	h.seenMu.Lock()
+	if h.released {
+		h.seenMu.Unlock()
 		return nil
 	}
 	h.released = true
+	h.seenMu.Unlock()
 	dir := h.dir
 	if dir == "" && h.File != nil {
 		// File path is <dir>/slots/<n>.lock.
@@ -643,18 +655,23 @@ func readHolderRecord(dir string, slot int) (Ticket, time.Time) {
 }
 
 func readHolderRecordFull(dir string, slot int) (Ticket, time.Time, time.Duration) {
+	t, since, maxHold, _, _, _ := readHolderRecordFullSeen(dir, slot)
+	return t, since, maxHold
+}
+
+func readHolderRecordFullSeen(dir string, slot int) (Ticket, time.Time, time.Duration, *int64, *float64, time.Time) {
 	path := slotRecordPath(dir, slot)
 	info, err := os.Lstat(path)
 	if err != nil || !info.Mode().IsRegular() {
-		return Ticket{}, time.Time{}, 0
+		return Ticket{}, time.Time{}, 0, nil, nil, time.Time{}
 	}
 	data, err := readRegularFile(path, info)
 	if err != nil {
-		return Ticket{}, time.Time{}, 0
+		return Ticket{}, time.Time{}, 0, nil, nil, time.Time{}
 	}
 	var rec holderJSON
 	if err := json.Unmarshal(data, &rec); err != nil {
-		return Ticket{}, time.Time{}, 0
+		return Ticket{}, time.Time{}, 0, nil, nil, time.Time{}
 	}
 	name := ticketName(rec.Priority, time.Unix(0, rec.ArrivalNS).UTC(), rec.PID)
 	t := rec.ticketJSON.toTicket(name, dir)
@@ -669,7 +686,8 @@ func readHolderRecordFull(dir string, slot int) (Ticket, time.Time, time.Duratio
 	if rec.MaxHoldSeconds > 0 {
 		maxHold = time.Duration(rec.MaxHoldSeconds) * time.Second
 	}
-	return t, since, maxHold
+	peak, cores, at := parseHolderSeen(rec)
+	return t, since, maxHold, peak, cores, at
 }
 
 // writeSlotMeta writes the holder record JSON into the slot's lock
@@ -730,22 +748,25 @@ func readSlotMeta(dir string, slot int) (Ticket, time.Time, time.Duration, bool)
 // is absent (a descendant kept the slot after the supervisor removed
 // the record on release). A present but unreadable record keeps the
 // historical zero-Ticket view, and a free slot's stale contents are
-// never surfaced as a holder identity.
-func holderInfo(dir string, slot int, held bool) (Ticket, time.Time, time.Duration) {
-	t, since, maxHold := readHolderRecordFull(dir, slot)
+// never surfaced as a holder identity. The returned Holder carries
+// the slot and the held probe, and the seen values when a record
+// published them.
+func holderInfo(dir string, slot int, held bool) Holder {
+	t, since, maxHold, peak, cores, at := readHolderRecordFullSeen(dir, slot)
+	h := Holder{Slot: slot, Ticket: t, Since: since, MaxHold: maxHold, Held: held, SeenPeakBytes: peak, SeenCores: cores, SeenAt: at}
 	if !t.Arrival.IsZero() {
 		// A readable record (even an old one without the new
 		// fields) is authoritative.
-		return t, since, maxHold
+		return h
 	}
 	if held {
 		if _, err := os.Lstat(slotRecordPath(dir, slot)); errors.Is(err, os.ErrNotExist) {
 			if mt, ms, mh, ok := readSlotMeta(dir, slot); ok {
-				return mt, ms, mh
+				return Holder{Slot: slot, Ticket: mt, Since: ms, MaxHold: mh, Held: true}
 			}
 		}
 	}
-	return t, since, maxHold
+	return h
 }
 
 func matchTicket(w Ticket, t *Ticket) bool {
@@ -832,8 +853,7 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 			if ok {
 				free = append(free, freeSlot{slot: n, file: f})
 			} else {
-				ht, hs, hm := holderInfo(r.dir, n, true)
-				busy = append(busy, Holder{Slot: n, Ticket: ht, Since: hs, MaxHold: hm, Held: true})
+				busy = append(busy, holderInfo(r.dir, n, true))
 			}
 		}
 		// Retired slots (number at or above the configured count,
@@ -844,8 +864,7 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 				continue
 			}
 			if probeSlotHeld(r.dir, n) {
-				ht, hs, hm := holderInfo(r.dir, n, true)
-				busy = append(busy, Holder{Slot: n, Ticket: ht, Since: hs, MaxHold: hm, Held: true})
+				busy = append(busy, holderInfo(r.dir, n, true))
 			}
 		}
 	} else {
@@ -875,8 +894,7 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 					_ = f.Close()
 				}
 			} else {
-				ht, hs, hm := holderInfo(r.dir, n, true)
-				busy = append(busy, Holder{Slot: n, Ticket: ht, Since: hs, MaxHold: hm, Held: true})
+				busy = append(busy, holderInfo(r.dir, n, true))
 			}
 		}
 		if len(free) == 0 {
@@ -984,16 +1002,60 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 }
 
 func holderRecordJSON(t Ticket, since time.Time, maxHold time.Duration) holderJSON {
+	return holderRecordJSONSeen(t, since, maxHold, 0, nil, time.Time{})
+}
+
+// holderRecordJSONSeen is holderRecordJSON plus the seen values a
+// running job publishes: the peak, the cores when known, and when.
+// The seen fields are set only when at is not the zero time.
+func holderRecordJSONSeen(t Ticket, since time.Time, maxHold time.Duration, peak int64, cores *float64, at time.Time) holderJSON {
 	var maxHoldSeconds int64
 	if maxHold > 0 {
 		maxHoldSeconds = int64(maxHold / time.Second)
 	}
-	return holderJSON{
+	rec := holderJSON{
 		ticketJSON:     ticketFromTicket(t),
 		SinceNS:        since.UTC().UnixNano(),
 		SinceRFC:       since.UTC().Format(time.RFC3339Nano),
 		MaxHoldSeconds: maxHoldSeconds,
 	}
+	if !at.IsZero() {
+		rec.SeenPeakBytes = seenPeakRaw(peak)
+		if cores != nil {
+			rec.SeenCores = seenCoresRaw(*cores)
+		}
+		rec.SeenAtNS = seenAtRaw(at)
+	}
+	return rec
+}
+
+// publishSeen writes the sampler's snapshot into this hold's slot
+// record, atomically like the initial record. Only the owning
+// process calls it, only while it holds the slot: the hold's seen
+// mutex makes a write and Release exclusive, so a publish after
+// Release drops and a Release waits for a publish in progress. A
+// write failure changes nothing and prints nothing.
+func (h *Hold) publishSeen(peak int64, cores *float64, at time.Time) {
+	if h == nil {
+		return
+	}
+	h.seenMu.Lock()
+	defer h.seenMu.Unlock()
+	if h.released {
+		return
+	}
+	dir := h.dir
+	if dir == "" && h.File != nil {
+		dir = filepath.Dir(filepath.Dir(filepath.Clean(h.File.Name())))
+	}
+	if dir == "" {
+		return
+	}
+	data, err := json.Marshal(holderRecordJSONSeen(h.Ticket, h.Since, h.MaxHold, peak, cores, at))
+	if err != nil {
+		return
+	}
+	_ = writeJSONAtomic(slotRecordPath(dir, h.Slot), data)
 }
 
 // machineClock is the clock for machine-wait intervals; tests replace
@@ -1172,16 +1234,14 @@ func Read(o Options) (Snapshot, error) {
 	holders := make([]Holder, 0, r.slots)
 	for n := 0; n < r.slots; n++ {
 		held := probeSlotHeld(r.dir, n)
-		ticket, since, maxHold := holderInfo(r.dir, n, held)
-		holders = append(holders, Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: held})
+		holders = append(holders, holderInfo(r.dir, n, held))
 	}
 	for _, n := range slotNumbers(r.dir) {
 		if n < r.slots {
 			continue
 		}
 		if held := probeSlotHeld(r.dir, n); held {
-			ticket, since, maxHold := holderInfo(r.dir, n, true)
-			holders = append(holders, Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: true})
+			holders = append(holders, holderInfo(r.dir, n, true))
 		}
 	}
 	return Snapshot{Holders: holders, Waiting: ordered}, nil
@@ -1229,16 +1289,14 @@ func ReadOnly(o Options) (Snapshot, error) {
 	ordered := Order(live, r.now(), r.aging, r.pressureWait)
 	for n := 0; n < r.slots; n++ {
 		held := probeSlotHeldReadOnly(r.dir, n)
-		ticket, since, maxHold := holderInfo(r.dir, n, held)
-		holders[n] = Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: held}
+		holders[n] = holderInfo(r.dir, n, held)
 	}
 	for _, n := range slotNumbers(r.dir) {
 		if n < r.slots {
 			continue
 		}
 		if held := probeSlotHeldReadOnly(r.dir, n); held {
-			ticket, since, maxHold := holderInfo(r.dir, n, true)
-			holders = append(holders, Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: true})
+			holders = append(holders, holderInfo(r.dir, n, true))
 		}
 	}
 	if ordered == nil {

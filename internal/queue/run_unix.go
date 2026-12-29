@@ -122,17 +122,18 @@ func (c RunConfig) onceProgram() (string, error) {
 // queueEntryStats is the weight, short flag and usual time of
 // one job entering the line from cwd, resolved through the queue
 // directory of the run.
-func queueEntryStats(opts RunConfig, cwd, label string, mem int64, cores float64, declaredShort bool, limit int64) (int64, float64, bool, int64) {
+func queueEntryStats(opts RunConfig, cwd, label string, mem int64, cores float64, declaredShort bool, limit int64) (int64, float64, bool, int64, bool, bool) {
 	dir := opts.Dir
 	if dir == "" {
 		d, err := DefaultDir(opts.env())
 		if err != nil {
+			memGuess, coresGuess := guessFromRecord(nil, mem, cores)
 			mem, cores = WeightWithLimit(nil, mem, cores, limit)
-			return mem, cores, declaredShort, 0
+			return mem, cores, declaredShort, 0, memGuess, coresGuess
 		}
 		dir = d
 	}
-	return entryStats(dir, cwd, label, mem, cores, declaredShort, limit)
+	return entryStatsWithGuesses(dir, cwd, label, mem, cores, declaredShort, limit)
 }
 
 func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int {
@@ -257,12 +258,13 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	options := opts.options()
 	options.MaxHold = maxHoldLimit
 	repo, worktree := ResolveIdentity(cwd)
-	weightMem, weightCores, short, usual := queueEntryStats(opts, cwd, req.label, req.memoryBytes, req.cores, req.short, req.memoryMaxBytes)
+	weightMem, weightCores, short, usual, memGuess, coresGuess := queueEntryStats(opts, cwd, req.label, req.memoryBytes, req.cores, req.short, req.memoryMaxBytes)
 	ticket, err := EnqueueWith(options, req.priority, req.label, project, EnqueueSpec{
 		Locks: req.locks, Alone: req.alone, Parallel: req.parallel,
 		Repo: repo, Worktree: worktree,
 		MemoryBytes: req.memoryBytes, Cores: req.cores,
 		WeightMemoryBytes: weightMem, WeightCores: weightCores,
+		WeightMemoryGuess: memGuess, WeightCoresGuess: coresGuess,
 		Short: short, UsualWallMs: usual,
 	})
 	if err != nil {
@@ -581,6 +583,10 @@ func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigC
 			reader = procReaderForTest()
 		}
 		sampler = newUsageSampler(pid, !fg, reader, sampleInterval)
+		if hold.Ticket.WeightMemoryGuess || hold.Ticket.WeightCoresGuess {
+			sampler.seenStart = sampleStart
+			sampler.seenPublish = hold.publishSeen
+		}
 		sampler.start()
 	}
 	done := make(chan struct{})

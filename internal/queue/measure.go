@@ -61,14 +61,28 @@ func weightRecordName(repo, label string) string {
 
 // procInfo is one row of a process-table reading. Start is an opaque
 // start identity (a starttime on Linux, the lstart on macOS); "" when
-// the reader cannot tell. RSS is resident memory in bytes.
+// the reader cannot tell. RSS is resident memory in bytes. CPU is the
+// processor time of the process and its waited-for children in clock
+// ticks of 1/100 s (Linux fields 14 to 17 of /proc/<pid>/stat), or
+// nil when the reader gives no processor time: on macOS, which gives
+// no processor time of finished children, it is always nil.
 type procInfo struct {
 	PID   int
 	PPID  int
 	PGID  int
 	RSS   int64
 	Start string
+	CPU   *uint64
 }
+
+// cpuWindow is the window over which the sampler averages processor
+// time into cores: a window closes at the first good reading at least
+// this long after the previous one, and the cores are the processor
+// time used in the window over its length.
+const cpuWindow = 60 * time.Second
+
+// cpuTicksPerSecond is the clock rate of /proc/<pid>/stat fields.
+const cpuTicksPerSecond = 100
 
 // procReader reads the whole process table. A test replaces the
 // production reader with a fake one; a reader never reads a command
@@ -87,6 +101,7 @@ type usageSampler struct {
 	inGroup  bool // background mode: every process of the group counts too
 	read     procReader
 	interval time.Duration
+	now      func() time.Time
 
 	mu       sync.Mutex
 	peak     int64
@@ -94,6 +109,23 @@ type usageSampler struct {
 	done     chan struct{}
 	finished chan struct{}
 	stopped  bool
+
+	// Cores window: peakCores is the highest closed-window average,
+	// set only once a window has closed; cpuWindowSum is the
+	// processor time of the whole tree, in ticks, at its opening.
+	peakCores    float64
+	hasCores     bool
+	cpuWindowOn  bool
+	cpuWindowAt  time.Time
+	cpuWindowSum uint64
+
+	// Seen publishing: set only for a job with a guessed weight.
+	// After each sample, once seenStart is seenFirstAge old and
+	// then every seenInterval, seenPublish is called with the
+	// snapshot. Nil in every other run.
+	seenStart   time.Time
+	seenLast    time.Time
+	seenPublish func(peak int64, cores *float64, at time.Time)
 }
 
 func newUsageSampler(root int, inGroup bool, read procReader, interval time.Duration) *usageSampler {
@@ -102,6 +134,7 @@ func newUsageSampler(root int, inGroup bool, read procReader, interval time.Dura
 		inGroup:  inGroup,
 		read:     read,
 		interval: interval,
+		now:      time.Now,
 		seen:     map[int]seenProc{},
 		done:     make(chan struct{}),
 		finished: make(chan struct{}),
@@ -225,12 +258,95 @@ func (s *usageSampler) sample() {
 		}
 		seen[pid] = seenProc{start: e.Start, pgid: e.PGID}
 	}
+	// Processor time of the counted tree, when the reader gives
+	// it: a window opens at the first good reading and closes at
+	// the first good reading at least cpuWindow later. The time
+	// used is the difference of the sums of the whole tree, never
+	// of each process: when a child ends and its parent waits for
+	// it, all its time moves to the parent, and a difference by
+	// process would count it again. A sum that went down (a process
+	// left the tree) counts as zero. Readings with no processor time
+	// at all (macOS) touch no window.
+	var cpuSum uint64
+	cpuKnown := false
+	for pid := range counted {
+		if e, ok := byPID[pid]; ok && e.CPU != nil {
+			cpuKnown = true
+			if cpuSum > math.MaxUint64-*e.CPU {
+				cpuSum = math.MaxUint64
+			} else {
+				cpuSum += *e.CPU
+			}
+		}
+	}
+	now := s.now()
 	s.mu.Lock()
 	if sum > s.peak {
 		s.peak = sum
 	}
 	s.seen = seen
+	if cpuKnown {
+		elapsed := now.Sub(s.cpuWindowAt)
+		switch {
+		case !s.cpuWindowOn:
+			s.cpuWindowOn = true
+			s.cpuWindowAt, s.cpuWindowSum = now, cpuSum
+		case elapsed >= cpuWindow:
+			used := 0.0
+			if cpuSum > s.cpuWindowSum {
+				used = float64(cpuSum-s.cpuWindowSum) / cpuTicksPerSecond
+			}
+			if avg := used / elapsed.Seconds(); !s.hasCores || avg > s.peakCores {
+				s.peakCores = avg
+				s.hasCores = true
+			}
+			s.cpuWindowAt, s.cpuWindowSum = now, cpuSum
+		}
+	}
 	s.mu.Unlock()
+	s.maybePublishSeen()
+}
+
+// seenSnapshot returns the peak memory and, when a cores window has
+// closed, the highest window average as a copy. The cores pointer is
+// nil when the cores are unknown.
+func (s *usageSampler) seenSnapshot() (int64, *float64) {
+	s.mu.Lock()
+	defer s.mu.Unlock()
+	var cores *float64
+	if s.hasCores {
+		v := s.peakCores
+		cores = &v
+	}
+	return s.peak, cores
+}
+
+// maybePublishSeen publishes the snapshot once seenStart is
+// seenFirstAge old and then every seenInterval. It runs in the
+// sampler goroutine after each sample, so the writer ends with
+// the sampler; a publish in progress is held back by the Hold's
+// mutex when Release lands, and a publish after Release sees the
+// released mark and drops.
+func (s *usageSampler) maybePublishSeen() {
+	if s.seenPublish == nil || s.seenStart.IsZero() {
+		return
+	}
+	now := s.now()
+	if now.Before(s.seenStart.Add(seenFirstAge)) {
+		return
+	}
+	if !s.seenLast.IsZero() && now.Before(s.seenLast.Add(seenInterval)) {
+		return
+	}
+	s.mu.Lock()
+	if s.stopped {
+		s.mu.Unlock()
+		return
+	}
+	s.seenLast = now
+	s.mu.Unlock()
+	peak, cores := s.seenSnapshot()
+	s.seenPublish(peak, cores, now)
 }
 
 // weightRun is one measured run of a command.
@@ -319,6 +435,24 @@ func validateWeightRecord(rec weightRecord) bool {
 		}
 	}
 	return true
+}
+
+// guessFromRecord decides, per dimension, whether the weight a job
+// enters with is a guess: no kept run ended with 0, and no value
+// was declared for that dimension. A nil record is no kept run.
+// A declared value (a positive declaration) is never a guess, and
+// a kept passing run makes the measured weight, never a guess.
+func guessFromRecord(rec *weightRecord, declaredMemory int64, declaredCores float64) (memoryGuess, coresGuess bool) {
+	hasPass := false
+	if rec != nil {
+		for _, r := range rec.Runs {
+			if r.Exit == 0 {
+				hasPass = true
+				break
+			}
+		}
+	}
+	return !hasPass && declaredMemory <= 0, !hasPass && declaredCores <= 0
 }
 
 // Weight is the weight of one (repository, label) for the next slice:

@@ -99,14 +99,6 @@ func ticketWeight(t Ticket) (int64, float64) {
 	return mem, cores
 }
 
-// holderWeight is the weight a running job counts for at now, in
-// every sum and in the growth it may still do. It is the one place
-// that says so: today it is the weight of its ticket.
-func holderWeight(h Holder, now time.Time) (int64, float64) {
-	_ = now
-	return ticketWeight(h.Ticket)
-}
-
 // maxWeightCores bounds a recorded weight in cores: a job asking
 // for more than a million cores is a hostile number, not a job.
 const maxWeightCores = 1e6

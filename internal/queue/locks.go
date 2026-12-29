@@ -65,6 +65,11 @@ type EnqueueSpec struct {
 	// counts as the default weight.
 	WeightMemoryBytes int64
 	WeightCores       float64
+	// WeightMemoryGuess and WeightCoresGuess say, per dimension,
+	// whether the weight is a guess (no kept passing run and no
+	// declaration); see guessFromRecord.
+	WeightMemoryGuess bool
+	WeightCoresGuess  bool
 	// Short and UsualWallMs are the caller's short decision and
 	// the record's median passing wall time, computed at entry.
 	Short       bool
