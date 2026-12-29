@@ -538,7 +538,7 @@ func verifyCutReason(reason any) bool {
 		return true
 	}
 	return strings.HasPrefix(text, verifySignalReason) || strings.HasPrefix(text, verifyWaitFailedReason) ||
-		strings.HasPrefix(text, verifyGateExitedReason)
+		strings.HasPrefix(text, verifyResultLostReason)
 }
 
 // verifyChildRecords reports whether a verified run on the Core child
@@ -584,13 +584,24 @@ func runVerifyItemGate(dir, logDir string, n int, v briefverify.Verify, timeout 
 	}
 	res, err := readGateResult(prefix + ".result.json")
 	if err != nil {
-		reason := fmt.Sprintf("%s%d without a result", verifyGateExitedReason, code)
-		if msg := strings.TrimSpace(errOut.String()); msg != "" {
-			reason += ": " + msg
-		}
-		return verifyItem(v, "not-run", reason)
+		return verifyItem(v, "not-run", gateWithoutResult(prefix, code, errOut.String()))
 	}
 	return compareGateOutcome(v, res, prefix)
+}
+
+// gateWithoutResult is the reason of a gate that left no result to read. The
+// gate writes command.json right before it starts the program, and a refusal
+// (the preflight, the queue) comes before it: only with the file may the
+// program have run, and the reason says that its result is lost.
+func gateWithoutResult(prefix string, code int, stderr string) string {
+	reason := fmt.Sprintf("gate exited %d without a result", code)
+	if _, err := os.Stat(prefix + ".command.json"); err == nil {
+		reason = verifyResultLostReason + reason
+	}
+	if msg := strings.TrimSpace(stderr); msg != "" {
+		reason += ": " + msg
+	}
+	return reason
 }
 
 // compareGateOutcome applies the b1 comparison to a gate result (decision
@@ -709,7 +720,7 @@ const (
 	verifyWorktreeReason     = "Worktree line is not an absolute path"
 	verifyStartReason        = "start failed: "
 	verifyWaitFailedReason   = "wait failed: "
-	verifyGateExitedReason   = "gate exited "
+	verifyResultLostReason   = "result lost: "
 	verifyChildUnknownReason = "child outcome unknown"
 	verifyEvidenceReason     = "gate evidence unreadable"
 	verifyTimeoutReason      = "timeout"

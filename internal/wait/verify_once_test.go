@@ -280,6 +280,47 @@ func TestVerifyOnceOffWritesNoPass(t *testing.T) {
 // TestVerifyCutRunRemovesBase: a line that the time limit or a signal
 // ended puts an older pass of the same content in doubt, so the pass
 // leaves; a line that never started takes nothing away.
+// A gate that refuses before it starts the program (here the preflight)
+// takes no pass away; one that wrote command.json and no result does.
+func TestVerifyGateWithoutResult(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script")
+	}
+	prefix := filepath.Join(t.TempDir(), "1")
+	if reason := gateWithoutResult(prefix, 125, "soho: gate: preflight failed\n"); reason != "gate exited 125 without a result: soho: gate: preflight failed" || verifyCutReason(reason) {
+		t.Fatalf("reason=%q cut=%v, want the refusal and no cut", reason, verifyCutReason(reason))
+	}
+	if err := os.WriteFile(prefix+".command.json", []byte("{}"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if reason := gateWithoutResult(prefix, 1, ""); reason != "result lost: gate exited 1 without a result" || !verifyCutReason(reason) {
+		t.Fatalf("reason=%q cut=%v, want a lost result and a cut", reason, verifyCutReason(reason))
+	}
+
+	repo := verifyOnceRepo(t)
+	script := filepath.Join(t.TempDir(), "ok.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Join(repo, ".agents"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(repo, ".agents", "soho.conf"), []byte("gate_preflight=false\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	env := verifyOnceEnv(t, filepath.Join(t.TempDir(), "state"))
+	verifyOnceRecord(t, env, repo, script)
+	v := briefverify.Verify{Line: 1, Command: script, Expect: "exit", ExitCode: 0}
+	item := runVerifyItemOnce(repo, t.TempDir(), "worker", 1, v, time.Minute, nil, &core.Config{Entries: map[string]core.ConfigEntry{}}, env, false)
+	reason, _ := itemField(t, item, "reason").(string)
+	if itemField(t, item, "status") != "not-run" || !strings.Contains(reason, "preflight failed") {
+		t.Fatalf("item=%v, want the refusal of the preflight", item)
+	}
+	if rec, _ := once.LookupReuse(once.Options{Env: env, Cwd: repo, Argv: []string{script}, MaxAgeDays: once.DefaultMaxAgeDays}); rec == nil {
+		t.Fatal("a refusal before the start took the pass away")
+	}
+}
+
 func TestVerifyCutRunRemovesBase(t *testing.T) {
 	if runtime.GOOS == "windows" {
 		t.Skip("POSIX script")
@@ -316,7 +357,7 @@ func TestVerifyCutRunRemovesBase(t *testing.T) {
 			}
 		})
 	}
-	for _, reason := range []string{verifyTimeoutReason, verifySignalReason + "killed", "wait failed: x", "child outcome unknown", "gate evidence unreadable", "gate exited 1 without a result: x"} {
+	for _, reason := range []string{verifyTimeoutReason, verifySignalReason + "killed", "wait failed: x", "child outcome unknown", "gate evidence unreadable", "result lost: gate exited 1 without a result: x"} {
 		if !verifyCutReason(reason) {
 			t.Errorf("verifyCutReason(%q) = false, want true", reason)
 		}
