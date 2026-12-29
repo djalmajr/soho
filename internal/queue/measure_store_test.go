@@ -158,6 +158,27 @@ func TestPruneWeights(t *testing.T) {
 	}
 }
 
+// The age limit works alone, far below the limit of 500 records.
+func TestPruneWeightsByAge(t *testing.T) {
+	wdir := t.TempDir()
+	now := time.Now()
+	for label, days := range map[string]int{"new": 0, "89 days": 89, "91 days": 91} {
+		path := filepath.Join(wdir, weightRecordName("/repo", label))
+		writeFile(t, path, "{}")
+		at := now.Add(-time.Duration(days) * 24 * time.Hour)
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pruneWeights(wdir, now)
+	for label, want := range map[string]bool{"new": true, "89 days": true, "91 days": false} {
+		_, err := os.Stat(filepath.Join(wdir, weightRecordName("/repo", label)))
+		if got := err == nil; got != want {
+			t.Errorf("record %q kept=%v, want %v", label, got, want)
+		}
+	}
+}
+
 func writeFile(t *testing.T, path, content string) {
 	t.Helper()
 	if err := os.MkdirAll(filepath.Dir(path), 0o755); err != nil {

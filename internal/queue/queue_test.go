@@ -203,10 +203,9 @@ func helperMain(mode string, args []string) int {
 		}
 		return 0
 	case "cpu-busy":
-		// Keep two cores busy for 6 seconds with two shell loop
-		// children: separate OS processes give the ProcessState the
-		// waited descendants' time, and the kernel accounts each
-		// child on its own core.
+		// cpuFile: keep two shell loop children busy for 2 seconds,
+		// then write the processor time, in milliseconds, that the
+		// system gave to both.
 		children := make([]*exec.Cmd, 0, 2)
 		for i := 0; i < 2; i++ {
 			c := exec.Command("/bin/sh", "-c", "while :; do :; done")
@@ -215,10 +214,18 @@ func helperMain(mode string, args []string) int {
 			}
 			children = append(children, c)
 		}
-		time.Sleep(6 * time.Second)
+		time.Sleep(2 * time.Second)
+		var used time.Duration
 		for _, c := range children {
 			_ = c.Process.Kill()
-			_, _ = c.Process.Wait()
+			state, err := c.Process.Wait()
+			if err != nil {
+				return 5
+			}
+			used += state.UserTime() + state.SystemTime()
+		}
+		if err := writeMarker(args[0], strconv.FormatInt(used.Milliseconds(), 10)); err != nil {
+			return 1
 		}
 		return 0
 	case "record-sleep":
