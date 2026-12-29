@@ -74,6 +74,8 @@ func TestUnwrapArgv(t *testing.T) {
 		{[]string{"nice", "go", "test"}, []string{"go", "test"}},
 		{[]string{"nice", "nice", "-n", "15", "go", "test"}, []string{"go", "test"}},
 		{[]string{"nice", "-n", "5", "nice", "--", "go", "test"}, []string{"go", "test"}},
+		{[]string{"nice", "-n", "-5", "go", "test"}, []string{"go", "test"}},
+		{[]string{"nice", "-n", "x", "go", "test"}, []string{"nice", "-n", "x", "go", "test"}},
 		{[]string{"nice"}, []string{"nice"}},
 		{[]string{"nice", "-n", "15"}, []string{"nice", "-n", "15"}},
 		{[]string{"nice", "--version"}, []string{"nice", "--version"}},

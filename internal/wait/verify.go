@@ -519,7 +519,8 @@ func runVerifyItemOnce(dir, logDir, agent string, n int, v briefverify.Verify, t
 	case "failed":
 		_ = once.RemoveByBaseFor(env, before.Base)
 	case "not-run":
-		// The program started and was cut: an older pass is in doubt.
+		// The program ran, or may have run, without a result: an older
+		// pass is in doubt.
 		if reason, _ := item.Get("reason"); verifyCutReason(reason) {
 			_ = once.RemoveByBaseFor(env, before.Base)
 		}
@@ -528,10 +529,15 @@ func runVerifyItemOnce(dir, logDir, agent string, n int, v briefverify.Verify, t
 }
 
 // verifyCutReason reports whether a not-run reason is of a program that
-// started and was ended by the time limit or by a signal.
+// started, or may have started: the time limit or a signal ended it, or
+// its outcome could not be read.
 func verifyCutReason(reason any) bool {
 	text, _ := reason.(string)
-	return text == verifyTimeoutReason || strings.HasPrefix(text, verifySignalReason)
+	switch text {
+	case verifyTimeoutReason, verifyChildUnknownReason, verifyEvidenceReason:
+		return true
+	}
+	return strings.HasPrefix(text, verifySignalReason) || strings.HasPrefix(text, verifyWaitFailedReason)
 }
 
 // verifyChildRecords reports whether a verified run on the Core child
@@ -607,14 +613,14 @@ func compareGateOutcome(v briefverify.Verify, res gateResult, prefix string) *js
 	case res.Signal != "":
 		return verifyItem(v, "not-run", verifySignalReason+res.Signal)
 	case res.WaitError != "":
-		return verifyItem(v, "not-run", "wait failed: "+res.WaitError)
+		return verifyItem(v, "not-run", verifyWaitFailedReason+res.WaitError)
 	}
 	if v.Expect == "exit" {
 		if res.NativeExit == v.ExitCode {
 			if res.NativeExit == 0 && gotest.IsGoTestRunCommand(strings.Fields(v.Command)) {
 				output, ok := readGateOutput(prefix)
 				if !ok {
-					return verifyItem(v, "not-run", "gate evidence unreadable")
+					return verifyItem(v, "not-run", verifyEvidenceReason)
 				}
 				if gotest.NoTestRan(strings.Fields(v.Command), output) {
 					return verifyItem(v, "failed", "no test matched -run")
@@ -627,7 +633,7 @@ func compareGateOutcome(v briefverify.Verify, res gateResult, prefix string) *js
 	stdout, outErr := os.ReadFile(prefix + ".stdout")
 	stderr, errErr := os.ReadFile(prefix + ".stderr")
 	if outErr != nil || errErr != nil {
-		return verifyItem(v, "not-run", "gate evidence unreadable")
+		return verifyItem(v, "not-run", verifyEvidenceReason)
 	}
 	if strings.Contains(string(stdout)+string(stderr), v.Text) {
 		if res.NativeExit == 0 && gotest.IsGoTestRunCommand(strings.Fields(v.Command)) && gotest.NoTestRan(strings.Fields(v.Command), string(stdout)+string(stderr)) {
@@ -697,13 +703,16 @@ func verifyReportText(sd, agent, report string) string {
 
 // The reasons the Hard verify: message tells apart (hard_verify.go).
 const (
-	verifySkipBlocked       = "report is blocked by scope"
-	verifyShellSyntaxReason = "shell syntax is not run ("
-	verifyWorktreeReason    = "Worktree line is not an absolute path"
-	verifyStartReason       = "start failed: "
-	verifyTimeoutReason     = "timeout"
-	verifyQueueWaitReason   = "no turn in the queue after 2h0m0s"
-	verifySignalReason      = "killed by signal "
+	verifySkipBlocked        = "report is blocked by scope"
+	verifyShellSyntaxReason  = "shell syntax is not run ("
+	verifyWorktreeReason     = "Worktree line is not an absolute path"
+	verifyStartReason        = "start failed: "
+	verifyWaitFailedReason   = "wait failed: "
+	verifyChildUnknownReason = "child outcome unknown"
+	verifyEvidenceReason     = "gate evidence unreadable"
+	verifyTimeoutReason      = "timeout"
+	verifyQueueWaitReason    = "no turn in the queue after 2h0m0s"
+	verifySignalReason       = "killed by signal "
 )
 
 // verifyReportSkipReason is the SOH-670 skip: "" when the report changed

@@ -1096,7 +1096,7 @@ func niceCommandIndex(argv []string) int {
 		switch {
 		case tok == "--":
 			return i + 1
-		case tok == "-n" && i+1 < len(argv) && isDigits(argv[i+1]):
+		case tok == "-n" && i+1 < len(argv) && isDigits(strings.TrimPrefix(argv[i+1], "-")):
 			i += 2
 		case strings.HasPrefix(tok, "-n") && len(tok) > 2 && isDigits(tok[2:]):
 			i++
