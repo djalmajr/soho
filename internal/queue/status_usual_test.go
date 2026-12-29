@@ -216,6 +216,20 @@ func TestWaitingLineUsualReasons(t *testing.T) {
 	if got := usualSuffixForReason(`waiting for lock screen, held by "suite"`, same[:1], time.Now().UTC()); got == "" {
 		t.Fatal("suffix with one job of the label is empty")
 	}
+	// Each reason that names a running job, also with a quote in the label;
+	// a clock that went back gives no negative time.
+	quoted := []Holder{{Slot: 0, Held: true, Since: time.Now().Add(time.Hour), Ticket: Ticket{Label: `a"b`, UsualWallMs: usual}}}
+	for _, reason := range []string{`waiting for slot, held by "a"b" since 14:02`, `waiting for lock screen, held by "a"b" since 14:02`,
+		`waiting for repository, held by "a"b"`, `waiting for worktree, held by "a"b"`, `waiting for alone job "a"b"`, `starts in 12s, after "a"b"`} {
+		if got := usualSuffixForReason(reason, quoted, time.Now()); got != `; "a\"b" usually takes 1m0s, 0s so far` {
+			t.Errorf("%s: suffix=%q", reason, got)
+		}
+	}
+	for _, reason := range []string{`waiting for slot, held by earlier waiter "a"b"`, `waiting for earlier job "a"b"`, `needs 2.0 GB and 2.0 cores; 1.0 GB and 1.0 cores are free`} {
+		if got := usualSuffixForReason(reason, quoted, time.Now()); got != "" {
+			t.Errorf("%s: suffix=%q, want none", reason, got)
+		}
+	}
 	// An earlier waiter is not running: no suffix.
 	if got := usualSuffixForReason(`waiting for lock screen, held by earlier waiter "first"`, []Holder{{Slot: 0, Held: true, Ticket: Ticket{Label: "first", UsualWallMs: usual}}}, time.Now().UTC()); got != "" {
 		t.Fatalf("earlier waiter suffix=%q, want empty", got)

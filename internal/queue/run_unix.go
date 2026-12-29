@@ -60,60 +60,32 @@ func usualSuffixForHolder(h Holder, at time.Time) string {
 		return ""
 	}
 	soFar := "0s"
-	if !h.Since.IsZero() {
+	// The clock may have gone back since the start.
+	if !h.Since.IsZero() && at.After(h.Since) {
 		soFar = formatWall(int64(at.Sub(h.Since) / time.Millisecond))
 	}
 	return fmt.Sprintf("; %q usually takes %s, %s so far", sanitizeForLine(h.Ticket.Label), formatWall(h.Ticket.UsualWallMs), soFar)
 }
 
 // usualSuffixForReason adds the usual-time suffix to a waiting-for
-// reason that names a running job (a lock, repository, worktree
-// or alone holder, or the newest start of a gap). A reason that
-// names an earlier waiter, or nobody, gets nothing, and so does a label
-// that two running jobs have: the reason does not say which one it is.
+// reason that names a running job (the holder of a slot, a lock, the
+// repository or the worktree, an alone job, or the newest start of a
+// gap). A reason that names an earlier waiter, or nobody, gets nothing,
+// and so does a label that two running jobs have: the reason does not
+// say which one it is.
 func usualSuffixForReason(reason string, holders []Holder, at time.Time) string {
-	label := reasonHolderLabel(reason)
-	if label == "" {
-		return ""
-	}
 	suffix, found := "", false
 	for _, h := range holders {
-		if h.Held && sanitizeForLine(h.Ticket.Label) == label {
-			if found {
-				return ""
-			}
-			suffix, found = usualSuffixForHolder(h, at), true
+		name := `"` + sanitizeForLine(h.Ticket.Label) + `"`
+		if !h.Held || !(strings.Contains(reason, ", held by "+name) || strings.HasPrefix(reason, "waiting for alone job "+name) || strings.Contains(reason, ", after "+name)) {
+			continue
 		}
+		if found {
+			return ""
+		}
+		suffix, found = usualSuffixForHolder(h, at), true
 	}
 	return suffix
-}
-
-func reasonHolderLabel(reason string) string {
-	if strings.HasPrefix(reason, "waiting for lock ") || strings.HasPrefix(reason, "waiting for repository") || strings.HasPrefix(reason, "waiting for worktree") {
-		if i := strings.Index(reason, `held by "`); i >= 0 {
-			rest := reason[i+len(`held by "`):]
-			if j := strings.Index(rest, `"`); j >= 0 {
-				return rest[:j]
-			}
-		}
-		return ""
-	}
-	if strings.HasPrefix(reason, `waiting for alone job "`) {
-		rest := strings.TrimPrefix(reason, `waiting for alone job "`)
-		if j := strings.Index(rest, `"`); j >= 0 {
-			return rest[:j]
-		}
-		return ""
-	}
-	if strings.HasPrefix(reason, "starts in ") {
-		if i := strings.Index(reason, `, after "`); i >= 0 {
-			rest := reason[i+len(`, after "`):]
-			if j := strings.Index(rest, `"`); j >= 0 {
-				return rest[:j]
-			}
-		}
-	}
-	return ""
 }
 
 // onceWrappedArgv is the command a --once run starts with no
@@ -538,7 +510,11 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	// next job back.
 	if outcome.measured != nil {
 		outcome.measured.peak = outcome.measured.sampler.stop()
-		recordMeasuredRun(measure, outcome.measured, outcome.code)
+		// Under --once, 125 is the answer of `soho once` to a command
+		// that it could not start: nothing ran, so nothing is measured.
+		if !req.once || outcome.code != 125 {
+			recordMeasuredRun(measure, outcome.measured, outcome.code)
+		}
 	}
 	return finishOutcome(outcome, fg)
 }
