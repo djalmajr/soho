@@ -260,17 +260,20 @@ func TestMachineCancelWhileWaitingRemovesTicket(t *testing.T) {
 
 func TestMachineRunWaitingLineAndExpiry(t *testing.T) {
 	qdir, _ := queueDir(t)
+	env := platform.EnvFromOS()
+	env["SOHO_QUEUE_POLL_MS"] = "10"
+	// Over in the first reads, and not for a time: a slow start of the test
+	// would find the machine free and print no waiting line.
 	var over atomic.Bool
-	over.Store(true)
-	cfg := RunConfig{Dir: qdir, Slots: 1, Env: platform.EnvFromOS(),
+	var reads atomic.Int32
+	cfg := RunConfig{Dir: qdir, Slots: 1, Env: env,
 		MaxLoadPerCore: 1.5, PressureWait: 5 * time.Minute,
 		MachineReader: func() hostpressure.Machine {
-			if over.Load() {
+			if over.Load() || reads.Add(1) <= 2 {
 				return machineLoad(60.2, 12)
 			}
 			return machineLoad(0, 12)
 		}}
-	time.AfterFunc(60*time.Millisecond, func() { over.Store(false) })
 	var out, errBuf bytes.Buffer
 	args := append([]string{"run", "--label", "machine-run"}, append([]string{"--"}, payloadArgv("exit", "0")...)...)
 	if code := Run(args, cfg, &out, &errBuf); code != 0 {
@@ -371,7 +374,7 @@ func TestMachineNonHeadTryAcquireExpiryRefused(t *testing.T) {
 	second := mustEnqueue(t, o, "expiry-second")
 	// Even with a machineWaited past its own maximum, a non-head
 	// ticket is refused: nobody passes the head.
-	if _, ok, err, _, _, _ := tryAcquire(o, second, 200*time.Millisecond); err != nil || ok {
+	if _, ok, err, _, _, _, _, _ := tryAcquire(o, second, 200*time.Millisecond); err != nil || ok {
 		t.Fatalf("non-head tryAcquire ok=%v err=%v, want refused past its own maximum", ok, err)
 	}
 	_ = head
@@ -444,19 +447,17 @@ func TestMachineRunWaitingLineRepetition(t *testing.T) {
 	env := platform.EnvFromOS()
 	env["SOHO_QUEUE_POLL_MS"] = "10"
 	var calls atomic.Int64
-	var over atomic.Bool
-	over.Store(true)
 	cfg := RunConfig{Dir: qdir, Slots: 1, Env: env, MaxLoadPerCore: 1.5, PressureWait: 5 * time.Minute,
 		MachineReader: func() hostpressure.Machine {
-			if !over.Load() {
+			n := calls.Add(1)
+			if n > 6 {
 				return machineLoad(0, 12)
 			}
-			if calls.Add(1)%2 == 0 {
+			if n%2 == 0 {
 				return machineLoad(99.9, 12)
 			}
 			return machineLoad(60.2, 12)
 		}}
-	time.AfterFunc(80*time.Millisecond, func() { over.Store(false) })
 	var out, errBuf bytes.Buffer
 	args := append([]string{"run", "--label", "machine-repeat"}, append([]string{"--"}, payloadArgv("exit", "0")...)...)
 	if code := Run(args, cfg, &out, &errBuf); code != 0 {
@@ -643,7 +644,7 @@ func TestMachineWaitObserve(t *testing.T) {
 		t.Run(tt.name, func(t *testing.T) {
 			var w machineWait
 			for _, r := range tt.rounds {
-				w.observe(r.rank, r.held, at(r.seconds), poll)
+				w.observe(r.rank == 0, r.rank, r.held, at(r.seconds), poll)
 			}
 			if w.total != tt.want {
 				t.Errorf("total = %v, want %v", w.total, tt.want)

@@ -197,3 +197,41 @@ func parseMemoryPressureRaw(raw []byte) (string, bool) {
 	}
 	return "", false
 }
+
+// parseMemSizeRaw parses the raw hw.memsize sysctl buffer as a
+// little-endian signed integer: the total physical memory in
+// bytes. The kernel's buffer is variable length (the trailing
+// zero bytes are not always present), so any length from 1 to 8
+// bytes is accepted. An empty buffer or a non-positive size is
+// unknown.
+func parseMemSizeRaw(raw []byte) (int64, bool) {
+	if len(raw) == 0 || len(raw) > 8 {
+		return 0, false
+	}
+	var value int64
+	for i := 0; i < len(raw); i++ {
+		value |= int64(raw[i]) << (8 * i)
+	}
+	if value <= 0 {
+		return 0, false
+	}
+	return value, true
+}
+
+// parseMemoryLevelRaw parses the raw kern.memorystatus_level sysctl
+// buffer as a little-endian signed integer: the percentage of the
+// total physical memory that is available, from 0 to 100. An empty
+// buffer is unknown; the range is checked by the caller.
+func parseMemoryLevelRaw(raw []byte) (int, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var value int64
+	for i, b := range raw {
+		if i >= 8 {
+			break
+		}
+		value |= int64(b) << (8 * i)
+	}
+	return int(value), true
+}

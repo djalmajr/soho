@@ -4,6 +4,7 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"strings"
 	"text/tabwriter"
 	"time"
 )
@@ -33,12 +34,11 @@ func Status(args []string, opts RunConfig, stdout, stderr io.Writer) int {
 		return 1
 	}
 	now := time.Now()
-	aging := opts.Aging
-	machine := runConfigMachineState(opts)
+	machine, cap := runConfigMachineAndCapacity(opts)
 	if jsonOut {
-		return writeStatusJSON(stdout, snap, now, aging, machine)
+		return writeStatusJSON(stdout, snap, now, opts, machine, cap)
 	}
-	return writeStatusText(stdout, snap, now, aging, machine)
+	return writeStatusText(stdout, snap, now, opts, machine, cap)
 }
 
 // parseStatusArgs parses what follows `soho queue`: the `status`
@@ -88,16 +88,22 @@ func agedTicket(t Ticket, now time.Time, aging time.Duration) bool {
 }
 
 type holderOut struct {
-	Slot           int    `json:"slot"`
-	Held           bool   `json:"held"`
-	Priority       string `json:"priority,omitempty"`
-	Label          string `json:"label,omitempty"`
-	Project        string `json:"project,omitempty"`
-	PID            int    `json:"pid,omitempty"`
-	Since          string `json:"since,omitempty"`
-	AgeSeconds     *int64 `json:"age_seconds,omitempty"`
-	MaxHoldSeconds *int64 `json:"max_hold_seconds,omitempty"`
-	OverMaxHold    *bool  `json:"over_max_hold,omitempty"`
+	Slot              int      `json:"slot"`
+	Held              bool     `json:"held"`
+	Priority          string   `json:"priority,omitempty"`
+	Label             string   `json:"label,omitempty"`
+	Project           string   `json:"project,omitempty"`
+	PID               int      `json:"pid,omitempty"`
+	Since             string   `json:"since,omitempty"`
+	AgeSeconds        *int64   `json:"age_seconds,omitempty"`
+	MaxHoldSeconds    *int64   `json:"max_hold_seconds,omitempty"`
+	OverMaxHold       *bool    `json:"over_max_hold,omitempty"`
+	Locks             []string `json:"locks,omitempty"`
+	Alone             bool     `json:"alone,omitempty"`
+	Parallel          bool     `json:"parallel,omitempty"`
+	WeightMemoryBytes int64    `json:"weight_memory_bytes,omitempty"`
+	WeightCores       float64  `json:"weight_cores,omitempty"`
+	UsualWallMs       *int64   `json:"usual_wall_ms,omitempty"`
 }
 
 func overMaxHold(h Holder, now time.Time) bool {
@@ -105,14 +111,20 @@ func overMaxHold(h Holder, now time.Time) bool {
 }
 
 type waitingOut struct {
-	Position   int    `json:"position"`
-	Priority   string `json:"priority"`
-	Aged       bool   `json:"aged"`
-	Label      string `json:"label"`
-	Project    string `json:"project"`
-	PID        int    `json:"pid"`
-	Arrival    string `json:"arrival"`
-	AgeSeconds int64  `json:"age_seconds"`
+	Position          int      `json:"position"`
+	Priority          string   `json:"priority"`
+	Aged              bool     `json:"aged"`
+	Label             string   `json:"label"`
+	Project           string   `json:"project"`
+	PID               int      `json:"pid"`
+	Arrival           string   `json:"arrival"`
+	AgeSeconds        int64    `json:"age_seconds"`
+	Locks             []string `json:"locks"`
+	Alone             bool     `json:"alone,omitempty"`
+	Parallel          bool     `json:"parallel,omitempty"`
+	BlockedBy         []string `json:"blocked_by"`
+	WeightMemoryBytes int64    `json:"weight_memory_bytes"`
+	WeightCores       float64  `json:"weight_cores"`
 }
 
 type machineOut struct {
@@ -124,12 +136,21 @@ type machineOut struct {
 	Reason        string   `json:"reason"`
 }
 
+type capacityOut struct {
+	MemoryBytes     *int64   `json:"memory_bytes"`
+	Cores           *float64 `json:"cores"`
+	ReservePercent  int      `json:"reserve_percent"`
+	FreeMemoryBytes *int64   `json:"free_memory_bytes"`
+	FreeCores       *float64 `json:"free_cores"`
+}
+
 type statusDocument struct {
-	Schema  int          `json:"schema"`
-	Slots   int          `json:"slots"`
-	Holders []holderOut  `json:"holders"`
-	Waiting []waitingOut `json:"waiting"`
-	Machine machineOut   `json:"machine"`
+	Schema   int          `json:"schema"`
+	Slots    int          `json:"slots"`
+	Holders  []holderOut  `json:"holders"`
+	Waiting  []waitingOut `json:"waiting"`
+	Machine  machineOut   `json:"machine"`
+	Capacity capacityOut  `json:"capacity"`
 }
 
 func buildMachineOut(m MachineState) machineOut {
@@ -143,7 +164,58 @@ func buildMachineOut(m MachineState) machineOut {
 	}
 }
 
-func buildStatus(snap Snapshot, now time.Time, aging time.Duration, machine MachineState) statusDocument {
+// heldWeight sums the weights of the held holders, saturating the
+// memory sum.
+func heldWeight(held []Holder) (int64, float64) {
+	var mem int64
+	var cores float64
+	for _, h := range held {
+		m, co := ticketWeight(h.Ticket)
+		mem = addSaturating(mem, m)
+		cores += co
+	}
+	return mem, cores
+}
+
+func buildCapacityOut(c capacity, held []Holder, reservePercent int) capacityOut {
+	out := capacityOut{ReservePercent: reservePercent}
+	memUsed, coresUsed := heldWeight(held)
+	if c.MemoryOK {
+		mem := c.MemoryBytes
+		out.MemoryBytes = &mem
+		free := c.MemoryBytes - memUsed
+		if free < 0 {
+			free = 0
+		}
+		out.FreeMemoryBytes = &free
+	}
+	if c.CoresOK {
+		cores := c.Cores
+		out.Cores = &cores
+		free := c.Cores - coresUsed
+		if free < 0 {
+			free = 0
+		}
+		out.FreeCores = &free
+	}
+	return out
+}
+
+// statusGrantContext is the grant decision status reports: the
+// slot limit, the capacity and the start gap, but never check 3,
+// which only a grant round may pay for.
+func statusGrantContext(now time.Time, opts RunConfig, snap Snapshot, cap capacity) grantContext {
+	return grantContext{
+		now:          now,
+		limit:        opts.Slots,
+		noFreeSlot:   opts.Slots > 0 && freeHolders(snap.Holders) == 0,
+		cap:          &cap,
+		gap:          opts.StartGap,
+		pressureWait: opts.PressureWait,
+	}
+}
+
+func buildStatus(snap Snapshot, now time.Time, opts RunConfig, machine MachineState, cap capacity) statusDocument {
 	holders := make([]holderOut, 0, len(snap.Holders))
 	for _, h := range snap.Holders {
 		out := holderOut{Slot: h.Slot, Held: h.Held}
@@ -161,27 +233,49 @@ func buildStatus(snap Snapshot, now time.Time, aging time.Duration, machine Mach
 			out.MaxHoldSeconds = &maxHoldSeconds
 			over := overMaxHold(h, now)
 			out.OverMaxHold = &over
+			out.Locks = append([]string(nil), h.Ticket.Locks...)
+			out.Alone = h.Ticket.Alone
+			out.Parallel = h.Ticket.Parallel
+			out.WeightMemoryBytes, out.WeightCores = ticketWeight(h.Ticket)
+			if h.Ticket.UsualWallMs > 0 {
+				usual := h.Ticket.UsualWallMs
+				out.UsualWallMs = &usual
+			}
 		}
 		holders = append(holders, out)
 	}
+	ordered := Order(snap.Waiting, now, opts.Aging, opts.PressureWait)
+	_, blocked := evaluateGrant(ordered, snap.Holders, statusGrantContext(now, opts, snap, cap))
 	waiting := make([]waitingOut, 0, len(snap.Waiting))
-	for i, t := range snap.Waiting {
+	for i, t := range ordered {
+		blockedBy := blocked[i]
+		if blockedBy == nil {
+			blockedBy = []string{}
+		}
+		locks := append([]string{}, t.Locks...)
+		mem, cores := ticketWeight(t)
 		waiting = append(waiting, waitingOut{
-			Position:   i + 1,
-			Priority:   t.Priority.String(),
-			Aged:       agedTicket(t, now, aging),
-			Label:      t.Label,
-			Project:    t.Project,
-			PID:        t.PID,
-			Arrival:    t.Arrival.UTC().Format(time.RFC3339),
-			AgeSeconds: ageSeconds(now, t.Arrival),
+			Position:          i + 1,
+			Priority:          t.Priority.String(),
+			Aged:              agedTicket(t, now, opts.Aging),
+			Label:             t.Label,
+			Project:           t.Project,
+			PID:               t.PID,
+			Arrival:           t.Arrival.UTC().Format(time.RFC3339),
+			AgeSeconds:        ageSeconds(now, t.Arrival),
+			Locks:             locks,
+			Alone:             t.Alone,
+			Parallel:          t.Parallel,
+			BlockedBy:         blockedBy,
+			WeightMemoryBytes: mem,
+			WeightCores:       cores,
 		})
 	}
-	return statusDocument{Schema: 1, Slots: len(snap.Holders), Holders: holders, Waiting: waiting, Machine: buildMachineOut(machine)}
+	return statusDocument{Schema: 1, Slots: opts.Slots, Holders: holders, Waiting: waiting, Machine: buildMachineOut(machine), Capacity: buildCapacityOut(cap, holdersHeld(snap.Holders), opts.ReservePercent)}
 }
 
-func writeStatusJSON(stdout io.Writer, snap Snapshot, now time.Time, aging time.Duration, machine MachineState) int {
-	doc := buildStatus(snap, now, aging, machine)
+func writeStatusJSON(stdout io.Writer, snap Snapshot, now time.Time, opts RunConfig, machine MachineState, cap capacity) int {
+	doc := buildStatus(snap, now, opts, machine, cap)
 	data, err := json.Marshal(doc)
 	if err != nil {
 		return 1
@@ -206,48 +300,116 @@ func formatMachineLine(m MachineState) string {
 	return line
 }
 
-func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, aging time.Duration, machine MachineState) int {
-	w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "SLOT\tSTATE\tPRIORITY\tLABEL\tPROJECT\tPID\tSINCE")
-	for _, h := range snap.Holders {
-		state := "free"
-		if h.Held {
-			state = "held"
-		}
-		if h.Held && h.Ticket.PID != 0 && !h.Since.IsZero() {
-			sinceCell := fmt.Sprintf("%s (%s)", h.Since.Local().Format("15:04:05"), formatAge(now, h.Since))
-			if overMaxHold(h, now) {
-				sinceCell = fmt.Sprintf("%s (%s, over %s)", h.Since.Local().Format("15:04:05"), formatAge(now, h.Since), h.MaxHold.String())
+// formatCapacityLine is the one capacity line of the text status:
+// the usable part of the machine, the reserve, and what is free
+// after the held holders' weights. Status leaves check 3 out and
+// says so.
+func formatCapacityLine(c capacity, held []Holder, reservePercent int) string {
+	mem := "memory unknown"
+	if c.MemoryOK {
+		mem = fmt.Sprintf("memory %s of %s", formatBytes(c.MemoryBytes), formatBytes(c.TotalBytes))
+	}
+	cores := "cores unknown"
+	if c.CoresOK {
+		cores = fmt.Sprintf("cores %.1f of %.1f", c.Cores, c.TotalCores)
+	}
+	line := fmt.Sprintf("capacity: %s, %s (reserve %d%%)", mem, cores, reservePercent)
+	var frees []string
+	if c.MemoryOK || c.CoresOK {
+		memUsed, coresUsed := heldWeight(held)
+		if c.MemoryOK {
+			free := c.MemoryBytes - memUsed
+			if free < 0 {
+				free = 0
 			}
-			_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\n",
-				h.Slot, state, h.Ticket.Priority.String(), sanitizeForLine(h.Ticket.Label),
-				sanitizeForLine(h.Ticket.Project), h.Ticket.PID, sinceCell)
-		} else {
-			_, _ = fmt.Fprintf(w, "%d\t%s\t-\t-\t-\t-\t-\n", h.Slot, state)
+			frees = append(frees, formatBytes(free))
+		}
+		if c.CoresOK {
+			free := c.Cores - coresUsed
+			if free < 0 {
+				free = 0
+			}
+			frees = append(frees, fmt.Sprintf("%.1f cores", free))
 		}
 	}
-	_ = w.Flush()
+	if len(frees) > 0 {
+		line += "; free " + strings.Join(frees, ", ")
+	}
+	line += "; check 3 not applied"
+	return line
+}
+
+func locksCell(locks []string) string {
+	if len(locks) == 0 {
+		return "-"
+	}
+	return strings.Join(locks, ", ")
+}
+
+func weightCell(mem int64, cores float64) string {
+	return fmt.Sprintf("%s, %.1f cores", formatBytes(mem), cores)
+}
+
+func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, opts RunConfig, machine MachineState, cap capacity) int {
+	if opts.Slots == 0 && len(snap.Holders) == 0 {
+		_, _ = fmt.Fprintln(stdout, "running: none")
+	} else {
+		w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+		_, _ = fmt.Fprintln(w, "SLOT\tSTATE\tPRIORITY\tLABEL\tPROJECT\tPID\tSINCE\tLOCKS\tWEIGHT\tUSUAL")
+		for _, h := range snap.Holders {
+			state := "free"
+			if h.Held {
+				state = "held"
+			}
+			if h.Held && h.Ticket.PID != 0 && !h.Since.IsZero() {
+				sinceCell := fmt.Sprintf("%s (%s)", h.Since.Local().Format("15:04:05"), formatAge(now, h.Since))
+				if overMaxHold(h, now) {
+					sinceCell = fmt.Sprintf("%s (%s, over %s)", h.Since.Local().Format("15:04:05"), formatAge(now, h.Since), h.MaxHold.String())
+				}
+				mem, cores := ticketWeight(h.Ticket)
+				usual := "-"
+				if h.Ticket.UsualWallMs > 0 {
+					usual = formatWall(h.Ticket.UsualWallMs)
+				}
+				_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
+					h.Slot, state, h.Ticket.Priority.String(), sanitizeForLine(h.Ticket.Label),
+					sanitizeForLine(h.Ticket.Project), h.Ticket.PID, sinceCell, locksCell(h.Ticket.Locks), weightCell(mem, cores), usual)
+			} else {
+				_, _ = fmt.Fprintf(w, "%d\t%s\t-\t-\t-\t-\t-\t-\t-\t-\n", h.Slot, state)
+			}
+		}
+		_ = w.Flush()
+	}
 	_, _ = fmt.Fprintln(stdout)
 	_, _ = fmt.Fprintln(stdout, formatMachineLine(machine))
+	_, _ = fmt.Fprintln(stdout, formatCapacityLine(cap, holdersHeld(snap.Holders), opts.ReservePercent))
 	if len(snap.Waiting) == 0 {
 		_, _ = fmt.Fprintln(stdout, "waiting: none")
 		return 0
 	}
-	w = tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "POS\tPRIORITY\tLABEL\tPROJECT\tPID\tAGE")
+	ordered := Order(snap.Waiting, now, opts.Aging, opts.PressureWait)
+	_, blocked := evaluateGrant(ordered, snap.Holders, statusGrantContext(now, opts, snap, cap))
+	w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
+	_, _ = fmt.Fprintln(w, "POS\tPRIORITY\tLABEL\tPROJECT\tPID\tAGE\tLOCKS\tWEIGHT")
 	anyAged := false
-	for i, t := range snap.Waiting {
+	for i, t := range ordered {
 		pri := t.Priority.String()
-		if agedTicket(t, now, aging) {
+		if agedTicket(t, now, opts.Aging) {
 			pri += "*"
 			anyAged = true
 		}
-		_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%s\n",
-			i+1, pri, sanitizeForLine(t.Label), sanitizeForLine(t.Project), t.PID, formatAge(now, t.Arrival))
+		mem, cores := ticketWeight(t)
+		_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+			i+1, pri, sanitizeForLine(t.Label), sanitizeForLine(t.Project), t.PID, formatAge(now, t.Arrival), locksCell(t.Locks), weightCell(mem, cores))
 	}
 	_ = w.Flush()
 	if anyAged {
 		_, _ = fmt.Fprintln(stdout, "* aged")
+	}
+	for i := range ordered {
+		for _, reason := range blocked[i] {
+			_, _ = fmt.Fprintf(stdout, "%d: %s\n", i+1, reason)
+		}
 	}
 	return 0
 }

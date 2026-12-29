@@ -53,3 +53,20 @@ func TestMachineWaitPrinterRepetition(t *testing.T) {
 		t.Fatalf("out=%q, want the starting-anyway line", out.String())
 	}
 }
+
+// F1.1: the gate prints only machine-busy lines, through the
+// same printer, keyed by Kind: moving load numbers print once.
+func TestMachineWaitPrinterGateRepetition(t *testing.T) {
+	p := NewMachineWaitPrinter("soho: gate: ")
+	fixed := time.Date(2026, 12, 28, 17, 0, 0, 0, time.UTC)
+	p.now = func() time.Time { return fixed }
+	var out bytes.Buffer
+	for _, reason := range []string{"load 60.2 over 18.0", "load 88.4 over 18.0", "load 99.9 over 18.0"} {
+		if !p.OnWait(&out, Position{Rank: 0, Waiting: 1, Machine: MachineState{Held: true, Kind: "load", Reason: reason}}) {
+			t.Fatal("gate load refusal not handled")
+		}
+	}
+	if got := bytes.Count(out.Bytes(), []byte("machine busy:")); got != 1 {
+		t.Fatalf("lines=%d out=%q, want exactly one for moving load numbers", got, out.String())
+	}
+}

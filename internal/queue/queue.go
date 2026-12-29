@@ -4,10 +4,12 @@
 package queue
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/djalmajr/soho/internal/hostpressure"
@@ -56,7 +58,7 @@ var ErrUnsupported = errors.New("queue is not supported on this platform")
 // Options configures queue operations.
 type Options struct {
 	Dir      string
-	Slots    int           // < 1 is treated as 1
+	Slots    int           // 0 = no limit; < 0 is treated as 0
 	Aging    time.Duration // <= 0 disables aging
 	MaxHold  time.Duration // <= 0 records no max hold
 	Env      platform.Env
@@ -70,9 +72,19 @@ type Options struct {
 	MaxLoadPerCore   float64
 	MinMemoryPercent int
 	PressureWait     time.Duration
+	// ReservePercent is the part of the memory and of the cores
+	// that stays free for the sessions (0 to 90; the configured
+	// default is 20): a job fits only inside what is left.
+	ReservePercent int
+	// StartGap is the minimum time between two starts while a job
+	// runs (queue_start_gap_seconds; the configured default is 30s).
+	StartGap time.Duration
 	// MachineReader supplies the machine reading; nil reads the real
 	// host through hostpressure. Tests inject a fake.
 	MachineReader func() hostpressure.Machine
+	// ProcReader supplies the process-table reading check 3 uses;
+	// nil reads the real host. Tests inject a fake.
+	ProcReader procReader
 }
 
 // Ticket is one waiter's place in the queue.
@@ -84,6 +96,26 @@ type Ticket struct {
 	Identity string
 	Label    string
 	Project  string
+	Locks    []string
+	Alone    bool
+	Parallel bool
+	Repo     string
+	Worktree string
+	// MemoryBytes and Cores are the caller's declaration (--memory
+	// and --cores) for this run; 0 means undeclared.
+	MemoryBytes int64
+	Cores       float64
+	// WeightMemoryBytes and WeightCores are the weight the caller
+	// computed for this job (Weight over its record and its
+	// declaration); 0 means no weight recorded, and the ticket
+	// then counts as the default weight.
+	WeightMemoryBytes int64
+	WeightCores       float64
+	// Short is the caller's short-job decision, computed at entry
+	// from the record or --short; UsualWallMs is the median wall
+	// time of the record's passing runs (0 when there is none).
+	Short       bool
+	UsualWallMs int64
 
 	dir string
 }
@@ -129,6 +161,10 @@ type Position struct {
 	Waiting int
 	Holders []Holder
 	Machine MachineState
+	// BlockedBy lists, in waiting-for form, what holds this waiter
+	// back (locks, repository, worktree, alone, earlier jobs, slots).
+	// Empty when the waiter could start now.
+	BlockedBy []string
 }
 
 // Snapshot is a point-in-time view of holders and waiters.
@@ -144,6 +180,30 @@ type ticketJSON struct {
 	Identity  string   `json:"identity"`
 	Label     string   `json:"label"`
 	Project   string   `json:"project"`
+	// Locks, Alone, Parallel, Repo and Worktree are new fields: an
+	// older record without them reads with no locks and no known
+	// repository, and an older reader ignores them.
+	Locks    []string `json:"locks,omitempty"`
+	Alone    bool     `json:"alone,omitempty"`
+	Parallel bool     `json:"parallel,omitempty"`
+	Repo     string   `json:"repo,omitempty"`
+	Worktree string   `json:"worktree,omitempty"`
+	// MemoryBytes and Cores are new fields: an older record without
+	// them reads as undeclared, and an older reader ignores them.
+	MemoryBytes int64   `json:"memory_bytes,omitempty"`
+	Cores       float64 `json:"cores,omitempty"`
+	// WeightMemoryBytes and WeightCores are new fields: an older
+	// record without them reads with no weight (the default), and
+	// an older reader ignores them.
+	WeightMemoryBytes int64   `json:"weight_memory_bytes,omitempty"`
+	WeightCores       float64 `json:"weight_cores,omitempty"`
+	// Short and UsualWallMs are new fields, decoded tolerantly:
+	// a `short` that is not the JSON boolean true counts as false
+	// and a `usual_wall_ms` that is not a whole number in range
+	// counts as absent, so a foreign record still reads. An older
+	// record without them reads as not short with no usual time.
+	Short       json.RawMessage `json:"short,omitempty"`
+	UsualWallMs json.RawMessage `json:"usual_wall_ms,omitempty"`
 }
 
 type holderJSON struct {
@@ -155,25 +215,94 @@ type holderJSON struct {
 
 func (t ticketJSON) toTicket(name, dir string) Ticket {
 	return Ticket{
-		Name:     name,
-		Priority: t.Priority,
-		Arrival:  time.Unix(0, t.ArrivalNS).UTC(),
-		PID:      t.PID,
-		Identity: t.Identity,
-		Label:    t.Label,
-		Project:  t.Project,
-		dir:      dir,
+		Name:              name,
+		Priority:          t.Priority,
+		Arrival:           time.Unix(0, t.ArrivalNS).UTC(),
+		PID:               t.PID,
+		Identity:          t.Identity,
+		Label:             t.Label,
+		Project:           t.Project,
+		Locks:             sanitizeLocks(t.Locks),
+		Alone:             t.Alone,
+		Parallel:          t.Parallel,
+		Repo:              t.Repo,
+		Worktree:          t.Worktree,
+		MemoryBytes:       t.MemoryBytes,
+		Cores:             t.Cores,
+		WeightMemoryBytes: t.WeightMemoryBytes,
+		WeightCores:       t.WeightCores,
+		Short:             parseShortRaw(t.Short),
+		UsualWallMs:       parseUsualRaw(t.UsualWallMs),
+		dir:               dir,
 	}
+}
+
+func shortRaw(b bool) json.RawMessage {
+	if b {
+		return json.RawMessage("true")
+	}
+	return nil
+}
+
+func usualRaw(v int64) json.RawMessage {
+	if v <= 0 {
+		return nil
+	}
+	return json.RawMessage(strconv.FormatInt(v, 10))
+}
+
+// parseShortRaw reads only the JSON boolean true as short: any
+// other value (a string, a number, null) counts as not short.
+func parseShortRaw(raw json.RawMessage) bool {
+	return string(raw) == "true"
+}
+
+// parseUsualRaw reads a whole number in the record sanity range
+// as a usual time; anything else (missing, negative, out of
+// range, not a number) counts as absent.
+func parseUsualRaw(raw json.RawMessage) int64 {
+	if len(raw) == 0 {
+		return 0
+	}
+	v, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil || v < 0 || v > maxSanityMs {
+		return 0
+	}
+	return v
+}
+
+// sanitizeLocks re-checks lock names decoded from a record: an
+// invalid name (control characters, wrong shape) is left out and
+// the rest of the record goes on counting.
+func sanitizeLocks(locks []string) []string {
+	var out []string
+	for _, name := range locks {
+		if ValidateLock(name) {
+			out = append(out, name)
+		}
+	}
+	return out
 }
 
 func ticketFromTicket(t Ticket) ticketJSON {
 	return ticketJSON{
-		Priority:  t.Priority,
-		ArrivalNS: t.Arrival.UnixNano(),
-		PID:       t.PID,
-		Identity:  t.Identity,
-		Label:     t.Label,
-		Project:   t.Project,
+		Priority:          t.Priority,
+		ArrivalNS:         t.Arrival.UnixNano(),
+		PID:               t.PID,
+		Identity:          t.Identity,
+		Label:             t.Label,
+		Project:           t.Project,
+		Locks:             append([]string(nil), t.Locks...),
+		Alone:             t.Alone,
+		Parallel:          t.Parallel,
+		Repo:              t.Repo,
+		Worktree:          t.Worktree,
+		MemoryBytes:       t.MemoryBytes,
+		Cores:             t.Cores,
+		WeightMemoryBytes: t.WeightMemoryBytes,
+		WeightCores:       t.WeightCores,
+		Short:             shortRaw(t.Short),
+		UsualWallMs:       usualRaw(t.UsualWallMs),
 	}
 }
 
@@ -188,15 +317,31 @@ func effectivePriority(t Ticket, now time.Time, aging time.Duration) Priority {
 	return t.Priority
 }
 
+// agedForShort reports whether t has waited the pressure maximum
+// since its arrival. A zero maximum ages every job at once, like
+// the fit bypass.
+func agedForShort(t Ticket, now time.Time, pressureWait time.Duration) bool {
+	if pressureWait <= 0 {
+		return true
+	}
+	return !now.Before(t.Arrival.Add(pressureWait))
+}
+
 // Order returns a sorted copy of ts by effective priority (with aging),
-// then arrival, then PID, then name. The input is not modified.
-func Order(ts []Ticket, now time.Time, aging time.Duration) []Ticket {
+// then, inside one effective priority, the jobs that are short or
+// have waited pressureWait first (by arrival among them), then the
+// others by arrival, then PID, then name. The input is not modified.
+func Order(ts []Ticket, now time.Time, aging, pressureWait time.Duration) []Ticket {
 	out := make([]Ticket, len(ts))
 	copy(out, ts)
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		if ea, eb := effectivePriority(a, now, aging), effectivePriority(b, now, aging); ea != eb {
 			return ea < eb
+		}
+		pa, pb := a.Short || agedForShort(a, now, pressureWait), b.Short || agedForShort(b, now, pressureWait)
+		if pa != pb {
+			return pa
 		}
 		if !a.Arrival.Equal(b.Arrival) {
 			return a.Arrival.Before(b.Arrival)
@@ -220,7 +365,10 @@ type resolvedOptions struct {
 	maxLoadPerCore   float64
 	minMemoryPercent int
 	pressureWait     time.Duration
+	reservePercent   int
+	startGap         time.Duration
 	machineReader    func() hostpressure.Machine
+	procReader       procReader
 }
 
 func (o Options) resolve() (resolvedOptions, error) {
@@ -233,8 +381,8 @@ func (o Options) resolve() (resolvedOptions, error) {
 		dir = d
 	}
 	slots := o.Slots
-	if slots < 1 {
-		slots = 1
+	if slots < 0 {
+		slots = 0
 	}
 	now := o.Now
 	if now == nil {
@@ -248,6 +396,17 @@ func (o Options) resolve() (resolvedOptions, error) {
 			return id, liveness
 		}
 	}
+	reserve := o.ReservePercent
+	if reserve < 0 {
+		reserve = 0
+	}
+	if reserve > 90 {
+		reserve = 90
+	}
+	proc := o.ProcReader
+	if proc == nil {
+		proc = defaultProcReader()
+	}
 	return resolvedOptions{
 		dir:              dir,
 		slots:            slots,
@@ -259,7 +418,10 @@ func (o Options) resolve() (resolvedOptions, error) {
 		maxLoadPerCore:   o.MaxLoadPerCore,
 		minMemoryPercent: o.MinMemoryPercent,
 		pressureWait:     o.PressureWait,
+		reservePercent:   reserve,
+		startGap:         o.StartGap,
 		machineReader:    o.MachineReader,
+		procReader:       proc,
 	}, nil
 }
 

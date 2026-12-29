@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -96,7 +97,7 @@ var ConfigScalarKeys = []string{
 	"pressure_disk_free_percent", "pressure_disk_free_min_gb", "pressure_swap_percent",
 	"pressure_refuse_disk_free_percent", "pressure_refuse_disk_free_min_gb", "pressure_refuse_swap_percent",
 	"footprint_warn_gb", "login_shell", "copies_dir", "model_cap", "tmp_max_size_mb",
-	"verify", "verify_timeout_seconds",
+	"verify", "verify_timeout_seconds", "verify_once",
 }
 
 // jobMachineKeys are known to ConfigKeyOk. They stay out of ConfigScalarKeys
@@ -128,7 +129,7 @@ var fallbackKeys = []string{"fallback_edit", "fallback_review"}
 // queueMachineKeys are the SOH-511 queue machine keys: like jobMachineKeys
 // they are read only from the user configuration file and stay out of
 // ConfigScalarKeys, so `soho config` keeps the frozen listing order.
-var queueMachineKeys = []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes", "queue_nice"}
+var queueMachineKeys = []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes", "queue_nice", "queue_reserve_percent", "queue_start_gap_seconds"}
 
 // nudgeKeys are the SOH-588 stalled-worker nudge keys. Like startupDialogKeys
 // they stay out of ConfigScalarKeys, so `soho config` keeps the row order
@@ -1110,6 +1111,53 @@ func PiReadyTimeoutMS(ctx *Config, env platform.Env) int {
 	return n
 }
 
+// OnceMaxAgeDays reads once_max_age_days from the user configuration file
+// only (like the queue machine keys). An absent or invalid value keeps the
+// default of 14 days. `soho once` and the wait's Verify: reuse read it here,
+// in one place.
+func OnceMaxAgeDays(env platform.Env) int {
+	file := EffectiveUserConfigFile(platform.Current(), env, UserSelection{})
+	pairs, err := ReadConfigFilePairs(file)
+	if err != nil {
+		return 14
+	}
+	for _, pair := range pairs {
+		if pair.Key != "once_max_age_days" {
+			continue
+		}
+		n, err := strconv.Atoi(pair.Value)
+		if err == nil && n >= 1 && n <= 365 {
+			return n
+		}
+	}
+	return 14
+}
+
+// OnceProjectDecls reads once.env and once.files from the project
+// configuration file only. An absent file or key contributes nothing;
+// malformed values are left for internal/once to refuse as a doubt.
+// `soho once` and the wait's Verify: reuse read them here, in one place.
+func OnceProjectDecls(env platform.Env, cwd string) (string, string) {
+	file := ProjectConfigFileUsed(env, cwd)
+	if file == "" {
+		return "", ""
+	}
+	pairs, err := ReadConfigFilePairs(file)
+	if err != nil {
+		return "", ""
+	}
+	var envNames, files string
+	for _, pair := range pairs {
+		switch pair.Key {
+		case "once_env":
+			envNames = pair.Value
+		case "once_files":
+			files = pair.Value
+		}
+	}
+	return envNames, files
+}
+
 func ConfigRolesOk(raw string, env platform.Env, cwd string) bool {
 	if raw == "" {
 		return false
@@ -1158,6 +1206,11 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// The settle-time verification mode (SOH-587): off runs nothing,
 		// on verifies, warn verifies too in this stage.
 		return value == "off" || value == "on" || value == "warn"
+	case key == "verify_once":
+		// Whether the Verify: run reuses `soho once` passes (SOH-1027):
+		// on reuses, off always runs; the reader keeps the default on
+		// with a warning on any other value.
+		return value == "on" || value == "off"
 	case key == "verify_timeout_seconds":
 		// The verification time limit (SOH-587): a positive integer of
 		// seconds; the reader keeps the default with a warning otherwise.
@@ -1372,11 +1425,12 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// path. A relative path is invalid.
 		return value == "" || value == "~" || filepath.IsAbs(value) || strings.HasPrefix(value, "~/") || strings.HasPrefix(value, `~\`)
 	case key == "queue_slots":
+		// 0 means no limit; any non-negative decimal is accepted.
 		if !decimalRE.MatchString(value) {
 			return false
 		}
 		n, err := strconv.ParseInt(value, 10, 64)
-		return err == nil && n >= 1
+		return err == nil && n >= 0
 	case key == "queue_aging_minutes":
 		// 0 disables aging; any non-negative decimal is accepted.
 		if !decimalRE.MatchString(value) {
@@ -1419,6 +1473,21 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		}
 		n, err := strconv.ParseInt(value, 10, 64)
 		return err == nil && n >= 0 && n <= 19
+	case key == "queue_reserve_percent":
+		// Whole percent 0..90: the part of the memory and of the
+		// cores that stays free for the sessions.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 0 && n <= 90
+	case key == "queue_start_gap_seconds":
+		// Whole seconds 0..600 between two starts while a job runs.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 0 && n <= 600
 	default:
 		// Both worker.env spellings: config set validates the dotted key
 		// the user typed, and a caller holding the loader's normalized
@@ -2549,6 +2618,14 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 		}
 		return fail("config set: invalid value '" + value + "' for " + key)
 	}
+	// A queue key is read only from the user file, so that is where it goes;
+	// in the project file it would look set and change nothing.
+	if slices.Contains(queueMachineKeys, key) {
+		if args.ScopeSeen && args.Where == "project" {
+			return fail("config set: " + key + " is read only from the user file; leave --project out")
+		}
+		plan.Where = "user"
+	}
 	plan.Key, plan.Value = key, value
 	plan.Dest = ConfigFileFor(plan.Where, env, cwd)
 	// The project file lands where the project layer reads it
@@ -2722,13 +2799,16 @@ func splitRawLines(raw []byte) [][]byte {
 // every layer below it.
 func configUnsetStillAppliesLine(key, where string, env platform.Env, cwd string) string {
 	normalized := NormalizeKey(key)
-	if value := env.Get(configEnvName(normalized)); value != "" {
+	// The queue reads its keys only from the user file: a value in another
+	// layer applies to nothing.
+	userOnly := slices.Contains(queueMachineKeys, normalized)
+	if value := env.Get(configEnvName(normalized)); value != "" && !userOnly {
 		return fmt.Sprintf("config unset: %s still applies from env: %s\n", key, value)
 	}
 	ctx := LoadConfig(env, cwd)
 	for i := len(ctx.Layers) - 1; i >= 0; i-- {
 		layer := ctx.Layers[i]
-		if layer.Source == where {
+		if layer.Source == where || (userOnly && layer.Source != "user") {
 			continue
 		}
 		entry, present := layer.Entries[normalized]
@@ -2792,6 +2872,11 @@ func CmdConfigUnset(argv []string, env platform.Env, cwd string) {
 	}
 	if !ConfigKeyOk(key) {
 		platform.Die("config unset: unknown key '"+key+"'", 2)
+	}
+	// The queue keys live in the user file, as in config set; --project still
+	// takes one out of a project file that has it.
+	if !scopeSeen && slices.Contains(queueMachineKeys, key) {
+		where = "user"
 	}
 	file := ConfigFileFor(where, env, cwd)
 	// The project destination carries the same guard as config set, before

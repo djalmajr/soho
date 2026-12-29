@@ -250,7 +250,22 @@ func acquireQueueSlot(ctx context.Context, workdir string, stderr io.Writer, tur
 // first unsuccessful round and `running` once the slot is held, so a wait
 // watching the gate sees the queue wait like a child queue run's.
 func waitForSlot(ctx context.Context, opts queuepkg.Options, project string, poll time.Duration, stderr io.Writer, turnPath string) (func(), error) {
-	ticket, err := queuepkg.Enqueue(opts, queuepkg.PriorityNormal, "gate", project)
+	// gate.queue=on enqueues with the repository and worktree of
+	// its folder and no lock names, with the weight of the same
+	// path `soho queue run` uses.
+	repo, worktree := queuepkg.ResolveIdentity(project)
+	dir := opts.Dir
+	if dir == "" {
+		d, err := queuepkg.DefaultDir(opts.Env)
+		if err == nil {
+			dir = d
+		}
+	}
+	weightMem, weightCores := queuepkg.WeightForCwd(dir, project, "gate", 0, 0)
+	ticket, err := queuepkg.EnqueueWith(opts, queuepkg.PriorityNormal, "gate", project, queuepkg.EnqueueSpec{
+		Repo: repo, Worktree: worktree,
+		WeightMemoryBytes: weightMem, WeightCores: weightCores,
+	})
 	if err != nil {
 		return nil, err
 	}
@@ -282,9 +297,10 @@ func waitForSlot(ctx context.Context, opts queuepkg.Options, project string, pol
 
 // gateQueueOptions resolves queue.Options from the user configuration
 // file alone, with the queue machine defaults (queue_dir empty,
-// queue_slots 1, queue_aging_minutes 60, queue_max_hold_minutes 60,
+// queue_slots 0, queue_aging_minutes 60, queue_max_hold_minutes 60,
 // queue_max_load_per_core 1.5, queue_min_memory_percent 10,
-// queue_pressure_wait_minutes 5) and the same validation and ~
+// queue_pressure_wait_minutes 5, queue_reserve_percent 20,
+// queue_start_gap_seconds 30) and the same validation and ~
 // expansion `soho queue run` applies.
 func gateQueueOptions(env platform.Env) (queuepkg.Options, error) {
 	file := core.EffectiveUserConfigFile(platform.Current(), env, core.UserSelection{})
@@ -294,12 +310,14 @@ func gateQueueOptions(env platform.Env) (queuepkg.Options, error) {
 	}
 	values := map[string]string{
 		"queue_dir":                   "",
-		"queue_slots":                 "1",
+		"queue_slots":                 "0",
 		"queue_aging_minutes":         "60",
 		"queue_max_hold_minutes":      "60",
 		"queue_max_load_per_core":     "1.5",
 		"queue_min_memory_percent":    "10",
 		"queue_pressure_wait_minutes": "5",
+		"queue_reserve_percent":       "20",
+		"queue_start_gap_seconds":     "30",
 	}
 	seen := map[string]bool{}
 	for _, pair := range pairs {
@@ -327,6 +345,8 @@ func gateQueueOptions(env platform.Env) (queuepkg.Options, error) {
 	maxLoad, _ := strconv.ParseFloat(values["queue_max_load_per_core"], 64)
 	minMem, _ := strconv.Atoi(values["queue_min_memory_percent"])
 	pressureMin, _ := strconv.Atoi(values["queue_pressure_wait_minutes"])
+	reserve, _ := strconv.Atoi(values["queue_reserve_percent"])
+	startGap, _ := strconv.Atoi(values["queue_start_gap_seconds"])
 	return queuepkg.Options{
 		Dir:              dir,
 		Slots:            slots,
@@ -336,5 +356,7 @@ func gateQueueOptions(env platform.Env) (queuepkg.Options, error) {
 		MaxLoadPerCore:   maxLoad,
 		MinMemoryPercent: minMem,
 		PressureWait:     time.Duration(pressureMin) * time.Minute,
+		ReservePercent:   reserve,
+		StartGap:         time.Duration(startGap) * time.Second,
 	}, nil
 }

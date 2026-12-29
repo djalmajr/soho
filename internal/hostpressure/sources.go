@@ -36,6 +36,10 @@ type Sources struct {
 	LoadAvgRaw        []byte
 	MemoryPressureRaw []byte
 	HasMemoryPressure bool
+	MemSizeRaw        []byte
+	HasMemSize        bool
+	MemoryLevelRaw    []byte
+	HasMemoryLevel    bool
 	CPUs              int
 	HasCPUs           bool
 }

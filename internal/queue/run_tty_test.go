@@ -219,7 +219,7 @@ func queueRunEnv(t *testing.T, qdir string) []string {
 
 func ttyForeground(t *testing.T, f *os.File) int {
 	t.Helper()
-	fg, err := tcgetpgrpFd(f.Fd())
+	fg, err := platform.TerminalForegroundGroup(f.Fd())
 	if err != nil {
 		t.Fatalf("TIOCGPGRP on %s: %v", f.Name(), err)
 	}
@@ -502,7 +502,7 @@ func TestCtrlZStarterHelper(t *testing.T) {
 	}
 	if err := ioctlTest(os.Stdin.Fd(), req, unsafe.Pointer(&tgid)); err != nil {
 		_ = writeMarker(os.Getenv("QUEUE_STARTER_CODE")+".tcerr", err.Error())
-	} else if fgNow, ferr := tcgetpgrpFd(os.Stdin.Fd()); ferr != nil {
+	} else if fgNow, ferr := platform.TerminalForegroundGroup(os.Stdin.Fd()); ferr != nil {
 		_ = writeMarker(os.Getenv("QUEUE_STARTER_CODE")+".tcerr", "ok geterr="+ferr.Error())
 	} else {
 		_ = writeMarker(os.Getenv("QUEUE_STARTER_CODE")+".tcerr", fmt.Sprintf("ok fg=%d pid=%d", fgNow, syscall.Getpid()))

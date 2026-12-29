@@ -43,7 +43,7 @@ func TestWindowsUnsupported(t *testing.T) {
 	if p, err := ParsePriority("e2e"); err != nil || p != PriorityE2E {
 		t.Fatalf("ParsePriority = %v %v", p, err)
 	}
-	if got := Order([]Ticket{{Name: "b", Priority: PriorityNormal}, {Name: "a", Priority: PriorityRelease}}, time.Now(), 0); len(got) != 2 || got[0].Name != "a" {
+	if got := Order([]Ticket{{Name: "b", Priority: PriorityNormal}, {Name: "a", Priority: PriorityRelease}}, time.Now(), 0, 0); len(got) != 2 || got[0].Name != "a" {
 		t.Fatalf("Order = %+v", got)
 	}
 }
