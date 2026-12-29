@@ -484,7 +484,8 @@ func runVerifyItem(dir, logDir, agent string, n int, v briefverify.Verify, timeo
 // `soho once` pass when reuse is allowed and the line is eligible, and
 // recording a verified run so the next check reuses it. A failed
 // ok / exit 0 line removes every pass of the same base, Hard
-// included; a not-run line takes nothing away. A lookup doubt runs
+// included, and so does one that the time limit or a signal ended. A
+// line whose program never started takes nothing away. A lookup doubt runs
 // the line as today; a recording error changes nothing in the item.
 func runVerifyItemOnce(dir, logDir, agent string, n int, v briefverify.Verify, timeout time.Duration, child *verifyCore, ctx *core.Config, env platform.Env, reuse bool) *jsonjs.Object {
 	if token := verifyShellSyntax(v.Command); token != "" {
@@ -517,8 +518,20 @@ func runVerifyItemOnce(dir, logDir, agent string, n int, v briefverify.Verify, t
 		}
 	case "failed":
 		_ = once.RemoveByBaseFor(env, before.Base)
+	case "not-run":
+		// The program started and was cut: an older pass is in doubt.
+		if reason, _ := item.Get("reason"); verifyCutReason(reason) {
+			_ = once.RemoveByBaseFor(env, before.Base)
+		}
 	}
 	return item
+}
+
+// verifyCutReason reports whether a not-run reason is of a program that
+// started and was ended by the time limit or by a signal.
+func verifyCutReason(reason any) bool {
+	text, _ := reason.(string)
+	return text == verifyTimeoutReason || strings.HasPrefix(text, verifySignalReason)
 }
 
 // verifyChildRecords reports whether a verified run on the Core child

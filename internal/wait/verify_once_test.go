@@ -9,6 +9,7 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/briefverify"
 	"github.com/djalmajr/soho/internal/core"
@@ -243,6 +244,82 @@ func TestVerifyNoReuseCases(t *testing.T) { // E3: exit 3, text, verify_once=off
 	}
 	if verifyOnceRuns(t, counter) <= before {
 		t.Fatalf("verify_once=off did not run: runs=%d before=%d", verifyOnceRuns(t, counter), before)
+	}
+}
+
+// TestVerifyOnceOffWritesNoPass: with verify_once=off a verified line
+// leaves no record.
+func TestVerifyOnceOffWritesNoPass(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX counter script")
+	}
+	repo := verifyOnceRepo(t)
+	state := filepath.Join(t.TempDir(), "state")
+	script := verifyOnceCounter(t, filepath.Join(t.TempDir(), "count"))
+	env := verifyOnceEnv(t, state)
+	v := briefverify.Verify{Line: 1, Command: script, Expect: "exit", ExitCode: 0}
+	records := func() int {
+		files, _ := filepath.Glob(filepath.Join(state, "soho", "once", "*.json"))
+		return len(files)
+	}
+	for _, tc := range []struct {
+		value string
+		want  int
+	}{{"off", 0}, {"on", 1}} {
+		ctx := &core.Config{Entries: map[string]core.ConfigEntry{"verify_once": {Value: tc.value}}}
+		items, _ := runVerifyItems(t.TempDir(), "worker", verifyBrief(repo, ""), []briefverify.Verify{v}, 1, nil, ctx, env, verifyOnceEnabled(ctx, env))
+		if itemField(t, items[0], "status") != "verified" {
+			t.Fatalf("verify_once=%s item=%v, want verified", tc.value, items[0])
+		}
+		if got := records(); got != tc.want {
+			t.Fatalf("verify_once=%s left %d records, want %d", tc.value, got, tc.want)
+		}
+	}
+}
+
+// TestVerifyCutRunRemovesBase: a line that the time limit or a signal
+// ended puts an older pass of the same content in doubt, so the pass
+// leaves; a line that never started takes nothing away.
+func TestVerifyCutRunRemovesBase(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("POSIX script")
+	}
+	for _, tc := range []struct{ name, body, reason string }{
+		{"time limit", "sleep 30", verifyTimeoutReason},
+		{"signal", "kill -KILL $$", verifySignalReason},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			repo := verifyOnceRepo(t)
+			state := filepath.Join(t.TempDir(), "state")
+			dir := t.TempDir()
+			script := filepath.Join(dir, "cut.sh")
+			if err := os.WriteFile(script, []byte("#!/bin/sh\nif [ -f \"$(dirname \"$0\")/cut\" ]; then "+tc.body+"; fi\nexit 0\n"), 0o755); err != nil {
+				t.Fatal(err)
+			}
+			env := verifyOnceEnv(t, state)
+			verifyOnceRecord(t, env, repo, script)
+			opts := once.Options{Env: env, Cwd: repo, Argv: []string{script}, MaxAgeDays: once.DefaultMaxAgeDays}
+			if rec, _ := once.LookupReuse(opts); rec == nil {
+				t.Fatal("no pass to reuse before the cut run")
+			}
+			if err := os.WriteFile(filepath.Join(dir, "cut"), []byte("x"), 0o644); err != nil {
+				t.Fatal(err)
+			}
+			v := briefverify.Verify{Line: 1, Command: script, Expect: "exit", ExitCode: 0}
+			item := runVerifyItemOnce(repo, t.TempDir(), "worker", 1, v, time.Second, nil, &core.Config{Entries: map[string]core.ConfigEntry{}}, env, false)
+			reason, _ := itemField(t, item, "reason").(string)
+			if itemField(t, item, "status") != "not-run" || !strings.HasPrefix(reason, tc.reason) {
+				t.Fatalf("item=%v, want not-run with %q", item, tc.reason)
+			}
+			if rec, _ := once.LookupReuse(opts); rec != nil {
+				t.Fatalf("the old pass is still reused after a cut run: %v", rec)
+			}
+		})
+	}
+	for _, reason := range []string{verifyStartReason + "x", verifyQueueWaitReason, verifyShellSyntaxReason + "|)", "child failed: x", ""} {
+		if verifyCutReason(reason) {
+			t.Errorf("verifyCutReason(%q) = true, want false", reason)
+		}
 	}
 }
 

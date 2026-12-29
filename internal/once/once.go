@@ -1072,20 +1072,30 @@ func baseNameArgv(word string) string {
 	return word
 }
 
-// stripNiceArgv drops leading nice adjustments (the forms
-// briefverify.skipNiceAdjustment knows: -n N, -nN, -N, --adjustment,
-// --) and returns the rest; a `nice` with no adjustment form, or one
-// that consumes everything, leaves argv unchanged.
+// stripNiceArgv drops each leading `nice`, with no adjustment or with one
+// of the forms briefverify.skipNiceAdjustment knows (-n N, -nN, -N,
+// --adjustment, --), and returns the rest. A `nice` with another option,
+// or with no command after it, leaves argv unchanged.
 func stripNiceArgv(argv []string) []string {
-	if len(argv) == 0 || baseNameArgv(argv[0]) != "nice" {
-		return argv
+	for len(argv) > 0 && baseNameArgv(argv[0]) == "nice" {
+		i := niceCommandIndex(argv)
+		if i >= len(argv) || strings.HasPrefix(argv[i], "-") {
+			return argv
+		}
+		argv = argv[i:]
 	}
+	return argv
+}
+
+// niceCommandIndex is the index of the first word after the adjustments
+// of the `nice` at argv[0].
+func niceCommandIndex(argv []string) int {
 	i := 1
 	for i < len(argv) {
 		tok := argv[i]
 		switch {
 		case tok == "--":
-			i++
+			return i + 1
 		case tok == "-n" && i+1 < len(argv) && isDigits(argv[i+1]):
 			i += 2
 		case strings.HasPrefix(tok, "-n") && len(tok) > 2 && isDigits(tok[2:]):
@@ -1097,16 +1107,10 @@ func stripNiceArgv(argv []string) []string {
 		case tok == "--adjustment" && i+1 < len(argv):
 			i += 2
 		default:
-			if i == 1 {
-				return argv
-			}
-			if i >= len(argv) {
-				return argv
-			}
-			return argv[i:]
+			return i
 		}
 	}
-	return argv
+	return i
 }
 
 func isDigits(s string) bool {
@@ -1763,7 +1767,7 @@ func listPasses(opts Options) ([]ListPass, int, error) {
 		// keyed against it, so only a same-base, same-folder record
 		// would be reused now.
 		info, err := parts.key(opts, rec.Argv, absCwd)
-		if err != nil || rec.Base != info.Base || rec.Dir != info.Dir {
+		if err != nil || rec.Base != info.Base || rec.Dir != info.Dir || rec.Key+".json" != entry.Name() {
 			continue
 		}
 		datedPasses = append(datedPasses, dated{pass: ListPass{

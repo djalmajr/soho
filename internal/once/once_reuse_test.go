@@ -71,6 +71,12 @@ func TestUnwrapArgv(t *testing.T) {
 		{[]string{"soho", "queue", "run", "--label", "a", "go", "test"}, []string{"soho", "queue", "run", "--label", "a", "go", "test"}},
 		{[]string{"soho", "other", "--", "go", "test"}, []string{"soho", "other", "--", "go", "test"}},
 		{[]string{"soho", "queue", "run", "--"}, []string{"soho", "queue", "run", "--"}},
+		{[]string{"nice", "go", "test"}, []string{"go", "test"}},
+		{[]string{"nice", "nice", "-n", "15", "go", "test"}, []string{"go", "test"}},
+		{[]string{"nice", "-n", "5", "nice", "--", "go", "test"}, []string{"go", "test"}},
+		{[]string{"nice"}, []string{"nice"}},
+		{[]string{"nice", "-n", "15"}, []string{"nice", "-n", "15"}},
+		{[]string{"nice", "--version"}, []string{"nice", "--version"}},
 	}
 	for _, tc := range cases {
 		if got := unwrapArgv(tc.in); strings.Join(got, " ") != strings.Join(tc.want, " ") {
@@ -108,6 +114,44 @@ func TestOnceGoTestNoRunNotRecorded(t *testing.T) {
 // TestOnceListShowsReusableOnly: after a pass on the present content,
 // --list shows it; after a byte change it does not; JSON carries
 // schema, passes and skipped.
+// TestOnceListSkipsAMisnamedRecord: a record whose key is not the name of
+// its file is not reused, so --list does not show it.
+func TestOnceListSkipsAMisnamedRecord(t *testing.T) {
+	repo := initRepo(t)
+	state := filepath.Join(t.TempDir(), "state")
+	script := filepath.Join(t.TempDir(), "ok.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nexit 0\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	opts := Options{Env: platform.Env{"HOME": filepath.Join(t.TempDir(), "home"), "XDG_STATE_HOME": state, "PATH": testutil.HostPath()}, Cwd: repo, Argv: []string{script}, AllowWrite: true, MaxAgeDays: DefaultMaxAgeDays}
+	if r := runOnce(t, repo, state, []string{script}, nil); r.code != 0 {
+		t.Fatalf("first run %v", r)
+	}
+	files, err := filepath.Glob(filepath.Join(state, "soho", "once", "*.json"))
+	if err != nil || len(files) != 1 {
+		t.Fatalf("records = %v err=%v, want one", files, err)
+	}
+	listed := func() int {
+		passes, _, err := listPasses(opts)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return len(passes)
+	}
+	if n := listed(); n != 1 {
+		t.Fatalf("listed %d before the rename, want 1", n)
+	}
+	if err := os.Rename(files[0], filepath.Join(filepath.Dir(files[0]), strings.Repeat("e", 64)+".json")); err != nil {
+		t.Fatal(err)
+	}
+	if rec, _ := LookupReuse(opts); rec != nil {
+		t.Fatalf("reused a misnamed record: %v", rec)
+	}
+	if n := listed(); n != 0 {
+		t.Fatalf("listed %d misnamed records, want 0", n)
+	}
+}
+
 func TestOnceListShowsReusableOnly(t *testing.T) {
 	repo := initRepo(t)
 	state := filepath.Join(t.TempDir(), "state")
