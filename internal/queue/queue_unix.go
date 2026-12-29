@@ -909,7 +909,9 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 		cap = &c
 		if len(busy) > 0 {
 			mergeFitUnknown(&machine, !c.MemoryOK || m.MemoryAvailableBytes == nil, !c.CoresOK)
-			if m.MemoryAvailableBytes != nil {
+			// Without the total there is no reserve to keep, so the
+			// check of the available memory is off too.
+			if m.MemoryAvailableBytes != nil && c.MemoryOK {
 				available := m.MemoryAvailableBytes
 				var readingLoaded bool
 				var reading []procInfo

@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -2565,6 +2566,14 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 		}
 		return fail("config set: invalid value '" + value + "' for " + key)
 	}
+	// A queue key is read only from the user file, so that is where it goes;
+	// in the project file it would look set and change nothing.
+	if slices.Contains(queueMachineKeys, key) {
+		if args.ScopeSeen && args.Where == "project" {
+			return fail("config set: " + key + " is read only from the user file; leave --project out")
+		}
+		plan.Where = "user"
+	}
 	plan.Key, plan.Value = key, value
 	plan.Dest = ConfigFileFor(plan.Where, env, cwd)
 	// The project file lands where the project layer reads it
@@ -2808,6 +2817,11 @@ func CmdConfigUnset(argv []string, env platform.Env, cwd string) {
 	}
 	if !ConfigKeyOk(key) {
 		platform.Die("config unset: unknown key '"+key+"'", 2)
+	}
+	// The queue keys live in the user file, as in config set; --project still
+	// takes one out of a project file that has it.
+	if !scopeSeen && slices.Contains(queueMachineKeys, key) {
+		where = "user"
 	}
 	file := ConfigFileFor(where, env, cwd)
 	// The project destination carries the same guard as config set, before

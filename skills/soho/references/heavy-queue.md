@@ -100,7 +100,7 @@ The record is written only after the slot is released, so a locked record never 
 
 ## Machine configuration
 
-The ten keys are read from the user configuration file only — never the project file, the session layer or the environment — and `soho config get <key>` prints exactly what the queue reads, including the defaults; an invalid value exits 2 naming the key.
+The ten keys are read from the user configuration file only — never the project file, the session layer or the environment. So `soho config set <key> <value>` and `soho config unset <key>` work on the user file for them, and `config set --project` refuses one (exit 2). And `soho config get <key>` prints exactly what the queue reads, including the defaults; an invalid value exits 2 naming the key.
 
 | Key | Default | Meaning |
 |---|---|---|

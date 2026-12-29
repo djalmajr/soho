@@ -216,6 +216,23 @@ func TestFitOversizedJobStartsAlone(t *testing.T) {
 	_ = h.Release()
 }
 
+func TestFitGrowthOffWithoutTotal(t *testing.T) {
+	qdir, _ := queueDir(t)
+	now := time.Unix(1_700_000_000, 0).UTC()
+	// 6 GiB available and a holder of 6 GiB that uses nothing yet: with a
+	// total, a second job waits. With no total there is no reserve to keep,
+	// and the check is off.
+	machine := fitMachine(16<<30, 6<<30, 8)
+	o := fitOpts(qdir, 0, machine, []procInfo{}, 20, 0, 5*time.Minute)
+	holder := mustAcquireW(t, o, enqueuePid(t, o, "holder", 4242, 6<<30, 2, now))
+	defer func() { _ = holder.Release() }()
+	candidate := enqueuePid(t, o, "candidate", 4243, 4<<30, 2, now.Add(time.Second))
+	mustNotAcquireW(t, o, candidate)
+	machine.MemoryTotalBytes = nil
+	o = fitOpts(qdir, 0, machine, []procInfo{}, 20, 0, 5*time.Minute)
+	_ = mustAcquireW(t, o, candidate).Release()
+}
+
 // E3: a running job that uses little now and may still grow holds a
 // second one back; the same job, already grown, does not count
 // twice.

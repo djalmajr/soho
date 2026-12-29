@@ -1,8 +1,13 @@
 package core
 
 import (
+	"os"
+	"path/filepath"
 	"runtime"
+	"strings"
 	"testing"
+
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 func TestQueueNiceKnownAndValidated(t *testing.T) {
@@ -81,5 +86,53 @@ func TestQueueMachineKeysKnownAndValidated(t *testing.T) {
 				t.Fatalf("ConfigValueOk(%q,%q) = true, want invalid", key, v)
 			}
 		}
+	}
+}
+
+// The queue reads its keys only from the user file, so config set and config
+// unset work there, and an explicit --project is refused: in the project file
+// the value would look set and change nothing.
+func TestQueueMachineKeysGoToTheUserFile(t *testing.T) {
+	root := t.TempDir()
+	env := platform.Env{"SOHO_DIR": filepath.Join(root, ".soho"), "XDG_CONFIG_HOME": filepath.Join(root, "xdg"), "HOME": root}
+	project := filepath.Join(root, ".agents", "soho.conf")
+	user := ConfigFileFor("user", env, root)
+	if !strings.HasPrefix(user, root) {
+		t.Fatalf("user file %q is outside the folder of the test", user)
+	}
+	refusal := func(run func()) (msg string) {
+		defer func() {
+			if exit, ok := recover().(*platform.ExitError); ok && exit.Code == 2 {
+				msg = exit.Msg
+			}
+		}()
+		run()
+		return ""
+	}
+	for _, key := range queueMachineKeys {
+		value := "1"
+		if key == "queue_dir" {
+			value = "~/queue"
+		}
+		CmdConfigSet([]string{key + "=" + value}, nil, env, root)
+		raw, err := os.ReadFile(user)
+		if err != nil || !strings.Contains(string(raw), key+"="+value) {
+			t.Fatalf("%s: user file=%q err=%v, want the value there", key, raw, err)
+		}
+		if _, err := os.Stat(project); !os.IsNotExist(err) {
+			t.Fatalf("%s: the project file was written (err=%v)", key, err)
+		}
+		if msg := refusal(func() { CmdConfigSet([]string{key, value, "--project"}, nil, env, root) }); !strings.Contains(msg, key+" is read only from the user file") {
+			t.Fatalf("%s --project: refusal=%q, want exit 2 naming the user file", key, msg)
+		}
+		CmdConfigUnset([]string{key}, env, root)
+		if raw, err := os.ReadFile(user); err == nil && strings.Contains(string(raw), key+"=") {
+			t.Fatalf("%s: still in the user file after config unset: %q", key, raw)
+		}
+	}
+	// Any other key still goes to the project file by default.
+	CmdConfigSet([]string{"nudge_max", "1"}, nil, env, root)
+	if raw, err := os.ReadFile(project); err != nil || !strings.Contains(string(raw), "nudge_max=1") {
+		t.Fatalf("nudge_max: project file=%q err=%v", raw, err)
 	}
 }
