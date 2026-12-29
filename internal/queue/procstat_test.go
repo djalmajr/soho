@@ -33,6 +33,60 @@ func joinFields(vals []string) string {
 	return out
 }
 
+// procStatLineCPU builds a line with distinct values in fields
+// 14 to 17 (utime, stime, cutime, cstime).
+func procStatLineCPU(pid, ppid, pgrp int, starttime uint64, rssPages int64, utime, stime, cutime, cstime uint64) string {
+	vals := make([]string, 22)
+	vals[0] = "S"
+	vals[1] = strconv.Itoa(ppid)
+	vals[2] = strconv.Itoa(pgrp)
+	for i := 3; i < len(vals); i++ {
+		vals[i] = "0"
+	}
+	vals[11] = strconv.FormatUint(utime, 10)  // field 14
+	vals[12] = strconv.FormatUint(stime, 10)  // field 15
+	vals[13] = strconv.FormatUint(cutime, 10) // field 16
+	vals[14] = strconv.FormatUint(cstime, 10) // field 17
+	vals[19] = strconv.FormatUint(starttime, 10)
+	vals[21] = strconv.FormatInt(rssPages, 10)
+	return strconv.Itoa(pid) + " (proc) " + joinFields(vals)
+}
+
+// E6: CPU is the sum of fields 14 to 17, in clock ticks.
+func TestParseProcStatCPUFields(t *testing.T) {
+	info, ok := parseProcStat(procStatLineCPU(5, 111, 222, 333, 44, 100, 200, 300, 400), 4096)
+	if !ok {
+		t.Fatal("CPU line rejected")
+	}
+	if info.CPU == nil || *info.CPU != 1000 {
+		t.Fatalf("CPU=%v, want 1000 (100+200+300+400)", info.CPU)
+	}
+	// A sum past the uint64 range saturates instead of wrapping.
+	big := uint64(1) << 63
+	info, ok = parseProcStat(procStatLineCPU(5, 1, 1, 1, 1, big, big, 0, 0), 4096)
+	if !ok || info.CPU == nil || *info.CPU != 1<<64-1 {
+		t.Fatalf("overflow CPU ok=%v cpu=%v, want MaxUint64", ok, info.CPU)
+	}
+	// A cut line before field 17, and a non-number in field 17,
+	// read as no process.
+	vals := make([]string, 22)
+	vals[0] = "S"
+	vals[1] = "2"
+	vals[2] = "3"
+	for i := 3; i < len(vals); i++ {
+		vals[i] = "0"
+	}
+	vals[19] = "5"
+	vals[21] = "5"
+	vals[14] = "xx"
+	if _, ok := parseProcStat("1 (proc) "+joinFields(vals), 4096); ok {
+		t.Fatal("non-number in field 17 accepted")
+	}
+	if _, ok := parseProcStat("1 (proc) S 2 3 0 0 0 0 0 0 0 0", 4096); ok {
+		t.Fatal("line cut before field 17 accepted")
+	}
+}
+
 // E1: a real-shaped line gives 990 pages of 4096 bytes.
 func TestParseProcStatRealLine(t *testing.T) {
 	info, ok := parseProcStat(procStatLine(1234, 42, 7, 123456, 990), 4096)

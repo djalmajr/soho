@@ -10,6 +10,7 @@ import (
 	"os"
 	"sort"
 	"strconv"
+	"sync"
 	"time"
 
 	"github.com/djalmajr/soho/internal/hostpressure"
@@ -111,6 +112,12 @@ type Ticket struct {
 	// then counts as the default weight.
 	WeightMemoryBytes int64
 	WeightCores       float64
+	// WeightMemoryGuess and WeightCoresGuess say, per dimension,
+	// whether the weight is a guess: no kept run ended with 0
+	// and no value was declared. Absent (false) on an older
+	// soho's ticket, which is not a guess.
+	WeightMemoryGuess bool
+	WeightCoresGuess  bool
 	// Short is the caller's short-job decision, computed at entry
 	// from the record or --short; UsualWallMs is the median wall
 	// time of the record's passing runs (0 when there is none).
@@ -144,6 +151,12 @@ type Hold struct {
 
 	dir      string
 	released bool
+	// seenMu serializes seen publishing with Release: a publish
+	// holds it while it writes the holder record, and Release
+	// holds it while it marks the hold released, so no write
+	// lands after Release and Release waits for a write in
+	// progress and for nothing else.
+	seenMu sync.Mutex
 }
 
 // Holder describes one slot in a Snapshot or Position.
@@ -153,6 +166,13 @@ type Holder struct {
 	Since   time.Time
 	MaxHold time.Duration // 0 = none or unreadable record
 	Held    bool          // the slot lock is held right now (probe)
+	// SeenPeakBytes, SeenCores and SeenAt are what the running
+	// job published about itself (see seen.go): the highest
+	// memory and cores seen so far, and when. A nil pointer or
+	// a zero SeenAt means nothing was published for it.
+	SeenPeakBytes *int64
+	SeenCores     *float64
+	SeenAt        time.Time
 }
 
 // Position is a waiter's current place in the queue.
@@ -197,6 +217,11 @@ type ticketJSON struct {
 	// an older reader ignores them.
 	WeightMemoryBytes int64   `json:"weight_memory_bytes,omitempty"`
 	WeightCores       float64 `json:"weight_cores,omitempty"`
+	// WeightMemoryGuess and WeightCoresGuess are new fields: an
+	// older record without them reads as not a guess, and an
+	// older reader ignores them.
+	WeightMemoryGuess bool `json:"weight_memory_guess,omitempty"`
+	WeightCoresGuess  bool `json:"weight_cores_guess,omitempty"`
 	// Short and UsualWallMs are new fields, decoded tolerantly:
 	// a `short` that is not the JSON boolean true counts as false
 	// and a `usual_wall_ms` that is not a whole number in range
@@ -211,6 +236,13 @@ type holderJSON struct {
 	SinceNS        int64  `json:"since_ns"`
 	SinceRFC       string `json:"since,omitempty"`
 	MaxHoldSeconds int64  `json:"max_hold_seconds"`
+	// SeenPeakBytes, SeenCores and SeenAtNS are new fields, the
+	// running job's published usage (see seen.go). They are raw
+	// so a foreign value reads as absent instead of breaking
+	// the whole record, and an older reader ignores them.
+	SeenPeakBytes json.RawMessage `json:"seen_peak_bytes,omitempty"`
+	SeenCores     json.RawMessage `json:"seen_cores,omitempty"`
+	SeenAtNS      json.RawMessage `json:"seen_at_ns,omitempty"`
 }
 
 func (t ticketJSON) toTicket(name, dir string) Ticket {
@@ -231,6 +263,8 @@ func (t ticketJSON) toTicket(name, dir string) Ticket {
 		Cores:             t.Cores,
 		WeightMemoryBytes: t.WeightMemoryBytes,
 		WeightCores:       t.WeightCores,
+		WeightMemoryGuess: t.WeightMemoryGuess,
+		WeightCoresGuess:  t.WeightCoresGuess,
 		Short:             parseShortRaw(t.Short),
 		UsualWallMs:       parseUsualRaw(t.UsualWallMs),
 		dir:               dir,
@@ -301,6 +335,8 @@ func ticketFromTicket(t Ticket) ticketJSON {
 		Cores:             t.Cores,
 		WeightMemoryBytes: t.WeightMemoryBytes,
 		WeightCores:       t.WeightCores,
+		WeightMemoryGuess: t.WeightMemoryGuess,
+		WeightCoresGuess:  t.WeightCoresGuess,
 		Short:             shortRaw(t.Short),
 		UsualWallMs:       usualRaw(t.UsualWallMs),
 	}

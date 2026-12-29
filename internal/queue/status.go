@@ -103,7 +103,12 @@ type holderOut struct {
 	Parallel          bool     `json:"parallel,omitempty"`
 	WeightMemoryBytes int64    `json:"weight_memory_bytes,omitempty"`
 	WeightCores       float64  `json:"weight_cores,omitempty"`
-	UsualWallMs       *int64   `json:"usual_wall_ms,omitempty"`
+	// CountedMemoryBytes and CountedCores are the weight the
+	// running job counts for when a guessed dimension shrank;
+	// set only then, alongside the ticket weight above.
+	CountedMemoryBytes *int64   `json:"counted_memory_bytes,omitempty"`
+	CountedCores       *float64 `json:"counted_cores,omitempty"`
+	UsualWallMs        *int64   `json:"usual_wall_ms,omitempty"`
 }
 
 func overMaxHold(h Holder, now time.Time) bool {
@@ -237,6 +242,10 @@ func buildStatus(snap Snapshot, now time.Time, opts RunConfig, machine MachineSt
 			out.Alone = h.Ticket.Alone
 			out.Parallel = h.Ticket.Parallel
 			out.WeightMemoryBytes, out.WeightCores = ticketWeight(h.Ticket)
+			if cm, cc := holderWeight(h, now); cm != out.WeightMemoryBytes || cc != out.WeightCores {
+				out.CountedMemoryBytes = &cm
+				out.CountedCores = &cc
+			}
 			if h.Ticket.UsualWallMs > 0 {
 				usual := h.Ticket.UsualWallMs
 				out.UsualWallMs = &usual
@@ -366,14 +375,19 @@ func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, opts RunCon
 				if overMaxHold(h, now) {
 					sinceCell = fmt.Sprintf("%s (%s, over %s)", h.Since.Local().Format("15:04:05"), formatAge(now, h.Since), h.MaxHold.String())
 				}
-				mem, cores := ticketWeight(h.Ticket)
+				countedMem, countedCores := holderWeight(h, now)
+				ticketMem, ticketCores := ticketWeight(h.Ticket)
+				weight := weightCell(countedMem, countedCores)
+				if countedMem != ticketMem || countedCores != ticketCores {
+					weight = fmt.Sprintf("%s (guess %s)", weight, weightCell(ticketMem, ticketCores))
+				}
 				usual := "-"
 				if h.Ticket.UsualWallMs > 0 {
 					usual = formatWall(h.Ticket.UsualWallMs)
 				}
 				_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
 					h.Slot, state, h.Ticket.Priority.String(), sanitizeForLine(h.Ticket.Label),
-					sanitizeForLine(h.Ticket.Project), h.Ticket.PID, sinceCell, locksCell(h.Ticket.Locks), weightCell(mem, cores), usual)
+					sanitizeForLine(h.Ticket.Project), h.Ticket.PID, sinceCell, locksCell(h.Ticket.Locks), weight, usual)
 			} else {
 				_, _ = fmt.Fprintf(w, "%d\t%s\t-\t-\t-\t-\t-\t-\t-\t-\n", h.Slot, state)
 			}
