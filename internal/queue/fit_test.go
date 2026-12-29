@@ -4,6 +4,7 @@ package queue
 
 import (
 	"encoding/json"
+	"fmt"
 	"math"
 	"os"
 	"path/filepath"
@@ -60,11 +61,16 @@ func enqueueW(t *testing.T, o Options, label string, mem int64, cores float64) *
 
 // enqueuePid writes a waiting ticket with an explicit PID and
 // weight, so a fit test can put the holder's PID in the fake
-// process table.
+// process table. The identity is what check 3 compares with the
+// start of the process holding the PID.
 func enqueuePid(t *testing.T, o Options, label string, pid int, mem int64, cores float64, arrival time.Time) *Ticket {
+	return enqueuePidIdent(t, o, label, pid, "", mem, cores, arrival)
+}
+
+func enqueuePidIdent(t *testing.T, o Options, label string, pid int, identity string, mem int64, cores float64, arrival time.Time) *Ticket {
 	t.Helper()
 	tk := Ticket{
-		Priority: PriorityNormal, Arrival: arrival, PID: pid,
+		Priority: PriorityNormal, Arrival: arrival, PID: pid, Identity: identity,
 		Label: label, Project: "proj",
 		WeightMemoryBytes: mem, WeightCores: cores,
 	}
@@ -221,12 +227,19 @@ func TestFitGrowthHoldsBackSecond(t *testing.T) {
 	now := time.Unix(1_700_000_000, 0).UTC()
 	procs := []procInfo{{PID: 4242, PPID: 1, PGID: 4242, RSS: 1 << 30}}
 	o := fitOpts(qdir, 0, fitMachine(16<<30, 12<<30, 8), procs, 20, 0, 5*time.Minute)
-	ha := mustAcquireW(t, o, enqueuePid(t, o, "holder", 4242, 6<<30, 2, now))
+	o.Liveness = func(pid int) (string, platform.ProcLiveness) {
+		if pid == 4242 {
+			return "start-4242", platform.ProcRunning
+		}
+		return "", platform.ProcUnknown
+	}
+	ha := mustAcquireW(t, o, enqueuePidIdent(t, o, "holder", 4242, "start-4242", 6<<30, 2, now))
 	mustNotAcquireW(t, o, enqueuePid(t, o, "candidate", 4243, 4<<30, 2, now.Add(time.Second)))
 	// The same job, already grown to its weight, holds nobody back:
 	// growth is zero, so 12 - 0 - 4 stays above the reserve.
 	oGrown := fitOpts(qdir, 0, fitMachine(16<<30, 12<<30, 8),
 		[]procInfo{{PID: 4242, PPID: 1, PGID: 4242, RSS: 6 << 30}}, 20, 0, 5*time.Minute)
+	oGrown.Liveness = o.Liveness
 	h := mustAcquireW(t, oGrown, enqueuePid(t, oGrown, "candidate", 4243, 4<<30, 2, now.Add(time.Second)))
 	_ = h.Release()
 	_ = ha.Release()
@@ -261,16 +274,44 @@ type errString string
 
 func (e errString) Error() string { return string(e) }
 
-// E3.1: a holder PID used again by another process counts the
-// use of that process: the queue never sends a signal to a PID,
-// and the reading counts whatever the PID is now.
+// E4: a stranger with the PID of a holder counts as zero use:
+// the full weight may still grow, and the second job waits. The
+// same process (the start matches the ticket's Identity) counts
+// its use and starts when there is room.
 func TestFitGrowthPIDReused(t *testing.T) {
 	qdir, _ := queueDir(t)
 	now := time.Unix(1_700_000_000, 0).UTC()
-	o := fitOpts(qdir, 0, fitMachine(16<<30, 12<<30, 8),
-		[]procInfo{{PID: 4242, PPID: 1, PGID: 4242, RSS: 6 << 30}}, 20, 0, 5*time.Minute)
-	ha := mustAcquireW(t, o, enqueuePid(t, o, "holder", 4242, 6<<30, 2, now))
-	h := mustAcquireW(t, o, enqueuePid(t, o, "candidate", 4243, 4<<30, 2, now.Add(time.Second)))
+	procs := []procInfo{{PID: 4242, PPID: 1, PGID: 4242, RSS: 6 << 30}}
+	o := fitOpts(qdir, 0, fitMachine(16<<30, 12<<30, 8), procs, 20, 0, 5*time.Minute)
+	// The holder acquires while its process is still the one the
+	// ticket recorded.
+	o.Liveness = func(pid int) (string, platform.ProcLiveness) {
+		if pid == 4242 {
+			return "holder-start", platform.ProcRunning
+		}
+		return "", platform.ProcUnknown
+	}
+	ha := mustAcquireW(t, o, enqueuePidIdent(t, o, "holder", 4242, "holder-start", 6<<30, 2, now))
+	// The holder's process ended and a stranger reused the PID:
+	// the use counts as zero, the full weight may still grow,
+	// and the second job waits.
+	o.Liveness = func(pid int) (string, platform.ProcLiveness) {
+		if pid == 4242 {
+			return "stranger-start", platform.ProcRunning
+		}
+		return "", platform.ProcUnknown
+	}
+	mustNotAcquireW(t, o, enqueuePid(t, o, "candidate", 4243, 4<<30, 2, now.Add(time.Second)))
+	// The same process: the start matches, its use counts, and
+	// the candidate starts.
+	oSame := fitOpts(qdir, 0, fitMachine(16<<30, 12<<30, 8), procs, 20, 0, 5*time.Minute)
+	oSame.Liveness = func(pid int) (string, platform.ProcLiveness) {
+		if pid == 4242 {
+			return "holder-start", platform.ProcRunning
+		}
+		return "", platform.ProcUnknown
+	}
+	h := mustAcquireW(t, oSame, enqueuePid(t, oSame, "candidate", 4243, 4<<30, 2, now.Add(time.Second)))
 	_ = h.Release()
 	_ = ha.Release()
 }
@@ -483,7 +524,311 @@ func TestFitSlotsLimitChanges(t *testing.T) {
 	_ = c.Release()
 }
 
-// E7: queue_slots 0 is no limit.
+// E5: with a folder and a link in slots/, a job starts beside a
+// running one: a hostile slot file is not a running job, so it
+// adds no default weight to the sums and no holder to the scan.
+// With the folder counted as a 4 GiB holder, 8 + 4 + 2 GiB would
+// pass the 12.8 GiB capacity and the second job would wait.
+func TestFitHostileSlotFilesDoNotBlock(t *testing.T) {
+	qdir, _ := queueDir(t)
+	if err := os.Mkdir(filepath.Join(qdir, "slots", "1.lock"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(qdir, "slots", "1.lock"), filepath.Join(qdir, "slots", "2.lock")); err != nil {
+		t.Fatal(err)
+	}
+	o := fitOpts(qdir, 0, fitMachine(16<<30, 16<<30, 8), nil, 20, 0, 5*time.Minute)
+	h := mustAcquireW(t, o, enqueueW(t, o, "first", 8<<30, 2))
+	if h.Slot != 0 {
+		t.Fatalf("first slot = %d, want 0 (1 and 2 are hostile files)", h.Slot)
+	}
+	// A second job, while the first still runs, takes the next
+	// free number, still skipping the hostile files.
+	h2 := mustAcquireW(t, o, enqueueW(t, o, "next", 2<<30, 2))
+	if h2.Slot != 3 {
+		t.Fatalf("next slot = %d, want 3", h2.Slot)
+	}
+	_ = h2.Release()
+	_ = h.Release()
+	// A job bigger than the machine starts when nobody runs:
+	// the hostile files are not jobs beside it.
+	huge := mustAcquireW(t, o, enqueueW(t, o, "huge", 32<<30, 8))
+	if huge.Slot != 0 {
+		t.Fatalf("huge slot = %d, want 0", huge.Slot)
+	}
+	_ = huge.Release()
+}
+
+// E6: without the available memory (the macOS level missing),
+// checks 1 and 2 still work from the total, and check 3 is off:
+// a holder that uses little now does not hold a second job back.
+func TestFitNoAvailableMemoryKeepsSumsOffGrowth(t *testing.T) {
+	qdir, _ := queueDir(t)
+	now := time.Unix(1_700_000_000, 0).UTC()
+	m := fitMachine(16<<30, 0, 8)
+	m.MemoryAvailableBytes = nil
+	o := fitOpts(qdir, 0, m, []procInfo{{PID: 4242, PPID: 1, PGID: 4242, RSS: 1 << 30}}, 20, 0, 5*time.Minute)
+	o.Liveness = func(pid int) (string, platform.ProcLiveness) {
+		if pid == 4242 {
+			return "start-4242", platform.ProcRunning
+		}
+		return "", platform.ProcUnknown
+	}
+	ha := mustAcquireW(t, o, enqueuePidIdent(t, o, "holder", 4242, "start-4242", 6<<30, 2, now))
+	// Sums work: 6 + 4 stays inside the 12.8 GiB capacity, so the
+	// candidate starts even though the holder uses only 1 GiB.
+	h := mustAcquireW(t, o, enqueuePid(t, o, "candidate", 4243, 4<<30, 2, now.Add(time.Second)))
+	_ = h.Release()
+	_ = ha.Release()
+	// Sums still block: two 8 GiB jobs do not run together.
+	a := mustAcquireW(t, o, enqueueW(t, o, "a", 8<<30, 2))
+	mustNotAcquireW(t, o, enqueueW(t, o, "b", 8<<30, 2))
+	_ = a.Release()
+}
+
+// E7: an unreadable dimension leaves its part out of the weight
+// reason instead of printing zero for it.
+func TestFitReasonOmitsUnknownDimensions(t *testing.T) {
+	qdir, _ := queueDir(t)
+	// Memory unknown: the cores reason carries only the cores free.
+	m := fitMachine(16<<30, 16<<30, 8)
+	m.MemoryTotalBytes = nil
+	o := fitOpts(qdir, 0, m, nil, 20, 0, 5*time.Minute)
+	ha := mustAcquireW(t, o, enqueueW(t, o, "a", 1<<30, 2))
+	second := enqueueW(t, o, "b", 1<<30, 6)
+	mustNotAcquireW(t, o, second)
+	pos, err := currentPosition(o, second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pos.BlockedBy) != 1 || pos.BlockedBy[0] != "needs 1.0 GB and 6.0 cores; 4.4 cores are free" {
+		t.Fatalf("BlockedBy=%v, want the cores-only weight reason", pos.BlockedBy)
+	}
+	_ = ha.Release()
+	// Cores unknown: the memory reason carries only the memory free.
+	qdir2, _ := queueDir(t)
+	m2 := fitMachine(16<<30, 16<<30, 8)
+	m2.CPUs = nil
+	o2 := fitOpts(qdir2, 0, m2, nil, 20, 0, 5*time.Minute)
+	hb := mustAcquireW(t, o2, enqueueW(t, o2, "c", 9<<30+614<<20, 2))
+	third := enqueueW(t, o2, "d", 9<<30+614<<20, 2)
+	mustNotAcquireW(t, o2, third)
+	pos, err = currentPosition(o2, third)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if len(pos.BlockedBy) != 1 || pos.BlockedBy[0] != "needs 9.6 GB and 2.0 cores; 3.2 GB are free" {
+		t.Fatalf("BlockedBy=%v, want the memory-only weight reason", pos.BlockedBy)
+	}
+	_ = hb.Release()
+}
+
+// E8: a record filed under another name counts as no record
+// for the name that asks for it.
+func TestWeightForRecordUnderAnotherName(t *testing.T) {
+	qdir, _ := queueDir(t)
+	rec := weightRecord{Schema: 1, Repo: "/other", Label: "job", Runs: []weightRun{
+		{Ended: "2026-12-28T00:00:00Z", WallMs: 2000, CpuMs: 3000, PeakBytes: 100 << 20, Exit: 0},
+	}}
+	data, err := json.Marshal(rec)
+	if err != nil {
+		t.Fatal(err)
+	}
+	wdir := weightsDir(qdir)
+	if err := os.MkdirAll(wdir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	// The content belongs to /other; the file name says /repo.
+	if err := os.WriteFile(filepath.Join(wdir, weightRecordName("/repo", "job")), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if mem, cores := WeightFor(qdir, "/repo", "job", 0, 0); mem != 4<<30 || cores != 4 {
+		t.Fatalf("WeightFor(record under another name) = %d, %v, want the default", mem, cores)
+	}
+	// The same content under its own name is a record.
+	if err := os.WriteFile(filepath.Join(wdir, weightRecordName("/other", "job")), data, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if mem, _ := WeightFor(qdir, "/other", "job", 0, 0); mem != 150<<20 {
+		t.Fatalf("WeightFor(own name) = %d, want 150 MiB", mem)
+	}
+}
+
+// E1: the repetition key of a waiting line is the kind of the
+// reason and who it names, not its numbers: the gap seconds and
+// the free amounts move at each round, but the key stays, so the
+// line prints once in 60 seconds. A change of the named job
+// changes the key and prints again.
+func TestWaitingReasonKeyStripsNumbers(t *testing.T) {
+	if reasonKey(`starts in 12s, after "first"`) != reasonKey(`starts in 3s, after "first"`) {
+		t.Fatal("gap keys differ for the same holder")
+	}
+	if reasonKey(`needs 9.6 GB and 2.0 cores; 3.2 GB and 4.4 cores are free`) != reasonKey(`needs 9.6 GB and 2.0 cores; 1.1 GB and 2.0 cores are free`) {
+		t.Fatal("weight keys differ for the same reason")
+	}
+	if reasonKey(`starts in 12s, after "first"`) == reasonKey(`starts in 12s, after "second"`) {
+		t.Fatal("gap keys are the same for different holders")
+	}
+	if reasonKey(`starts in 12s, after "first"`) == reasonKey(`needs 9.6 GB and 2.0 cores; 3.2 GB and 4.4 cores are free`) {
+		t.Fatal("gap and weight keys collide")
+	}
+	// The digits of a label are part of who it names.
+	for _, form := range []string{`starts in 12s, after "shard %d"`, `waiting for lock screen, held by "shard %d" since 14:02`} {
+		if reasonKey(fmt.Sprintf(form, 1)) == reasonKey(fmt.Sprintf(form, 2)) {
+			t.Fatalf("the keys of %q are the same for two labels", form)
+		}
+	}
+	keys := applyReasonKey([]string{`starts in 12s, after "first"`, `waiting for lock screen, held by "x" since 14:02`})
+	if len(keys) != 2 || keys[0] != reasonKey(`starts in 1s, after "first"`) || keys[1] != `waiting for lock screen, held by "x" since 14:02` {
+		t.Fatalf("applyReasonKey = %v", keys)
+	}
+}
+
+// E2: with the machine busy, a job that waits for a lock names
+// the lock, not the machine; the first job that could start
+// names the machine.
+func TestFitMachineHeldOnlyForFirstGrantable(t *testing.T) {
+	qdir, _ := queueDir(t)
+	now := time.Unix(1_700_000_000, 0).UTC()
+	o := fitOpts(qdir, 0, fitMachine(64<<30, 64<<30, 4), nil, 20, 0, 5*time.Minute)
+	o.MaxLoadPerCore = 1.5
+	hh := mustAcquire(t, o, enqueueSpec(t, o, "screen-holder", EnqueueSpec{Locks: []string{"screen"}, WeightMemoryBytes: 1 << 30, WeightCores: 1}))
+	// The lock waiter arrived first.
+	locked := enqueueSpec(t, o, "locked", EnqueueSpec{Locks: []string{"screen"}, WeightMemoryBytes: 1 << 30, WeightCores: 1})
+	locked.Arrival = now
+	free := enqueueW(t, o, "free", 1<<30, 1)
+	free.Arrival = now.Add(time.Second)
+	o.MachineReader = func() hostpressure.Machine {
+		return hostpressure.Machine{LoadOneMinute: fp(99), CPUs: ip(4), Memory: "unknown",
+			MemoryTotalBytes: ip64(64 << 30), MemoryAvailableBytes: ip64(64 << 30)}
+	}
+	_, ok, err, machine, _, _, _, reasons := tryAcquire(o, locked, 0)
+	if err != nil || ok {
+		t.Fatalf("locked = ok=%v err=%v, want refused", ok, err)
+	}
+	if machine.Held {
+		t.Fatalf("locked machine.Held=%v, want false: the machine is the first grantable job's reason", machine.Held)
+	}
+	namedLock := false
+	for _, r := range reasons {
+		if strings.Contains(r, "lock screen") {
+			namedLock = true
+		}
+	}
+	if !namedLock {
+		t.Fatalf("locked reasons=%v, want the lock named", reasons)
+	}
+	_, ok, err, machine, _, _, _, _ = tryAcquire(o, free, 0)
+	if err != nil || ok {
+		t.Fatalf("free = ok=%v err=%v, want refused by the machine", ok, err)
+	}
+	if !machine.Held {
+		t.Fatal("free machine.Held=false, want the machine held for the first grantable job")
+	}
+	_ = hh.Release()
+}
+
+// F2.1: with the machine busy, a job held by the limit, by a
+// repository, or by a big job that waits never names the machine;
+// only the first job that could start does.
+func TestFitMachineHeldVariants(t *testing.T) {
+	busy := func() hostpressure.Machine {
+		return hostpressure.Machine{LoadOneMinute: fp(99), CPUs: ip(4), Memory: "unknown",
+			MemoryTotalBytes: ip64(64 << 30), MemoryAvailableBytes: ip64(64 << 30)}
+	}
+	t.Run("limit", func(t *testing.T) {
+		qdir, _ := queueDir(t)
+		o := fitOpts(qdir, 1, fitMachine(64<<30, 64<<30, 4), nil, 20, 0, 5*time.Minute)
+		o.MaxLoadPerCore = 1.5
+		h := mustAcquireW(t, o, enqueueW(t, o, "holder", 1<<30, 1))
+		defer h.Release()
+		o.MachineReader = busy
+		for _, label := range []string{"waiter-a", "waiter-b"} {
+			_, ok, err, machine, _, _, _, _ := tryAcquire(o, enqueueW(t, o, label, 1<<30, 1), 0)
+			if err != nil || ok || machine.Held {
+				t.Fatalf("%s = ok=%v Held=%v err=%v, want refused without machine", label, ok, machine.Held, err)
+			}
+		}
+	})
+	t.Run("repo", func(t *testing.T) {
+		qdir, _ := queueDir(t)
+		o := fitOpts(qdir, 0, fitMachine(64<<30, 64<<30, 4), nil, 20, 0, 5*time.Minute)
+		o.MaxLoadPerCore = 1.5
+		h := mustAcquire(t, o, enqueueSpec(t, o, "holder", EnqueueSpec{Repo: "/repo", Worktree: "/repo/wt-a", WeightMemoryBytes: 1 << 30, WeightCores: 1}))
+		defer h.Release()
+		o.MachineReader = busy
+		_, ok, err, machine, _, _, _, _ := tryAcquire(o, enqueueSpec(t, o, "same-repo", EnqueueSpec{Repo: "/repo", Worktree: "/repo/wt-b", WeightMemoryBytes: 1 << 30, WeightCores: 1}), 0)
+		if err != nil || ok || machine.Held {
+			t.Fatalf("same-repo = ok=%v Held=%v err=%v, want refused without machine", ok, machine.Held, err)
+		}
+		_, ok, err, machine, _, _, _, _ = tryAcquire(o, enqueueSpec(t, o, "other-repo", EnqueueSpec{Repo: "/other", Worktree: "/other/wt", WeightMemoryBytes: 1 << 30, WeightCores: 1}), 0)
+		if err != nil || ok || !machine.Held {
+			t.Fatalf("other-repo = ok=%v Held=%v err=%v, want refused by the machine", ok, machine.Held, err)
+		}
+	})
+	t.Run("big-waiter", func(t *testing.T) {
+		qdir, _ := queueDir(t)
+		o := fitOpts(qdir, 0, fitMachine(16<<30, 16<<30, 8), nil, 20, 0, 5*time.Minute)
+		o.MaxLoadPerCore = 1.5
+		h := mustAcquireW(t, o, enqueueW(t, o, "holder", 9<<30, 2))
+		defer h.Release()
+		o.MachineReader = busy
+		big := enqueueW(t, o, "big", 9<<30, 2)
+		_, ok, err, machine, _, _, _, _ := tryAcquire(o, big, 0)
+		if err != nil || ok || machine.Held {
+			t.Fatalf("big = ok=%v Held=%v err=%v, want refused without machine", ok, machine.Held, err)
+		}
+		_, ok, err, machine, _, _, _, _ = tryAcquire(o, enqueueW(t, o, "small", 1<<30, 1), 0)
+		if err != nil || ok || !machine.Held {
+			t.Fatalf("small = ok=%v Held=%v err=%v, want refused by the machine", ok, machine.Held, err)
+		}
+	})
+}
+
+// E3: during the gap nobody reads the process table; after the
+// gap, one reading per round decides check 3.
+func TestFitGapReadsNoProcessTable(t *testing.T) {
+	qdir, _ := queueDir(t)
+	now := time.Unix(1_700_000_000, 0).UTC()
+	reads := 0
+	o := fitOpts(qdir, 0, fitMachine(16<<30, 12<<30, 8), nil, 20, 30*time.Second, 5*time.Minute)
+	o.ProcReader = func() ([]procInfo, error) {
+		reads++
+		return []procInfo{{PID: 4242, PPID: 1, PGID: 4242, RSS: 1 << 30}}, nil
+	}
+	o.Liveness = func(pid int) (string, platform.ProcLiveness) {
+		if pid == 4242 {
+			return "start-4242", platform.ProcRunning
+		}
+		return "", platform.ProcUnknown
+	}
+	o.Now = func() time.Time { return now }
+	ha := mustAcquireW(t, o, enqueuePidIdent(t, o, "holder", 4242, "start-4242", 6<<30, 2, now))
+	// Five seconds after the holder started, the gap still holds
+	// the candidate back, and the table is never read.
+	candidate := enqueuePid(t, o, "candidate", 4243, 4<<30, 2, now.Add(time.Second))
+	mustNotAcquireW(t, o, candidate)
+	if reads != 0 {
+		t.Fatalf("process-table reads during the gap = %d, want 0", reads)
+	}
+	// After the gap, the candidate is decided by check 3 with
+	// exactly one reading in the round.
+	o.Now = func() time.Time { return now.Add(31 * time.Second) }
+	_, ok, err := TryAcquire(o, candidate)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reads != 1 {
+		t.Fatalf("process-table reads after the gap = %d, want 1", reads)
+	}
+	// The holder uses 1 GiB of its 6 GiB weight, so the growth
+	// holds the candidate back: still refused, still one read.
+	if ok {
+		t.Fatal("candidate acquired, want check 3 to hold it back")
+	}
+	_ = ha.Release()
+}
+
 func TestFitSlotsZeroNoLimit(t *testing.T) {
 	qdir, _ := queueDir(t)
 	o := fitOpts(qdir, 0, fitMachine(64<<30, 64<<30, 16), nil, 20, 0, 5*time.Minute)

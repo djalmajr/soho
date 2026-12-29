@@ -41,9 +41,11 @@ func TestMachineLinuxLoadAndMemoryPercent(t *testing.T) {
 	}
 }
 
-// TestMachineDarwinTotals: hw.memsize with kern.memorystatus_level
-// (a percentage of the memory available) gives both totals; a
-// missing or out-of-range value leaves both null.
+// TestMachineDarwinTotals: hw.memsize alone gives the total;
+// kern.memorystatus_level (a percentage of the memory available)
+// only gates the available memory. Without it, or with an
+// out-of-range level, the total stays known and only the
+// available memory is null.
 func TestMachineDarwinTotals(t *testing.T) {
 	memSize := make([]byte, 8)
 	binary.LittleEndian.PutUint64(memSize, 64<<30)
@@ -63,19 +65,21 @@ func TestMachineDarwinTotals(t *testing.T) {
 		t.Fatalf("seven-byte memory_total_bytes=%v, want %d", snap.Machine.MemoryTotalBytes, 64<<30)
 	}
 	for _, tc := range []struct {
-		name string
-		src  Sources
+		name      string
+		src       Sources
+		wantTotal bool
+		wantAvail bool
 	}{
-		{"level missing", Sources{MemSizeRaw: memSize, HasMemSize: true}},
-		{"size missing", Sources{MemoryLevelRaw: level, HasMemoryLevel: true}},
-		{"level over 100", Sources{MemSizeRaw: memSize, HasMemSize: true, MemoryLevelRaw: func() []byte { b := make([]byte, 4); binary.LittleEndian.PutUint32(b, 101); return b }(), HasMemoryLevel: true}},
-		{"size zero", Sources{MemSizeRaw: make([]byte, 8), HasMemSize: true, MemoryLevelRaw: level, HasMemoryLevel: true}},
-		{"size empty", Sources{MemSizeRaw: nil, HasMemSize: true, MemoryLevelRaw: level, HasMemoryLevel: true}},
+		{"level missing", Sources{MemSizeRaw: memSize, HasMemSize: true}, true, false},
+		{"level over 100", Sources{MemSizeRaw: memSize, HasMemSize: true, MemoryLevelRaw: func() []byte { b := make([]byte, 4); binary.LittleEndian.PutUint32(b, 101); return b }(), HasMemoryLevel: true}, true, false},
+		{"size missing", Sources{MemoryLevelRaw: level, HasMemoryLevel: true}, false, false},
+		{"size zero", Sources{MemSizeRaw: make([]byte, 8), HasMemSize: true, MemoryLevelRaw: level, HasMemoryLevel: true}, false, false},
+		{"size empty", Sources{MemSizeRaw: nil, HasMemSize: true, MemoryLevelRaw: level, HasMemoryLevel: true}, false, false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			snap := FromSources(tc.src, fixtureNow(), "darwin")
-			if snap.Machine.MemoryTotalBytes != nil || snap.Machine.MemoryAvailableBytes != nil {
-				t.Fatalf("totals=%v/%v, want both null", snap.Machine.MemoryTotalBytes, snap.Machine.MemoryAvailableBytes)
+			if (snap.Machine.MemoryTotalBytes != nil) != tc.wantTotal || (snap.Machine.MemoryAvailableBytes != nil) != tc.wantAvail {
+				t.Fatalf("totals=%v/%v, want total=%v available=%v", snap.Machine.MemoryTotalBytes, snap.Machine.MemoryAvailableBytes, tc.wantTotal, tc.wantAvail)
 			}
 		})
 	}

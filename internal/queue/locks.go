@@ -357,31 +357,36 @@ func evaluateGrant(ordered []Ticket, holders []Holder, ctx grantContext) (int, m
 		fitFailed := false
 		// Fit checks run only while a job is running or would be
 		// granted beside this one: with nobody running a job
-		// starts whatever its weight.
+		// starts whatever its weight. The order is the cheap
+		// checks first: the sums, then the gap, then the reading
+		// of the process table, so during the gap nobody reads
+		// the table, and a job that does not fit by the sums says
+		// so also during the gap.
 		if !otherReasons && heldCount+granted > 0 && anyFitCheck {
 			if ok, reason := checkSums(w, heldHolders, grantedTickets, *ctx.cap); !ok {
 				add(reason)
 				fitFailed = true
-			} else if ctx.fit3 != nil {
-				committedCores := 0.0
-				for _, h := range heldHolders {
-					_, co := ticketWeight(h.Ticket)
-					committedCores += co
-				}
-				for _, g := range grantedTickets {
-					_, co := ticketWeight(g)
-					committedCores += co
-				}
-				if ok, reason := ctx.fit3(w, committedCores); !ok {
-					add(reason)
-					fitFailed = true
-				}
 			}
 		}
-		if ctx.gap > 0 && heldCount > 0 && agedFitBlocker < 0 && len(why) == 0 {
+		if !otherReasons && len(why) == 0 && ctx.gap > 0 && heldCount > 0 {
 			if ok, reason := gapReason(heldHolders, now, ctx.gap); !ok {
 				add(reason)
 				otherReasons = true
+			}
+		}
+		if !otherReasons && len(why) == 0 && anyFitCheck && ctx.fit3 != nil {
+			committedCores := 0.0
+			for _, h := range heldHolders {
+				_, co := ticketWeight(h.Ticket)
+				committedCores += co
+			}
+			for _, g := range grantedTickets {
+				_, co := ticketWeight(g)
+				committedCores += co
+			}
+			if ok, reason := ctx.fit3(w, committedCores); !ok {
+				add(reason)
+				fitFailed = true
 			}
 		}
 		grantable := len(why) == 0
@@ -441,6 +446,32 @@ func sinceSuffix(t time.Time) string {
 // of the compact blocked-by form.
 func isSlotFullReason(reason string) bool {
 	return strings.HasPrefix(reason, "waiting for slot") || reason == "waiting for a free slot"
+}
+
+// reasonKey is the repetition key of a waiting line: the kind of the
+// reason and who it names. The free amounts of a weight and the seconds of
+// a gap change at each round, so they are not in the key and the line
+// prints once in 60 seconds; every other reason is its own key, with the
+// digits that a label may have.
+func reasonKey(reason string) string {
+	if strings.HasPrefix(reason, "needs ") {
+		return "needs"
+	}
+	if rest, ok := strings.CutPrefix(reason, "starts in "); ok {
+		_, who, _ := strings.Cut(rest, ", after ")
+		return "starts after " + who
+	}
+	return reason
+}
+
+// applyReasonKey maps each reason of a waiting line through
+// reasonKey, for the repetition key of a multi-reason line.
+func applyReasonKey(reasons []string) []string {
+	out := make([]string, len(reasons))
+	for i, r := range reasons {
+		out[i] = reasonKey(r)
+	}
+	return out
 }
 
 // compactBlockedBy renders a waiting-for reason for the queue run

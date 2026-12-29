@@ -854,6 +854,13 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 				continue
 			}
 			seen[n] = true
+			// A folder or a link with the name of a slot is not
+			// a running job: it is skipped, never counted as a
+			// holder of the default weight. With a limit, the
+			// slice-1 rule stays: a hostile path counts as busy.
+			if isHostileSlotPath(slotLockPath(r.dir, n)) {
+				continue
+			}
 			f, ok, err := trySlotLock(r.dir, n)
 			if err != nil {
 				closeFreeSlots(free)
@@ -920,7 +927,24 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 					if readingFailed {
 						return true, ""
 					}
-					return checkGrowth(w, busy, reading, available, c.ReserveBytes, c.Cores-committedCores)
+					// A holder's use counts only when the
+					// process with its PID is the one its
+					// ticket recorded: the start identity
+					// from liveness must be the ticket's
+					// Identity. A stranger with the PID, or
+					// a PID that is gone, counts as zero.
+					uses := make(map[int]int64, len(busy))
+					for _, h := range busy {
+						if h.Ticket.PID <= 0 {
+							continue
+						}
+						identity, live := r.liveness(h.Ticket.PID)
+						if live != platform.ProcRunning || (h.Ticket.Identity != "" && identity != h.Ticket.Identity) {
+							continue
+						}
+						uses[h.Ticket.PID] = subtreeRSS(reading, h.Ticket.PID)
+					}
+					return checkGrowth(w, busy, uses, available, c.ReserveBytes, c.Cores-committedCores, c.CoresOK)
 				}
 			}
 		}
@@ -938,6 +962,12 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 	if rank != firstGrantable {
 		// Blocked by a holder, an earlier claim, or an earlier
 		// grantable waiter: this ticket is not first to start.
+		// A held machine is the reason only of the first job that
+		// could start; the others get their own reasons, so the
+		// machine state reaches them without its hold.
+		if machine.Held {
+			machine.Held, machine.Kind, machine.Reason = false, "", ""
+		}
 		closeFreeSlots(free)
 		return nil, false, nil, machine, false, rank, false, reasons[rank]
 	}

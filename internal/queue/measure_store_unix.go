@@ -84,6 +84,17 @@ func tryWeightsLock(path string) (func(), bool) {
 	}
 }
 
+// parseWeightRecord decodes and checks one record: valid shape,
+// and the (repo, label) inside names the file it was read from.
+// A record under another name counts as no record.
+func parseWeightRecord(data []byte, wantName string) *weightRecord {
+	var rec weightRecord
+	if json.Unmarshal(data, &rec) != nil || !validateWeightRecord(rec) || weightRecordName(rec.Repo, rec.Label) != wantName {
+		return nil
+	}
+	return &rec
+}
+
 // recordWeight folds run into the (repo, label) record and prunes.
 // Every failure is swallowed: the command that produced the run keeps
 // its output and exit code byte for byte.
@@ -106,9 +117,8 @@ func recordWeight(dir, repo, label string, run weightRun) {
 	if info, err := os.Lstat(path); err == nil && info.Mode().IsRegular() {
 		if uid, ok := core.ScratchOwnerOf(info); ok && uid == os.Getuid() {
 			if data, err := readRegularFile(path, info); err == nil {
-				var existing weightRecord
-				if json.Unmarshal(data, &existing) == nil && validateWeightRecord(existing) && weightRecordName(existing.Repo, existing.Label) == name {
-					rec = existing
+				if existing := parseWeightRecord(data, name); existing != nil {
+					rec = *existing
 				}
 			}
 		}
@@ -206,12 +216,11 @@ func readWeights(dir string) ([]weightSummary, int) {
 			skipped++
 			continue
 		}
-		var rec weightRecord
-		if json.Unmarshal(data, &rec) != nil || !validateWeightRecord(rec) || weightRecordName(rec.Repo, rec.Label) != e.Name() {
+		if rec := parseWeightRecord(data, e.Name()); rec != nil {
+			rows = append(rows, summarizeWeights(*rec))
+		} else {
 			skipped++
-			continue
 		}
-		rows = append(rows, summarizeWeights(rec))
 	}
 	sortWeightSummaries(rows)
 	return rows, skipped
@@ -276,11 +285,7 @@ func readWeightRecord(dir, repo, label string) *weightRecord {
 	if err != nil {
 		return nil
 	}
-	var rec weightRecord
-	if json.Unmarshal(data, &rec) != nil || !validateWeightRecord(rec) {
-		return nil
-	}
-	return &rec
+	return parseWeightRecord(data, weightRecordName(repo, label))
 }
 
 // WeightFor is the weight of one job entering the line: Weight over

@@ -3,6 +3,7 @@ package queue
 import (
 	"fmt"
 	"math"
+	"strings"
 	"time"
 
 	"github.com/djalmajr/soho/internal/hostpressure"
@@ -110,16 +111,25 @@ func addSaturating(a, b int64) int64 {
 }
 
 // fitReason renders the one weight reason: what the job needs and
-// what is free in each dimension.
-func fitReason(needMem int64, needCores float64, freeMem int64, freeCores float64) string {
-	if freeMem < 0 {
-		freeMem = 0
+// what is free in each dimension. A dimension the machine could
+// not report is left out of the free part instead of printing
+// zero for it.
+func fitReason(needMem int64, needCores float64, freeMem int64, freeCores float64, memOK, coresOK bool) string {
+	free := make([]string, 0, 2)
+	if memOK {
+		if freeMem < 0 {
+			freeMem = 0
+		}
+		free = append(free, formatBytes(freeMem))
 	}
-	if freeCores < 0 {
-		freeCores = 0
+	if coresOK {
+		if freeCores < 0 {
+			freeCores = 0
+		}
+		free = append(free, fmt.Sprintf("%.1f cores", freeCores))
 	}
-	return fmt.Sprintf("needs %s and %.1f cores; %s and %.1f cores are free",
-		formatBytes(needMem), needCores, formatBytes(freeMem), freeCores)
+	return fmt.Sprintf("needs %s and %.1f cores; %s are free",
+		formatBytes(needMem), needCores, strings.Join(free, " and "))
 }
 
 // checkSums decides checks 1 and 2: the weights of the running
@@ -146,10 +156,10 @@ func checkSums(w Ticket, held []Holder, granted []Ticket, c capacity) (bool, str
 		usedCores += co
 	}
 	if c.MemoryOK && addSaturating(usedMem, needMem) > c.MemoryBytes {
-		return false, fitReason(needMem, needCores, c.MemoryBytes-usedMem, c.Cores-usedCores)
+		return false, fitReason(needMem, needCores, c.MemoryBytes-usedMem, c.Cores-usedCores, c.MemoryOK, c.CoresOK)
 	}
 	if c.CoresOK && usedCores+needCores > c.Cores {
-		return false, fitReason(needMem, needCores, c.MemoryBytes-usedMem, c.Cores-usedCores)
+		return false, fitReason(needMem, needCores, c.MemoryBytes-usedMem, c.Cores-usedCores, c.MemoryOK, c.CoresOK)
 	}
 	return true, ""
 }
@@ -158,10 +168,11 @@ func checkSums(w Ticket, held []Holder, granted []Ticket, c capacity) (bool, str
 // what the running jobs may still grow, minus the job's own weight,
 // stays above the reserve. A running job may still grow by its
 // weight minus what its processes use now, never less than zero;
-// a holder whose PID is not in the reading counts as zero use.
+// uses maps a holder's PID to that use, and a holder whose PID is
+// absent counts as zero use (a stranger, or a PID that is gone).
 // The check is off when the available memory cannot be read.
 // freeCores is the capacity's cores free for the reason text.
-func checkGrowth(w Ticket, held []Holder, entries []procInfo, availableBytes *int64, reserveBytes int64, freeCores float64) (bool, string) {
+func checkGrowth(w Ticket, held []Holder, uses map[int]int64, availableBytes *int64, reserveBytes int64, freeCores float64, coresOK bool) (bool, string) {
 	if availableBytes == nil || len(held) == 0 {
 		return true, ""
 	}
@@ -169,7 +180,7 @@ func checkGrowth(w Ticket, held []Holder, entries []procInfo, availableBytes *in
 	var growth int64
 	for _, h := range held {
 		weight, _ := ticketWeight(h.Ticket)
-		if use := subtreeRSS(entries, h.Ticket.PID); use < weight {
+		if use := uses[h.Ticket.PID]; use < weight {
 			growth = addSaturating(growth, weight-use)
 		}
 	}
@@ -182,7 +193,7 @@ func checkGrowth(w Ticket, held []Holder, entries []procInfo, availableBytes *in
 		if freeMem < 0 {
 			freeMem = 0
 		}
-		return false, fitReason(needMem, needCores, freeMem, freeCores)
+		return false, fitReason(needMem, needCores, freeMem, freeCores, true, coresOK)
 	}
 	return true, ""
 }

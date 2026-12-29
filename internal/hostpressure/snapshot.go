@@ -128,14 +128,17 @@ func FromSources(sources Sources, now time.Time, goos string) Snapshot {
 			snap.Machine.Memory = level
 		}
 	}
-	// macOS totals: hw.memsize with kern.memorystatus_level, a
-	// percentage of the memory available. A level outside 0 to 100
-	// or a non-positive size leaves both totals unknown.
-	if sources.HasMemSize && len(sources.MemSizeRaw) > 0 && sources.HasMemoryLevel && len(sources.MemoryLevelRaw) > 0 {
+	// macOS totals: hw.memsize alone gives the total. The level
+	// (a percentage of the memory available) only gates the
+	// available memory, and so only check 3: without it the
+	// total is still known and checks 1 and 2 work.
+	if sources.HasMemSize && len(sources.MemSizeRaw) > 0 {
 		if total, ok := parseMemSizeRaw(sources.MemSizeRaw); ok {
-			if level, ok := parseMemoryLevelRaw(sources.MemoryLevelRaw); ok && level >= 0 && level <= 100 {
-				snap.Machine.MemoryTotalBytes = int64Ptr(total)
-				snap.Machine.MemoryAvailableBytes = int64Ptr(total * int64(level) / 100)
+			snap.Machine.MemoryTotalBytes = int64Ptr(total)
+			if sources.HasMemoryLevel && len(sources.MemoryLevelRaw) > 0 {
+				if level, ok := parseMemoryLevelRaw(sources.MemoryLevelRaw); ok && level >= 0 && level <= 100 {
+					snap.Machine.MemoryAvailableBytes = int64Ptr(total * int64(level) / 100)
+				}
 			}
 		}
 	}

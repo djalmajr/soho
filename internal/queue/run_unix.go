@@ -202,7 +202,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 				if rank > waiting {
 					rank = waiting
 				}
-				key := fmt.Sprintf("%d|%d|%s", rank, waiting, "blocked|"+strings.Join(pos.BlockedBy, "\x00"))
+				key := fmt.Sprintf("%d|%d|%s", rank, waiting, "blocked|"+strings.Join(applyReasonKey(pos.BlockedBy), "\x00"))
 				t := now()
 				if key == lastKey && t.Sub(lastPrint) < 60*time.Second {
 					return
@@ -214,7 +214,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 				return
 			}
 			if !isSlotFullReason(pos.BlockedBy[0]) {
-				holderKey := "blocked|" + pos.BlockedBy[0]
+				holderKey := "blocked|" + reasonKey(pos.BlockedBy[0])
 				holderText := compactBlockedBy(pos.BlockedBy[0])
 				waiting := pos.Waiting
 				rank := pos.Rank
