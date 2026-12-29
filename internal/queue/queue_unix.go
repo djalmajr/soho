@@ -1136,8 +1136,8 @@ func clampMachineInterval(d, poll time.Duration) time.Duration {
 // retries after busyRetryDelay instead of a whole poll; once a whole
 // poll has passed since Acquire started or since the last onWait call,
 // whichever is later, and every round since then was busy, it calls
-// onWait once with BlockedBy ["the queue is busy"] and the position of
-// the last decision round, or one read then when there was none. When ctx ends first it removes the ticket
+// onWait once with BlockedBy ["the queue is busy"] and the position
+// read then. When ctx ends first it removes the ticket
 // and returns ctx.Err(); on any other error return it also removes the
 // ticket, so a failed waiter never blocks the queue. A hold won in that
 // round still returns even if ctx ended meanwhile.
@@ -1152,7 +1152,6 @@ func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWa
 	warnedUnknown := false
 	startedAt := machineClock()
 	var lastWaitAt time.Time
-	var lastPos *Position
 	for {
 		hold, ok, err, machine, machineHeld, rank, firstGrantable, blockedBy := tryAcquire(o, t, waited.total)
 		if err != nil {
@@ -1183,17 +1182,11 @@ func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWa
 					anchor = lastWaitAt
 				}
 				if !now.Before(anchor.Add(poll)) {
-					// With no decision yet there is no position: the
-					// one read here waits for the lock, once per poll.
-					// Its reasons are dropped, and so is the machine
-					// state of an earlier round.
-					if lastPos == nil {
-						if pos, err := currentPosition(o, t); err == nil {
-							lastPos = &pos
-						}
-					}
-					if lastPos != nil {
-						pos := *lastPos
+					// The position is read again for each report and
+					// waits for the lock, as after a round with a
+					// decision. Its reasons are dropped: they are not
+					// why this job waits.
+					if pos, err := currentPosition(o, t); err == nil {
 						pos.Machine = machine
 						pos.BlockedBy = []string{"the queue is busy"}
 						onWait(pos)
@@ -1224,8 +1217,6 @@ func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWa
 				}
 				onWait(pos)
 				lastWaitAt = now
-				saved := pos
-				lastPos = &saved
 			}
 		}
 		timer := time.NewTimer(poll)

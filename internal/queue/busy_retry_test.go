@@ -183,8 +183,8 @@ func TestBusyRetryDecisionRoundWaitsPoll(t *testing.T) {
 }
 
 // TestBusyRetryOnWaitAfterPoll: no onWait in busy rounds before one
-// poll of busy rounds; then exactly one call with "the queue is busy",
-// from the last decision round's position, and not one per retry.
+// poll of them; then exactly one call with "the queue is busy" and the
+// position of that moment, not the one of the last decision.
 func TestBusyRetryOnWaitAfterPoll(t *testing.T) {
 	qdir, o := queueDir(t)
 	holder, err := Enqueue(o, PriorityNormal, "holder", "proj")
@@ -200,56 +200,60 @@ func TestBusyRetryOnWaitAfterPoll(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	const poll = 200 * time.Millisecond
+	const poll = 50 * time.Millisecond
 	base := time.Unix(1_700_000_000, 0).UTC()
-	origClock := machineClock
-	origDelay := busyRetryDelay
-	var clockCalls atomic.Int64
+	origClock, origDelay := machineClock, busyRetryDelay
 	t.Cleanup(func() { machineClock = origClock; busyRetryDelay = origDelay })
+	retries := 0
+	busyRetryDelay = func(time.Duration) time.Duration { retries++; return time.Millisecond }
+	var unlock func()
+	passed := false
 	machineClock = func() time.Time {
-		if clockCalls.Add(1) <= 4 {
+		if retries < 5 {
 			return base
+		}
+		if !passed {
+			// The poll passed: the report reads the position when
+			// the lock is free.
+			passed = true
+			time.AfterFunc(20*time.Millisecond, unlock)
 		}
 		return base.Add(poll)
 	}
-	busyRetryDelay = func(time.Duration) time.Duration { return time.Millisecond }
-	var mu sync.Mutex
-	var seen []Position
-	var unlockScan func()
 	ctx, cancel := context.WithCancel(context.Background())
-	time.AfterFunc(600*time.Millisecond, cancel)
 	defer cancel()
+	var seen []Position
+	retriesAtReport := 0
 	_, err = Acquire(ctx, o, waiter, poll, func(pos Position) {
-		mu.Lock()
-		defer mu.Unlock()
-		if len(seen) == 0 {
-			// First call is the decision round; take the scan
-			// lock so every following round is busy.
-			unlock, lockErr := core.TryLockPath(scanLockPath(qdir))
-			if lockErr != nil {
-				t.Errorf("taking scan lock in onWait: %v", lockErr)
-			}
-			unlockScan = unlock
-		}
 		seen = append(seen, pos)
+		if len(seen) == 1 {
+			// The decision round. Another job enters the line, and
+			// the lock is busy from here on.
+			if _, err := Enqueue(o, PriorityNormal, "later", "proj"); err != nil {
+				t.Errorf("enqueue later: %v", err)
+			}
+			var lockErr error
+			if unlock, lockErr = core.TryLockPath(scanLockPath(qdir)); lockErr != nil {
+				t.Errorf("taking scan lock in onWait: %v", lockErr)
+				cancel()
+			}
+			return
+		}
+		retriesAtReport = retries
+		cancel()
 	})
-	if unlockScan != nil {
-		unlockScan()
-	}
 	if !errors.Is(err, context.Canceled) {
 		t.Fatalf("Acquire err = %v, want context.Canceled", err)
 	}
-	mu.Lock()
-	defer mu.Unlock()
-	if len(seen) != 2 {
-		t.Fatalf("onWait calls = %d, want 2 (one decision round, one busy after a poll)", len(seen))
+	if len(seen) != 2 || retriesAtReport < 5 {
+		t.Fatalf("onWait calls = %d with %d retries before the report, want 2 calls and at least 5 retries", len(seen), retriesAtReport)
 	}
 	busy := seen[1]
 	if len(busy.BlockedBy) != 1 || busy.BlockedBy[0] != "the queue is busy" {
 		t.Fatalf("busy onWait BlockedBy = %v, want [\"the queue is busy\"]", busy.BlockedBy)
 	}
-	if busy.Rank != seen[0].Rank || busy.Waiting != seen[0].Waiting {
-		t.Fatalf("busy onWait position = rank %d of %d, want last decision position rank %d of %d", busy.Rank, busy.Waiting, seen[0].Rank, seen[0].Waiting)
+	if seen[0].Waiting != 1 || busy.Rank != 0 || busy.Waiting != 2 {
+		t.Fatalf("waiting = %d then rank %d of %d, want 1 then rank 0 of 2", seen[0].Waiting, busy.Rank, busy.Waiting)
 	}
 }
 
@@ -289,8 +293,8 @@ func TestBusyRetryContextCancelsDuringShortWait(t *testing.T) {
 }
 
 // TestBusyRetryFirstLineHasPosition: every round was busy since the
-// start, so there is no earlier position: the one report reads it, and
-// never says "position 1 of 0".
+// start, so no decision gave a position: the report reads it, and never
+// says "position 1 of 0".
 func TestBusyRetryFirstLineHasPosition(t *testing.T) {
 	qdir, o := queueDir(t)
 	waiter, err := Enqueue(o, PriorityNormal, "waiter", "proj")
@@ -349,14 +353,13 @@ func TestBusyRetryDropsEarlierMachineState(t *testing.T) {
 			if unlock, lockErr = core.TryLockPath(scanLockPath(qdir)); lockErr != nil {
 				t.Errorf("taking the scan lock: %v", lockErr)
 				cancel()
+				return
 			}
+			time.AfterFunc(10*poll, unlock)
 			return
 		}
 		cancel()
 	})
-	if unlock != nil {
-		unlock()
-	}
 	if !errors.Is(err, context.Canceled) || len(seen) != 2 {
 		t.Fatalf("Acquire err = %v with %d reports, want canceled with 2", err, len(seen))
 	}
