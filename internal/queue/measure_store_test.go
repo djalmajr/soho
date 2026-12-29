@@ -107,6 +107,37 @@ func TestReadWeightsSkipsBroken(t *testing.T) {
 	}
 }
 
+// A record under the name of another one is not listed, and a run of that
+// name starts a new history.
+func TestWeightRecordUnderAnotherName(t *testing.T) {
+	qdir := t.TempDir()
+	recordWeight(qdir, "/repo", "heavy", testWeightRun())
+	wdir := weightsDir(qdir)
+	light := filepath.Join(wdir, weightRecordName("/repo", "light"))
+	if err := os.Rename(filepath.Join(wdir, weightRecordName("/repo", "heavy")), light); err != nil {
+		t.Fatal(err)
+	}
+	if rows, skipped := readWeights(qdir); len(rows) != 0 || skipped != 1 {
+		t.Fatalf("rows=%v skipped=%d, want no row and one skipped", rows, skipped)
+	}
+	recordWeight(qdir, "/repo", "light", weightRun{Ended: "2026-12-28T01:00:00Z", WallMs: 1000, CpuMs: 100, PeakBytes: 5 << 20})
+	rows, skipped := readWeights(qdir)
+	if len(rows) != 1 || skipped != 0 || rows[0].Label != "light" || rows[0].Runs != 1 || rows[0].PeakBytes != 5<<20 {
+		t.Fatalf("rows=%+v skipped=%d, want the one new run of light", rows, skipped)
+	}
+}
+
+// A label that is not UTF-8 keeps one history too.
+func TestWeightRecordOfALabelThatIsNotUTF8(t *testing.T) {
+	qdir := t.TempDir()
+	for i := 0; i < 2; i++ {
+		recordWeight(qdir, "/repo", "caf\xe9 \xff\xfe", testWeightRun())
+	}
+	if rows, skipped := readWeights(qdir); len(rows) != 1 || skipped != 0 || rows[0].Runs != 2 {
+		t.Fatalf("rows=%+v skipped=%d, want one record with two runs", rows, skipped)
+	}
+}
+
 func TestReadWeightsMissingDir(t *testing.T) {
 	rows, skipped := readWeights(t.TempDir())
 	if rows != nil || skipped != 0 {
@@ -155,6 +186,27 @@ func TestPruneWeights(t *testing.T) {
 	}
 	if _, err := os.Stat(filepath.Join(wdir, "keep-me.txt")); err != nil {
 		t.Fatalf("foreign file removed by prune: %v", err)
+	}
+}
+
+// The age limit works alone, far below the limit of 500 records.
+func TestPruneWeightsByAge(t *testing.T) {
+	wdir := t.TempDir()
+	now := time.Now()
+	for label, days := range map[string]int{"new": 0, "89 days": 89, "91 days": 91} {
+		path := filepath.Join(wdir, weightRecordName("/repo", label))
+		writeFile(t, path, "{}")
+		at := now.Add(-time.Duration(days) * 24 * time.Hour)
+		if err := os.Chtimes(path, at, at); err != nil {
+			t.Fatal(err)
+		}
+	}
+	pruneWeights(wdir, now)
+	for label, want := range map[string]bool{"new": true, "89 days": true, "91 days": false} {
+		_, err := os.Stat(filepath.Join(wdir, weightRecordName("/repo", label)))
+		if got := err == nil; got != want {
+			t.Errorf("record %q kept=%v, want %v", label, got, want)
+		}
 	}
 }
 

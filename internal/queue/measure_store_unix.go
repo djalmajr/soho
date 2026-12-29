@@ -26,7 +26,10 @@ import (
 // prune pass never opens or removes anything else.
 var weightRecordFileRe = regexp.MustCompile(`^[0-9a-f]{64}\.json$`)
 
-const weightLockWait = time.Second
+// weightLockWait is how long a write waits for the lock of its record. A
+// variable only for the tests.
+var weightLockWait = time.Second
+
 const weightRetentionAge = 90 * 24 * time.Hour
 const weightMaxRecords = 500
 
@@ -104,7 +107,7 @@ func recordWeight(dir, repo, label string, run weightRun) {
 		if uid, ok := core.ScratchOwnerOf(info); ok && uid == os.Getuid() {
 			if data, err := readRegularFile(path, info); err == nil {
 				var existing weightRecord
-				if json.Unmarshal(data, &existing) == nil && validateWeightRecord(existing) {
+				if json.Unmarshal(data, &existing) == nil && validateWeightRecord(existing) && weightRecordName(existing.Repo, existing.Label) == name {
 					rec = existing
 				}
 			}
@@ -204,7 +207,7 @@ func readWeights(dir string) ([]weightSummary, int) {
 			continue
 		}
 		var rec weightRecord
-		if json.Unmarshal(data, &rec) != nil || !validateWeightRecord(rec) {
+		if json.Unmarshal(data, &rec) != nil || !validateWeightRecord(rec) || weightRecordName(rec.Repo, rec.Label) != e.Name() {
 			skipped++
 			continue
 		}

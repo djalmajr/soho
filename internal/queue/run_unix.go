@@ -319,9 +319,11 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	outcome, fg := runModeChild(hold)
 	runtime.KeepAlive(hold)
 	_ = hold.Release()
-	// The record is written only after the slot is free, so a
-	// locked record never holds the next job back.
+	// The sampler stops and the record is written only after the slot
+	// is free, so neither a slow reading nor a locked record holds the
+	// next job back.
 	if outcome.measured != nil {
+		outcome.measured.peak = outcome.measured.sampler.stop()
 		recordMeasuredRun(measure, outcome.measured, outcome.code)
 	}
 	return finishOutcome(outcome, fg)
@@ -664,11 +666,12 @@ func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigC
 	close(done)
 	<-forwardDone
 	<-monitorDone
-	// Stop the sampler only after the forwarder is gone; its stop
-	// is bounded and never changes the outcome.
+	// The sampler is still running: its stop may wait for a reading,
+	// so runWithQueue stops it after the final drain below and after
+	// the slot is free.
 	var measured *measuredRun
 	if sampler != nil {
-		measured = &measuredRun{peak: sampler.stop(), start: sampleStart, end: sampleEnd, state: cmd.ProcessState}
+		measured = &measuredRun{sampler: sampler, start: sampleStart, end: sampleEnd, state: cmd.ProcessState}
 	}
 	// Final drain (SOH-737 order (b)): a signal that reached sigCh
 	// after the forwarder exited, or after the monitor's last
@@ -752,13 +755,15 @@ type childOutcome struct {
 	measured *measuredRun
 }
 
-// measuredRun is one finished measurement: the sampler's peak, the
-// start and end times, and the reaped ProcessState.
+// measuredRun is one finished measurement: the sampler, its peak once
+// runWithQueue stopped it, the start and end times, and the reaped
+// ProcessState.
 type measuredRun struct {
-	peak  int64
-	start time.Time
-	end   time.Time
-	state *os.ProcessState
+	sampler *usageSampler
+	peak    int64
+	start   time.Time
+	end     time.Time
+	state   *os.ProcessState
 }
 
 func formatMaxHoldAge(d time.Duration) string {

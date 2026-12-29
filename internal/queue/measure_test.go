@@ -182,7 +182,7 @@ func TestParseMemoryValue(t *testing.T) {
 			t.Fatalf("parseMemoryValue(%q) = %d, %q, want %d", tc.v, got, problem, tc.want)
 		}
 	}
-	for _, v := range []string{"6", "0M", "0G", "1025G", "1048577M", "1.5G", "-1G", "6g", "6m", "", "M", "G", "1T", " 6G", "6G "} {
+	for _, v := range []string{"6", "0M", "0G", "1025G", "1048577M", "1.5G", "-1G", "6g", "6m", "", "M", "G", "1T", " 6G", "6G ", "8589934592G", "17179869184G", "9223372036854775807M"} {
 		if got, problem := parseMemoryValue(v); problem == "" {
 			t.Fatalf("parseMemoryValue(%q) = %d, want a problem", v, got)
 		}
@@ -206,6 +206,18 @@ func TestParseCoresValue(t *testing.T) {
 	for _, v := range []string{"0", "0.0", "0.05", "1.25", "1024.1", "1025", "-1", ".5", "1.", "abc", "", "1,5"} {
 		if got, problem := parseCoresValue(v); problem == "" {
 			t.Fatalf("parseCoresValue(%q) = %v, want a problem", v, got)
+		}
+	}
+}
+
+// A run shorter than one second counts as one second of wall time.
+func TestCoresOfShortRun(t *testing.T) {
+	for _, tc := range []struct {
+		wall, cpu int64
+		want      float64
+	}{{100, 50, 0.05}, {999, 500, 0.5}, {1000, 500, 0.5}, {2000, 3000, 1.5}, {0, 0, 0}} {
+		if got := (weightRun{WallMs: tc.wall, CpuMs: tc.cpu}).coresOf(); got != tc.want {
+			t.Errorf("wall %d ms, cpu %d ms: cores=%v, want %v", tc.wall, tc.cpu, got, tc.want)
 		}
 	}
 }

@@ -25,6 +25,10 @@ var sampleInterval = 2 * time.Second
 // sampler goroutine to finish.
 var sampleStopWait = 200 * time.Millisecond
 
+// beforeSamplerStopForTest, when non-nil, runs as a stop begins. Test
+// seam only (tests restore it with t.Cleanup); nil in production.
+var beforeSamplerStopForTest func()
+
 // maxWeightRuns is how many runs one record keeps, newest last.
 const maxWeightRuns = 10
 
@@ -44,9 +48,10 @@ type measureConfig struct {
 }
 
 // weightRecordName returns the file name of the record for (repo, label):
-// the hex SHA-256 of repo, a NUL byte and label.
+// the hex SHA-256 of repo, a NUL byte and label, as the JSON of the
+// record keeps them: a byte that is not UTF-8 becomes U+FFFD.
 func weightRecordName(repo, label string) string {
-	sum := sha256.Sum256([]byte(repo + "\x00" + label))
+	sum := sha256.Sum256([]byte(string([]rune(repo + "\x00" + label))))
 	return hex.EncodeToString(sum[:]) + ".json"
 }
 
@@ -122,6 +127,9 @@ func (s *usageSampler) start() {
 // goroutine, and returns the peak seen so far. A sample still running
 // past the bound does not change the returned value.
 func (s *usageSampler) stop() int64 {
+	if beforeSamplerStopForTest != nil {
+		beforeSamplerStopForTest()
+	}
 	s.mu.Lock()
 	if s.stopped {
 		peak := s.peak
@@ -465,7 +473,7 @@ func parseMemoryValue(v string) (int64, string) {
 		}
 	}
 	n, err := strconv.ParseInt(num, 10, 64)
-	if err != nil || n < 1 || n*mult > 1024<<30 {
+	if err != nil || n < 1 || n > (1024<<30)/mult {
 		return 0, problem
 	}
 	return n * mult, ""

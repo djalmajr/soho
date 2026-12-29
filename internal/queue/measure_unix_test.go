@@ -9,6 +9,7 @@ import (
 	"path/filepath"
 	"strconv"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -31,8 +32,9 @@ func findWeightRow(t *testing.T, qdir, label string) weightSummary {
 	return weightSummary{}
 }
 
-// E1: a command that takes 200 MB in a grandchild for 5 seconds
-// records a peak between 200 MB and 400 MB.
+// E1: a command that takes 200 MB in a grandchild for 5 seconds records
+// what the grandchild took, and at most 200 MB more for its parent. The
+// grandchild says how much that is: the race detector adds its own memory.
 func TestMeasureGrandchildPeak(t *testing.T) {
 	qdir, _ := queueDir(t)
 	p := projectDir(t)
@@ -45,32 +47,52 @@ func TestMeasureGrandchildPeak(t *testing.T) {
 		t.Fatalf("Run = %d, want 0 (stderr=%q)", code, errBuf.String())
 	}
 	row := findWeightRow(t, qdir, "mem-job")
-	if row.PeakBytes < 200<<20 || row.PeakBytes >= 400<<20 {
-		t.Fatalf("peak=%d bytes, want between 200 MB and 400 MB", row.PeakBytes)
+	data, err := os.ReadFile(pidFile + ".rss")
+	if err != nil {
+		t.Fatal(err)
+	}
+	used, err := strconv.ParseInt(string(data), 10, 64)
+	if err != nil || used < 200<<20 {
+		t.Fatalf("the grandchild took %q bytes, want at least 200 MB (err=%v)", data, err)
+	}
+	if row.PeakBytes < used*9/10 || row.PeakBytes > used+200<<20 {
+		t.Fatalf("peak=%d bytes, want about the %d of the grandchild", row.PeakBytes, used)
 	}
 	if row.Runs != 1 {
 		t.Fatalf("runs=%d, want 1", row.Runs)
 	}
 }
 
-// E2: a command that keeps two cores busy for 5 seconds records
-// between 1.5 and 2.5 cores.
-func TestMeasureTwoCores(t *testing.T) {
+// E2: the record carries the processor time of the descendants. The test
+// compares it with the time that the system gave to them, so the load of
+// the machine does not change the answer.
+func TestMeasureProcessorTime(t *testing.T) {
 	qdir, _ := queueDir(t)
 	p := projectDir(t)
 	opts := runTestConfig(qdir)
 	opts.Cwd = p
+	cpuFile := filepath.Join(p, "cpu.ms")
 	var out, errBuf bytes.Buffer
-	args := append([]string{"run", "--label", "cpu-job"}, append([]string{"--"}, payloadArgv("cpu-busy")...)...)
+	args := append([]string{"run", "--label", "cpu-job"}, append([]string{"--"}, payloadArgv("cpu-busy", cpuFile)...)...)
 	if code := Run(args, opts, &out, &errBuf); code != 0 {
 		t.Fatalf("Run = %d, want 0 (stderr=%q)", code, errBuf.String())
 	}
-	row := findWeightRow(t, qdir, "cpu-job")
-	if row.Cores < 1.5 || row.Cores > 2.5 {
-		t.Fatalf("cores=%.2f, want between 1.5 and 2.5", row.Cores)
+	data, err := os.ReadFile(cpuFile)
+	if err != nil {
+		t.Fatal(err)
 	}
-	if row.LastWallMs < 5500 {
-		t.Fatalf("last wall=%d ms, want about 6000", row.LastWallMs)
+	used, err := strconv.ParseFloat(strings.TrimSpace(string(data)), 64)
+	if err != nil || used <= 0 {
+		t.Fatalf("processor time of the children = %q, want more than zero (err=%v)", data, err)
+	}
+	row := findWeightRow(t, qdir, "cpu-job")
+	if row.LastWallMs < 2000 {
+		t.Fatalf("last wall=%d ms, want at least 2000", row.LastWallMs)
+	}
+	// The command itself adds its start and its end.
+	recorded := row.Cores * float64(row.LastWallMs)
+	if recorded < used-20 || recorded > used+1000 {
+		t.Fatalf("recorded %.0f ms of processor time, want the %.0f ms of the children and at most 1000 more", recorded, used)
 	}
 }
 
@@ -148,7 +170,7 @@ func TestMeasureStopPastMaxHoldWritesRecord(t *testing.T) {
 	opts := runTestConfig(qdir)
 	opts.Cwd = p
 	pidFile := filepath.Join(p, "stop.pid")
-	var out, errBuf bytes.Buffer
+	var out, errBuf syncBuffer
 	args := append([]string{"run", "--label", "stop-job", "--max-hold", "1s", "--stop", "--"}, payloadArgv("sleep", pidFile)...)
 	if code := Run(args, opts, &out, &errBuf); code != 124 {
 		t.Fatalf("Run --stop past max hold = %d, want 124 (stderr=%q)", code, errBuf.String())
@@ -181,11 +203,17 @@ func TestMeasureRecordLockDoesNotHoldSlot(t *testing.T) {
 	}
 	defer unlock()
 
+	oldWait := weightLockWait
+	weightLockWait = 30 * time.Second
+	t.Cleanup(func() { weightLockWait = oldWait })
+
+	ended := filepath.Join(p, "first.end")
 	firstDone := make(chan int, 1)
 	go func() {
 		var out, errBuf bytes.Buffer
-		firstDone <- Run(append([]string{"run", "--label", "first", "--"}, payloadArgv("exit", "0")...), opts, &out, &errBuf)
+		firstDone <- Run(append([]string{"run", "--label", "first", "--"}, payloadArgv("record-sleep", filepath.Join(p, "first.start"), ended, "0")...), opts, &out, &errBuf)
 	}()
+	waitFile(t, ended)
 	// A waiter starts while the first record still waits for its
 	// lock: the slot is free before the record is written.
 	secondDone := make(chan int, 1)
@@ -198,8 +226,13 @@ func TestMeasureRecordLockDoesNotHoldSlot(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("second run code=%d, want 0", code)
 		}
-	case <-time.After(900 * time.Millisecond):
+	case <-time.After(20 * time.Second):
 		t.Fatal("waiter did not start while the first record waited for the lock: the slot is held by the record")
+	}
+	select {
+	case code := <-firstDone:
+		t.Fatalf("first run ended with %d while its record was locked: the test proved nothing", code)
+	default:
 	}
 	unlock()
 	select {
@@ -207,7 +240,7 @@ func TestMeasureRecordLockDoesNotHoldSlot(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("first run code=%d, want 0", code)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("first run did not finish after the waiter started")
 	}
 	deadline := time.Now().Add(2 * time.Second)
@@ -225,27 +258,45 @@ func TestMeasureRecordLockDoesNotHoldSlot(t *testing.T) {
 	}
 }
 
+// stuckSampler makes the next run read a process table that hangs until
+// the returned function is called, and runs onStop as the stop begins.
+func stuckSampler(t *testing.T, onStop func()) (release func()) {
+	t.Helper()
+	hang := make(chan struct{})
+	var once sync.Once
+	release = func() { once.Do(func() { close(hang) }) }
+	oldStopWait := sampleStopWait
+	sampleStopWait = 2 * time.Second
+	procReaderForTest = func() procReader {
+		return func() ([]procInfo, error) {
+			<-hang
+			return nil, nil
+		}
+	}
+	beforeSamplerStopForTest = onStop
+	t.Cleanup(func() {
+		release()
+		procReaderForTest = nil
+		beforeSamplerStopForTest = nil
+		sampleStopWait = oldStopWait
+	})
+	return release
+}
+
 // E3 (amendment): no signal is sent after the end of the command is
-// known. With the sampler stuck in a reading, a SIGTERM to soho
-// during the bounded stop reaches only the final drain: the
-// grandchild in the group is not forwarded to.
+// known. A SIGTERM that comes while the sampler stops does not reach a
+// grandchild that is still in the group.
 func TestMeasureNoSignalAfterEnd(t *testing.T) {
 	qdir, _ := queueDir(t)
 	p := projectDir(t)
 	opts := runTestConfig(qdir)
 	opts.Cwd = p
-	release := make(chan struct{})
-	procReaderForTest = func() procReader {
-		return func() ([]procInfo, error) {
-			<-release
-			return nil, nil
+	var release func()
+	release = stuckSampler(t, func() {
+		if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
+			t.Errorf("signal self: %v", err)
 		}
-	}
-	oldStopWait := sampleStopWait
-	sampleStopWait = 2 * time.Second
-	t.Cleanup(func() {
-		procReaderForTest = nil
-		sampleStopWait = oldStopWait
+		time.AfterFunc(300*time.Millisecond, func() { release() })
 	})
 	pidFile := filepath.Join(p, "trap.pid")
 	termFile := filepath.Join(p, "trap.term")
@@ -256,33 +307,37 @@ func TestMeasureNoSignalAfterEnd(t *testing.T) {
 			}
 		}
 	})
-	done := make(chan int, 1)
-	go func() {
-		var out, errBuf bytes.Buffer
-		done <- Run(append([]string{"run", "--label", "trap-job", "--"}, payloadArgv("term-trap-parent", pidFile, termFile)...), opts, &out, &errBuf)
-	}()
-	// Wait until the grandchild is up, then until the parent has
-	// ended: the sampler stop then runs for up to 200 ms with the
-	// forwarder already gone.
-	waitFile(t, pidFile)
-	// The parent ends at once after the pid file; by now Wait has
-	// returned and the sampler stop is blocked on the reader for
-	// up to 2 seconds.
-	time.Sleep(300 * time.Millisecond)
-	if err := syscall.Kill(syscall.Getpid(), syscall.SIGTERM); err != nil {
-		t.Fatalf("signal self: %v", err)
+	var out, errBuf bytes.Buffer
+	if code := Run(append([]string{"run", "--label", "trap-job", "--"}, payloadArgv("term-trap-parent", pidFile, termFile)...), opts, &out, &errBuf); code != 0 {
+		t.Fatalf("queue run code=%d, want 0: the signal came after the end (stderr=%q)", code, errBuf.String())
 	}
-	close(release)
-	select {
-	case code := <-done:
-		if code != 0 {
-			t.Fatalf("queue run code=%d, want 0 (the signal came after the end)", code)
+	// A forwarded signal takes a moment to reach the grandchild.
+	for deadline := time.Now().Add(500 * time.Millisecond); time.Now().Before(deadline); time.Sleep(20 * time.Millisecond) {
+		if _, err := os.Stat(termFile); err == nil {
+			t.Fatal("grandchild recorded a forwarded TERM after the command had ended")
 		}
-	case <-time.After(5 * time.Second):
-		t.Fatal("queue run did not finish")
 	}
-	if _, err := os.Stat(termFile); !os.IsNotExist(err) {
-		t.Fatal("grandchild recorded a forwarded TERM after the command had ended")
+}
+
+// The slot is free before the sampler stops: a reading that hangs does not
+// hold the next job back.
+func TestMeasureSlotIsFreeBeforeTheSamplerStops(t *testing.T) {
+	qdir, _ := queueDir(t)
+	opts := runTestConfig(qdir)
+	opts.Cwd = projectDir(t)
+	stops, held := 0, false
+	var release func()
+	release = stuckSampler(t, func() {
+		stops++
+		held = probeSlotHeld(qdir, 0)
+		release()
+	})
+	var out, errBuf bytes.Buffer
+	if code := Run(append([]string{"run", "--label", "job", "--"}, payloadArgv("exit", "0")...), opts, &out, &errBuf); code != 0 {
+		t.Fatalf("queue run code=%d, want 0 (stderr=%q)", code, errBuf.String())
+	}
+	if stops != 1 || held {
+		t.Fatalf("stops=%d, slot held at the stop=%v, want one stop with the slot free", stops, held)
 	}
 }
 
@@ -301,12 +356,15 @@ func TestWeightsCommand(t *testing.T) {
 		t.Fatalf("weights created the folder: err=%v", err)
 	}
 
+	long := testWeightRun()
+	long.WallMs, long.CpuMs = 540_000, 0
+	recordWeight(qdir, "/repo", "app: tests", long)
 	recordWeight(qdir, "/repo", "app: tests", testWeightRun())
 	out.Reset()
 	if code := Run([]string{"weights"}, RunConfig{Dir: qdir}, &out, &errBuf); code != 0 {
 		t.Fatalf("weights one code=%d err=%q", code, errBuf.String())
 	}
-	for _, want := range []string{"/repo", "app: tests", "100.0 MB", "1.5", "2s"} {
+	for _, want := range []string{"/repo", "app: tests", "100.0 MB", "1.5", "2s", "LONGEST", "9m0s"} {
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("weights text out=%q, want %q in it", out.String(), want)
 		}
