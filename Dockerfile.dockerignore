@@ -4,6 +4,7 @@
 # context. `imagecheck context` verifies the result (docs/container-image.md).
 *
 !go.mod
+!go.sum
 !cmd/soho
 !internal
 !skills/*.go

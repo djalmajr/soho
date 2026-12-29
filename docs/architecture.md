@@ -22,10 +22,14 @@ Herdr plugin actions and panes are declared in a manifest. An interactive termin
 
 The report file remains the completion signal for a delegated task. Herdr agent status and events can prompt a check, but do not replace that contract.
 
+## Local database
+
+soho keeps one local SQLite database per user and machine, `soho.db` in the per-user state folder (`$XDG_STATE_HOME/soho/` when that is absolute, else `$HOME/.local/state/soho/`; `%LOCALAPPDATA%\soho\` on Windows), opened in pure Go by `internal/localdb` with WAL, a 10-second busy timeout and format migrations stamped in `PRAGMA user_version`. It holds the messages and tasks of later cards; no command depends on it yet, and `soho doctor` only checks it through `localdb.Read`, which never creates or changes the file. soho never deletes, renames or repairs the file by itself: a newer, foreign or corrupt file is reported and left unchanged.
+
 ## Native distribution and tests
 
 `cmd/soho` is the shared executable. `skills/assets.go` embeds only resources and publishes an exact digest bundle in an explicit env-derived cache when no installed resource tree exists. Cache publication uses owned staging, verified contents and a filesystem boundary; corrupt or foreign published data is refused. NOWRITE and read-only lookup never materialize resources. `SOHO_BIN` may select an absolute native executable for worker dispatch; invalid overrides are refused before worker compact or prompt effects.
 
-`internal/install` owns bounded downloads, checksum verification and safe file replacement. The CLI owns explicit-env destination defaults and PATH advice. `cmd/soho-release` builds six targets and generates or validates checksums; its explicit publish operation invokes the native GitHub CLI with argument arrays. The workflow uses thin native PowerShell bootstrap around git/go/gh, without Node actions or Bash logic. External agent CLIs remain separate products with their own dependencies.
+`internal/install` owns bounded downloads, checksum verification and safe file replacement. The CLI owns explicit-env destination defaults and PATH advice. `cmd/soho-release` builds six targets, stages `THIRD_PARTY_NOTICES.md` and generates or validates checksums; its explicit publish operation invokes the native GitHub CLI with argument arrays. The workflow uses thin native PowerShell bootstrap around git/go/gh, without Node actions or Bash logic. External agent CLIs remain separate products with their own dependencies.
 
 Native Go tests use executable Go fixtures and frozen historical JSON oracles. The evaluation command prepares manifested worker copies and runs hidden Go probes; result measurement and scope checks share one native implementation. Formatting, vet, tests and race gates are complemented by native platform proof for process, locking, installation and terminal contracts.

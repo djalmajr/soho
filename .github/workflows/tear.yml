@@ -5,7 +5,7 @@ name: Tear
 # reopen run with its declared known bug (SOH-857) masked — plus the
 # dependency gate that keeps every tear/ package out of the product
 # binary (internal/archtest/tear_boundary_test.go). Conventions follow
-# check.yml: the exact SHA is checked out by hand, Go 1.25 comes from
+# check.yml: the exact SHA is checked out by hand, Go 1.25 or newer comes from
 # the runner toolcache (no actions/setup-go) and no third-party actions
 # are used. Node and npm come from the runner image; Tear and Bun are
 # project-local devDependencies of tear/package.json, installed with
@@ -92,9 +92,9 @@ jobs:
               bin="$candidate"
               break
             fi
-          done < <(ls -1 "$toolcache/go" 2>/dev/null | grep -E '^1\.25\.[0-9]+$' | sort -Vr)
+          done < <(ls -1 "$toolcache/go" 2>/dev/null | grep -E '^1\.(2[5-9]|[3-9][0-9]|[1-9][0-9]{2,})\.[0-9]+$' | sort -Vr)
           if [[ -z "$bin" ]]; then
-            echo "Go is not on PATH and a native Go 1.25 toolcache entry was not found" >&2
+            echo "Go is not on PATH and a native Go 1.25 or newer toolcache entry was not found" >&2
             exit 1
           fi
           echo "$bin" >> "$GITHUB_PATH"

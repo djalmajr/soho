@@ -767,6 +767,7 @@ func doctorCheck(ctx *core.Config, env platform.Env, cwd string, out io.Writer, 
 	// SOH-781 stage b: warn when a VALIDATION.md command layer runs a
 	// program the worker PATH does not carry (validation_path.go).
 	doctorValidationPath(ctx, env, cwd, s)
+	doctorLocalDB(env, s)
 	doctorStackParts(ctx, env, cwd, s)
 	doctorPeerInbound(ctx, svc, env, cwd, s)
 	doctorFootprint(ctx, svc, env, cwd, s)

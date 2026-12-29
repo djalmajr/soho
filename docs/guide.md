@@ -481,7 +481,7 @@ Every key defined under `[shell_environment_policy.set]` must also be added to `
 ## Requirements
 
 - Herdr ≥ 0.9 with the agent CLIs you intend to use installed and detected (`herdr agent` lists the kinds).
-- The native `soho` binary on the Herdr server PATH. Go 1.25+ is required only for source builds, development and the evaluator.
+- The native `soho` binary on the Herdr server PATH. Go 1.26+ is required only for source builds, development and the evaluator.
 - `HERDR_ENV=1` in the calling pane.
 
 ## Caller recovery

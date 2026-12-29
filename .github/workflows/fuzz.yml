@@ -82,9 +82,9 @@ jobs:
               bin="$candidate"
               break
             fi
-          done < <(ls -1 "$toolcache/go" 2>/dev/null | grep -E '^1\.25\.[0-9]+$' | sort -Vr)
+          done < <(ls -1 "$toolcache/go" 2>/dev/null | grep -E '^1\.(2[5-9]|[3-9][0-9]|[1-9][0-9]{2,})\.[0-9]+$' | sort -Vr)
           if [[ -z "$bin" ]]; then
-            echo "Go is not on PATH and a native Go 1.25 toolcache entry was not found" >&2
+            echo "Go is not on PATH and a native Go 1.25 or newer toolcache entry was not found" >&2
             exit 1
           fi
           echo "$bin" >> "$GITHUB_PATH"

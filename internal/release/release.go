@@ -1,5 +1,6 @@
-// Package release builds the six soho release binaries and publishes
-// them with the native gh CLI, replacing the Node/Bash release workflow.
+// Package release builds the six soho release binaries, stages the
+// THIRD_PARTY_NOTICES.md from the repository root, and publishes them
+// with the native gh CLI, replacing the Node/Bash release workflow.
 // Standard library only: go and gh are external Go CLIs invoked by argv,
 // never through a shell.
 package release
@@ -27,6 +28,9 @@ const (
 	versionLdflags = "-s -w -X github.com/djalmajr/soho/internal/cli.version=%s"
 	// sumsFileName is the checksum manifest name, matching the installer.
 	sumsFileName = "SHA256SUMS"
+	// noticesFileName is the third-party notices file staged from the
+	// repository root into every release.
+	noticesFileName = "THIRD_PARTY_NOTICES.md"
 	// stagingPattern prefixes the fresh sibling staging directory.
 	stagingPattern = ".soho-release-"
 )
@@ -180,7 +184,8 @@ type BuildResult struct {
 	Sums string
 }
 
-// Build stages the six exact release assets plus SHA256SUMS into a fresh
+// Build stages the six exact release assets, THIRD_PARTY_NOTICES.md
+// from the repository root, plus SHA256SUMS into a fresh
 // sibling directory and publishes the whole completed directory with one
 // atomic rename into Dest. RepoDir and Dest are resolved to absolute paths
 // anchored to the invoking cwd before any effect, so a relative --repo
@@ -258,8 +263,24 @@ func Build(ctx context.Context, cfg BuildConfig) (BuildResult, error) {
 		staged = append(staged, out)
 	}
 
+	// Stage THIRD_PARTY_NOTICES.md from the repository root, byte for
+	// byte, as a seventh release asset.
+	noticesSrc := filepath.Join(repoDir, noticesFileName)
+	if err := requireRegularFile(noticesSrc); err != nil {
+		return BuildResult{}, err
+	}
+	noticesData, err := os.ReadFile(noticesSrc)
+	if err != nil {
+		return BuildResult{}, fmt.Errorf("release: reading %s: %w", noticesFileName, err)
+	}
+	noticesStaged := filepath.Join(staging, noticesFileName)
+	if err := os.WriteFile(noticesStaged, noticesData, 0o644); err != nil {
+		return BuildResult{}, fmt.Errorf("release: staging %s: %w", noticesFileName, err)
+	}
+	staged = append(staged, noticesStaged)
+
 	// Deterministic SHA256SUMS: sha256sum layout, target (lexicographic)
-	// order, one entry per artifact.
+	// order for the binaries, then the notices file, one entry each.
 	var sums strings.Builder
 	for i, t := range targets {
 		digest, err := fileDigest(staged[i])
@@ -268,6 +289,11 @@ func Build(ctx context.Context, cfg BuildConfig) (BuildResult, error) {
 		}
 		fmt.Fprintf(&sums, "%s  %s\n", digest, ArtifactName(t.os, t.arch))
 	}
+	noticesDigest, err := fileDigest(noticesStaged)
+	if err != nil {
+		return BuildResult{}, err
+	}
+	fmt.Fprintf(&sums, "%s  %s\n", noticesDigest, noticesFileName)
 
 	sumsPath := filepath.Join(staging, sumsFileName)
 	if err := os.WriteFile(sumsPath, []byte(sums.String()), 0o644); err != nil {
@@ -284,10 +310,11 @@ func Build(ctx context.Context, cfg BuildConfig) (BuildResult, error) {
 	if err := os.Rename(staging, dest); err != nil {
 		return BuildResult{}, fmt.Errorf("release: moving staging into %s: %w", dest, err)
 	}
-	names := make([]string, len(targets))
-	for i, t := range targets {
-		names[i] = ArtifactName(t.os, t.arch)
+	names := make([]string, 0, len(targets)+1)
+	for _, t := range targets {
+		names = append(names, ArtifactName(t.os, t.arch))
 	}
+	names = append(names, noticesFileName)
 	return BuildResult{
 		Version:   cfg.Version,
 		Dest:      dest,
@@ -315,15 +342,16 @@ type PublishResult struct {
 	Tag string
 	// Repo is the repository gh was told to use.
 	Repo string
-	// Files is the exact argv file list (six artifacts plus SHA256SUMS)
-	// in deterministic order.
+	// Files is the exact argv file list (six artifacts, the notices
+	// file, plus SHA256SUMS) in deterministic order.
 	Files []string
 	// Prerelease reports whether --prerelease was passed.
 	Prerelease bool
 }
 
-// Publish validates the tag, the repo, and the exact six artifacts plus
-// SHA256SUMS (bytes, digests, unique entries) before executing the native
+// Publish validates the tag, the repo, and the exact six artifacts, the
+// THIRD_PARTY_NOTICES.md file, plus SHA256SUMS (bytes, digests, unique
+// entries) before executing the native
 // gh CLI: `gh release create TAG FILES --repo OWNER/REPO --generate-notes`
 // plus --prerelease only on hyphen tags. No shell is involved, and no
 // credential is invented, printed, or passed on the command line: gh
@@ -347,19 +375,21 @@ func Publish(ctx context.Context, cfg PublishConfig) (PublishResult, error) {
 		return PublishResult{}, err
 	}
 
-	// The exact six artifacts, all required regular files.
+	// The exact six artifacts and the notices file, all required
+	// regular files.
 	paths := make([]string, len(targets))
 	for i, t := range targets {
 		paths[i] = filepath.Join(dest, ArtifactName(t.os, t.arch))
 	}
-	for _, p := range append(append([]string{}, paths...), filepath.Join(dest, sumsFileName)) {
+	noticesPath := filepath.Join(dest, noticesFileName)
+	for _, p := range append(append([]string{}, paths...), noticesPath, filepath.Join(dest, sumsFileName)) {
 		if err := requireRegularFile(p); err != nil {
 			return PublishResult{}, err
 		}
 	}
 
-	// SHA256SUMS: unique, well-formed entries for exactly the six names,
-	// and every digest must match the file bytes.
+	// SHA256SUMS: unique, well-formed entries for exactly the seven
+	// names, and every digest must match the file bytes.
 	entries, err := parseSumsFile(filepath.Join(dest, sumsFileName))
 	if err != nil {
 		return PublishResult{}, err
@@ -374,10 +404,18 @@ func Publish(ctx context.Context, cfg PublishConfig) (PublishResult, error) {
 			return PublishResult{}, fmt.Errorf("release: SHA256SUMS entry for %s does not match file bytes", name)
 		}
 	}
+	noticesDigest, err := fileDigest(noticesPath)
+	if err != nil {
+		return PublishResult{}, err
+	}
+	if entries[noticesFileName] != noticesDigest {
+		return PublishResult{}, fmt.Errorf("release: SHA256SUMS entry for %s does not match file bytes", noticesFileName)
+	}
 
-	// Deterministic argv: tag, the six artifacts, SHA256SUMS, then the
-	// explicit repo and notes flags; --prerelease only on hyphen tags.
-	files := append(append([]string{}, paths...), filepath.Join(dest, sumsFileName))
+	// Deterministic argv: tag, the six artifacts, the notices file,
+	// SHA256SUMS, then the explicit repo and notes flags; --prerelease
+	// only on hyphen tags.
+	files := append(append([]string{}, paths...), noticesPath, filepath.Join(dest, sumsFileName))
 	prerelease := IsPrerelease(cfg.Version)
 	argv := append([]string{"release", "create", cfg.Version}, files...)
 	argv = append(argv, "--repo", cfg.Repo, "--generate-notes")
@@ -397,8 +435,8 @@ func Publish(ctx context.Context, cfg PublishConfig) (PublishResult, error) {
 // parseSumsFile reads a SHA256SUMS manifest and returns its digests keyed
 // by artifact name. Every non-blank line must be a valid
 // `<64-hex-digest>  <name>` entry (optional '*' marker) naming one of the
-// six release artifacts; malformed lines, unknown names, duplicates, and a
-// wrong entry count are refused.
+// six release artifacts or THIRD_PARTY_NOTICES.md; malformed lines,
+// unknown names, duplicates, and a wrong entry count are refused.
 func parseSumsFile(path string) (map[string]string, error) {
 	data, err := os.ReadFile(path)
 	if err != nil {
@@ -408,6 +446,7 @@ func parseSumsFile(path string) (map[string]string, error) {
 	for _, t := range targets {
 		known[ArtifactName(t.os, t.arch)] = true
 	}
+	known[noticesFileName] = true
 	entries := map[string]string{}
 	for _, line := range strings.Split(string(data), "\n") {
 		line = strings.TrimSuffix(line, "\r")
@@ -430,8 +469,8 @@ func parseSumsFile(path string) (map[string]string, error) {
 		}
 		entries[name] = strings.ToLower(fields[0])
 	}
-	if len(entries) != len(targets) {
-		return nil, fmt.Errorf("release: %s must list exactly %d entries, got %d", sumsFileName, len(targets), len(entries))
+	if len(entries) != len(targets)+1 {
+		return nil, fmt.Errorf("release: %s must list exactly %d entries, got %d", sumsFileName, len(targets)+1, len(entries))
 	}
 	return entries, nil
 }
