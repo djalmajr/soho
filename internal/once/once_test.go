@@ -27,6 +27,42 @@ func git(t *testing.T, dir string, args ...string) string {
 	return string(out)
 }
 
+// On Windows a program is named without its extension, and the record must
+// find the file that starts; elsewhere the name is the file.
+func TestFindProgram(t *testing.T) {
+	bin, cwd := t.TempDir(), t.TempDir()
+	for _, path := range []string{
+		filepath.Join(bin, "tool.exe"), filepath.Join(bin, "script.cmd"), filepath.Join(bin, "script.txt"),
+		filepath.Join(bin, "plain"), filepath.Join(cwd, "local.exe"),
+	} {
+		if err := os.WriteFile(path, []byte("x"), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	}
+	env := platform.Env{"PATH": bin, "PATHEXT": ".COM;.EXE;.CMD"}
+	for _, tc := range []struct{ system, name, want string }{
+		{"win32", "tool", filepath.Join(bin, "tool.exe")},
+		{"win32", "tool.exe", filepath.Join(bin, "tool.exe")},
+		{"win32", "script", filepath.Join(bin, "script.cmd")},
+		{"win32", "plain", ""},
+		{"win32", "./local", filepath.Join(cwd, "local.exe")},
+		{"win32", filepath.Join(bin, "tool"), filepath.Join(bin, "tool.exe")},
+		{"linux", "plain", filepath.Join(bin, "plain")},
+		{"linux", "tool", ""},
+		{"linux", "./local", filepath.Join(cwd, "local")},
+	} {
+		got, err := findProgram(tc.name, cwd, env, tc.system)
+		if (err != nil) != (tc.want == "") {
+			t.Errorf("%s %q: err=%v, want a file=%v", tc.system, tc.name, err, tc.want != "")
+			continue
+		}
+		// The two systems may write the extension in another case.
+		if !strings.EqualFold(got, tc.want) {
+			t.Errorf("%s %q = %q, want %q", tc.system, tc.name, got, tc.want)
+		}
+	}
+}
+
 func initRepo(t *testing.T) string {
 	t.Helper()
 	root := t.TempDir()
