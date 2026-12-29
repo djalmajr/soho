@@ -504,6 +504,9 @@ func (r resolvedOptions) scanWaiting(dropDead bool) ([]Ticket, error) {
 	return out, nil
 }
 
+// errFileChanged: the path names another file than the one of the stat.
+var errFileChanged = errors.New("file changed")
+
 func readRegularFile(path string, info os.FileInfo) ([]byte, error) {
 	if info.Size() > 1<<20 {
 		return nil, fmt.Errorf("file too large")
@@ -518,7 +521,7 @@ func readRegularFile(path string, info os.FileInfo) ([]byte, error) {
 		return nil, err
 	}
 	if !os.SameFile(info, opened) {
-		return nil, fmt.Errorf("file changed")
+		return nil, errFileChanged
 	}
 	return io.ReadAll(io.LimitReader(f, 1<<20+1))
 }
@@ -659,13 +662,42 @@ func readHolderRecordFull(dir string, slot int) (Ticket, time.Time, time.Duratio
 	return t, since, maxHold
 }
 
-func readHolderRecordFullSeen(dir string, slot int) (Ticket, time.Time, time.Duration, *int64, *float64, time.Time) {
-	path := slotRecordPath(dir, slot)
-	info, err := os.Lstat(path)
-	if err != nil || !info.Mode().IsRegular() {
-		return Ticket{}, time.Time{}, 0, nil, nil, time.Time{}
+// holderReadTries bounds the reads of a record that is replaced each
+// time between its stat and its open.
+const holderReadTries = 5
+
+// afterHolderStat, when non-nil, runs between the stat and the open of
+// a holder record. It is a test seam only; nil in production.
+var afterHolderStat func(path string)
+
+// readHolderRecordData reads a holder record. A running job replaces
+// its record while it holds the slot (publishSeen, outside the scan
+// lock), so a record replaced between the stat and the open is read
+// again: giving up would show a holder with no locks and no weight, and
+// a job with the same lock could start beside it.
+func readHolderRecordData(path string) ([]byte, error) {
+	var err error
+	for try := 0; try < holderReadTries; try++ {
+		var info os.FileInfo
+		if info, err = os.Lstat(path); err != nil {
+			return nil, err
+		}
+		if !info.Mode().IsRegular() {
+			return nil, fmt.Errorf("queue: %s is not a regular file", path)
+		}
+		if afterHolderStat != nil {
+			afterHolderStat(path)
+		}
+		var data []byte
+		if data, err = readRegularFile(path, info); !errors.Is(err, errFileChanged) {
+			return data, err
+		}
 	}
-	data, err := readRegularFile(path, info)
+	return nil, err
+}
+
+func readHolderRecordFullSeen(dir string, slot int) (Ticket, time.Time, time.Duration, *int64, *float64, time.Time) {
+	data, err := readHolderRecordData(slotRecordPath(dir, slot))
 	if err != nil {
 		return Ticket{}, time.Time{}, 0, nil, nil, time.Time{}
 	}
@@ -1029,6 +1061,11 @@ func holderRecordJSONSeen(t Ticket, since time.Time, maxHold time.Duration, peak
 	return rec
 }
 
+// duringPublishSeen, when non-nil, runs inside publishSeen after the
+// released check, under the hold's seen mutex. It is a test seam only;
+// nil in production.
+var duringPublishSeen func()
+
 // publishSeen writes the sampler's snapshot into this hold's slot
 // record, atomically like the initial record. Only the owning
 // process calls it, only while it holds the slot: the hold's seen
@@ -1043,6 +1080,9 @@ func (h *Hold) publishSeen(peak int64, cores *float64, at time.Time) {
 	defer h.seenMu.Unlock()
 	if h.released {
 		return
+	}
+	if duringPublishSeen != nil {
+		duringPublishSeen()
 	}
 	dir := h.dir
 	if dir == "" && h.File != nil {

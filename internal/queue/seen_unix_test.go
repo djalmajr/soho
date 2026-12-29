@@ -54,29 +54,84 @@ func TestSeenPublishAndRelease(t *testing.T) {
 	}
 }
 
-// Release waits for a publish in progress, and no write lands
-// after Release: both goroutines block on the hold's seen mutex
-// until the test lets them contend, and the record ends absent
-// in either order.
+// Release waits for a publish in progress: the publish is stopped
+// after its released check, and Release does not return before the
+// write ends, so the record is absent at the end.
 func TestSeenReleaseWaitsForPublish(t *testing.T) {
 	qdir, o := queueDir(t)
 	hold := seenHold(t, qdir, o, "seen-race")
-	hold.seenMu.Lock()
-	done := make(chan struct{})
+	entered, unblock := make(chan struct{}), make(chan struct{})
+	t.Cleanup(func() { duringPublishSeen = nil })
+	duringPublishSeen = func() {
+		close(entered)
+		<-unblock
+	}
+	published := make(chan struct{})
 	go func() {
-		defer close(done)
+		defer close(published)
 		hold.publishSeen(1<<30, float64Ptr(1), time.Now().UTC())
 	}()
+	<-entered
 	released := make(chan struct{})
 	go func() {
 		defer close(released)
 		_ = hold.Release()
 	}()
-	hold.seenMu.Unlock()
-	<-done
+	select {
+	case <-released:
+		t.Error("Release returned during a publish")
+	case <-time.After(100 * time.Millisecond):
+	}
+	close(unblock)
+	<-published
 	<-released
 	if _, err := os.Lstat(slotRecordPath(qdir, hold.Slot)); !os.IsNotExist(err) {
-		t.Fatalf("record after publish/Release race: err=%v, want absent", err)
+		t.Fatalf("record after publish and Release: err=%v, want absent", err)
+	}
+}
+
+// A reader that meets a publish between the stat and the open reads the
+// new record: the holder keeps its locks, and a job with the same lock
+// does not start. A record replaced in every try ends the read.
+func TestSeenReadDuringPublishKeepsHolder(t *testing.T) {
+	qdir, o := queueDir(t)
+	o.Slots = 2
+	tk, err := EnqueueWith(o, PriorityNormal, "holder", "p", EnqueueSpec{Locks: []string{"screen"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, ok, err := TryAcquire(o, tk)
+	if err != nil || !ok {
+		t.Fatalf("TryAcquire holder = %v %v", ok, err)
+	}
+	defer hold.Release()
+	other, err := EnqueueWith(o, PriorityNormal, "other", "q", EnqueueSpec{Locks: []string{"screen"}})
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { afterHolderStat = nil })
+	calls := 0
+	afterHolderStat = func(string) {
+		if calls++; calls == 1 {
+			hold.publishSeen(1<<30, float64Ptr(1), time.Now().UTC())
+		}
+	}
+	if h, ok, err := TryAcquire(o, other); err != nil || ok {
+		if ok {
+			_ = h.Release()
+		}
+		t.Fatalf("job with the same lock = started %v, err %v; want waiting", ok, err)
+	}
+	if calls < 2 {
+		t.Fatalf("record read %d times, want a second read after the replacement", calls)
+	}
+	calls = 0
+	afterHolderStat = func(string) {
+		calls++
+		hold.publishSeen(1<<30, float64Ptr(1), time.Now().UTC())
+	}
+	if _, err := readHolderRecordData(slotRecordPath(qdir, hold.Slot)); err == nil || calls != holderReadTries {
+		t.Fatalf("record replaced in every try: err %v after %d reads, want an error after %d", err, calls, holderReadTries)
 	}
 }
 
