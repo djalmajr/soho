@@ -13,6 +13,9 @@ import (
 	"runtime"
 	"strings"
 	"testing"
+	"time"
+
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 // E1: --memory-max parses like --memory, and together --memory
@@ -400,6 +403,18 @@ func TestMemoryMaxFindsWhatAPlainStartFinds(t *testing.T) {
 			if fmt.Sprint(plainErr) != fmt.Sprint(limitErr) {
 				t.Errorf("PATH=%q %s: with a limit %v, with none %v", path, name, limitErr, plainErr)
 			}
+		}
+	}
+}
+
+// A helper that hangs, or that leaves a process with its output open, does
+// not hold soho past the bound.
+func TestMemoryMaxHelperIsBounded(t *testing.T) {
+	for _, script := range []string{"exec sleep 20", "sleep 20 & exit 0", "sleep 20 & wait"} {
+		start := time.Now()
+		_, _ = memoryLimitHelper(platform.EnvFromOS().List(), "/bin/sh", "-c", script)
+		if took := time.Since(start); took > memoryLimitBound+3*time.Second {
+			t.Errorf("%q held the caller for %s", script, took)
 		}
 	}
 }

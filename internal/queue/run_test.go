@@ -24,6 +24,7 @@ type queueRunProc struct {
 	done    chan error
 	exited  int32
 	errPath string
+	outPath string
 }
 
 func (q *queueRunProc) stderr() string {
@@ -62,6 +63,7 @@ func startQueueRun(t *testing.T, cwd, qdir string, slots int, runArgs ...string)
 	}
 	defer errFile.Close()
 	q.errPath = errFile.Name()
+	q.outPath = outFile.Name()
 	cmd.Stdout = outFile
 	cmd.Stderr = errFile
 	if err := cmd.Start(); err != nil {

@@ -77,40 +77,37 @@ func probeArgs(truePath string) []string {
 var (
 	memoryLimitLookup     = exec.LookPath
 	memoryLimitVersionOut = func(path string, env []string) (string, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), memoryLimitBound)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, path, "--version")
-		cmd.Env = env
-		out, err := cmd.Output()
-		return string(out), err
+		return memoryLimitHelper(env, path, "--version")
 	}
 	memoryLimitControllersOut = func() (string, error) {
 		data, err := os.ReadFile(memoryLimitControllersPath())
 		return string(data), err
 	}
 	memoryLimitProbeRun = func(systemdRun, truePath string, env []string) error {
-		ctx, cancel := context.WithTimeout(context.Background(), memoryLimitBound)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, systemdRun, probeArgs(truePath)...)
-		cmd.Env = env
-		return cmd.Run()
+		_, err := memoryLimitHelper(env, systemdRun, probeArgs(truePath)...)
+		return err
 	}
 	memoryLimitShowOut = func(unit string, env []string) (string, error) {
-		ctx, cancel := context.WithTimeout(context.Background(), memoryLimitBound)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "systemctl", "--user", "show", unit, "-p", "Result", "--value")
-		cmd.Env = env
-		out, err := cmd.Output()
-		return string(out), err
+		return memoryLimitHelper(env, "systemctl", "--user", "show", unit, "-p", "Result", "--value")
 	}
 	memoryLimitResetRun = func(unit string, env []string) error {
-		ctx, cancel := context.WithTimeout(context.Background(), memoryLimitBound)
-		defer cancel()
-		cmd := exec.CommandContext(ctx, "systemctl", "--user", "reset-failed", unit)
-		cmd.Env = env
-		return cmd.Run()
+		_, err := memoryLimitHelper(env, "systemctl", "--user", "reset-failed", unit)
+		return err
 	}
 )
+
+// memoryLimitHelper runs one helper program and returns what it wrote. It
+// never takes longer than memoryLimitBound and a short delay: a process that
+// the helper started and that keeps the output open does not hold soho.
+func memoryLimitHelper(env []string, name string, args ...string) (string, error) {
+	ctx, cancel := context.WithTimeout(context.Background(), memoryLimitBound)
+	defer cancel()
+	cmd := exec.CommandContext(ctx, name, args...)
+	cmd.Env = env
+	cmd.WaitDelay = 200 * time.Millisecond
+	out, err := cmd.Output()
+	return string(out), err
+}
 
 // memoryLimitControllersPath is the cgroup.controllers of the user
 // manager itself, not of the kernel root: the root says what the

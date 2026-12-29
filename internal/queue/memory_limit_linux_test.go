@@ -59,6 +59,13 @@ func TestMemoryMaxLinuxRunParity(t *testing.T) {
 			}
 			return strings.TrimSpace(string(data))
 		}
+		if out := readFileString(q.outPath); out != "hello\n" {
+			t.Fatalf("%s stdout = %q, want the line of the command", label, out)
+		}
+		rec := readWeightRecord(qdir, resolveRepoPath(p), label)
+		if rec == nil || len(rec.Runs) != 1 || rec.Runs[0].Exit != 7 || rec.Runs[0].WallMs <= 0 {
+			t.Fatalf("%s record = %+v, want its one run measured", label, rec)
+		}
 		// One word per value, so strings.Fields sees all five.
 		return strings.Join([]string{read(".pid"), read(".pgid"), read(".nice"), read(".fd3"), read(".env")}, " "), q.stderr(), code
 	}
@@ -142,6 +149,41 @@ func TestMemoryMaxLinuxSignalParity(t *testing.T) {
 	}
 }
 
+// In a terminal, a command under a limit reads a line, keeps the terminal
+// in the group of the shell, and dies by Ctrl-C with 130.
+func TestMemoryMaxLinuxTerminal(t *testing.T) {
+	requireMemoryLimitProbe(t)
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	script := "BIN=$1; QDIR=$2; P=$3; trap : INT\n" + sohoCmd() + ` run --memory-max 1G --label tty-limit -- /bin/sh -c 'echo $$ > "$1"; IFS= read -r line; printf "got:%s\n" "$line"; exec sleep 30' sh "$P/payload.pid"
+echo $? > "$P/code"
+sleep 30`
+	proc := startShellStarter(t, p, qdir, script)
+	_ = recordPid(t, filepath.Join(p, "payload.pid"))
+	waitRunningLine(t, proc, "tty-limit")
+	before := ttyForeground(t, proc.master)
+	if _, err := proc.master.WriteString("hello\n"); err != nil {
+		t.Fatal(err)
+	}
+	deadline := time.Now().Add(5 * time.Second)
+	for !proc.out.contains("got:hello") {
+		if time.Now().After(deadline) {
+			t.Fatalf("the command never read the line; master=%q stderr=%q", proc.out.String(), proc.stderr())
+		}
+		time.Sleep(10 * time.Millisecond)
+	}
+	if now := ttyForeground(t, proc.master); now != before || now != proc.cmd.Process.Pid {
+		t.Fatalf("foreground group = %d, before %d, want the one of the shell %d", now, before, proc.cmd.Process.Pid)
+	}
+	if strings.Contains(proc.stderr(), "memory limit not applied") {
+		t.Fatalf("stderr = %q, want the limit applied", proc.stderr())
+	}
+	if _, err := proc.master.WriteString("\x03"); err != nil {
+		t.Fatal(err)
+	}
+	pollFile(t, filepath.Join(p, "code"), "130")
+}
+
 // F5.1: a command made while the job waits runs, with and without
 // the limit: a relative command and one found by PATH.
 func TestMemoryMaxLinuxLateCommand(t *testing.T) {
@@ -150,7 +192,7 @@ func TestMemoryMaxLinuxLateCommand(t *testing.T) {
 	p := projectDir(t)
 	late := func(t *testing.T, args []string, env platform.Env, create func()) (int, string) {
 		t.Helper()
-		pidFile := filepath.Join(p, "late-holder.pid")
+		pidFile := filepath.Join(t.TempDir(), "late-holder.pid")
 		_ = startQueueRun(t, p, qdir, 1, "run", "--label", "late-holder", "--", os.Args[0], helperFlag+"sleep", pidFile)
 		_ = waitFile(t, pidFile)
 		type result struct {
