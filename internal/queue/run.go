@@ -19,7 +19,7 @@ import (
 
 // QueueUsage is the one-line usage printed (to stderr, exit 2) for every
 // malformed `soho queue` invocation; it lists both subcommands.
-const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--cores <N>] -- <command> [args…] | soho queue status [--json] | soho queue weights [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
+const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--memory-max <N>M|G] [--cores <N>] -- <command> [args…] | soho queue status [--json] | soho queue weights [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
 
 // maxHoldWarnRepeat is how often the over-limit warning repeats while a
 // payload still holds the slot. Tests shorten it (restored with cleanup).
@@ -100,7 +100,12 @@ type runRequest struct {
 	alone       bool
 	parallel    bool
 	memoryBytes int64
-	cores       float64
+	// memoryMaxBytes is --memory-max: the enforced cap (Linux
+	// systemd scope). memoryMaxText keeps the flag as written for
+	// the over-limit line.
+	memoryMaxBytes int64
+	memoryMaxText  string
+	cores          float64
 }
 
 // effectiveMaxHold resolves the per-call --max-hold override over the
@@ -165,6 +170,8 @@ func parseRunArgs(args []string) (runRequest, string) {
 	alone := false
 	parallel := false
 	var memoryBytes int64
+	var memoryMaxBytes int64
+	var memoryMaxText string
 	var cores float64
 	sep := -1
 	for i := 0; i < len(rest); i++ {
@@ -230,6 +237,21 @@ func parseRunArgs(args []string) (runRequest, string) {
 				return runRequest{}, problem
 			}
 			memoryBytes = n
+		case arg == "--memory-max" || strings.HasPrefix(arg, "--memory-max="):
+			v := strings.TrimPrefix(arg, "--memory-max=")
+			if arg == "--memory-max" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--memory-max needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			n, problem := parseMemoryMaxValue(v)
+			if problem != "" {
+				return runRequest{}, problem
+			}
+			memoryMaxBytes = n
+			memoryMaxText = v
 		case arg == "--cores" || strings.HasPrefix(arg, "--cores="):
 			v := strings.TrimPrefix(arg, "--cores=")
 			if arg == "--cores" {
@@ -270,6 +292,9 @@ func parseRunArgs(args []string) (runRequest, string) {
 	if len(argv) == 0 || argv[0] == "" {
 		return runRequest{}, "no command after --"
 	}
+	if memoryMaxBytes > 0 && memoryBytes > memoryMaxBytes {
+		return runRequest{}, "--memory must not be above --memory-max"
+	}
 	if label == "" {
 		label = filepath.Base(argv[0])
 	}
@@ -277,7 +302,7 @@ func parseRunArgs(args []string) (runRequest, string) {
 		return runRequest{}, problem
 	}
 	normalized, _ := NormalizeLocks(locks)
-	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop, locks: normalized, alone: alone, parallel: parallel, memoryBytes: memoryBytes, cores: cores}, ""
+	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop, locks: normalized, alone: alone, parallel: parallel, memoryBytes: memoryBytes, memoryMaxBytes: memoryMaxBytes, memoryMaxText: memoryMaxText, cores: cores}, ""
 }
 
 // Run executes `soho queue run …` (args are what follows `queue`) and

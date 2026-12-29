@@ -18,7 +18,7 @@ func TestQueueCLIHelpAndRefusals(t *testing.T) {
 	if code != 0 || errOut != "" {
 		t.Fatalf("queue --help code=%d err=%q, want 0 silent stderr", code, errOut)
 	}
-	if !strings.Contains(out, "soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--cores <N>] -- <command> [args…]") || !strings.Contains(out, "soho queue status [--json]") || !strings.Contains(out, "soho queue weights [--json]") {
+	if !strings.Contains(out, "soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--memory-max <N>M|G] [--cores <N>] -- <command> [args…]") || !strings.Contains(out, "soho queue status [--json]") || !strings.Contains(out, "soho queue weights [--json]") {
 		t.Fatalf("queue --help out=%q, want the queue usage block listing all forms", out)
 	}
 	// SOH-687: the CLI help (internal/cli/usage.go), not only
@@ -318,6 +318,7 @@ func TestQueueWeightsAndDeclaredUsage(t *testing.T) {
 			{"queue", "weights"},
 			{"queue", "weights", "--json"},
 			{"queue", "run", "--memory", "6", "--", "true"},
+			{"queue", "run", "--memory-max", "6", "--", "true"},
 		} {
 			code, _, errOut := runIn(t, args, env, cwd)
 			if code != 2 || !strings.Contains(errOut, "not supported on Windows") {
@@ -336,6 +337,10 @@ func TestQueueWeightsAndDeclaredUsage(t *testing.T) {
 		{[]string{"queue", "run", "--cores", "1.25", "--", "true"}, `soho queue: invalid --cores "1.25"`},
 		{[]string{"queue", "run", "--cores", "0", "--", "true"}, `soho queue: invalid --cores "0"`},
 		{[]string{"queue", "run", "--memory"}, "soho queue: --memory needs a value"},
+		{[]string{"queue", "run", "--memory-max", "6", "--", "true"}, `soho queue: invalid --memory-max "6": must be a whole number followed by M or G, from 1M to 1024G`},
+		{[]string{"queue", "run", "--memory-max", "1025G", "--", "true"}, `soho queue: invalid --memory-max "1025G"`},
+		{[]string{"queue", "run", "--memory-max"}, "soho queue: --memory-max needs a value"},
+		{[]string{"queue", "run", "--memory", "2G", "--memory-max", "1G", "--", "true"}, "soho queue: --memory must not be above --memory-max"},
 	} {
 		code, _, errOut := runIn(t, tc.args, env, cwd)
 		if code != 2 || !strings.Contains(errOut, tc.want) {
@@ -345,6 +350,10 @@ func TestQueueWeightsAndDeclaredUsage(t *testing.T) {
 	code, _, errOut := runIn(t, []string{"queue", "run", "--memory", "6G", "--cores", "1.5", "--", "true"}, env, cwd)
 	if code != 0 {
 		t.Fatalf("valid --memory/--cores run code=%d err=%q, want 0", code, errOut)
+	}
+	code, _, errOut = runIn(t, []string{"queue", "run", "--memory", "512M", "--memory-max", "1G", "--", "true"}, env, cwd)
+	if code != 0 {
+		t.Fatalf("valid --memory/--memory-max run code=%d err=%q, want 0", code, errOut)
 	}
 
 	nowrite := platform.Env{}

@@ -303,6 +303,12 @@ func WeightForCwd(dir, cwd, label string, declaredMemory int64, declaredCores fl
 	return WeightFor(dir, resolveRepoPath(cwd), label, declaredMemory, declaredCores)
 }
 
+// WeightWithLimitForCwd is WeightWithLimit over the record of cwd:
+// the single rule for a --memory-max weight, used by queueWeightFor.
+func WeightWithLimitForCwd(dir, cwd, label string, declaredMemory int64, declaredCores float64, limit int64) (int64, float64) {
+	return WeightWithLimit(readWeightRecord(dir, resolveRepoPath(cwd), label), declaredMemory, declaredCores, limit)
+}
+
 // resolveRepoPath is the key of a record: the resolved path of the
 // common Git folder from the one identity walk. Two worktrees of
 // one repository share a record; a device or inode number is never

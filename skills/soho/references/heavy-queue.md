@@ -3,7 +3,7 @@
 The queue gives a heavy job — a full test suite, an end-to-end run, a long build — a turn on this machine, per OS user and across every project, so two projects' suites never run at the same time by accident. With no `queue_slots` key (the default), it starts the jobs that fit beside the running ones: each job has a weight in memory and in cores, and only what stays free for the sessions (`queue_reserve_percent`) is held back. A slot number is only the name of a file: a job takes the lowest free one, and `queue_slots` is an optional limit on how many jobs run at the same time (counted by the held slots of any number), never a fixed number of files. With no limit, a folder or a link with the name of a slot is not a running job and is skipped.
 
 ```text
-soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--cores <N>] -- <command> [args…]
+soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--memory-max <N>M|G] [--cores <N>] -- <command> [args…]
 soho queue status [--json]
 soho queue weights [--json]
 ```
@@ -22,7 +22,7 @@ soho queue weights [--json]
 
 ## Fit: who starts beside whom
 
-Each job carries a weight: in memory and in cores, computed when it enters the line from its record (the highest run plus 50%) and its declaration (`--memory`, `--cores`), never less than the declared value, and written into the ticket and the holder record as `weight_memory_bytes` and `weight_cores`. A ticket or a holder with no weight (an older soho, a record that cannot be read) counts as the default, 4 GB and 4 cores. With no job running, a job starts whatever its weight.
+Each job carries a weight: in memory and in cores, computed when it enters the line from its record (the highest run plus 50%) and its declaration (`--memory`, `--cores`), never less than the declared value, and written into the ticket and the holder record as `weight_memory_bytes` and `weight_cores`. With `--memory-max`, the memory weight is the measured weight when a kept run ended with 0, never above the limit, and `--memory` when given or the limit itself when neither says (see "Memory limit"). A ticket or a holder with no weight (an older soho, a record that cannot be read) counts as the default, 4 GB and 4 cores. With no job running, a job starts whatever its weight.
 
 The capacity is what stays after the reserve: `queue_reserve_percent` (default 20, from 0 to 90) is the part of the memory and of the cores that stays free for the sessions, and the capacity is the total times (100 − reserve) over 100, never below 1 GB or 1 core. A job fits when all of these hold:
 
@@ -57,6 +57,14 @@ soho queue run --label "device: tests" --lock device -- ./device-tests.sh
 ```
 
 While a job with `screen` runs, `soho queue run --label "web: e2e" --lock port-9423 --lock screen -- npm run e2e` waits with a line naming the lock and its holder, `soho queue: waiting: position 1 of 1; lock screen held by "app: ui tests" since 14:02`, and `queue status` shows the same reason for a waiting job. A lock name counts only while its slot is held: the names are kept in the slot's lock file itself, so a slot held by a descendant after its supervisor exits keeps its names until the last holder dies. `gate.queue=on` enqueues with the repository and worktree of its folder and no names. On Windows the options are read and the queue goes on being refused.
+
+## Memory limit
+
+`--memory-max <N>M|G` (the same values as `--memory`: a whole number, from 1M to 1024G) caps one job. With it, the job's weight in memory is the measured weight, never above the limit, when a kept run ended with 0, and otherwise `--memory` or, without it, the limit; `--memory` above `--memory-max` is a usage error (exit 2). On Linux the command starts with exactly `systemd-run --user --scope --quiet --expand-environment=no --unit=<unit> -p MemoryMax=<bytes> -p MemorySwapMax=0 -- <command> [args…]`, where `<unit>` is `soho-queue-<pid of soho>-<start in nanoseconds>.scope` (new for each run, never from the label or the command path). The command is found at its start, when the limit applies, and its absolute path goes to `systemd-run`; a command that does not exist still ends with 125 and the same message as with no limit. When the limit does not apply, the command starts as today, with the name as written. `systemd-run --scope` becomes the command, so the PID, the process group, the open descriptors (the slot is fd 3), the nice value, the environment and the terminal stay, and `$` and `%` in arguments are not expanded.
+
+One probe decides, before the job enters the line, whether the limit can be applied: `systemd-run --user --scope --quiet --expand-environment=no -p MemoryMax=64M -p MemorySwapMax=0 -- <absolute path of true>`, bounded by 2 seconds. Where it cannot — not Linux, no `systemd-run`, no user systemd manager (neither `XDG_RUNTIME_DIR` nor `DBUS_SESSION_BUS_ADDRESS`; one alone is enough), a version older than 254, no `memory` in the user manager's own `cgroup.controllers`, or a failed probe — the job runs with no limit and one line on stderr says `soho queue: memory limit not applied: <reason>`; the weight follows the same rule. The probe runs only with `--memory-max`. A nested `queue run` that already holds a slot gets no scope and no probe: one line on stderr says `soho queue: memory limit not applied: inside another job`.
+
+Past the limit, the kernel kills the process that asked for memory and systemd ends the others of the scope, and the command ends with 137 or 143. After a non-zero end, soho asks `systemctl --user show <unit> -p Result --value` (bounded by 2 seconds), after the slot is free: when it says `oom-kill`, one line on stderr says `soho queue: <label> went past its memory limit of <N>`, with `<N>` as written on the command line; the exit code does not change. Soho then runs `systemctl --user reset-failed <unit>`, so no failed unit stays. An error in either call changes nothing. The signal soho ends itself with comes after that line.
 
 ## Exit codes and signals
 

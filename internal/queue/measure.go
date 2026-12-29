@@ -372,6 +372,45 @@ func Weight(rec *weightRecord, declaredMemory int64, declaredCores float64) (int
 	return mem, cores
 }
 
+// WeightWithLimit is the weight of one job with a --memory-max
+// limit. With a kept run that ended with 0, it is the measured
+// weight (Weight), never above the limit. With no such run — no
+// record, or only failures — it is --memory when given, and
+// otherwise the limit itself: the job cannot take more than the
+// limit, so counting the 4 GB default would let a smaller limit
+// overstate it. Cores follow Weight in the no-pass case: declared,
+// else the default. A limit <= 0 leaves the weight alone.
+func WeightWithLimit(rec *weightRecord, declaredMemory int64, declaredCores float64, limit int64) (int64, float64) {
+	if limit <= 0 {
+		return Weight(rec, declaredMemory, declaredCores)
+	}
+	hasPass := false
+	if rec != nil {
+		for _, r := range rec.Runs {
+			if r.Exit == 0 {
+				hasPass = true
+				break
+			}
+		}
+	}
+	if hasPass {
+		mem, cores := Weight(rec, declaredMemory, declaredCores)
+		if mem > limit {
+			mem = limit
+		}
+		return mem, cores
+	}
+	mem := declaredMemory
+	if mem <= 0 {
+		mem = limit
+	}
+	cores := declaredCores
+	if cores <= 0 {
+		cores = defaultWeightCores
+	}
+	return mem, cores
+}
+
 // weightSummary is one row of `soho queue weights`.
 type weightSummary struct {
 	Repo          string
@@ -449,11 +488,21 @@ func formatWall(ms int64) string {
 	return (time.Duration(ms) * time.Millisecond).Truncate(time.Second).String()
 }
 
+// parseMemoryMaxValue parses --memory-max with the same form as
+// --memory, naming the flag in its problem.
+func parseMemoryMaxValue(v string) (int64, string) {
+	return parseMemoryValueForFlag(v, "--memory-max")
+}
+
 // parseMemoryValue parses --memory: a whole number followed by M or G,
 // from 1M to 1024G. It returns the byte count and, on a bad form, the
 // problem.
 func parseMemoryValue(v string) (int64, string) {
-	problem := fmt.Sprintf("invalid --memory %q: must be a whole number followed by M or G, from 1M to 1024G", v)
+	return parseMemoryValueForFlag(v, "--memory")
+}
+
+func parseMemoryValueForFlag(v, flag string) (int64, string) {
+	problem := fmt.Sprintf("invalid %s %q: must be a whole number followed by M or G, from 1M to 1024G", flag, v)
 	if len(v) < 2 {
 		return 0, problem
 	}

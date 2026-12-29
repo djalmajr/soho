@@ -41,6 +41,12 @@ func WeightForCwd(dir, cwd, label string, declaredMemory int64, declaredCores fl
 	return Weight(nil, declaredMemory, declaredCores)
 }
 
+// WeightWithLimitForCwd is unsupported on Windows: the queue never
+// runs there, so the limit rule over no record stands.
+func WeightWithLimitForCwd(dir, cwd, label string, declaredMemory int64, declaredCores float64, limit int64) (int64, float64) {
+	return WeightWithLimit(nil, declaredMemory, declaredCores, limit)
+}
+
 // defaultProcReader is unsupported on Windows: check 3 never runs
 // there, so the reading always fails.
 func defaultProcReader() procReader {
