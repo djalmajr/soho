@@ -16,6 +16,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djalmajr/soho/internal/hostpressure"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -651,6 +652,316 @@ func TestStatusMaxHoldOverAndUnder(t *testing.T) {
 	}
 	if doc.Holders[0].OverMaxHold == nil || *doc.Holders[0].OverMaxHold {
 		t.Fatalf("holders=%+v raw=%s, want over_max_hold:false for a legacy record", doc.Holders, raw)
+	}
+}
+
+// E6: status applies check 3 with the same reason the grant
+// round gives for a waiter held back only by the memory
+// available now, in text and in --json.
+func TestStatusCheck3BlocksWaiter(t *testing.T) {
+	qdir, _ := queueDir(t)
+	procs := []procInfo{{PID: os.Getpid(), PPID: 1, PGID: os.Getpid(), RSS: 1 << 30}}
+	machine := fitMachine(16<<30, 12<<30, 8)
+	procReader := func() ([]procInfo, error) { return procs, nil }
+	o := Options{Dir: qdir, Slots: 0, Env: platform.EnvFromOS(),
+		MachineReader: func() hostpressure.Machine { return machine },
+		ProcReader:    procReader, ReservePercent: 20, PressureWait: 5 * time.Minute}
+	holder, err := EnqueueWith(o, PriorityNormal, "holder", "proj", EnqueueSpec{WeightMemoryBytes: 6 << 30, WeightCores: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, ok, err := TryAcquire(o, holder)
+	if err != nil || !ok {
+		t.Fatalf("holder TryAcquire ok=%v err=%v", ok, err)
+	}
+	defer func() { _ = hold.Release() }()
+	time.Sleep(2 * time.Millisecond)
+	waiter, err := EnqueueWith(o, PriorityNormal, "candidate", "proj", EnqueueSpec{WeightMemoryBytes: 4 << 30, WeightCores: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = waiter.Remove() }()
+	_, ok, err, _, _, _, _, reasons := tryAcquire(o, waiter, 0)
+	if err != nil || ok {
+		t.Fatalf("waiter tryAcquire ok=%v err=%v, want refused", ok, err)
+	}
+	if len(reasons) != 1 || reasons[0] != "needs 4.0 GB and 2.0 cores; 3.8 GB and 4.4 cores are free" {
+		t.Fatalf("tryAcquire reasons=%v, want the check-3 reason", reasons)
+	}
+	cfg := RunConfig{Dir: qdir, Slots: 0, Env: platform.EnvFromOS(),
+		MachineReader: func() hostpressure.Machine { return machine },
+		ProcReader:    procReader, ReservePercent: 20, PressureWait: 5 * time.Minute}
+	var out, errBuf bytes.Buffer
+	if code := Status([]string{"status"}, cfg, &out, &errBuf); code != 0 {
+		t.Fatalf("status text code=%d err=%q", code, errBuf.String())
+	}
+	text := out.String()
+	if !strings.Contains(text, "1: needs 4.0 GB and 2.0 cores; 3.8 GB and 4.4 cores are free") {
+		t.Fatalf("status text=%q, want the check-3 blocked line", text)
+	}
+	if !strings.Contains(text, "now 12.0 GB available, 3.8 GB for a new job") {
+		t.Fatalf("status text=%q, want the check-3 capacity suffix", text)
+	}
+	out.Reset()
+	errBuf.Reset()
+	if code := Status([]string{"status", "--json"}, cfg, &out, &errBuf); code != 0 {
+		t.Fatalf("status --json code=%d err=%q", code, errBuf.String())
+	}
+	var doc struct {
+		Waiting []struct {
+			Label     string   `json:"label"`
+			BlockedBy []string `json:"blocked_by"`
+		} `json:"waiting"`
+		Capacity struct {
+			AvailableMemoryBytes *int64 `json:"available_memory_bytes"`
+			StartableMemoryBytes *int64 `json:"startable_memory_bytes"`
+		} `json:"capacity"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatalf("status --json %q: %v", out.String(), err)
+	}
+	if len(doc.Waiting) != 1 || len(doc.Waiting[0].BlockedBy) != 1 || doc.Waiting[0].BlockedBy[0] != reasons[0] {
+		t.Fatalf("json waiting=%+v, want blocked_by equal to the grant round reason %v", doc.Waiting, reasons)
+	}
+	if doc.Capacity.AvailableMemoryBytes == nil || *doc.Capacity.AvailableMemoryBytes != 12<<30 {
+		t.Fatalf("available=%v, want 12 GiB", doc.Capacity.AvailableMemoryBytes)
+	}
+	if doc.Capacity.StartableMemoryBytes == nil || *doc.Capacity.StartableMemoryBytes != 4080218932 {
+		t.Fatalf("startable=%v, want 4080218932", doc.Capacity.StartableMemoryBytes)
+	}
+}
+
+// E7: with no job running, status reports the available memory
+// and what stays after the reserve, without a reading.
+func TestStatusCheck3NoRunning(t *testing.T) {
+	qdir, _ := queueDir(t)
+	cfg := RunConfig{Dir: qdir, Slots: 0, Env: platform.EnvFromOS(),
+		MachineReader:  func() hostpressure.Machine { return fitMachine(16<<30, 16<<30, 8) },
+		ReservePercent: 20}
+	var out, errBuf bytes.Buffer
+	if code := Status([]string{"status", "--json"}, cfg, &out, &errBuf); code != 0 {
+		t.Fatalf("status --json code=%d err=%q", code, errBuf.String())
+	}
+	var doc struct {
+		Capacity struct {
+			AvailableMemoryBytes *int64 `json:"available_memory_bytes"`
+			StartableMemoryBytes *int64 `json:"startable_memory_bytes"`
+		} `json:"capacity"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Capacity.AvailableMemoryBytes == nil || *doc.Capacity.AvailableMemoryBytes != 16<<30 {
+		t.Fatalf("available=%v, want 16 GiB", doc.Capacity.AvailableMemoryBytes)
+	}
+	if doc.Capacity.StartableMemoryBytes == nil || *doc.Capacity.StartableMemoryBytes != 13743895348 {
+		t.Fatalf("startable=%v, want 13743895348", doc.Capacity.StartableMemoryBytes)
+	}
+}
+
+// E7: when the memory cannot be read, status says so and the
+// new fields are null.
+func TestStatusCheck3MemoryUnreadable(t *testing.T) {
+	qdir, _ := queueDir(t)
+	cfg := RunConfig{Dir: qdir, Slots: 1, Env: platform.EnvFromOS(),
+		MachineReader:  func() hostpressure.Machine { return hostpressure.Machine{Memory: "unknown"} },
+		ReservePercent: 20}
+	var out, errBuf bytes.Buffer
+	if code := Status([]string{"status"}, cfg, &out, &errBuf); code != 0 {
+		t.Fatalf("status text code=%d err=%q", code, errBuf.String())
+	}
+	if !strings.Contains(out.String(), "; available memory unknown") {
+		t.Fatalf("status text=%q, want available memory unknown", out.String())
+	}
+	out.Reset()
+	if code := Status([]string{"status", "--json"}, cfg, &out, &errBuf); code != 0 {
+		t.Fatalf("status --json code=%d err=%q", code, errBuf.String())
+	}
+	var doc struct {
+		Capacity struct {
+			AvailableMemoryBytes *int64 `json:"available_memory_bytes"`
+			StartableMemoryBytes *int64 `json:"startable_memory_bytes"`
+		} `json:"capacity"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Capacity.AvailableMemoryBytes != nil || doc.Capacity.StartableMemoryBytes != nil {
+		t.Fatalf("capacity=%+v, want null check-3 fields", doc.Capacity)
+	}
+}
+
+// E7: a failed process-table reading turns check 3 off in
+// status: the waiter is not held back by it, the capacity
+// says unknown, and the table is read once per status call.
+func TestStatusCheck3ReadingFails(t *testing.T) {
+	qdir, _ := queueDir(t)
+	machine := fitMachine(16<<30, 12<<30, 8)
+	reads := 0
+	procReader := func() ([]procInfo, error) {
+		reads++
+		return nil, errTestProcRead
+	}
+	o := Options{Dir: qdir, Slots: 0, Env: platform.EnvFromOS(),
+		MachineReader:  func() hostpressure.Machine { return machine },
+		ProcReader:     func() ([]procInfo, error) { return []procInfo{{PID: os.Getpid(), RSS: 1 << 30}}, nil },
+		ReservePercent: 20, PressureWait: 5 * time.Minute}
+	holder, err := EnqueueWith(o, PriorityNormal, "holder", "proj", EnqueueSpec{WeightMemoryBytes: 6 << 30, WeightCores: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	hold, ok, err := TryAcquire(o, holder)
+	if err != nil || !ok {
+		t.Fatalf("holder TryAcquire ok=%v err=%v", ok, err)
+	}
+	defer func() { _ = hold.Release() }()
+	time.Sleep(2 * time.Millisecond)
+	waiter, err := EnqueueWith(o, PriorityNormal, "candidate", "proj", EnqueueSpec{WeightMemoryBytes: 4 << 30, WeightCores: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = waiter.Remove() }()
+	cfg := RunConfig{Dir: qdir, Slots: 0, Env: platform.EnvFromOS(),
+		MachineReader: func() hostpressure.Machine { return machine },
+		ProcReader:    procReader, ReservePercent: 20, PressureWait: 5 * time.Minute}
+	var out, errBuf bytes.Buffer
+	if code := Status([]string{"status"}, cfg, &out, &errBuf); code != 0 {
+		t.Fatalf("status text code=%d err=%q", code, errBuf.String())
+	}
+	if strings.Contains(out.String(), "needs 4.0 GB") || !strings.Contains(out.String(), "; available memory unknown") {
+		t.Fatalf("status text=%q, want no check-3 reason and unknown capacity", out.String())
+	}
+	if reads != 1 {
+		t.Fatalf("process-table reads = %d, want exactly 1", reads)
+	}
+}
+
+func derefInt64(p *int64) int64 {
+	if p == nil {
+		return -1
+	}
+	return *p
+}
+
+// E7.1: a holder whose PID belongs to another process counts
+// as zero use; the same process (identity recorded) counts
+// its use.
+func TestStatusCheck3StrangerPID(t *testing.T) {
+	setup := func(t *testing.T, identity string, rss int64) RunConfig {
+		t.Helper()
+		qdir, _ := queueDir(t)
+		now := time.Now().UTC()
+		if err := writeHolderRecord(qdir, 0, Ticket{
+			Priority: PriorityNormal, Arrival: now.Add(-2 * time.Minute), PID: os.Getpid(),
+			Identity: identity, Label: "holder", Project: "proj",
+			WeightMemoryBytes: 6 << 30, WeightCores: 2,
+		}, now.Add(-time.Minute)); err != nil {
+			t.Fatal(err)
+		}
+		f, err := os.OpenFile(slotLockPath(qdir, 0), os.O_RDWR|os.O_CREATE|syscall.O_CLOEXEC, 0o600)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); _ = f.Close() })
+		writeTicketFile(t, qdir, Ticket{
+			Priority: PriorityNormal, Arrival: now.Add(-time.Minute), PID: os.Getpid(),
+			Label: "candidate", Project: "proj",
+			WeightMemoryBytes: 4 << 30, WeightCores: 2,
+		})
+		return RunConfig{Dir: qdir, Slots: 0, Env: platform.EnvFromOS(),
+			MachineReader: func() hostpressure.Machine { return fitMachine(16<<30, 12<<30, 8) },
+			ProcReader: func() ([]procInfo, error) {
+				return []procInfo{{PID: os.Getpid(), PPID: 1, PGID: os.Getpid(), RSS: rss}}, nil
+			},
+			ReservePercent: 20, PressureWait: 5 * time.Minute}
+	}
+	var out, errBuf bytes.Buffer
+	cfg := setup(t, "holder-start", 6<<30)
+	if code := Status([]string{"status", "--json"}, cfg, &out, &errBuf); code != 0 {
+		t.Fatalf("status --json code=%d err=%q", code, errBuf.String())
+	}
+	var doc struct {
+		Waiting []struct {
+			BlockedBy []string `json:"blocked_by"`
+		} `json:"waiting"`
+		Capacity struct {
+			StartableMemoryBytes *int64 `json:"startable_memory_bytes"`
+		} `json:"capacity"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Waiting) != 1 || len(doc.Waiting[0].BlockedBy) != 1 || doc.Waiting[0].BlockedBy[0] != "needs 4.0 GB and 2.0 cores; 2.8 GB and 4.4 cores are free" {
+		t.Fatalf("stranger waiting=%+v, want zero-use check-3 reason", doc.Waiting)
+	}
+	if doc.Capacity.StartableMemoryBytes == nil || *doc.Capacity.StartableMemoryBytes != 3006477108 {
+		t.Fatalf("stranger startable=%v, want 3006477108", derefInt64(doc.Capacity.StartableMemoryBytes))
+	}
+	// Same process: no recorded identity, the use counts and
+	// the growth is zero, so the candidate starts.
+	out.Reset()
+	cfg = setup(t, "", 6<<30)
+	if code := Status([]string{"status", "--json"}, cfg, &out, &errBuf); code != 0 {
+		t.Fatalf("status --json code=%d err=%q", code, errBuf.String())
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if len(doc.Waiting) != 1 || len(doc.Waiting[0].BlockedBy) != 0 {
+		t.Fatalf("same-process waiting=%+v, want no blocked_by", doc.Waiting)
+	}
+	if doc.Capacity.StartableMemoryBytes == nil || *doc.Capacity.StartableMemoryBytes != 9448928052 {
+		t.Fatalf("same-process startable=%v, want 9448928052", doc.Capacity.StartableMemoryBytes)
+	}
+}
+
+// E7.1: a holder of an older soho, with no weight fields,
+// counts as the default weight and its use counts.
+func TestStatusCheck3OldHolder(t *testing.T) {
+	qdir, _ := queueDir(t)
+	now := time.Now().UTC()
+	if err := writeHolderRecord(qdir, 0, Ticket{
+		Priority: PriorityNormal, Arrival: now.Add(-2 * time.Minute), PID: os.Getpid(),
+		Label: "old-holder", Project: "proj",
+	}, now.Add(-time.Minute)); err != nil {
+		t.Fatal(err)
+	}
+	f, err := os.OpenFile(slotLockPath(qdir, 0), os.O_RDWR|os.O_CREATE|syscall.O_CLOEXEC, 0o600)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := syscall.Flock(int(f.Fd()), syscall.LOCK_EX); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = syscall.Flock(int(f.Fd()), syscall.LOCK_UN); _ = f.Close() }()
+	cfg := RunConfig{Dir: qdir, Slots: 1, Env: platform.EnvFromOS(),
+		MachineReader: func() hostpressure.Machine { return fitMachine(16<<30, 12<<30, 8) },
+		ProcReader: func() ([]procInfo, error) {
+			return []procInfo{{PID: os.Getpid(), PPID: 1, PGID: os.Getpid(), RSS: 4 << 30}}, nil
+		},
+		ReservePercent: 20, PressureWait: 5 * time.Minute}
+	var out, errBuf bytes.Buffer
+	if code := Status([]string{"status", "--json"}, cfg, &out, &errBuf); code != 0 {
+		t.Fatalf("status --json code=%d err=%q", code, errBuf.String())
+	}
+	var doc struct {
+		Capacity struct {
+			AvailableMemoryBytes *int64 `json:"available_memory_bytes"`
+			StartableMemoryBytes *int64 `json:"startable_memory_bytes"`
+		} `json:"capacity"`
+	}
+	if err := json.Unmarshal(out.Bytes(), &doc); err != nil {
+		t.Fatal(err)
+	}
+	if doc.Capacity.AvailableMemoryBytes == nil || *doc.Capacity.AvailableMemoryBytes != 12<<30 {
+		t.Fatalf("available=%v, want 12 GiB", doc.Capacity.AvailableMemoryBytes)
+	}
+	// Growth is zero: the use of 4 GiB is the default weight.
+	if doc.Capacity.StartableMemoryBytes == nil || *doc.Capacity.StartableMemoryBytes != 9448928052 {
+		t.Fatalf("startable=%v, want 9448928052", doc.Capacity.StartableMemoryBytes)
 	}
 }
 

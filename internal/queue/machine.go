@@ -134,13 +134,15 @@ func mergeFitUnknown(state *MachineState, memUnknown, cpuUnknown bool) {
 }
 
 // runConfigMachineAndCapacity reads the machine once for a RunConfig
-// (status) and returns its evaluation and the fit capacity. Status
-// leaves check 3 out, so the capacity alone decides what is free.
-func runConfigMachineAndCapacity(c RunConfig) (MachineState, capacity) {
+// (status) and returns its evaluation, the fit capacity, the
+// available memory for check 3, and the resolved options (for the
+// process-table reader and liveness check 3 uses). Status now
+// applies check 3 too, with one reading only when a job runs.
+func runConfigMachineAndCapacity(c RunConfig) (MachineState, capacity, *int64, resolvedOptions) {
 	r, err := c.options().resolve()
 	if err != nil {
-		return MachineState{Memory: "unknown"}, capacity{}
+		return MachineState{Memory: "unknown"}, capacity{}, nil, resolvedOptions{}
 	}
 	m := r.readMachine()
-	return evaluateMachine(m, r.maxLoadPerCore, r.minMemoryPercent, r.pressureWait), capacityFromMachine(m, r.reservePercent)
+	return evaluateMachine(m, r.maxLoadPerCore, r.minMemoryPercent, r.pressureWait), capacityFromMachine(m, r.reservePercent), m.MemoryAvailableBytes, r
 }

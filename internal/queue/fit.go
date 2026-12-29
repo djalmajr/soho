@@ -7,6 +7,7 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/hostpressure"
+	"github.com/djalmajr/soho/internal/platform"
 )
 
 // Fit decides whether a waiting job may start beside the running
@@ -15,7 +16,8 @@ import (
 // memory available now, minus what the running jobs may still grow,
 // minus the job's own weight, stays above the reserve. The first
 // grantable job of a round is the only one that can pay for a
-// process-table reading; status never reads the table at all.
+// process-table reading; status pays for one reading too, only
+// when a job is running, and reuses the same check-3 code.
 
 // capacity is the usable part of the machine for grants: the total
 // minus the reserve, for memory and for cores. A dimension is
@@ -172,6 +174,29 @@ func checkSums(w Ticket, held []Holder, granted []Ticket, c capacity, now time.T
 	return true, ""
 }
 
+// growthForHeld is the growth the running jobs may still do: for
+// each holder, its weight minus what its processes use now, never
+// less than zero, summed saturating.
+func growthForHeld(held []Holder, uses map[int]int64, now time.Time) int64 {
+	var growth int64
+	for _, h := range held {
+		weight, _ := holderWeight(h, now)
+		if use := uses[h.Ticket.PID]; use < weight {
+			growth = addSaturating(growth, weight-use)
+		}
+	}
+	return growth
+}
+
+// subSaturating subtracts b from a, saturating at math.MinInt64
+// instead of wrapping.
+func subSaturating(a, b int64) int64 {
+	if a < math.MinInt64+b {
+		return math.MinInt64
+	}
+	return a - b
+}
+
 // checkGrowth decides check 3: the memory available now, minus
 // what the running jobs may still grow, minus the job's own weight,
 // stays above the reserve. A running job may still grow by its
@@ -185,25 +210,218 @@ func checkGrowth(w Ticket, held []Holder, uses map[int]int64, availableBytes *in
 		return true, ""
 	}
 	needMem, needCores := ticketWeight(w)
-	var growth int64
-	for _, h := range held {
-		weight, _ := holderWeight(h, now)
-		if use := uses[h.Ticket.PID]; use < weight {
-			growth = addSaturating(growth, weight-use)
-		}
-	}
-	remaining := *availableBytes - reserveBytes
+	growth := growthForHeld(held, uses, now)
+	remaining := subSaturating(*availableBytes, reserveBytes)
 	if addSaturating(growth, needMem) > remaining {
 		// The free memory of the reason is what stays after the
 		// reserve and the growth the running jobs may still do;
 		// the cores free are the capacity's, as in checks 1 and 2.
-		freeMem := *availableBytes - reserveBytes - growth
+		freeMem := subSaturating(subSaturating(*availableBytes, reserveBytes), growth)
 		if freeMem < 0 {
 			freeMem = 0
 		}
 		return false, fitReason(needMem, needCores, freeMem, freeCores, true, coresOK)
 	}
 	return true, ""
+}
+
+// check3State is the one lazy process-table reading behind check 3
+// for one grant round (tryAcquire) or one status. It is created
+// only when a job is running, the available memory was read and
+// the capacity knows its total, so check 3 can decide; with no
+// held job the check is off and no reading is paid. The first
+// need loads the table once, bounded, and every caller of the
+// round reuses the cached uses.
+type check3State struct {
+	held      []Holder
+	available *int64
+	cap       capacity
+	now       time.Time
+	read      procReader
+	liveness  func(pid int) (string, platform.ProcLiveness)
+	loaded    bool
+	failed    bool
+	usesMap   map[int]int64
+}
+
+func newCheck3State(held []Holder, available *int64, c capacity, now time.Time, read procReader, liveness func(pid int) (string, platform.ProcLiveness)) *check3State {
+	if len(held) == 0 || available == nil || !c.MemoryOK || read == nil {
+		return nil
+	}
+	return &check3State{held: held, available: available, cap: c, now: now, read: read, liveness: liveness}
+}
+
+func (s *check3State) ensure() {
+	if s == nil || s.loaded {
+		return
+	}
+	s.loaded = true
+	entries, err := readProcTableBounded(s.read, procTableBound)
+	if err != nil {
+		s.failed = true
+		return
+	}
+	uses := make(map[int]int64, len(s.held))
+	for _, h := range s.held {
+		if h.Ticket.PID <= 0 {
+			continue
+		}
+		identity, live := "", platform.ProcUnknown
+		if s.liveness != nil {
+			identity, live = s.liveness(h.Ticket.PID)
+		}
+		if live != platform.ProcRunning || (h.Ticket.Identity != "" && identity != h.Ticket.Identity) {
+			continue
+		}
+		uses[h.Ticket.PID] = subtreeRSS(entries, h.Ticket.PID)
+	}
+	s.usesMap = uses
+}
+
+// fit3 decides check 3 for w, with committedCores the cores the
+// capacity's free part already counts (held plus granted), for
+// the reason text. A failed reading turns the check off.
+func (s *check3State) fit3(w Ticket, committedCores float64) (bool, string) {
+	s.ensure()
+	if s.failed {
+		return true, ""
+	}
+	return checkGrowth(w, s.held, s.usesMap, s.available, s.cap.ReserveBytes, s.cap.Cores-committedCores, s.cap.CoresOK, s.now)
+}
+
+// uses returns the cached process-table uses, loading the table
+// once. The second result is false when the reading failed, so
+// callers leave the check-3 dimension out instead of trusting it.
+func (s *check3State) uses() (map[int]int64, bool) {
+	s.ensure()
+	if s.failed {
+		return nil, false
+	}
+	return s.usesMap, true
+}
+
+// startableValues returns the available memory and what stays for
+// a new job after the reserve and the growth the held jobs may
+// still do, never below zero. It is unknown when the reading
+// failed.
+func (s *check3State) startableValues() (available, startable *int64, ok bool) {
+	s.ensure()
+	if s.failed {
+		return nil, nil, false
+	}
+	avail := *s.available
+	start := subSaturating(subSaturating(avail, s.cap.ReserveBytes), growthForHeld(s.held, s.usesMap, s.now))
+	if start < 0 {
+		start = 0
+	}
+	return &avail, &start, true
+}
+
+// maxPassRunning bounds the pass rule: with more running jobs
+// than this, the 2^n subsets of the non-delay check would be
+// too many and nobody passes.
+const maxPassRunning = 12
+
+// passRunner is one running job for the non-delay check: its
+// weight and what its processes use now (zero for a job granted
+// in this round).
+type passRunner struct {
+	mem   int64
+	cores float64
+	use   int64
+}
+
+// doesNotDelay reports whether S may start in front of the aged
+// fit-blocker B without delaying B. H is the running set: the
+// held holders plus the jobs granted in this round. For every
+// subset K of H that B would fit beside, B must still fit beside
+// K plus S. With K empty B always fits (a job with nobody running
+// starts whatever its weight), but B beside S alone is judged by
+// all the checks, so a B above the capacity is delayed by any S.
+// A dimension that could not be read is left out. Memory really
+// available is judged through freeNow: the available memory
+// minus the reserve and the growth of the running jobs, rising
+// by max(weight, use) for each job of H not in K (its use frees
+// and its growth stops), and B beside K plus S needs
+// need(B)+need(S) <= freeNow(K). uses and available are only
+// consulted when check3Known; the caller loads them through the
+// round's check-3 state, so a failed reading leaves the
+// dimension out too.
+func doesNotDelay(b, s Ticket, held []Holder, granted []Ticket, c capacity, limit int, now time.Time, uses map[int]int64, available *int64, check3Known bool) bool {
+	if len(held)+len(granted) > maxPassRunning {
+		return false
+	}
+	runners := make([]passRunner, 0, len(held)+len(granted))
+	for _, h := range held {
+		m, co := holderWeight(h, now)
+		runners = append(runners, passRunner{mem: m, cores: co, use: uses[h.Ticket.PID]})
+	}
+	for _, g := range granted {
+		m, co := ticketWeight(g)
+		runners = append(runners, passRunner{mem: m, cores: co})
+	}
+	bMem, bCores := ticketWeight(b)
+	sMem, sCores := ticketWeight(s)
+	var freeNowH int64
+	if check3Known {
+		var growth int64
+		for _, r := range runners {
+			if r.use < r.mem {
+				growth = addSaturating(growth, r.mem-r.use)
+			}
+		}
+		freeNowH = subSaturating(subSaturating(*available, c.ReserveBytes), growth)
+	}
+	for mask := 0; mask < (1 << len(runners)); mask++ {
+		var sumMem int64
+		var sumCores float64
+		var freeNowK int64 = freeNowH
+		kLen := 0
+		for i, r := range runners {
+			if mask&(1<<i) != 0 {
+				kLen++
+				sumMem = addSaturating(sumMem, r.mem)
+				sumCores += r.cores
+			} else if check3Known {
+				freeNowK = addSaturating(freeNowK, maxInt64(r.mem, r.use))
+			}
+		}
+		if mask != 0 {
+			if c.MemoryOK && addSaturating(sumMem, bMem) > c.MemoryBytes {
+				continue
+			}
+			if c.CoresOK && sumCores+bCores > c.Cores {
+				continue
+			}
+			if limit > 0 && kLen+1 > limit {
+				continue
+			}
+			if check3Known && bMem > freeNowK {
+				continue
+			}
+		}
+		// B beside K plus S.
+		if c.MemoryOK && addSaturating(addSaturating(sumMem, bMem), sMem) > c.MemoryBytes {
+			return false
+		}
+		if c.CoresOK && sumCores+bCores+sCores > c.Cores {
+			return false
+		}
+		if limit > 0 && kLen+2 > limit {
+			return false
+		}
+		if check3Known && addSaturating(bMem, sMem) > freeNowK {
+			return false
+		}
+	}
+	return true
+}
+
+func maxInt64(a, b int64) int64 {
+	if a > b {
+		return a
+	}
+	return b
 }
 
 // subtreeRSS sums the resident memory of root and its descendants

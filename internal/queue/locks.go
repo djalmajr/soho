@@ -273,8 +273,10 @@ func holderLabel(h Holder) string {
 // grantContext carries what one grant round decides with: the
 // slot limit (0 = no limit), whether the scan found no free slot
 // descriptor, the capacity (nil when no dimension is known), the
-// start gap, the pressure maximum that bounds bypass, and the
-// check-3 decision (nil for status, which leaves check 3 out).
+// start gap, the pressure maximum that bounds bypass, the
+// check-3 decision (nil when check 3 cannot decide), and the
+// check-3 state behind it, which the non-delay pass for an aged
+// fit-blocker reuses for the uses of the running jobs.
 type grantContext struct {
 	now          time.Time
 	limit        int
@@ -283,6 +285,7 @@ type grantContext struct {
 	gap          time.Duration
 	pressureWait time.Duration
 	fit3         func(w Ticket, committedCores float64) (bool, string)
+	check3       *check3State
 }
 
 // evaluateGrant scans ordered waiters against the held holders,
@@ -296,8 +299,11 @@ type grantContext struct {
 // first grantable one are reported as waiting for the earlier
 // job. A waiter that does not fit lets later waiters that fit go
 // in front of it until it has waited the pressure maximum since
-// its arrival (0: nobody goes in front); from then on nobody
-// behind it starts. With the limit reached, the waiting line
+// its arrival (0: nobody goes in front). From then on a later
+// waiter starts only when it passes every check of its own and
+// does not delay the first such aged fit-blocker (doesNotDelay);
+// one that would delay it keeps the waiting-for-earlier-job
+// reason. With the limit reached, the waiting line
 // names the slot and the lock, repository or worktree that also
 // holds the job back.
 func evaluateGrant(ordered []Ticket, holders []Holder, ctx grantContext) (int, map[int][]string) {
@@ -357,9 +363,6 @@ func evaluateGrant(ordered []Ticket, holders []Holder, ctx grantContext) (int, m
 		if w.Alone && (heldCount > 0 || granted > 0) {
 			add(`waiting for alone job to have every slot free`)
 		}
-		if agedFitBlocker >= 0 {
-			add(`waiting for earlier job "` + sanitizeForLine(ordered[agedFitBlocker].Label) + `"`)
-		}
 		if slotBlocked := ctx.noFreeSlot || (ctx.limit > 0 && heldCount+granted >= ctx.limit); slotBlocked {
 			if heldCount > 0 {
 				h := heldHolders[0]
@@ -368,11 +371,21 @@ func evaluateGrant(ordered []Ticket, holders []Holder, ctx grantContext) (int, m
 				add(`waiting for a free slot`)
 			}
 		}
-		// A waiter already held back by a claim, the slot limit or
-		// an aged fit-blocker has not passed every other check: the
-		// fit checks do not run for it, and it is not a fit-only
-		// blocker.
+		// The aged fit-blocker reason is added last, apart from the
+		// other reasons: a waiter held back only by it still runs
+		// its own fit checks, so the non-delay pass can be judged
+		// on its own checks. A waiter held back by anything else
+		// keeps the aged reason too and runs no fit checks.
 		otherReasons := len(why) > 0
+		behindAged := agedFitBlocker >= 0
+		agedReason := ""
+		if behindAged {
+			agedReason = `waiting for earlier job "` + sanitizeForLine(ordered[agedFitBlocker].Label) + `"`
+			add(agedReason)
+		}
+		onlyAged := func() bool {
+			return len(why) == 0 || (behindAged && len(why) == 1 && why[0] == agedReason)
+		}
 		fitFailed := false
 		// Fit checks run only while a job is running or would be
 		// granted beside this one: with nobody running a job
@@ -387,13 +400,13 @@ func evaluateGrant(ordered []Ticket, holders []Holder, ctx grantContext) (int, m
 				fitFailed = true
 			}
 		}
-		if !otherReasons && len(why) == 0 && ctx.gap > 0 && heldCount > 0 {
+		if !otherReasons && onlyAged() && ctx.gap > 0 && heldCount > 0 {
 			if ok, reason := gapReason(heldHolders, now, ctx.gap); !ok {
 				add(reason)
 				otherReasons = true
 			}
 		}
-		if !otherReasons && len(why) == 0 && anyFitCheck && ctx.fit3 != nil {
+		if !otherReasons && onlyAged() && anyFitCheck && ctx.fit3 != nil {
 			committedCores := 0.0
 			for _, h := range heldHolders {
 				_, co := holderWeight(h, now)
@@ -409,6 +422,25 @@ func evaluateGrant(ordered []Ticket, holders []Holder, ctx grantContext) (int, m
 			}
 		}
 		grantable := len(why) == 0
+		if !grantable && behindAged && onlyAged() && ctx.pressureWait != 0 && ctx.cap != nil {
+			// Held back only by the aged fit-blocker, having
+			// passed every check of its own: it starts when it
+			// does not delay the blocker. The blocker stays
+			// protected on its own; a pass delays it by at most
+			// one start gap. With no maximum (0) nobody passes.
+			var uses map[int]int64
+			var available *int64
+			check3Known := false
+			if ctx.check3 != nil {
+				if u, ok := ctx.check3.uses(); ok {
+					uses, available, check3Known = u, ctx.check3.available, true
+				}
+			}
+			if doesNotDelay(ordered[agedFitBlocker], w, heldHolders, grantedTickets, *ctx.cap, ctx.limit, now, uses, available, check3Known) {
+				why = nil
+				grantable = true
+			}
+		}
 		if grantable {
 			granted++
 			grantedTickets = append(grantedTickets, w)
