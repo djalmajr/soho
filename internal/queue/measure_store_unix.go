@@ -26,7 +26,10 @@ import (
 // prune pass never opens or removes anything else.
 var weightRecordFileRe = regexp.MustCompile(`^[0-9a-f]{64}\.json$`)
 
-const weightLockWait = time.Second
+// weightLockWait is how long a write waits for the lock of its record. A
+// variable only for the tests.
+var weightLockWait = time.Second
+
 const weightRetentionAge = 90 * 24 * time.Hour
 const weightMaxRecords = 500
 

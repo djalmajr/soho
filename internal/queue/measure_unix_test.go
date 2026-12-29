@@ -32,8 +32,9 @@ func findWeightRow(t *testing.T, qdir, label string) weightSummary {
 	return weightSummary{}
 }
 
-// E1: a command that takes 200 MB in a grandchild for 5 seconds
-// records a peak between 200 MB and 400 MB.
+// E1: a command that takes 200 MB in a grandchild for 5 seconds records
+// what the grandchild took, and at most 200 MB more for its parent. The
+// grandchild says how much that is: the race detector adds its own memory.
 func TestMeasureGrandchildPeak(t *testing.T) {
 	qdir, _ := queueDir(t)
 	p := projectDir(t)
@@ -46,8 +47,16 @@ func TestMeasureGrandchildPeak(t *testing.T) {
 		t.Fatalf("Run = %d, want 0 (stderr=%q)", code, errBuf.String())
 	}
 	row := findWeightRow(t, qdir, "mem-job")
-	if row.PeakBytes < 200<<20 || row.PeakBytes >= 400<<20 {
-		t.Fatalf("peak=%d bytes, want between 200 MB and 400 MB", row.PeakBytes)
+	data, err := os.ReadFile(pidFile + ".rss")
+	if err != nil {
+		t.Fatal(err)
+	}
+	used, err := strconv.ParseInt(string(data), 10, 64)
+	if err != nil || used < 200<<20 {
+		t.Fatalf("the grandchild took %q bytes, want at least 200 MB (err=%v)", data, err)
+	}
+	if row.PeakBytes < used*9/10 || row.PeakBytes > used+200<<20 {
+		t.Fatalf("peak=%d bytes, want about the %d of the grandchild", row.PeakBytes, used)
 	}
 	if row.Runs != 1 {
 		t.Fatalf("runs=%d, want 1", row.Runs)
@@ -161,7 +170,7 @@ func TestMeasureStopPastMaxHoldWritesRecord(t *testing.T) {
 	opts := runTestConfig(qdir)
 	opts.Cwd = p
 	pidFile := filepath.Join(p, "stop.pid")
-	var out, errBuf bytes.Buffer
+	var out, errBuf syncBuffer
 	args := append([]string{"run", "--label", "stop-job", "--max-hold", "1s", "--stop", "--"}, payloadArgv("sleep", pidFile)...)
 	if code := Run(args, opts, &out, &errBuf); code != 124 {
 		t.Fatalf("Run --stop past max hold = %d, want 124 (stderr=%q)", code, errBuf.String())
@@ -194,11 +203,17 @@ func TestMeasureRecordLockDoesNotHoldSlot(t *testing.T) {
 	}
 	defer unlock()
 
+	oldWait := weightLockWait
+	weightLockWait = 30 * time.Second
+	t.Cleanup(func() { weightLockWait = oldWait })
+
+	ended := filepath.Join(p, "first.end")
 	firstDone := make(chan int, 1)
 	go func() {
 		var out, errBuf bytes.Buffer
-		firstDone <- Run(append([]string{"run", "--label", "first", "--"}, payloadArgv("exit", "0")...), opts, &out, &errBuf)
+		firstDone <- Run(append([]string{"run", "--label", "first", "--"}, payloadArgv("record-sleep", filepath.Join(p, "first.start"), ended, "0")...), opts, &out, &errBuf)
 	}()
+	waitFile(t, ended)
 	// A waiter starts while the first record still waits for its
 	// lock: the slot is free before the record is written.
 	secondDone := make(chan int, 1)
@@ -211,8 +226,13 @@ func TestMeasureRecordLockDoesNotHoldSlot(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("second run code=%d, want 0", code)
 		}
-	case <-time.After(900 * time.Millisecond):
+	case <-time.After(20 * time.Second):
 		t.Fatal("waiter did not start while the first record waited for the lock: the slot is held by the record")
+	}
+	select {
+	case code := <-firstDone:
+		t.Fatalf("first run ended with %d while its record was locked: the test proved nothing", code)
+	default:
 	}
 	unlock()
 	select {
@@ -220,7 +240,7 @@ func TestMeasureRecordLockDoesNotHoldSlot(t *testing.T) {
 		if code != 0 {
 			t.Fatalf("first run code=%d, want 0", code)
 		}
-	case <-time.After(2 * time.Second):
+	case <-time.After(20 * time.Second):
 		t.Fatal("first run did not finish after the waiter started")
 	}
 	deadline := time.Now().Add(2 * time.Second)

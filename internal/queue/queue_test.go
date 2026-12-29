@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/testutil/testenv"
 )
 
@@ -29,6 +31,11 @@ func TestMain(m *testing.M) {
 		os.Exit(helperMain(strings.TrimPrefix(os.Args[1], helperFlag), os.Args[2:]))
 	}
 	defaultNice = 0
+	// Under the race detector a program sleeps for 1 second as it exits: the
+	// helpers do not, so a command here ends when its work ends.
+	if err := os.Setenv("GORACE", fakecli.RaceOptions([]string{"GORACE=" + testenv.HostRaceOptions()})); err != nil {
+		panic(err)
+	}
 	os.Exit(m.Run())
 }
 
@@ -140,10 +147,22 @@ func helperMain(mode string, args []string) int {
 		code, _ := strconv.Atoi(args[0])
 		return code
 	case "mem-holder":
-		// pidFile: hold 200 MiB resident, publish the pid, sleep.
+		// pidFile: hold 200 MiB resident, publish in <pidFile>.rss how
+		// much this process takes with them, then the pid, and sleep.
 		blob := make([]byte, 200<<20)
 		for i := range blob {
 			blob[i] = byte(i)
+		}
+		var ru syscall.Rusage
+		if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+			return 1
+		}
+		used := int64(ru.Maxrss)
+		if runtime.GOOS != "darwin" {
+			used *= 1024
+		}
+		if err := writeMarker(args[0]+".rss", strconv.FormatInt(used, 10)); err != nil {
+			return 1
 		}
 		if err := writeMarker(args[0], strconv.Itoa(os.Getpid())); err != nil {
 			return 1
