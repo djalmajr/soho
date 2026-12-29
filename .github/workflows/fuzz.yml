@@ -13,7 +13,6 @@ on:
       - 'cmd/soho-fuzz/**'
       - 'go.mod'
       - 'go.sum'
-      - 'go.sum'
       - '.github/workflows/fuzz.yml'
   push:
     branches: [main]
@@ -21,7 +20,6 @@ on:
       - 'internal/**'
       - 'cmd/soho-fuzz/**'
       - 'go.mod'
-      - 'go.sum'
       - 'go.sum'
       - '.github/workflows/fuzz.yml'
   workflow_dispatch:

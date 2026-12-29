@@ -1520,3 +1520,36 @@ func TestReadIgnoresOpenAndCloseWithoutCommit(t *testing.T) {
 		}
 	}
 }
+
+// A large commit does not leave a large -wal behind: the first commit after
+// its checkpoint cuts the file to the limit, while the database stays open.
+func TestWALIsCutAfterLargeCommit(t *testing.T) {
+	const limit = 1 << 20
+	env := testEnv(t)
+	db := openEnv(t, env)
+	if v := pragmaValue(t, db.SQL(), "journal_size_limit"); v != strconv.Itoa(limit) {
+		t.Fatalf("journal_size_limit = %q, want %d", v, limit)
+	}
+	path, _ := Path(env)
+	walAfter := func(query string) int64 {
+		t.Helper()
+		if err := db.Tx(context.Background(), func(tx *sql.Tx) error {
+			_, err := tx.Exec(query)
+			return err
+		}); err != nil {
+			t.Fatal(err)
+		}
+		info, err := os.Stat(path + "-wal")
+		if err != nil {
+			t.Fatal(err)
+		}
+		return info.Size()
+	}
+	walAfter("CREATE TABLE rows (v BLOB)")
+	if size := walAfter("INSERT INTO rows VALUES (zeroblob(8388608))"); size <= limit {
+		t.Fatalf("-wal after the large commit = %d bytes, want more than %d for this test to prove anything", size, limit)
+	}
+	if size := walAfter("INSERT INTO rows VALUES (1)"); size > limit {
+		t.Fatalf("-wal after the next commit = %d bytes, want at most %d", size, limit)
+	}
+}

@@ -21,7 +21,6 @@ on:
       - 'skills/**'
       - 'go.mod'
       - 'go.sum'
-      - 'go.sum'
       - '.github/workflows/tear.yml'
   push:
     branches: [main]
@@ -31,7 +30,6 @@ on:
       - 'internal/**'
       - 'skills/**'
       - 'go.mod'
-      - 'go.sum'
       - 'go.sum'
       - '.github/workflows/tear.yml'
 
