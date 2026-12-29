@@ -261,10 +261,11 @@ func waitForSlot(ctx context.Context, opts queuepkg.Options, project string, pol
 			dir = d
 		}
 	}
-	weightMem, weightCores := queuepkg.WeightForCwd(dir, project, "gate", 0, 0)
+	weightMem, weightCores, memGuess, coresGuess := queuepkg.WeightForCwdWithGuesses(dir, project, "gate", 0, 0)
 	ticket, err := queuepkg.EnqueueWith(opts, queuepkg.PriorityNormal, "gate", project, queuepkg.EnqueueSpec{
 		Repo: repo, Worktree: worktree,
 		WeightMemoryBytes: weightMem, WeightCores: weightCores,
+		WeightMemoryGuess: memGuess, WeightCoresGuess: coresGuess,
 	})
 	if err != nil {
 		return nil, err

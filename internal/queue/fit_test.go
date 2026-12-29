@@ -949,7 +949,7 @@ func TestFitStatusNoLimit(t *testing.T) {
 	if strings.Contains(text, "SLOT ") || strings.Contains(text, "\nSLOT") {
 		t.Fatalf("text=%q, want no slot row with no limit and nobody running", text)
 	}
-	if !strings.Contains(text, "capacity: memory 12.8 GB of 16.0 GB, cores 6.4 of 8.0 (reserve 20%); free 12.8 GB, 6.4 cores; check 3 not applied") {
+	if !strings.Contains(text, "capacity: memory 12.8 GB of 16.0 GB, cores 6.4 of 8.0 (reserve 20%); free 12.8 GB, 6.4 cores; now 16.0 GB available, 12.8 GB for a new job") {
 		t.Fatalf("text=%q, want the capacity line", text)
 	}
 	if code := Status([]string{"status", "--json"}, cfg, &out, &errBuf); code != 0 {
@@ -1109,7 +1109,7 @@ func TestFitCapacityFloors(t *testing.T) {
 func TestFitCheckSumsSaturation(t *testing.T) {
 	c := capacityFromMachine(fitMachine(16<<30, 16<<30, 8), 0)
 	held := []Holder{{Slot: 0, Held: true, Ticket: Ticket{WeightMemoryBytes: 1 << 62, WeightCores: 1}}}
-	if ok, _ := checkSums(Ticket{WeightMemoryBytes: 1 << 62, WeightCores: 1}, held, nil, c); ok {
+	if ok, _ := checkSums(Ticket{WeightMemoryBytes: 1 << 62, WeightCores: 1}, held, nil, c, time.Now()); ok {
 		t.Fatal("checkSums with a saturated sum = ok, want blocked")
 	}
 }

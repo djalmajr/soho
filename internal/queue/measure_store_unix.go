@@ -292,7 +292,17 @@ func readWeightRecord(dir, repo, label string) *weightRecord {
 // its (repository path, label) record in dir and the caller's
 // declaration. An unreadable record counts as no record.
 func WeightFor(dir, repoPath, label string, declaredMemory int64, declaredCores float64) (int64, float64) {
-	return Weight(readWeightRecord(dir, repoPath, label), declaredMemory, declaredCores)
+	mem, cores, _, _ := WeightForWithGuesses(dir, repoPath, label, declaredMemory, declaredCores)
+	return mem, cores
+}
+
+// WeightForWithGuesses is WeightFor plus, per dimension, whether
+// the weight is a guess.
+func WeightForWithGuesses(dir, repoPath, label string, declaredMemory int64, declaredCores float64) (int64, float64, bool, bool) {
+	rec := readWeightRecord(dir, repoPath, label)
+	mem, cores := Weight(rec, declaredMemory, declaredCores)
+	memGuess, coresGuess := guessFromRecord(rec, declaredMemory, declaredCores)
+	return mem, cores, memGuess, coresGuess
 }
 
 // WeightForCwd is the weight of one job entering the line from
@@ -300,7 +310,14 @@ func WeightFor(dir, repoPath, label string, declaredMemory int64, declaredCores 
 // the caller's declaration, the same path `soho queue run` uses.
 // An unreadable record counts as no record.
 func WeightForCwd(dir, cwd, label string, declaredMemory int64, declaredCores float64) (int64, float64) {
-	return WeightFor(dir, resolveRepoPath(cwd), label, declaredMemory, declaredCores)
+	mem, cores, _, _ := WeightForCwdWithGuesses(dir, cwd, label, declaredMemory, declaredCores)
+	return mem, cores
+}
+
+// WeightForCwdWithGuesses is WeightForCwd plus, per dimension,
+// whether the weight is a guess.
+func WeightForCwdWithGuesses(dir, cwd, label string, declaredMemory int64, declaredCores float64) (int64, float64, bool, bool) {
+	return WeightForWithGuesses(dir, resolveRepoPath(cwd), label, declaredMemory, declaredCores)
 }
 
 // entryStats reads the one (repository, label) record of a job
@@ -309,13 +326,21 @@ func WeightForCwd(dir, cwd, label string, declaredMemory int64, declaredCores fl
 // An unreadable record counts as no record. A --memory-max limit
 // follows WeightWithLimit, the one rule for it.
 func entryStats(dir, cwd, label string, declaredMemory int64, declaredCores float64, declaredShort bool, limit int64) (weightMemory int64, weightCores float64, short bool, usual int64) {
+	weightMemory, weightCores, short, usual, _, _ = entryStatsWithGuesses(dir, cwd, label, declaredMemory, declaredCores, declaredShort, limit)
+	return weightMemory, weightCores, short, usual
+}
+
+// entryStatsWithGuesses is entryStats plus, per dimension, whether
+// the weight is a guess, decided from the same single record read.
+func entryStatsWithGuesses(dir, cwd, label string, declaredMemory int64, declaredCores float64, declaredShort bool, limit int64) (weightMemory int64, weightCores float64, short bool, usual int64, memoryGuess, coresGuess bool) {
 	rec := readWeightRecord(dir, resolveRepoPath(cwd), label)
 	weightMemory, weightCores = WeightWithLimit(rec, declaredMemory, declaredCores, limit)
 	short = shortFromRecord(rec, declaredShort)
 	if u, ok := usualWallMsFromRecord(rec); ok {
 		usual = u
 	}
-	return weightMemory, weightCores, short, usual
+	memoryGuess, coresGuess = guessFromRecord(rec, declaredMemory, declaredCores)
+	return weightMemory, weightCores, short, usual, memoryGuess, coresGuess
 }
 
 // resolveRepoPath is the key of a record: the resolved path of the
