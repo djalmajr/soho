@@ -10,6 +10,7 @@ import (
 	"io"
 	"os"
 	"path/filepath"
+	"sort"
 	"strconv"
 	"strings"
 	"syscall"
@@ -168,10 +169,23 @@ func (r resolvedOptions) cleanupStaleTemps() {
 }
 
 // Enqueue writes a waiting ticket for the current process and returns it.
+// It enqueues with no locks, no alone or parallel choice and no known
+// repository or worktree.
 func Enqueue(o Options, p Priority, label, project string) (*Ticket, error) {
+	return EnqueueWith(o, p, label, project, EnqueueSpec{})
+}
+
+// EnqueueWith writes a waiting ticket carrying the conflict identity
+// in spec (locks are validated and deduplicated).
+func EnqueueWith(o Options, p Priority, label, project string, spec EnqueueSpec) (*Ticket, error) {
 	if p < PriorityRelease || p > PriorityNormal {
 		return nil, fmt.Errorf("queue: invalid priority %d: must be one of release, e2e, normal", int(p))
 	}
+	locks, problem := NormalizeLocks(spec.Locks)
+	if problem != "" {
+		return nil, fmt.Errorf("queue: %s", problem)
+	}
+	spec.Locks = locks
 	r, err := o.resolve()
 	if err != nil {
 		return nil, err
@@ -191,14 +205,23 @@ func Enqueue(o Options, p Priority, label, project string) (*Ticket, error) {
 		name := ticketName(p, arrival, pid)
 		final := filepath.Join(waitingDir(r.dir), name)
 		t := Ticket{
-			Name:     name,
-			Priority: p,
-			Arrival:  arrival,
-			PID:      pid,
-			Identity: identity,
-			Label:    label,
-			Project:  project,
-			dir:      r.dir,
+			Name:              name,
+			Priority:          p,
+			Arrival:           arrival,
+			PID:               pid,
+			Identity:          identity,
+			Label:             label,
+			Project:           project,
+			Locks:             append([]string(nil), spec.Locks...),
+			Alone:             spec.Alone,
+			Parallel:          spec.Parallel,
+			Repo:              spec.Repo,
+			Worktree:          spec.Worktree,
+			MemoryBytes:       spec.MemoryBytes,
+			Cores:             spec.Cores,
+			WeightMemoryBytes: spec.WeightMemoryBytes,
+			WeightCores:       spec.WeightCores,
+			dir:               r.dir,
 		}
 		data, err := json.Marshal(ticketFromTicket(t))
 		if err != nil {
@@ -361,6 +384,64 @@ func parseTicketName(name string) (Priority, int64, int, bool) {
 		return 0, 0, 0, false
 	}
 	return Priority(prio), ns, pid, true
+}
+
+// slotNumbers lists the slot numbers that have a `<n>.lock` file in
+// slotsDir, in ascending order. It is the filesystem-driven bound
+// for retired slots: a slot whose number is at or above the
+// configured queue_slots still counts while its lock is held.
+func slotNumbers(dir string) []int {
+	entries, err := os.ReadDir(slotsDir(dir))
+	if err != nil {
+		return nil
+	}
+	var out []int
+	seen := map[int]bool{}
+	for _, e := range entries {
+		if e.IsDir() {
+			continue
+		}
+		name := e.Name()
+		if !strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSuffix(name, ".lock"))
+		if err != nil || n < 0 || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
+}
+
+// lockNumbers lists the numbers of every `<n>.lock` entry in
+// slotsDir, in ascending order, whatever the entry's type: a
+// folder or a link with the name of a slot is still a busy slot
+// for the no-limit scan. It is the bound of that scan: the lowest
+// number without an entry is free by construction.
+func lockNumbers(dir string) []int {
+	entries, err := os.ReadDir(slotsDir(dir))
+	if err != nil {
+		return nil
+	}
+	var out []int
+	seen := map[int]bool{}
+	for _, e := range entries {
+		name := e.Name()
+		if !strings.HasSuffix(name, ".lock") {
+			continue
+		}
+		n, err := strconv.Atoi(strings.TrimSuffix(name, ".lock"))
+		if err != nil || n < 0 || seen[n] {
+			continue
+		}
+		seen[n] = true
+		out = append(out, n)
+	}
+	sort.Ints(out)
+	return out
 }
 
 // scanWaiting reads matching ticket files in waiting/, ignoring foreign,
@@ -547,17 +628,7 @@ func writeHolderRecord(dir string, slot int, t Ticket, since time.Time) error {
 }
 
 func writeHolderRecordMaxHold(dir string, slot int, t Ticket, since time.Time, maxHold time.Duration) error {
-	var maxHoldSeconds int64
-	if maxHold > 0 {
-		maxHoldSeconds = int64(maxHold / time.Second)
-	}
-	rec := holderJSON{
-		ticketJSON:     ticketFromTicket(t),
-		SinceNS:        since.UTC().UnixNano(),
-		SinceRFC:       since.UTC().Format(time.RFC3339Nano),
-		MaxHoldSeconds: maxHoldSeconds,
-	}
-	data, err := json.Marshal(rec)
+	data, err := json.Marshal(holderRecordJSON(t, since, maxHold))
 	if err != nil {
 		return err
 	}
@@ -599,6 +670,82 @@ func readHolderRecordFull(dir string, slot int) (Ticket, time.Time, time.Duratio
 	return t, since, maxHold
 }
 
+// writeSlotMeta writes the holder record JSON into the slot's lock
+// file itself, through the locked descriptor. The lock file is the
+// proof of a holder, so the names, alone/parallel choices and
+// repository/worktree of a held slot live there too: a supervisor
+// that exits normally removes the holder record but a descendant
+// still holding the descriptor keeps the slot, and the slot's names
+// must stay visible until the last holder dies. Release never clears
+// the lock file, and a free slot's stale contents are ignored.
+func writeSlotMeta(f *os.File, rec holderJSON) error {
+	data, err := json.Marshal(rec)
+	if err != nil {
+		return err
+	}
+	if _, err := f.Seek(0, io.SeekStart); err != nil {
+		return err
+	}
+	if err := f.Truncate(0); err != nil {
+		return err
+	}
+	_, err = f.Write(data)
+	return err
+}
+
+func readSlotMeta(dir string, slot int) (Ticket, time.Time, time.Duration, bool) {
+	path := slotLockPath(dir, slot)
+	info, err := os.Lstat(path)
+	if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return Ticket{}, time.Time{}, 0, false
+	}
+	data, err := readRegularFile(path, info)
+	if err != nil || len(data) == 0 {
+		return Ticket{}, time.Time{}, 0, false
+	}
+	var rec holderJSON
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return Ticket{}, time.Time{}, 0, false
+	}
+	name := ticketName(rec.Priority, time.Unix(0, rec.ArrivalNS).UTC(), rec.PID)
+	t := rec.ticketJSON.toTicket(name, dir)
+	var since time.Time
+	if rec.SinceNS != 0 {
+		since = time.Unix(0, rec.SinceNS).UTC()
+	} else if rec.SinceRFC != "" {
+		since, _ = time.Parse(time.RFC3339Nano, rec.SinceRFC)
+		since = since.UTC()
+	}
+	var maxHold time.Duration
+	if rec.MaxHoldSeconds > 0 {
+		maxHold = time.Duration(rec.MaxHoldSeconds) * time.Second
+	}
+	return t, since, maxHold, true
+}
+
+// holderInfo reads a slot's holder record, falling back to the slot
+// lock file's own contents only when the slot is held and the record
+// is absent (a descendant kept the slot after the supervisor removed
+// the record on release). A present but unreadable record keeps the
+// historical zero-Ticket view, and a free slot's stale contents are
+// never surfaced as a holder identity.
+func holderInfo(dir string, slot int, held bool) (Ticket, time.Time, time.Duration) {
+	t, since, maxHold := readHolderRecordFull(dir, slot)
+	if !t.Arrival.IsZero() {
+		// A readable record (even an old one without the new
+		// fields) is authoritative.
+		return t, since, maxHold
+	}
+	if held {
+		if _, err := os.Lstat(slotRecordPath(dir, slot)); errors.Is(err, os.ErrNotExist) {
+			if mt, ms, mh, ok := readSlotMeta(dir, slot); ok {
+				return mt, ms, mh
+			}
+		}
+	}
+	return t, since, maxHold
+}
+
 func matchTicket(w Ticket, t *Ticket) bool {
 	if t == nil {
 		return false
@@ -612,40 +759,43 @@ func matchTicket(w Ticket, t *Ticket) bool {
 // TryAcquire tries to take a slot for t under the scan lock. On a busy scan
 // lock it returns (nil, false, nil).
 func TryAcquire(o Options, t *Ticket) (*Hold, bool, error) {
-	hold, ok, err, _, _, _ := tryAcquire(o, t, 0)
+	hold, ok, err, _, _, _, _, _ := tryAcquire(o, t, 0)
 	return hold, ok, err
 }
 
 // tryAcquire is TryAcquire with the accumulated machine-refused wait
 // (machineWaited) so a waiter that has spent its maximum starts anyway.
-// It also returns the machine evaluation, whether the refusal was the
-// head's machine refusal (only the head counts time), and the rank, for
-// Acquire's accumulation and waiting line.
-func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool, error, MachineState, bool, int) {
+// It also returns the machine evaluation, whether the machine refused
+// the first grantable waiter (only that waiter counts time toward the
+// maximum), the rank, whether this ticket was the first grantable
+// waiter, and the waiting-for reasons of this ticket when the grant
+// decision held it back (nil when the decision was the machine's or
+// the scan lock was busy), for Acquire's accumulation and waiting line.
+func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool, error, MachineState, bool, int, bool, []string) {
 	if t == nil {
-		return nil, false, fmt.Errorf("queue: nil ticket"), MachineState{Memory: "unknown"}, false, -1
+		return nil, false, fmt.Errorf("queue: nil ticket"), MachineState{Memory: "unknown"}, false, -1, false, nil
 	}
 	rank := -1
 	r, err := o.resolve()
 	if err != nil {
-		return nil, false, err, MachineState{Memory: "unknown"}, false, rank
+		return nil, false, err, MachineState{Memory: "unknown"}, false, rank, false, nil
 	}
 	if err := r.ensure(); err != nil {
-		return nil, false, err, MachineState{Memory: "unknown"}, false, rank
+		return nil, false, err, MachineState{Memory: "unknown"}, false, rank, false, nil
 	}
 	unlock, err := core.TryLockPath(scanLockPath(r.dir))
 	if err != nil {
 		if errors.Is(err, core.ErrWorkerLifecycleBusy) {
-			return nil, false, nil, MachineState{Memory: "unknown"}, false, rank
+			return nil, false, nil, MachineState{Memory: "unknown"}, false, rank, false, nil
 		}
-		return nil, false, err, MachineState{Memory: "unknown"}, false, rank
+		return nil, false, err, MachineState{Memory: "unknown"}, false, rank, false, nil
 	}
 	defer unlock()
 
 	r.cleanupStaleTemps()
 	waiters, err := r.scanWaiting(true)
 	if err != nil {
-		return nil, false, err, MachineState{Memory: "unknown"}, false, rank
+		return nil, false, err, MachineState{Memory: "unknown"}, false, rank, false, nil
 	}
 	ordered := Order(waiters, r.now(), r.aging)
 	var mine Ticket
@@ -657,54 +807,197 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 		}
 	}
 	if rank < 0 {
-		return nil, false, fmt.Errorf("queue: ticket %s is not waiting", t.Name), MachineState{Memory: "unknown"}, false, rank
+		return nil, false, fmt.Errorf("queue: ticket %s is not waiting", t.Name), MachineState{Memory: "unknown"}, false, rank, false, nil
 	}
-	// Rank counts free slots, not configured slots: try every slot lock
-	// non-blocking and keep the descriptors got, so a waiter of rank k is
-	// granted only when more than k slots are free. Holding every free
-	// slot's lock for the decision keeps it atomic under the scan lock.
+	// Try the slot locks non-blocking and keep the descriptors got,
+	// so the grant decision (locks, alone, repository, worktree,
+	// fit) is atomic under the scan lock; busy slots contribute
+	// their holder identity from the record or the lock file.
+	// With a limit, the numbers 0 to limit-1 are probed and a held
+	// retired slot above the limit still counts as busy. With no
+	// limit, every existing slot file is probed and the job takes
+	// the lowest free one, opening the first gap when every
+	// existing number is busy.
 	var free []freeSlot
-	for n := 0; n < r.slots; n++ {
-		f, ok, err := trySlotLock(r.dir, n)
-		if err != nil {
-			closeFreeSlots(free)
-			return nil, false, err, MachineState{Memory: "unknown"}, false, rank
+	var busy []Holder
+	if r.slots > 0 {
+		for n := 0; n < r.slots; n++ {
+			f, ok, err := trySlotLock(r.dir, n)
+			if err != nil {
+				closeFreeSlots(free)
+				return nil, false, err, MachineState{Memory: "unknown"}, false, rank, false, nil
+			}
+			if ok {
+				free = append(free, freeSlot{slot: n, file: f})
+			} else {
+				ht, hs, hm := holderInfo(r.dir, n, true)
+				busy = append(busy, Holder{Slot: n, Ticket: ht, Since: hs, MaxHold: hm, Held: true})
+			}
 		}
-		if ok {
-			free = append(free, freeSlot{slot: n, file: f})
+		// Retired slots (number at or above the configured count,
+		// left by a lowered queue_slots) are never granted, but a
+		// held one still counts as busy with all its names.
+		for _, n := range slotNumbers(r.dir) {
+			if n < r.slots {
+				continue
+			}
+			if probeSlotHeld(r.dir, n) {
+				ht, hs, hm := holderInfo(r.dir, n, true)
+				busy = append(busy, Holder{Slot: n, Ticket: ht, Since: hs, MaxHold: hm, Held: true})
+			}
+		}
+	} else {
+		nums := lockNumbers(r.dir)
+		seen := map[int]bool{}
+		for _, n := range nums {
+			if seen[n] {
+				continue
+			}
+			seen[n] = true
+			// A folder or a link with the name of a slot is not
+			// a running job: it is skipped, never counted as a
+			// holder of the default weight. With a limit, the
+			// slice-1 rule stays: a hostile path counts as busy.
+			if isHostileSlotPath(slotLockPath(r.dir, n)) {
+				continue
+			}
+			f, ok, err := trySlotLock(r.dir, n)
+			if err != nil {
+				closeFreeSlots(free)
+				return nil, false, err, MachineState{Memory: "unknown"}, false, rank, false, nil
+			}
+			if ok {
+				if len(free) == 0 {
+					free = append(free, freeSlot{slot: n, file: f})
+				} else {
+					_ = f.Close()
+				}
+			} else {
+				ht, hs, hm := holderInfo(r.dir, n, true)
+				busy = append(busy, Holder{Slot: n, Ticket: ht, Since: hs, MaxHold: hm, Held: true})
+			}
+		}
+		if len(free) == 0 {
+			n := 0
+			for seen[n] {
+				n++
+			}
+			f, ok, err := trySlotLock(r.dir, n)
+			if err != nil {
+				closeFreeSlots(free)
+				return nil, false, err, MachineState{Memory: "unknown"}, false, rank, false, nil
+			}
+			if ok {
+				free = append(free, freeSlot{slot: n, file: f})
+			}
 		}
 	}
-	if rank >= len(free) {
+	// One machine reading per round, when the machine check is on
+	// or a job runs (fit needs the totals): the capacity and the
+	// available memory for check 3 come from it too.
+	var machine MachineState
+	var cap *capacity
+	var fit3 func(w Ticket, committedCores float64) (bool, string)
+	if r.machineEnabled() || len(busy) > 0 {
+		m := r.readMachine()
+		if r.machineEnabled() {
+			machine = evaluateMachine(m, r.maxLoadPerCore, r.minMemoryPercent, r.pressureWait)
+		} else {
+			machine = evaluateMachine(m, r.maxLoadPerCore, r.minMemoryPercent, 0)
+		}
+		c := capacityFromMachine(m, r.reservePercent)
+		cap = &c
+		if len(busy) > 0 {
+			mergeFitUnknown(&machine, !c.MemoryOK || m.MemoryAvailableBytes == nil, !c.CoresOK)
+			// Without the total there is no reserve to keep, so the
+			// check of the available memory is off too.
+			if m.MemoryAvailableBytes != nil && c.MemoryOK {
+				available := m.MemoryAvailableBytes
+				var readingLoaded bool
+				var reading []procInfo
+				var readingFailed bool
+				fit3 = func(w Ticket, committedCores float64) (bool, string) {
+					if !readingLoaded {
+						readingLoaded = true
+						entries, err := readProcTableBounded(r.procReader, procTableBound)
+						if err != nil {
+							readingFailed = true
+						} else {
+							reading = entries
+						}
+					}
+					if readingFailed {
+						return true, ""
+					}
+					// A holder's use counts only when the
+					// process with its PID is the one its
+					// ticket recorded: the start identity
+					// from liveness must be the ticket's
+					// Identity. A stranger with the PID, or
+					// a PID that is gone, counts as zero.
+					uses := make(map[int]int64, len(busy))
+					for _, h := range busy {
+						if h.Ticket.PID <= 0 {
+							continue
+						}
+						identity, live := r.liveness(h.Ticket.PID)
+						if live != platform.ProcRunning || (h.Ticket.Identity != "" && identity != h.Ticket.Identity) {
+							continue
+						}
+						uses[h.Ticket.PID] = subtreeRSS(reading, h.Ticket.PID)
+					}
+					return checkGrowth(w, busy, uses, available, c.ReserveBytes, c.Cores-committedCores, c.CoresOK)
+				}
+			}
+		}
+	}
+	ctx := grantContext{
+		now:          r.now(),
+		limit:        r.slots,
+		noFreeSlot:   len(free) == 0,
+		cap:          cap,
+		gap:          r.startGap,
+		pressureWait: r.pressureWait,
+		fit3:         fit3,
+	}
+	firstGrantable, reasons := evaluateGrant(ordered, busy, ctx)
+	if rank != firstGrantable {
+		// Blocked by a holder, an earlier claim, or an earlier
+		// grantable waiter: this ticket is not first to start.
+		// A held machine is the reason only of the first job that
+		// could start; the others get their own reasons, so the
+		// machine state reaches them without its hold.
+		if machine.Held {
+			machine.Held, machine.Kind, machine.Reason = false, "", ""
+		}
 		closeFreeSlots(free)
-		return nil, false, nil, MachineState{Memory: "unknown"}, false, rank
+		return nil, false, nil, machine, false, rank, false, reasons[rank]
 	}
 	// The machine check is one more condition of the grant: it runs
-	// only for a waiter that would get a slot now, under the same
-	// scan lock, before the holder record is written. A refused
-	// waiter keeps its ticket and its place.
-	var machine MachineState
-	if r.machineEnabled() {
-		machine = evaluateMachine(r.readMachine(), r.maxLoadPerCore, r.minMemoryPercent, r.pressureWait)
-		if machine.Held {
-			// Only the head counts time and starts anyway: a
-			// non-head ticket never passes an earlier-ranked
-			// waiter, however long it has waited, and its
-			// refusal is not a machine refusal for the clock.
-			if rank > 0 {
-				closeFreeSlots(free)
-				return nil, false, nil, machine, false, rank
-			}
-			if machineWaited < r.pressureWait {
-				closeFreeSlots(free)
-				return nil, false, nil, machine, true, rank
-			}
-		}
+	// only for the first grantable waiter, under the same scan
+	// lock, before the holder record is written. After the maximum
+	// the first in line starts anyway only when no job is running:
+	// while one runs, its end is what frees the machine.
+	if r.machineEnabled() && machine.Held && (machineWaited < r.pressureWait || len(busy) > 0) {
+		closeFreeSlots(free)
+		return nil, false, nil, machine, true, rank, true, nil
+	}
+	if len(free) == 0 {
+		// No free slot descriptor: evaluateGrant would have held
+		// every waiter back, so this is unreachable; guard anyway.
+		closeFreeSlots(free)
+		return nil, false, nil, machine, false, rank, false, reasons[rank]
 	}
 	chosen := free[0]
 	since := r.now().UTC()
+	rec := holderRecordJSON(mine, since, r.maxHold)
+	if err := writeSlotMeta(chosen.file, rec); err != nil {
+		closeFreeSlots(free)
+		return nil, false, err, machine, false, rank, true, nil
+	}
 	if err := writeHolderRecordMaxHold(r.dir, chosen.slot, mine, since, r.maxHold); err != nil {
 		closeFreeSlots(free)
-		return nil, false, err, machine, false, rank
+		return nil, false, err, machine, false, rank, true, nil
 	}
 	// The ticket is consumed by the acquisition.
 	_ = os.Remove(filepath.Join(waitingDir(r.dir), mine.Name))
@@ -717,7 +1010,20 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 		hold.MachineExceeded = true
 		hold.MachineWaited = machineWaited
 	}
-	return hold, true, nil, machine, false, rank
+	return hold, true, nil, machine, false, rank, true, nil
+}
+
+func holderRecordJSON(t Ticket, since time.Time, maxHold time.Duration) holderJSON {
+	var maxHoldSeconds int64
+	if maxHold > 0 {
+		maxHoldSeconds = int64(maxHold / time.Second)
+	}
+	return holderJSON{
+		ticketJSON:     ticketFromTicket(t),
+		SinceNS:        since.UTC().UnixNano(),
+		SinceRFC:       since.UTC().Format(time.RFC3339Nano),
+		MaxHoldSeconds: maxHoldSeconds,
+	}
 }
 
 // machineClock is the clock for machine-wait intervals; tests replace
@@ -731,15 +1037,17 @@ type machineWait struct {
 	since time.Time // start of the current refused interval; zero for none
 }
 
-// observe takes the result of one round. A ticket behind another one starts
-// again from zero. A round with no rank (the scan lock was busy) says
-// nothing, so it changes nothing: under contention the head would otherwise
-// never reach its maximum.
-func (w *machineWait) observe(rank int, held bool, now time.Time, poll time.Duration) {
-	switch {
-	case rank < 0:
+// observe takes the result of one round. Only the first grantable
+// waiter counts machine-refused time; a ticket that is not first
+// grantable starts again from zero. A round with no rank (the scan
+// lock was busy) says nothing, so it changes nothing: under
+// contention the first grantable waiter would otherwise never
+// reach its maximum.
+func (w *machineWait) observe(firstGrantable bool, rank int, held bool, now time.Time, poll time.Duration) {
+	if rank < 0 {
 		return
-	case rank > 0:
+	}
+	if !firstGrantable {
 		*w = machineWait{}
 		return
 	}
@@ -781,7 +1089,7 @@ func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWa
 	var waited machineWait
 	warnedUnknown := false
 	for {
-		hold, ok, err, machine, machineHeld, rank := tryAcquire(o, t, waited.total)
+		hold, ok, err, machine, machineHeld, rank, firstGrantable, blockedBy := tryAcquire(o, t, waited.total)
 		if err != nil {
 			if t != nil {
 				_ = t.Remove()
@@ -798,10 +1106,16 @@ func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWa
 			}
 			return hold, nil
 		}
-		waited.observe(rank, machineHeld, machineClock(), poll)
+		waited.observe(firstGrantable, rank, machineHeld, machineClock(), poll)
 		if onWait != nil {
 			if pos, err := currentPosition(o, t); err == nil {
 				pos.Machine = machine
+				// The round's own grant decision already computed
+				// this ticket's reasons (fit included); the
+				// read-only re-scan leaves check 3 out.
+				if blockedBy != nil {
+					pos.BlockedBy = blockedBy
+				}
 				onWait(pos)
 			}
 		}
@@ -837,7 +1151,29 @@ func currentPosition(o Options, t *Ticket) (Position, error) {
 			}
 		}
 	}
-	return Position{Rank: rank, Waiting: len(ordered), Holders: snap.Holders}, nil
+	// The waiting line re-evaluates with the machine reading of the
+	// round (capacity and gap) but leaves check 3 out: the round
+	// already read the process table for it, and tryAcquire's own
+	// reasons reach onWait through Acquire.
+	var cap *capacity
+	if len(holdersHeld(snap.Holders)) > 0 {
+		m := r.readMachine()
+		c := capacityFromMachine(m, r.reservePercent)
+		cap = &c
+	}
+	_, blocked := evaluateGrant(ordered, snap.Holders, grantContext{
+		now:          r.now(),
+		limit:        r.slots,
+		noFreeSlot:   r.slots > 0 && freeHolders(snap.Holders) == 0,
+		cap:          cap,
+		gap:          r.startGap,
+		pressureWait: r.pressureWait,
+	})
+	pos := Position{Rank: rank, Waiting: len(ordered), Holders: snap.Holders}
+	if rank >= 0 && rank < len(ordered) {
+		pos.BlockedBy = blocked[rank]
+	}
+	return pos, nil
 }
 
 // Read snapshots holders and waiters under the scan lock, dropping dead
@@ -865,9 +1201,18 @@ func Read(o Options) (Snapshot, error) {
 
 	holders := make([]Holder, 0, r.slots)
 	for n := 0; n < r.slots; n++ {
-		ticket, since, maxHold := readHolderRecordFull(r.dir, n)
 		held := probeSlotHeld(r.dir, n)
+		ticket, since, maxHold := holderInfo(r.dir, n, held)
 		holders = append(holders, Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: held})
+	}
+	for _, n := range slotNumbers(r.dir) {
+		if n < r.slots {
+			continue
+		}
+		if held := probeSlotHeld(r.dir, n); held {
+			ticket, since, maxHold := holderInfo(r.dir, n, true)
+			holders = append(holders, Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: true})
+		}
 	}
 	return Snapshot{Holders: holders, Waiting: ordered}, nil
 }
@@ -913,8 +1258,18 @@ func ReadOnly(o Options) (Snapshot, error) {
 	}
 	ordered := Order(live, r.now(), r.aging)
 	for n := 0; n < r.slots; n++ {
-		ticket, since, maxHold := readHolderRecordFull(r.dir, n)
-		holders[n] = Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: probeSlotHeldReadOnly(r.dir, n)}
+		held := probeSlotHeldReadOnly(r.dir, n)
+		ticket, since, maxHold := holderInfo(r.dir, n, held)
+		holders[n] = Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: held}
+	}
+	for _, n := range slotNumbers(r.dir) {
+		if n < r.slots {
+			continue
+		}
+		if held := probeSlotHeldReadOnly(r.dir, n); held {
+			ticket, since, maxHold := holderInfo(r.dir, n, true)
+			holders = append(holders, Holder{Slot: n, Ticket: ticket, Since: since, MaxHold: maxHold, Held: true})
+		}
 	}
 	if ordered == nil {
 		ordered = []Ticket{}

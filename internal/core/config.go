@@ -7,6 +7,7 @@ import (
 	"os"
 	"path/filepath"
 	"regexp"
+	"slices"
 	"strconv"
 	"strings"
 	"sync"
@@ -128,7 +129,7 @@ var fallbackKeys = []string{"fallback_edit", "fallback_review"}
 // queueMachineKeys are the SOH-511 queue machine keys: like jobMachineKeys
 // they are read only from the user configuration file and stay out of
 // ConfigScalarKeys, so `soho config` keeps the frozen listing order.
-var queueMachineKeys = []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes", "queue_nice"}
+var queueMachineKeys = []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes", "queue_nice", "queue_reserve_percent", "queue_start_gap_seconds"}
 
 // nudgeKeys are the SOH-588 stalled-worker nudge keys. Like startupDialogKeys
 // they stay out of ConfigScalarKeys, so `soho config` keeps the row order
@@ -1372,11 +1373,12 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		// path. A relative path is invalid.
 		return value == "" || value == "~" || filepath.IsAbs(value) || strings.HasPrefix(value, "~/") || strings.HasPrefix(value, `~\`)
 	case key == "queue_slots":
+		// 0 means no limit; any non-negative decimal is accepted.
 		if !decimalRE.MatchString(value) {
 			return false
 		}
 		n, err := strconv.ParseInt(value, 10, 64)
-		return err == nil && n >= 1
+		return err == nil && n >= 0
 	case key == "queue_aging_minutes":
 		// 0 disables aging; any non-negative decimal is accepted.
 		if !decimalRE.MatchString(value) {
@@ -1419,6 +1421,21 @@ func ConfigValueOk(key, value string, env platform.Env, cwd string) bool {
 		}
 		n, err := strconv.ParseInt(value, 10, 64)
 		return err == nil && n >= 0 && n <= 19
+	case key == "queue_reserve_percent":
+		// Whole percent 0..90: the part of the memory and of the
+		// cores that stays free for the sessions.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 0 && n <= 90
+	case key == "queue_start_gap_seconds":
+		// Whole seconds 0..600 between two starts while a job runs.
+		if !decimalRE.MatchString(value) {
+			return false
+		}
+		n, err := strconv.ParseInt(value, 10, 64)
+		return err == nil && n >= 0 && n <= 600
 	default:
 		// Both worker.env spellings: config set validates the dotted key
 		// the user typed, and a caller holding the loader's normalized
@@ -2549,6 +2566,14 @@ func parseConfigSet(argv []string, env platform.Env, cwd string) (configSetPlan,
 		}
 		return fail("config set: invalid value '" + value + "' for " + key)
 	}
+	// A queue key is read only from the user file, so that is where it goes;
+	// in the project file it would look set and change nothing.
+	if slices.Contains(queueMachineKeys, key) {
+		if args.ScopeSeen && args.Where == "project" {
+			return fail("config set: " + key + " is read only from the user file; leave --project out")
+		}
+		plan.Where = "user"
+	}
 	plan.Key, plan.Value = key, value
 	plan.Dest = ConfigFileFor(plan.Where, env, cwd)
 	// The project file lands where the project layer reads it
@@ -2792,6 +2817,11 @@ func CmdConfigUnset(argv []string, env platform.Env, cwd string) {
 	}
 	if !ConfigKeyOk(key) {
 		platform.Die("config unset: unknown key '"+key+"'", 2)
+	}
+	// The queue keys live in the user file, as in config set; --project still
+	// takes one out of a project file that has it.
+	if !scopeSeen && slices.Contains(queueMachineKeys, key) {
+		where = "user"
 	}
 	file := ConfigFileFor(where, env, cwd)
 	// The project destination carries the same guard as config set, before

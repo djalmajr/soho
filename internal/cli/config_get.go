@@ -72,7 +72,7 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 		if err != nil {
 			platform.Die("config get: "+err.Error(), 2)
 		}
-	case key == "queue_dir" || key == "queue_slots" || key == "queue_aging_minutes" || key == "queue_max_hold_minutes" || key == "queue_max_load_per_core" || key == "queue_min_memory_percent" || key == "queue_pressure_wait_minutes" || key == "queue_nice":
+	case key == "queue_dir" || key == "queue_slots" || key == "queue_aging_minutes" || key == "queue_max_hold_minutes" || key == "queue_max_load_per_core" || key == "queue_min_memory_percent" || key == "queue_pressure_wait_minutes" || key == "queue_nice" || key == "queue_reserve_percent" || key == "queue_start_gap_seconds":
 		values, err := queueMachineValues(env)
 		if err != nil {
 			var platformExit *platform.ExitError
@@ -136,10 +136,11 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 }
 
 // queueMachineValues is the raw string of the queue machine keys:
-// the defaults (queue_dir empty, queue_slots 1, queue_aging_minutes 60,
+// the defaults (queue_dir empty, queue_slots 0, queue_aging_minutes 60,
 // queue_max_hold_minutes 60, queue_max_load_per_core 1.5,
 // queue_min_memory_percent 10, queue_pressure_wait_minutes 5,
-// queue_nice 10) overridden only by the user configuration file, before any validation
+// queue_nice 10, queue_reserve_percent 20, queue_start_gap_seconds 30)
+// overridden only by the user configuration file, before any validation
 // or expansion, like job.MachineValues. An unreadable user file is an
 // error with code 2.
 func queueMachineValues(env platform.Env) (map[string]string, error) {
@@ -150,13 +151,15 @@ func queueMachineValues(env platform.Env) (map[string]string, error) {
 	}
 	values := map[string]string{
 		"queue_dir":                   "",
-		"queue_slots":                 "1",
+		"queue_slots":                 "0",
 		"queue_aging_minutes":         "60",
 		"queue_max_hold_minutes":      "60",
 		"queue_max_load_per_core":     "1.5",
 		"queue_min_memory_percent":    "10",
 		"queue_pressure_wait_minutes": "5",
 		"queue_nice":                  "10",
+		"queue_reserve_percent":       "20",
+		"queue_start_gap_seconds":     "30",
 	}
 	for _, pair := range pairs {
 		if _, known := values[pair.Key]; known {
@@ -182,7 +185,7 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho queue: %v\n", err)
 		return queue.RunConfig{}, 2
 	}
-	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes", "queue_nice"} {
+	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes", "queue_nice", "queue_reserve_percent", "queue_start_gap_seconds"} {
 		if !core.ConfigValueOk(key, values[key], nil, "") {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho queue: invalid %s %q\n", key, values[key])
 			return queue.RunConfig{}, 2
@@ -203,6 +206,8 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 	minMem, _ := strconv.Atoi(values["queue_min_memory_percent"])
 	pressureMin, _ := strconv.Atoi(values["queue_pressure_wait_minutes"])
 	nice, _ := strconv.Atoi(values["queue_nice"])
+	reserve, _ := strconv.Atoi(values["queue_reserve_percent"])
+	startGap, _ := strconv.Atoi(values["queue_start_gap_seconds"])
 	return queue.RunConfig{
 		Dir:              dir,
 		Slots:            slots,
@@ -213,5 +218,7 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 		MaxLoadPerCore:   maxLoad,
 		MinMemoryPercent: minMem,
 		PressureWait:     time.Duration(pressureMin) * time.Minute,
+		ReservePercent:   reserve,
+		StartGap:         time.Duration(startGap) * time.Second,
 	}, 0
 }

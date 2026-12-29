@@ -4,6 +4,7 @@ package gate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"io"
 	"os"
@@ -355,6 +356,75 @@ func TestGateMachineBusyLineOnce(t *testing.T) {
 	}
 }
 
+// TestGateQueueEnqueuesRepoWorktree proves gate.queue=on enqueues
+// with the repository and worktree of its folder and no lock names:
+// the ticket is observed in the waiting directory while a holder
+// keeps the slot busy, then the wait is canceled.
+func TestGateQueueEnqueuesRepoWorktree(t *testing.T) {
+	qdir, _ := heldQueueDir(t)
+	opts := queuepkg.Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}
+	holder, err := func() (*queuepkg.Hold, error) {
+		ticket, err := queuepkg.Enqueue(opts, queuepkg.PriorityNormal, "holder", t.TempDir())
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return queuepkg.Acquire(ctx, opts, ticket, 10*time.Millisecond, nil)
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Release() }()
+
+	xdg := t.TempDir()
+	config := filepath.Join(xdg, "soho", "config")
+	if err := os.MkdirAll(filepath.Dir(config), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, []byte("queue_dir="+qdir+"\nqueue_slots=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	workdir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := acquireQueueSlot(ctx, workdir, io.Discard, "")
+		done <- err
+	}()
+	var raw []byte
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		entries, _ := os.ReadDir(filepath.Join(qdir, "waiting"))
+		if len(entries) == 1 {
+			raw, err = os.ReadFile(filepath.Join(qdir, "waiting", entries[0].Name()))
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("gate ticket never appeared in waiting")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	var rec struct {
+		Label    string   `json:"label"`
+		Locks    []string `json:"locks"`
+		Repo     string   `json:"repo"`
+		Worktree string   `json:"worktree"`
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatalf("gate ticket %q: %v", raw, err)
+	}
+	wantRepo, wantWt := queuepkg.ResolveIdentity(workdir)
+	if rec.Label != "gate" || len(rec.Locks) != 0 || rec.Repo != wantRepo || rec.Worktree != wantWt {
+		t.Fatalf("gate ticket = %+v, want label gate, no locks, repo %q worktree %q", rec, wantRepo, wantWt)
+	}
+}
+
 // Machine defaults: gateQueueOptions carries the same machine keys
 // (and defaults) as `soho queue run`, so gate.queue=on gets the same
 // machine rule through the same Acquire.
@@ -374,6 +444,9 @@ func TestGateMachineDefaults(t *testing.T) {
 	}
 	if opts.MaxLoadPerCore != 2.5 || opts.MinMemoryPercent != 20 || opts.PressureWait != 3*time.Minute {
 		t.Fatalf("gate machine options=%+v", opts)
+	}
+	if opts.Slots != 0 || opts.ReservePercent != 20 || opts.StartGap != 30*time.Second {
+		t.Fatalf("gate defaults slots=%d reserve=%d gap=%s, want 0, 20, 30s", opts.Slots, opts.ReservePercent, opts.StartGap)
 	}
 	if err := os.WriteFile(config, []byte("queue_max_load_per_core=nan\n"), 0o600); err != nil {
 		t.Fatal(err)

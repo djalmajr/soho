@@ -19,7 +19,7 @@ import (
 
 // QueueUsage is the one-line usage printed (to stderr, exit 2) for every
 // malformed `soho queue` invocation; it lists both subcommands.
-const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] -- <command> [args…] | soho queue status [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
+const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--cores <N>] -- <command> [args…] | soho queue status [--json] | soho queue weights [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
 
 // maxHoldWarnRepeat is how often the over-limit warning repeats while a
 // payload still holds the slot. Tests shorten it (restored with cleanup).
@@ -30,10 +30,10 @@ var maxHoldWarnRepeat = 15 * time.Minute
 var maxHoldStopGrace = 10 * time.Second
 
 // RunConfig carries the resolved machine values for one `queue run`:
-// Dir empty selects DefaultDir, Slots < 1 is treated as 1 by Options,
-// Aging <= 0 disables aging, Env is the caller's environment (empty
-// selects the process environment), and Cwd empty selects the process
-// working directory. cli.go builds it from the user configuration file.
+// Dir empty selects DefaultDir, Slots 0 means no limit, Aging <= 0
+// disables aging, Env is the caller's environment (empty selects the
+// process environment), and Cwd empty selects the process working
+// directory. cli.go builds it from the user configuration file.
 type RunConfig struct {
 	Dir     string
 	Slots   int
@@ -51,12 +51,21 @@ type RunConfig struct {
 	MinMemoryPercent int
 	PressureWait     time.Duration
 	MachineReader    func() hostpressure.Machine
+	// ReservePercent is the part of the memory and of the cores
+	// that stays free for the sessions (0 to 90). StartGap is the
+	// minimum time between two starts while a job runs.
+	ReservePercent int
+	StartGap       time.Duration
+	// ProcReader supplies the process-table reading check 3 uses;
+	// nil reads the real host.
+	ProcReader procReader
 }
 
 func (c RunConfig) options() Options {
 	return Options{Dir: c.Dir, Slots: c.Slots, Aging: c.Aging, MaxHold: c.MaxHold, Env: c.env(),
 		MaxLoadPerCore: c.MaxLoadPerCore, MinMemoryPercent: c.MinMemoryPercent,
-		PressureWait: c.PressureWait, MachineReader: c.MachineReader}
+		PressureWait: c.PressureWait, MachineReader: c.MachineReader,
+		ReservePercent: c.ReservePercent, StartGap: c.StartGap, ProcReader: c.ProcReader}
 }
 
 func (c RunConfig) env() platform.Env {
@@ -81,12 +90,17 @@ func (c RunConfig) envList() []string {
 }
 
 type runRequest struct {
-	priority   Priority
-	label      string
-	argv       []string
-	maxHold    time.Duration
-	hasMaxHold bool
-	stop       bool
+	priority    Priority
+	label       string
+	argv        []string
+	maxHold     time.Duration
+	hasMaxHold  bool
+	stop        bool
+	locks       []string
+	alone       bool
+	parallel    bool
+	memoryBytes int64
+	cores       float64
 }
 
 // effectiveMaxHold resolves the per-call --max-hold override over the
@@ -147,6 +161,11 @@ func parseRunArgs(args []string) (runRequest, string) {
 	var maxHold time.Duration
 	hasMaxHold := false
 	stop := false
+	var locks []string
+	alone := false
+	parallel := false
+	var memoryBytes int64
+	var cores float64
 	sep := -1
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
@@ -181,8 +200,50 @@ func parseRunArgs(args []string) (runRequest, string) {
 				v = strings.TrimPrefix(arg, "--label=")
 			}
 			label = v
+		case arg == "--alone":
+			alone = true
+		case arg == "--parallel":
+			parallel = true
+		case arg == "--lock" || strings.HasPrefix(arg, "--lock="):
+			v := strings.TrimPrefix(arg, "--lock=")
+			if arg == "--lock" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--lock needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			locks = append(locks, v)
 		case arg == "--stop":
 			stop = true
+		case arg == "--memory" || strings.HasPrefix(arg, "--memory="):
+			v := strings.TrimPrefix(arg, "--memory=")
+			if arg == "--memory" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--memory needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			n, problem := parseMemoryValue(v)
+			if problem != "" {
+				return runRequest{}, problem
+			}
+			memoryBytes = n
+		case arg == "--cores" || strings.HasPrefix(arg, "--cores="):
+			v := strings.TrimPrefix(arg, "--cores=")
+			if arg == "--cores" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--cores needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			n, problem := parseCoresValue(v)
+			if problem != "" {
+				return runRequest{}, problem
+			}
+			cores = n
 		case arg == "--max-hold" || strings.HasPrefix(arg, "--max-hold="):
 			v := strings.TrimPrefix(arg, "--max-hold=")
 			if arg == "--max-hold" {
@@ -212,7 +273,11 @@ func parseRunArgs(args []string) (runRequest, string) {
 	if label == "" {
 		label = filepath.Base(argv[0])
 	}
-	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop}, ""
+	if _, problem := NormalizeLocks(locks); problem != "" {
+		return runRequest{}, problem
+	}
+	normalized, _ := NormalizeLocks(locks)
+	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop, locks: normalized, alone: alone, parallel: parallel, memoryBytes: memoryBytes, cores: cores}, ""
 }
 
 // Run executes `soho queue run …` (args are what follows `queue`) and
@@ -225,6 +290,9 @@ func Run(args []string, opts RunConfig, stdout, stderr io.Writer) int {
 	if queueUnsupported {
 		_, _ = io.WriteString(stderr, "soho queue: not supported on Windows yet\n")
 		return 2
+	}
+	if len(args) > 0 && args[0] == "weights" {
+		return weightsCmd(args, opts, stdout, stderr)
 	}
 	req, problem := parseRunArgs(args)
 	if problem == "help" {

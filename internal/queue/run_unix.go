@@ -21,6 +21,20 @@ import (
 
 const queueUnsupported = false
 
+// queueWeightFor is the weight of one job entering the line from
+// cwd, resolved through the queue directory of the run.
+func queueWeightFor(opts RunConfig, cwd, label string, mem int64, cores float64) (int64, float64) {
+	dir := opts.Dir
+	if dir == "" {
+		d, err := DefaultDir(opts.env())
+		if err != nil {
+			return Weight(nil, mem, cores)
+		}
+		dir = d
+	}
+	return WeightForCwd(dir, cwd, label, mem, cores)
+}
+
 func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int {
 	env := opts.env()
 	cwd := opts.Cwd
@@ -60,12 +74,15 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	// terminal stops the whole job (soho included) and fg resumes
 	// it, exactly as without the queue. SIGQUIT's catch is reset when the
 	// child is done, on every path including a start failure.
+	// measure is set only after a slot is acquired: a nested call
+	// that runs directly is not measured.
+	var measure *measureConfig
 	runModeChild := func(hold *Hold) (childOutcome, bool) {
 		fg := foregroundMode()
 		if fg {
 			signal.Notify(sigCh, syscall.SIGQUIT)
 		}
-		outcome := runChildNice(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg, maxHoldLimit, opts.niceDelta())
+		outcome := runChildNice(req, cwd, opts.envList(), hold, sigCh, stdout, stderr, fg, maxHoldLimit, opts.niceDelta(), measure)
 		if fg {
 			signal.Reset(syscall.SIGQUIT)
 		}
@@ -103,7 +120,14 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	project := sanitizeForLine(projectOf(cwd, opts.envList()))
 	options := opts.options()
 	options.MaxHold = maxHoldLimit
-	ticket, err := Enqueue(options, req.priority, req.label, project)
+	repo, worktree := ResolveIdentity(cwd)
+	weightMem, weightCores := queueWeightFor(opts, cwd, req.label, req.memoryBytes, req.cores)
+	ticket, err := EnqueueWith(options, req.priority, req.label, project, EnqueueSpec{
+		Locks: req.locks, Alone: req.alone, Parallel: req.parallel,
+		Repo: repo, Worktree: worktree,
+		MemoryBytes: req.memoryBytes, Cores: req.cores,
+		WeightMemoryBytes: weightMem, WeightCores: weightCores,
+	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "soho queue: %v\n", err)
 		return 1
@@ -151,6 +175,63 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 		}
 		if printer.OnWait(stderr, pos) {
 			return
+		}
+		// A lock, repository, worktree or alone blocker names the
+		// reason first. A plain slot-full wait (no free slot, or the
+		// free slots are taken by earlier jobs) falls through to
+		// the original holder line below, byte for byte. When the
+		// limit is reached and another blocker also holds the job
+		// back, every reason is named: the slot and the lock, the
+		// repository or the worktree.
+		if len(pos.BlockedBy) > 0 {
+			slotFull := false
+			for _, r := range pos.BlockedBy {
+				if isSlotFullReason(r) {
+					slotFull = true
+					break
+				}
+			}
+			if len(pos.BlockedBy) > 1 && slotFull {
+				parts := make([]string, len(pos.BlockedBy))
+				for j, r := range pos.BlockedBy {
+					parts[j] = compactBlockedBy(r)
+				}
+				holderText := strings.Join(parts, "; ")
+				waiting := pos.Waiting
+				rank := pos.Rank
+				if rank > waiting {
+					rank = waiting
+				}
+				key := fmt.Sprintf("%d|%d|%s", rank, waiting, "blocked|"+strings.Join(applyReasonKey(pos.BlockedBy), "\x00"))
+				t := now()
+				if key == lastKey && t.Sub(lastPrint) < 60*time.Second {
+					return
+				}
+				lastKey = key
+				lastPrint = t
+				_, _ = fmt.Fprintf(stderr, "soho queue: %s waiting: position %d of %d; %s\n",
+					t.Format("15:04:05"), rank+1, waiting, holderText)
+				return
+			}
+			if !isSlotFullReason(pos.BlockedBy[0]) {
+				holderKey := "blocked|" + reasonKey(pos.BlockedBy[0])
+				holderText := compactBlockedBy(pos.BlockedBy[0])
+				waiting := pos.Waiting
+				rank := pos.Rank
+				if rank > waiting {
+					rank = waiting
+				}
+				key := fmt.Sprintf("%d|%d|%s", rank, waiting, holderKey)
+				t := now()
+				if key == lastKey && t.Sub(lastPrint) < 60*time.Second {
+					return
+				}
+				lastKey = key
+				lastPrint = t
+				_, _ = fmt.Fprintf(stderr, "soho queue: %s waiting: position %d of %d; %s\n",
+					t.Format("15:04:05"), rank+1, waiting, holderText)
+				return
+			}
 		}
 		holderKey := "free"
 		holderText := "slot is free"
@@ -226,9 +307,25 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	writeTurn(TurnRunning)
 	printer.Exceeded(stderr, hold, options.PressureWait)
 	_, _ = fmt.Fprintf(stderr, "soho queue: %s running %s (priority %s)\n", now().Format("15:04:05"), label, req.priority.String())
+	measureDir := opts.Dir
+	if measureDir == "" {
+		if d, err := DefaultDir(opts.env()); err == nil {
+			measureDir = d
+		}
+	}
+	measure = &measureConfig{
+		dir: measureDir, repo: resolveRepoPath(cwd), label: req.label,
+	}
 	outcome, fg := runModeChild(hold)
 	runtime.KeepAlive(hold)
 	_ = hold.Release()
+	// The sampler stops and the record is written only after the slot
+	// is free, so neither a slow reading nor a locked record holds the
+	// next job back.
+	if outcome.measured != nil {
+		outcome.measured.peak = outcome.measured.sampler.stop()
+		recordMeasuredRun(measure, outcome.measured, outcome.code)
+	}
 	return finishOutcome(outcome, fg)
 }
 
@@ -247,10 +344,10 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 // forwarded to that group; the terminal is likewise untouched.
 // runChild runs the payload with no priority change.
 func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool, maxHold time.Duration) childOutcome {
-	return runChildNice(req, cwd, baseEnv, hold, sigCh, stdout, stderr, fg, maxHold, 0)
+	return runChildNice(req, cwd, baseEnv, hold, sigCh, stdout, stderr, fg, maxHold, 0, nil)
 }
 
-func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool, maxHold time.Duration, nice int) childOutcome {
+func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool, maxHold time.Duration, nice int, measure *measureConfig) childOutcome {
 	cmd := exec.Command(req.argv[0], req.argv[1:]...)
 	cmd.Dir = cwd
 	cmd.Env = envWithHeld(baseEnv)
@@ -258,12 +355,25 @@ func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigC
 	cmd.Stdout = stdout
 	cmd.Stderr = stderr
 	prepareChild(cmd, hold, fg)
+	sampleStart := time.Now()
 	if err := startWithNice(cmd, nice); err != nil {
 		_, _ = fmt.Fprintf(stderr, "soho queue: cannot run %s: %v\n", req.argv[0], err)
 		return childOutcome{code: 125}
 	}
 	runtime.KeepAlive(hold)
 	pid := cmd.Process.Pid
+	// Measure only a command that runs with a slot of its own: a
+	// nested direct run has hold == nil. The sampler ends with the
+	// command; its stop is bounded and never changes the outcome.
+	var sampler *usageSampler
+	if measure != nil && hold != nil {
+		reader := defaultProcReader()
+		if procReaderForTest != nil {
+			reader = procReaderForTest()
+		}
+		sampler = newUsageSampler(pid, !fg, reader, sampleInterval)
+		sampler.start()
+	}
 	done := make(chan struct{})
 	forwardDone := make(chan struct{})
 	// Grace interruption (SOH-697): the max-hold monitor sets
@@ -546,9 +656,23 @@ func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigC
 	}
 
 	waitErr := cmd.Wait()
+	// The end is known now: take its time before anything else, so
+	// the sampler and the forwarder end with the command instead
+	// of forwarding a signal to a PID that is free.
+	var sampleEnd time.Time
+	if sampler != nil {
+		sampleEnd = time.Now()
+	}
 	close(done)
 	<-forwardDone
 	<-monitorDone
+	// The sampler is still running: its stop may wait for a reading,
+	// so runWithQueue stops it after the final drain below and after
+	// the slot is free.
+	var measured *measuredRun
+	if sampler != nil {
+		measured = &measuredRun{sampler: sampler, start: sampleStart, end: sampleEnd, state: cmd.ProcessState}
+	}
 	// Final drain (SOH-737 order (b)): a signal that reached sigCh
 	// after the forwarder exited, or after the monitor's last
 	// drainGrace, is still in the buffer; record it now (the
@@ -581,6 +705,7 @@ func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigC
 		out.maxHoldStopped = true
 		out.code = 124
 	}
+	out.measured = measured
 	return out
 }
 
@@ -624,6 +749,21 @@ type childOutcome struct {
 	signal         syscall.Signal
 	signaled       bool
 	maxHoldStopped bool
+	// measured carries what a slotted run used; nil for a nested
+	// direct run. runWithQueue writes the record after the slot is
+	// released, before finishOutcome.
+	measured *measuredRun
+}
+
+// measuredRun is one finished measurement: the sampler, its peak once
+// runWithQueue stopped it, the start and end times, and the reaped
+// ProcessState.
+type measuredRun struct {
+	sampler *usageSampler
+	peak    int64
+	start   time.Time
+	end     time.Time
+	state   *os.ProcessState
 }
 
 func formatMaxHoldAge(d time.Duration) string {
@@ -751,6 +891,11 @@ func heldSlotVerified(opts RunConfig) bool {
 	}
 	return false
 }
+
+// procReaderForTest, when non-nil, supplies the process-table reader
+// of the next measured run instead of the production one. Test seam
+// only (tests restore it with t.Cleanup); nil in production.
+var procReaderForTest func() procReader
 
 // afterAcquireForTest, when non-nil, runs after a successful Acquire
 // and before the boundary signal check. Test seam only (tests restore

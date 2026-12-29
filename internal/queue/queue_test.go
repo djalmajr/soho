@@ -11,6 +11,7 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -19,6 +20,7 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/testutil/testenv"
 )
 
@@ -29,6 +31,11 @@ func TestMain(m *testing.M) {
 		os.Exit(helperMain(strings.TrimPrefix(os.Args[1], helperFlag), os.Args[2:]))
 	}
 	defaultNice = 0
+	// Under the race detector a program sleeps for 1 second as it exits: the
+	// helpers do not, so a command here ends when its work ends.
+	if err := os.Setenv("GORACE", fakecli.RaceOptions([]string{"GORACE=" + testenv.HostRaceOptions()})); err != nil {
+		panic(err)
+	}
 	os.Exit(m.Run())
 }
 
@@ -139,6 +146,107 @@ func helperMain(mode string, args []string) int {
 	case "exit":
 		code, _ := strconv.Atoi(args[0])
 		return code
+	case "mem-holder":
+		// pidFile: hold 200 MiB resident, publish in <pidFile>.rss how
+		// much this process takes with them, then the pid, and sleep.
+		blob := make([]byte, 200<<20)
+		for i := range blob {
+			blob[i] = byte(i)
+		}
+		var ru syscall.Rusage
+		if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+			return 1
+		}
+		used := int64(ru.Maxrss)
+		if runtime.GOOS != "darwin" {
+			used *= 1024
+		}
+		if err := writeMarker(args[0]+".rss", strconv.FormatInt(used, 10)); err != nil {
+			return 1
+		}
+		if err := writeMarker(args[0], strconv.Itoa(os.Getpid())); err != nil {
+			return 1
+		}
+		time.Sleep(6 * time.Second)
+		return 0
+	case "mem-parent":
+		// pidFile: run a mem-holder grandchild, then sleep past the
+		// first sampler readings, then end it.
+		gc := exec.Command(os.Args[0], helperFlag+"mem-holder", args[0])
+		gc.Env = os.Environ()
+		if err := gc.Start(); err != nil {
+			return 4
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(args[0]); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				return 5
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(5500 * time.Millisecond)
+		_ = gc.Process.Kill()
+		_, _ = gc.Process.Wait()
+		return 0
+	case "term-trap":
+		// pidFile termFile: publish the pid, then record the first
+		// TERM and exit.
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGTERM)
+		if err := writeMarker(args[0], strconv.Itoa(os.Getpid())); err != nil {
+			return 1
+		}
+		<-ch
+		_ = writeMarker(args[1], "term")
+		return 0
+	case "term-trap-parent":
+		// pidFile termFile: run a term-trap grandchild, then exit
+		// at once, leaving the grandchild in the group.
+		gc := exec.Command(os.Args[0], helperFlag+"term-trap", args[0], args[1])
+		gc.Env = os.Environ()
+		if err := gc.Start(); err != nil {
+			return 4
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(args[0]); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				return 5
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return 0
+	case "cpu-busy":
+		// cpuFile: keep two shell loop children busy for 2 seconds,
+		// then write the processor time, in milliseconds, that the
+		// system gave to both.
+		children := make([]*exec.Cmd, 0, 2)
+		for i := 0; i < 2; i++ {
+			c := exec.Command("/bin/sh", "-c", "while :; do :; done")
+			if err := c.Start(); err != nil {
+				return 4
+			}
+			children = append(children, c)
+		}
+		time.Sleep(2 * time.Second)
+		var used time.Duration
+		for _, c := range children {
+			_ = c.Process.Kill()
+			state, err := c.Process.Wait()
+			if err != nil {
+				return 5
+			}
+			used += state.UserTime() + state.SystemTime()
+		}
+		if err := writeMarker(args[0], strconv.FormatInt(used.Milliseconds(), 10)); err != nil {
+			return 1
+		}
+		return 0
 	case "record-sleep":
 		// startFile endFile ms
 		if err := writeMarker(args[0], strconv.FormatInt(time.Now().UnixNano(), 10)); err != nil {
