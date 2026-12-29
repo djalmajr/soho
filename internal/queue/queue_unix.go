@@ -221,6 +221,8 @@ func EnqueueWith(o Options, p Priority, label, project string, spec EnqueueSpec)
 			Cores:             spec.Cores,
 			WeightMemoryBytes: spec.WeightMemoryBytes,
 			WeightCores:       spec.WeightCores,
+			Short:             spec.Short,
+			UsualWallMs:       spec.UsualWallMs,
 			dir:               r.dir,
 		}
 		data, err := json.Marshal(ticketFromTicket(t))
@@ -797,7 +799,7 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 	if err != nil {
 		return nil, false, err, MachineState{Memory: "unknown"}, false, rank, false, nil
 	}
-	ordered := Order(waiters, r.now(), r.aging)
+	ordered := Order(waiters, r.now(), r.aging, r.pressureWait)
 	var mine Ticket
 	for i, w := range ordered {
 		if matchTicket(w, t) {
@@ -1141,7 +1143,7 @@ func currentPosition(o Options, t *Ticket) (Position, error) {
 	if err != nil {
 		return Position{}, err
 	}
-	ordered := Order(snap.Waiting, r.now(), r.aging)
+	ordered := Order(snap.Waiting, r.now(), r.aging, r.pressureWait)
 	rank := len(ordered)
 	if t != nil {
 		for i, w := range ordered {
@@ -1197,7 +1199,7 @@ func Read(o Options) (Snapshot, error) {
 	if err != nil {
 		return Snapshot{}, err
 	}
-	ordered := Order(waiters, r.now(), r.aging)
+	ordered := Order(waiters, r.now(), r.aging, r.pressureWait)
 
 	holders := make([]Holder, 0, r.slots)
 	for n := 0; n < r.slots; n++ {
@@ -1256,7 +1258,7 @@ func ReadOnly(o Options) (Snapshot, error) {
 			live = append(live, t)
 		}
 	}
-	ordered := Order(live, r.now(), r.aging)
+	ordered := Order(live, r.now(), r.aging, r.pressureWait)
 	for n := 0; n < r.slots; n++ {
 		held := probeSlotHeldReadOnly(r.dir, n)
 		ticket, since, maxHold := holderInfo(r.dir, n, held)

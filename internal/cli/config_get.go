@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/job"
+	"github.com/djalmajr/soho/internal/once"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/queue"
 )
@@ -220,5 +223,40 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 		PressureWait:     time.Duration(pressureMin) * time.Minute,
 		ReservePercent:   reserve,
 		StartGap:         time.Duration(startGap) * time.Second,
+		OnceLookup:       queueOnceLookup,
+		OnceProgram:      os.Executable,
 	}, 0
+}
+
+// queueOnceOptions builds the once.Options for a `queue run --once`
+// look-up or run from the same sources as `soho once`: the user
+// configuration for the age, the project file for env/files.
+func queueOnceOptions(env platform.Env, cwd string, stdout, stderr io.Writer, argv []string, check bool) once.Options {
+	envNames, files := onceProjectDecls(env, cwd)
+	return once.Options{
+		Env:        env,
+		Cwd:        cwd,
+		Stdout:     stdout,
+		Stderr:     stderr,
+		Argv:       argv,
+		Check:      check,
+		MaxAgeDays: onceMaxAgeDays(env),
+		EnvNames:   envNames,
+		Files:      files,
+		AllowWrite: env.Get("SOHO_NOWRITE") != "1",
+	}
+}
+
+// queueOnceLookup is the --once look-up the queue package calls
+// over the once package: a read-only check, captured so a miss
+// prints nothing on either stream; a pass flushes the `soho once`
+// line to stdout and reports true.
+func queueOnceLookup(argv []string, cwd string, env platform.Env, stdout, stderr io.Writer) bool {
+	var buf bytes.Buffer
+	code := once.Run(queueOnceOptions(env, cwd, &buf, io.Discard, argv, true))
+	if code != 0 {
+		return false
+	}
+	_, _ = stdout.Write(buf.Bytes())
+	return true
 }

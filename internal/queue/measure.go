@@ -29,6 +29,10 @@ var sampleStopWait = 200 * time.Millisecond
 // seam only (tests restore it with t.Cleanup); nil in production.
 var beforeSamplerStopForTest func()
 
+// shortLimitMs is the longest kept run a record may have for the
+// job to count as short: 60 seconds.
+const shortLimitMs = 60_000
+
 // maxWeightRuns is how many runs one record keeps, newest last.
 const maxWeightRuns = 10
 
@@ -409,6 +413,55 @@ func WeightWithLimit(rec *weightRecord, declaredMemory int64, declaredCores floa
 		cores = defaultWeightCores
 	}
 	return mem, cores
+}
+
+// shortFromRecord decides the short flag at entry. A record with
+// a run that ended with 0 says itself: short when the longest
+// kept run took shortLimitMs or less, longer otherwise, and the
+// caller's --short does nothing then. With no such run (no record
+// or only failures) --short decides.
+func shortFromRecord(rec *weightRecord, declared bool) bool {
+	if rec == nil {
+		return declared
+	}
+	hasPass := false
+	longest := int64(0)
+	for _, r := range rec.Runs {
+		if r.Exit == 0 {
+			hasPass = true
+		}
+		if r.WallMs > longest {
+			longest = r.WallMs
+		}
+	}
+	if !hasPass {
+		return declared
+	}
+	return longest <= shortLimitMs
+}
+
+// usualWallMsFromRecord is the median wall time of the kept runs
+// that ended with 0, or absent when there is no such run. For an
+// even count it is the mean of the two middle values.
+func usualWallMsFromRecord(rec *weightRecord) (int64, bool) {
+	if rec == nil {
+		return 0, false
+	}
+	var passing []int64
+	for _, r := range rec.Runs {
+		if r.Exit == 0 {
+			passing = append(passing, r.WallMs)
+		}
+	}
+	if len(passing) == 0 {
+		return 0, false
+	}
+	sort.Slice(passing, func(i, j int) bool { return passing[i] < passing[j] })
+	mid := len(passing) / 2
+	if len(passing)%2 == 1 {
+		return passing[mid], true
+	}
+	return (passing[mid-1] + passing[mid]) / 2, true
 }
 
 // weightSummary is one row of `soho queue weights`.

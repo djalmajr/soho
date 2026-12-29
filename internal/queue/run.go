@@ -19,7 +19,7 @@ import (
 
 // QueueUsage is the one-line usage printed (to stderr, exit 2) for every
 // malformed `soho queue` invocation; it lists both subcommands.
-const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--memory-max <N>M|G] [--cores <N>] -- <command> [args…] | soho queue status [--json] | soho queue weights [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
+const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--memory-max <N>M|G] [--cores <N>] [--short] [--max-wait <duration>] [--once] -- <command> [args…] | soho queue status [--json] | soho queue weights [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
 
 // maxHoldWarnRepeat is how often the over-limit warning repeats while a
 // payload still holds the slot. Tests shorten it (restored with cleanup).
@@ -59,6 +59,17 @@ type RunConfig struct {
 	// ProcReader supplies the process-table reading check 3 uses;
 	// nil reads the real host.
 	ProcReader procReader
+	// OnceLookup reports whether argv already passed on this
+	// content, printing the `soho once` line to stdout when it
+	// did. The caller (the CLI) supplies it over the once
+	// package, so this package never imports it; nil disables
+	// the --once look-ups. OnceProgram gives the path of this
+	// soho program, so a --once run with no pass starts
+	// `<program> once -- <command>` through the same child
+	// path as any other command; nil or an error makes that
+	// run end 125 with one line.
+	OnceLookup  func(argv []string, cwd string, env platform.Env, stdout, stderr io.Writer) bool
+	OnceProgram func() (string, error)
 }
 
 func (c RunConfig) options() Options {
@@ -106,6 +117,10 @@ type runRequest struct {
 	memoryMaxBytes int64
 	memoryMaxText  string
 	cores          float64
+	short          bool
+	maxWait        time.Duration
+	hasMaxWait     bool
+	once           bool
 }
 
 // effectiveMaxHold resolves the per-call --max-hold override over the
@@ -135,6 +150,14 @@ func parseMaxHoldValue(v string) (time.Duration, string) {
 	}
 	if d < time.Second || d > 24*time.Hour {
 		return 0, fmt.Sprintf("invalid --max-hold %q: must be a duration from 1s to 24h, or 0", v)
+	}
+	return d, ""
+}
+
+func parseMaxWaitValue(v string) (time.Duration, string) {
+	d, err := time.ParseDuration(v)
+	if err != nil || d < time.Second || d > 24*time.Hour {
+		return 0, fmt.Sprintf("invalid --max-wait %q: must be a duration from 1s to 24h", v)
 	}
 	return d, ""
 }
@@ -173,6 +196,10 @@ func parseRunArgs(args []string) (runRequest, string) {
 	var memoryMaxBytes int64
 	var memoryMaxText string
 	var cores float64
+	short := false
+	var maxWait time.Duration
+	hasMaxWait := false
+	once := false
 	sep := -1
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
@@ -281,6 +308,25 @@ func parseRunArgs(args []string) (runRequest, string) {
 			}
 			maxHold = d
 			hasMaxHold = true
+		case arg == "--short":
+			short = true
+		case arg == "--once":
+			once = true
+		case arg == "--max-wait" || strings.HasPrefix(arg, "--max-wait="):
+			v := strings.TrimPrefix(arg, "--max-wait=")
+			if arg == "--max-wait" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--max-wait needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			d, problem := parseMaxWaitValue(v)
+			if problem != "" {
+				return runRequest{}, problem
+			}
+			maxWait = d
+			hasMaxWait = true
 		default:
 			return runRequest{}, fmt.Sprintf("unknown argument %q", arg)
 		}
@@ -301,8 +347,11 @@ func parseRunArgs(args []string) (runRequest, string) {
 	if _, problem := NormalizeLocks(locks); problem != "" {
 		return runRequest{}, problem
 	}
+	if once && len(argv) >= 2 && filepath.Base(argv[0]) == "soho" && argv[1] == "once" {
+		return runRequest{}, "--once does not go with a command that is already soho once"
+	}
 	normalized, _ := NormalizeLocks(locks)
-	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop, locks: normalized, alone: alone, parallel: parallel, memoryBytes: memoryBytes, memoryMaxBytes: memoryMaxBytes, memoryMaxText: memoryMaxText, cores: cores}, ""
+	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop, locks: normalized, alone: alone, parallel: parallel, memoryBytes: memoryBytes, memoryMaxBytes: memoryMaxBytes, memoryMaxText: memoryMaxText, cores: cores, short: short, maxWait: maxWait, hasMaxWait: hasMaxWait, once: once}, ""
 }
 
 // Run executes `soho queue run …` (args are what follows `queue`) and

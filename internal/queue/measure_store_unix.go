@@ -303,10 +303,19 @@ func WeightForCwd(dir, cwd, label string, declaredMemory int64, declaredCores fl
 	return WeightFor(dir, resolveRepoPath(cwd), label, declaredMemory, declaredCores)
 }
 
-// WeightWithLimitForCwd is WeightWithLimit over the record of cwd:
-// the single rule for a --memory-max weight, used by queueWeightFor.
-func WeightWithLimitForCwd(dir, cwd, label string, declaredMemory int64, declaredCores float64, limit int64) (int64, float64) {
-	return WeightWithLimit(readWeightRecord(dir, resolveRepoPath(cwd), label), declaredMemory, declaredCores, limit)
+// entryStats reads the one (repository, label) record of a job
+// entering the line and folds it into its weight, its short flag
+// and its usual wall time, so the caller reads the record once.
+// An unreadable record counts as no record. A --memory-max limit
+// follows WeightWithLimit, the one rule for it.
+func entryStats(dir, cwd, label string, declaredMemory int64, declaredCores float64, declaredShort bool, limit int64) (weightMemory int64, weightCores float64, short bool, usual int64) {
+	rec := readWeightRecord(dir, resolveRepoPath(cwd), label)
+	weightMemory, weightCores = WeightWithLimit(rec, declaredMemory, declaredCores, limit)
+	short = shortFromRecord(rec, declaredShort)
+	if u, ok := usualWallMsFromRecord(rec); ok {
+		usual = u
+	}
+	return weightMemory, weightCores, short, usual
 }
 
 // resolveRepoPath is the key of a record: the resolved path of the

@@ -103,6 +103,7 @@ type holderOut struct {
 	Parallel          bool     `json:"parallel,omitempty"`
 	WeightMemoryBytes int64    `json:"weight_memory_bytes,omitempty"`
 	WeightCores       float64  `json:"weight_cores,omitempty"`
+	UsualWallMs       *int64   `json:"usual_wall_ms,omitempty"`
 }
 
 func overMaxHold(h Holder, now time.Time) bool {
@@ -236,10 +237,14 @@ func buildStatus(snap Snapshot, now time.Time, opts RunConfig, machine MachineSt
 			out.Alone = h.Ticket.Alone
 			out.Parallel = h.Ticket.Parallel
 			out.WeightMemoryBytes, out.WeightCores = ticketWeight(h.Ticket)
+			if h.Ticket.UsualWallMs > 0 {
+				usual := h.Ticket.UsualWallMs
+				out.UsualWallMs = &usual
+			}
 		}
 		holders = append(holders, out)
 	}
-	ordered := Order(snap.Waiting, now, opts.Aging)
+	ordered := Order(snap.Waiting, now, opts.Aging, opts.PressureWait)
 	_, blocked := evaluateGrant(ordered, snap.Holders, statusGrantContext(now, opts, snap, cap))
 	waiting := make([]waitingOut, 0, len(snap.Waiting))
 	for i, t := range ordered {
@@ -350,7 +355,7 @@ func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, opts RunCon
 		_, _ = fmt.Fprintln(stdout, "running: none")
 	} else {
 		w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-		_, _ = fmt.Fprintln(w, "SLOT\tSTATE\tPRIORITY\tLABEL\tPROJECT\tPID\tSINCE\tLOCKS\tWEIGHT")
+		_, _ = fmt.Fprintln(w, "SLOT\tSTATE\tPRIORITY\tLABEL\tPROJECT\tPID\tSINCE\tLOCKS\tWEIGHT\tUSUAL")
 		for _, h := range snap.Holders {
 			state := "free"
 			if h.Held {
@@ -362,11 +367,15 @@ func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, opts RunCon
 					sinceCell = fmt.Sprintf("%s (%s, over %s)", h.Since.Local().Format("15:04:05"), formatAge(now, h.Since), h.MaxHold.String())
 				}
 				mem, cores := ticketWeight(h.Ticket)
-				_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
+				usual := "-"
+				if h.Ticket.UsualWallMs > 0 {
+					usual = formatWall(h.Ticket.UsualWallMs)
+				}
+				_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
 					h.Slot, state, h.Ticket.Priority.String(), sanitizeForLine(h.Ticket.Label),
-					sanitizeForLine(h.Ticket.Project), h.Ticket.PID, sinceCell, locksCell(h.Ticket.Locks), weightCell(mem, cores))
+					sanitizeForLine(h.Ticket.Project), h.Ticket.PID, sinceCell, locksCell(h.Ticket.Locks), weightCell(mem, cores), usual)
 			} else {
-				_, _ = fmt.Fprintf(w, "%d\t%s\t-\t-\t-\t-\t-\t-\t-\n", h.Slot, state)
+				_, _ = fmt.Fprintf(w, "%d\t%s\t-\t-\t-\t-\t-\t-\t-\t-\n", h.Slot, state)
 			}
 		}
 		_ = w.Flush()
@@ -378,7 +387,7 @@ func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, opts RunCon
 		_, _ = fmt.Fprintln(stdout, "waiting: none")
 		return 0
 	}
-	ordered := Order(snap.Waiting, now, opts.Aging)
+	ordered := Order(snap.Waiting, now, opts.Aging, opts.PressureWait)
 	_, blocked := evaluateGrant(ordered, snap.Holders, statusGrantContext(now, opts, snap, cap))
 	w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
 	_, _ = fmt.Fprintln(w, "POS\tPRIORITY\tLABEL\tPROJECT\tPID\tAGE\tLOCKS\tWEIGHT")

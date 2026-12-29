@@ -65,6 +65,10 @@ type EnqueueSpec struct {
 	// counts as the default weight.
 	WeightMemoryBytes int64
 	WeightCores       float64
+	// Short and UsualWallMs are the caller's short decision and
+	// the record's median passing wall time, computed at entry.
+	Short       bool
+	UsualWallMs int64
 }
 
 // ResolveIdentity returns the repository (common Git folder) and the

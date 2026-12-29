@@ -3,10 +3,12 @@
 package queue
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -55,6 +57,23 @@ func helperAcquire(dir, label, project string) (*Hold, error) {
 
 func writeMarker(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0o600)
+}
+
+// helperOnceLookup is the --once look-up for helper queue runs:
+// a real `bin once --check`, silent on a miss.
+func helperOnceLookup(bin string) func([]string, string, platform.Env, io.Writer, io.Writer) bool {
+	return func(argv []string, cwd string, env platform.Env, stdout, _ io.Writer) bool {
+		cmd := exec.Command(bin, append([]string{"once", "--check", "--"}, argv...)...)
+		cmd.Dir = cwd
+		cmd.Env = env.List()
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		if err := cmd.Run(); err != nil {
+			return false
+		}
+		_, _ = stdout.Write(out.Bytes())
+		return true
+	}
 }
 
 func signalNotifyForHelper(ch chan os.Signal) {
@@ -288,13 +307,31 @@ func helperMain(mode string, args []string) int {
 		return code
 	case "queue-run":
 		// args are Run's args (starting at "run"); the queue comes from
-		// TEST_QUEUE_DIR / TEST_QUEUE_SLOTS in the environment.
+		// TEST_QUEUE_DIR / TEST_QUEUE_SLOTS in the environment. When
+		// TEST_SOHO_BIN is set, --once look-ups and runs go through
+		// that real binary.
 		slots := 1
 		if v := os.Getenv("TEST_QUEUE_SLOTS"); v != "" {
 			slots, _ = strconv.Atoi(v)
 		}
-		return Run(args, RunConfig{Dir: os.Getenv("TEST_QUEUE_DIR"), Slots: slots,
-			Env: platform.EnvFromOS()}, os.Stdout, os.Stderr)
+		cfg := RunConfig{Dir: os.Getenv("TEST_QUEUE_DIR"), Slots: slots,
+			Env: platform.EnvFromOS()}
+		if bin := os.Getenv("TEST_SOHO_BIN"); bin != "" {
+			cfg.OnceProgram = func() (string, error) { return bin, nil }
+			cfg.OnceLookup = helperOnceLookup(bin)
+		}
+		return Run(args, cfg, os.Stdout, os.Stderr)
+	case "nested-once":
+		// args: slots, marker. Runs as a payload of an outer queue
+		// run (fd 3 held), so the inner --once goes directly.
+		slots, _ := strconv.Atoi(args[0])
+		bin := os.Getenv("TEST_SOHO_BIN")
+		cfg := RunConfig{Dir: os.Getenv("TEST_QUEUE_DIR"), Slots: slots,
+			Env: platform.EnvFromOS()}
+		if bin != "" {
+			cfg.OnceProgram = func() (string, error) { return bin, nil }
+		}
+		return Run([]string{"run", "--once", "--label", "nested-once", "--", "sh", "-c", "echo run >> " + args[1]}, cfg, os.Stdout, os.Stderr)
 	}
 	return 2
 }
@@ -425,7 +462,7 @@ func TestParsePriorityAndOrder(t *testing.T) {
 		{Name: "n-boundary", Priority: PriorityNormal, Arrival: now.Add(-aging), PID: 50},
 	}
 	orig := append([]Ticket(nil), tickets...)
-	got := Order(tickets, now, aging)
+	got := Order(tickets, now, aging, 0)
 	want := []string{"release-late", "n-old", "e2e-fresh", "n-boundary", "n-recent"}
 	// n-old aged into e2e and wins by its own earlier arrival; n-boundary
 	// (age == aging, not >) stays normal, ahead of n-recent by arrival.
@@ -442,7 +479,7 @@ func TestParsePriorityAndOrder(t *testing.T) {
 		}
 	}
 
-	got = Order(tickets, now, 0)
+	got = Order(tickets, now, 0, 0)
 	want = []string{"release-late", "e2e-fresh", "n-old", "n-boundary", "n-recent"}
 	names = names[:0]
 	for _, tk := range got {
@@ -458,7 +495,7 @@ func TestParsePriorityAndOrder(t *testing.T) {
 		{Name: "a", Priority: PriorityNormal, Arrival: base, PID: 2},
 		{Name: "c", Priority: PriorityNormal, Arrival: base, PID: 1},
 	}
-	got = Order(tie, now, 0)
+	got = Order(tie, now, 0, 0)
 	if got[0].Name != "c" || got[1].Name != "a" || got[2].Name != "b" {
 		t.Fatalf("tie-break = %+v", got)
 	}
