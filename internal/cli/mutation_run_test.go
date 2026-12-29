@@ -74,17 +74,25 @@ func TestMutationRunUsage(t *testing.T) {
 
 func TestMutationRunExitCodeAndCwd(t *testing.T) {
 	root, _, copyDir, env := mutationRunFixture(t)
-	code, out, errOut := runMutationRunIn(t, env, root, copyDir, "--", "sh", "-c", "pwd; exit 3")
-	if code != 3 || !strings.Contains(out, copyDir) || errOut != "" {
-		t.Fatalf("code=%d out=%q stderr=%q want exit 3 at copy root", code, out, errOut)
+	code, out, errOut := runMutationRunIn(t, env, root, copyDir, "--", "sh", "-c", "echo x > root.mark; exit 3")
+	if code != 3 || out != "" || errOut != "" {
+		t.Fatalf("code=%d out=%q stderr=%q want exit 3 and no output", code, out, errOut)
+	}
+	// A file says where the command ran: the pwd of a shell on Windows
+	// prints another form of the path.
+	if _, err := os.Stat(filepath.Join(copyDir, "root.mark")); err != nil {
+		t.Fatalf("the command did not run at the copy root: %v", err)
 	}
 	sub := filepath.Join(copyDir, "a", "b")
 	if err := os.MkdirAll(sub, 0o755); err != nil {
 		t.Fatal(err)
 	}
-	code, out, errOut = runMutationRunIn(t, env, sub, copyDir, "--", "sh", "-c", "pwd")
-	if code != 0 || !strings.Contains(out, sub) || errOut != "" {
-		t.Fatalf("subfolder: code=%d out=%q stderr=%q want %s", code, out, errOut, sub)
+	code, out, errOut = runMutationRunIn(t, env, sub, copyDir, "--", "sh", "-c", "echo x > sub.mark")
+	if code != 0 || out != "" || errOut != "" {
+		t.Fatalf("subfolder: code=%d out=%q stderr=%q want 0 and no output", code, out, errOut)
+	}
+	if _, err := os.Stat(filepath.Join(sub, "sub.mark")); err != nil {
+		t.Fatalf("the command did not run in the subfolder: %v", err)
 	}
 }
 
@@ -513,6 +521,9 @@ func TestMutationRunGoWorkInSubfolder(t *testing.T) {
 	goBin, err := exec.LookPath("go")
 	if err != nil {
 		t.Skip("go is not in PATH")
+	}
+	if runtime.GOOS == "windows" {
+		t.Skip("subfolder workspace test runs on unix in this slice")
 	}
 	root, _, copyDir, env := mutationRunFixture(t)
 	sub := filepath.Join(copyDir, "sub")

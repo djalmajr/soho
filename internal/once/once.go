@@ -1234,32 +1234,9 @@ func hashFile(path string) (string, error) {
 // outside the repository keeps its full path. The resolved absolute
 // path is returned second, for hashing.
 func resolveProgram(name, cwd, repoTop string, env platform.Env) (string, string, error) {
-	var candidate string
-	if filepath.IsAbs(name) || strings.ContainsAny(name, `/\`) {
-		candidate = name
-		if !filepath.IsAbs(candidate) {
-			candidate = filepath.Join(cwd, candidate)
-		}
-	} else {
-		pathValue, present := env.Lookup("PATH")
-		if !present {
-			return "", "", fmt.Errorf("program %s: PATH is not set", name)
-		}
-		found := false
-		for _, dir := range filepath.SplitList(pathValue) {
-			if dir == "" {
-				dir = cwd
-			}
-			trial := filepath.Join(dir, name)
-			if executableFile(trial, name) {
-				candidate = trial
-				found = true
-				break
-			}
-		}
-		if !found {
-			return "", "", fmt.Errorf("program %s: not found on PATH", name)
-		}
+	candidate, err := findProgram(name, cwd, env, platform.Current())
+	if err != nil {
+		return "", "", err
 	}
 	info, err := os.Stat(candidate)
 	if err != nil {
@@ -1283,27 +1260,44 @@ func resolveProgram(name, cwd, repoTop string, env platform.Env) (string, string
 	return resolved, resolved, nil
 }
 
-func executableFile(path, name string) bool {
-	info, err := os.Stat(path)
-	if err != nil || info.IsDir() {
-		return false
-	}
-	if runtime.GOOS == "windows" {
-		if strings.Contains(name, ".") {
-			return true
+// findProgram returns the file that starts for name: a name with a
+// separator is a path under cwd, any other is looked up on the PATH of env.
+// On Windows ("win32") a name without its extension finds the file with an
+// extension of PATHEXT, as the start of the program does.
+func findProgram(name, cwd string, env platform.Env, system string) (string, error) {
+	if filepath.IsAbs(name) || strings.ContainsAny(name, `/\`) {
+		path := name
+		if !filepath.IsAbs(path) {
+			path = filepath.Join(cwd, path)
 		}
-		exts := strings.Split(os.Getenv("PATHEXT"), ";")
-		if exts == nil || len(exts) == 0 {
-			exts = []string{".EXE", ".CMD", ".BAT"}
-		}
-		for _, ext := range exts {
-			if _, err := os.Stat(path + ext); err == nil {
-				return true
+		if system == "win32" {
+			dir := platform.Env{"PATH": filepath.Dir(path), "PATHEXT": env.Get("PATHEXT")}
+			if found, ok := platform.FindExecutable(filepath.Base(path), dir, system); ok {
+				return found, nil
 			}
 		}
-		return false
+		return path, nil
 	}
-	return isExecutable(info)
+	if system == "win32" {
+		if found, ok := platform.FindExecutable(name, env, system); ok {
+			return found, nil
+		}
+		return "", fmt.Errorf("program %s: not found on PATH", name)
+	}
+	pathValue, present := env.Lookup("PATH")
+	if !present {
+		return "", fmt.Errorf("program %s: PATH is not set", name)
+	}
+	for _, dir := range filepath.SplitList(pathValue) {
+		if dir == "" {
+			dir = cwd
+		}
+		trial := filepath.Join(dir, name)
+		if info, err := os.Stat(trial); err == nil && !info.IsDir() && isExecutable(info) {
+			return trial, nil
+		}
+	}
+	return "", fmt.Errorf("program %s: not found on PATH", name)
 }
 
 func isExecutable(info os.FileInfo) bool {
