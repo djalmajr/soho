@@ -340,8 +340,8 @@ func TestStatusFreeSlotStaleHolderRecord(t *testing.T) {
 	text := out.String()
 	for _, line := range strings.Split(text, "\n") {
 		fields := strings.Fields(line)
-		if len(fields) == 9 && fields[0] == "0" {
-			if strings.Join(fields, " ") != "0 free - - - - - - -" {
+		if len(fields) == 10 && fields[0] == "0" {
+			if strings.Join(fields, " ") != "0 free - - - - - - - -" {
 				t.Fatalf("holder row=%q, want free slot with dashes", line)
 			}
 			return
@@ -411,7 +411,7 @@ func TestStatusHolderAndWaiters(t *testing.T) {
 	}
 	text := out.String()
 	parsed := parseStatusText(t, text)
-	if strings.Join(parsed.holderHeaders, " ") != "SLOT STATE PRIORITY LABEL PROJECT PID SINCE LOCKS WEIGHT" {
+	if strings.Join(parsed.holderHeaders, " ") != "SLOT STATE PRIORITY LABEL PROJECT PID SINCE LOCKS WEIGHT USUAL" {
 		t.Fatalf("holder headers=%v, want SLOT STATE PRIORITY LABEL PROJECT PID SINCE LOCKS WEIGHT", parsed.holderHeaders)
 	}
 	if len(parsed.holders) != 1 {

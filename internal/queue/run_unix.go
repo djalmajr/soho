@@ -4,6 +4,7 @@ package queue
 
 import (
 	"context"
+	"errors"
 	"fmt"
 	"io"
 	"os"
@@ -21,18 +22,20 @@ import (
 
 const queueUnsupported = false
 
-// queueWeightFor is the weight of one job entering the line from
-// cwd, resolved through the queue directory of the run.
-func queueWeightFor(opts RunConfig, cwd, label string, mem int64, cores float64) (int64, float64) {
+// queueEntryStats is the weight, short flag and usual time of
+// one job entering the line from cwd, resolved through the queue
+// directory of the run.
+func queueEntryStats(opts RunConfig, cwd, label string, mem int64, cores float64, declaredShort bool) (int64, float64, bool, int64) {
 	dir := opts.Dir
 	if dir == "" {
 		d, err := DefaultDir(opts.env())
 		if err != nil {
-			return Weight(nil, mem, cores)
+			mem, cores = Weight(nil, mem, cores)
+			return mem, cores, declaredShort, 0
 		}
 		dir = d
 	}
-	return WeightForCwd(dir, cwd, label, mem, cores)
+	return entryStats(dir, cwd, label, mem, cores, declaredShort)
 }
 
 func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int {
@@ -117,16 +120,23 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 		return finishOutcome(outcome, fg)
 	}
 
+	// --once before the line: a pass on this content ends here,
+	// with the `soho once` line, and nothing enters the queue.
+	if req.once && opts.OnceLookup != nil && opts.OnceLookup(req.argv, cwd, opts.env(), stdout, stderr) {
+		return 0
+	}
+
 	project := sanitizeForLine(projectOf(cwd, opts.envList()))
 	options := opts.options()
 	options.MaxHold = maxHoldLimit
 	repo, worktree := ResolveIdentity(cwd)
-	weightMem, weightCores := queueWeightFor(opts, cwd, req.label, req.memoryBytes, req.cores)
+	weightMem, weightCores, short, usual := queueEntryStats(opts, cwd, req.label, req.memoryBytes, req.cores, req.short)
 	ticket, err := EnqueueWith(options, req.priority, req.label, project, EnqueueSpec{
 		Locks: req.locks, Alone: req.alone, Parallel: req.parallel,
 		Repo: repo, Worktree: worktree,
 		MemoryBytes: req.memoryBytes, Cores: req.cores,
 		WeightMemoryBytes: weightMem, WeightCores: weightCores,
+		Short: short, UsualWallMs: usual,
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "soho queue: %v\n", err)
@@ -134,6 +144,15 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	}
 
 	ctx, cancel := context.WithCancel(context.Background())
+	if req.hasMaxWait {
+		// The deadline counts from the arrival; a turn won in the
+		// same round Acquire tries still wins over the deadline.
+		var deadlineCtx context.Context
+		var deadlineCancel context.CancelFunc
+		deadlineCtx, deadlineCancel = context.WithDeadline(context.Background(), ticket.Arrival.Add(req.maxWait))
+		ctx = deadlineCtx
+		cancel = deadlineCancel
+	}
 	var waitingSig atomic.Int32
 	stopWatcher := make(chan struct{})
 	watcherDone := make(chan struct{})
@@ -248,6 +267,13 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 			}
 			holderKey = fmt.Sprintf("%s|%s|%d|%s", sanitizeForLine(h.Ticket.Label), sanitizeForLine(h.Ticket.Project), h.Ticket.PID, since)
 			holderText = fmt.Sprintf("slot held by %s (%s, pid %d)%s", sanitizeForLine(h.Ticket.Label), sanitizeForLine(h.Ticket.Project), h.Ticket.PID, since)
+			if h.Ticket.UsualWallMs > 0 {
+				soFar := "0s"
+				if !h.Since.IsZero() {
+					soFar = formatWall(int64(now().Sub(h.Since) / time.Millisecond))
+				}
+				holderText += fmt.Sprintf("; %q usually takes %s, %s so far", sanitizeForLine(h.Ticket.Label), formatWall(h.Ticket.UsualWallMs), soFar)
+			}
 			break
 		}
 		waiting := pos.Waiting
@@ -282,6 +308,12 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 			}
 		default:
 		}
+		if req.hasMaxWait && errors.Is(err, context.DeadlineExceeded) {
+			// Acquire already removed the ticket; no slot was
+			// taken, and the command did not run.
+			_, _ = fmt.Fprintf(stderr, "soho queue: gave up after %s; the command did not run\n", req.maxWait)
+			return 75
+		}
 		_, _ = fmt.Fprintf(stderr, "soho queue: %v\n", err)
 		return 1
 	}
@@ -302,6 +334,22 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 		}
 		return 130
 	default:
+	}
+
+	// --once at the turn: a pass that appeared while waiting
+	// gives the slot back and ends with 0, starting nothing and
+	// measuring nothing.
+	if req.once && opts.OnceLookup != nil && opts.OnceLookup(req.argv, cwd, opts.env(), stdout, stderr) {
+		_ = hold.Release()
+		return 0
+	}
+	// --once with no pass runs through the caller's once runner,
+	// which records the pass; the hold is kept while it runs.
+	if req.once && opts.OnceRun != nil {
+		code := opts.OnceRun(req.argv, cwd, opts.env(), stdout, stderr)
+		runtime.KeepAlive(hold)
+		_ = hold.Release()
+		return code
 	}
 
 	writeTurn(TurnRunning)

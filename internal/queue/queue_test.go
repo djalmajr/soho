@@ -417,7 +417,7 @@ func TestParsePriorityAndOrder(t *testing.T) {
 		{Name: "n-boundary", Priority: PriorityNormal, Arrival: now.Add(-aging), PID: 50},
 	}
 	orig := append([]Ticket(nil), tickets...)
-	got := Order(tickets, now, aging)
+	got := Order(tickets, now, aging, 0)
 	want := []string{"release-late", "n-old", "e2e-fresh", "n-boundary", "n-recent"}
 	// n-old aged into e2e and wins by its own earlier arrival; n-boundary
 	// (age == aging, not >) stays normal, ahead of n-recent by arrival.
@@ -434,7 +434,7 @@ func TestParsePriorityAndOrder(t *testing.T) {
 		}
 	}
 
-	got = Order(tickets, now, 0)
+	got = Order(tickets, now, 0, 0)
 	want = []string{"release-late", "e2e-fresh", "n-old", "n-boundary", "n-recent"}
 	names = names[:0]
 	for _, tk := range got {
@@ -450,7 +450,7 @@ func TestParsePriorityAndOrder(t *testing.T) {
 		{Name: "a", Priority: PriorityNormal, Arrival: base, PID: 2},
 		{Name: "c", Priority: PriorityNormal, Arrival: base, PID: 1},
 	}
-	got = Order(tie, now, 0)
+	got = Order(tie, now, 0, 0)
 	if got[0].Name != "c" || got[1].Name != "a" || got[2].Name != "b" {
 		t.Fatalf("tie-break = %+v", got)
 	}

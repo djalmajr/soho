@@ -4,10 +4,12 @@
 package queue
 
 import (
+	"encoding/json"
 	"errors"
 	"fmt"
 	"os"
 	"sort"
+	"strconv"
 	"time"
 
 	"github.com/djalmajr/soho/internal/hostpressure"
@@ -109,6 +111,11 @@ type Ticket struct {
 	// then counts as the default weight.
 	WeightMemoryBytes int64
 	WeightCores       float64
+	// Short is the caller's short-job decision, computed at entry
+	// from the record or --short; UsualWallMs is the median wall
+	// time of the record's passing runs (0 when there is none).
+	Short       bool
+	UsualWallMs int64
 
 	dir string
 }
@@ -190,6 +197,13 @@ type ticketJSON struct {
 	// an older reader ignores them.
 	WeightMemoryBytes int64   `json:"weight_memory_bytes,omitempty"`
 	WeightCores       float64 `json:"weight_cores,omitempty"`
+	// Short and UsualWallMs are new fields, decoded tolerantly:
+	// a `short` that is not the JSON boolean true counts as false
+	// and a `usual_wall_ms` that is not a whole number in range
+	// counts as absent, so a foreign record still reads. An older
+	// record without them reads as not short with no usual time.
+	Short       json.RawMessage `json:"short,omitempty"`
+	UsualWallMs json.RawMessage `json:"usual_wall_ms,omitempty"`
 }
 
 type holderJSON struct {
@@ -217,8 +231,44 @@ func (t ticketJSON) toTicket(name, dir string) Ticket {
 		Cores:             t.Cores,
 		WeightMemoryBytes: t.WeightMemoryBytes,
 		WeightCores:       t.WeightCores,
+		Short:             parseShortRaw(t.Short),
+		UsualWallMs:       parseUsualRaw(t.UsualWallMs),
 		dir:               dir,
 	}
+}
+
+func shortRaw(b bool) json.RawMessage {
+	if b {
+		return json.RawMessage("true")
+	}
+	return nil
+}
+
+func usualRaw(v int64) json.RawMessage {
+	if v <= 0 {
+		return nil
+	}
+	return json.RawMessage(strconv.FormatInt(v, 10))
+}
+
+// parseShortRaw reads only the JSON boolean true as short: any
+// other value (a string, a number, null) counts as not short.
+func parseShortRaw(raw json.RawMessage) bool {
+	return string(raw) == "true"
+}
+
+// parseUsualRaw reads a whole number in the record sanity range
+// as a usual time; anything else (missing, negative, out of
+// range, not a number) counts as absent.
+func parseUsualRaw(raw json.RawMessage) int64 {
+	if len(raw) == 0 {
+		return 0
+	}
+	v, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil || v < 0 || v > maxSanityMs {
+		return 0
+	}
+	return v
 }
 
 // sanitizeLocks re-checks lock names decoded from a record: an
@@ -251,6 +301,8 @@ func ticketFromTicket(t Ticket) ticketJSON {
 		Cores:             t.Cores,
 		WeightMemoryBytes: t.WeightMemoryBytes,
 		WeightCores:       t.WeightCores,
+		Short:             shortRaw(t.Short),
+		UsualWallMs:       usualRaw(t.UsualWallMs),
 	}
 }
 
@@ -265,15 +317,34 @@ func effectivePriority(t Ticket, now time.Time, aging time.Duration) Priority {
 	return t.Priority
 }
 
+// agedForShort reports whether t has waited the pressure maximum
+// since its arrival, so a short job may not go in front of it.
+// A zero maximum ages every job at once, like the fit bypass.
+func agedForShort(t Ticket, now time.Time, pressureWait time.Duration) bool {
+	if pressureWait <= 0 {
+		return true
+	}
+	return !now.Before(t.Arrival.Add(pressureWait))
+}
+
 // Order returns a sorted copy of ts by effective priority (with aging),
-// then arrival, then PID, then name. The input is not modified.
-func Order(ts []Ticket, now time.Time, aging time.Duration) []Ticket {
+// then short before non-short within the same effective priority
+// (a short job never goes in front of a job that has waited
+// pressureWait since its arrival), then arrival, then PID, then
+// name. The input is not modified.
+func Order(ts []Ticket, now time.Time, aging, pressureWait time.Duration) []Ticket {
 	out := make([]Ticket, len(ts))
 	copy(out, ts)
 	sort.SliceStable(out, func(i, j int) bool {
 		a, b := out[i], out[j]
 		if ea, eb := effectivePriority(a, now, aging), effectivePriority(b, now, aging); ea != eb {
 			return ea < eb
+		}
+		if a.Short != b.Short {
+			if a.Short {
+				return !agedForShort(b, now, pressureWait)
+			}
+			return agedForShort(a, now, pressureWait)
 		}
 		if !a.Arrival.Equal(b.Arrival) {
 			return a.Arrival.Before(b.Arrival)

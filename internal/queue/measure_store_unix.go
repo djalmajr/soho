@@ -303,6 +303,20 @@ func WeightForCwd(dir, cwd, label string, declaredMemory int64, declaredCores fl
 	return WeightFor(dir, resolveRepoPath(cwd), label, declaredMemory, declaredCores)
 }
 
+// entryStats reads the one (repository, label) record of a job
+// entering the line and folds it into its weight, its short flag
+// and its usual wall time, so the caller reads the record once.
+// An unreadable record counts as no record.
+func entryStats(dir, cwd, label string, declaredMemory int64, declaredCores float64, declaredShort bool) (weightMemory int64, weightCores float64, short bool, usual int64) {
+	rec := readWeightRecord(dir, resolveRepoPath(cwd), label)
+	weightMemory, weightCores = Weight(rec, declaredMemory, declaredCores)
+	short = shortFromRecord(rec, declaredShort)
+	if u, ok := usualWallMsFromRecord(rec); ok {
+		usual = u
+	}
+	return weightMemory, weightCores, short, usual
+}
+
 // resolveRepoPath is the key of a record: the resolved path of the
 // common Git folder from the one identity walk. Two worktrees of
 // one repository share a record; a device or inode number is never
