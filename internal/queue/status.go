@@ -203,8 +203,13 @@ func buildCapacityOut(c capacity, held []Holder, reservePercent int, now time.Ti
 		}
 		out.FreeCores = &free
 	}
-	if avail, start, ok := startableForCapacity(c, held, available, state); ok {
-		out.AvailableMemoryBytes = avail
+	// The available memory comes from the machine reading alone: a
+	// failed process-table reading leaves only the startable unknown.
+	if available != nil {
+		avail := *available
+		out.AvailableMemoryBytes = &avail
+	}
+	if _, start, ok := startableForCapacity(c, held, available, state); ok {
 		out.StartableMemoryBytes = start
 	}
 	return out
