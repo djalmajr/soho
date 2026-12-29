@@ -429,7 +429,7 @@ func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, reportID, i
 		// attempt takes other names.
 		first := plan.first + attempt*len(plan.lines)
 		var items []any
-		items, rec.Log = runVerifyItems(sd, agent, plan.body, plan.lines, first, child, ctx, env)
+		items, rec.Log = runVerifyItems(sd, agent, plan.body, plan.lines, first, child, ctx, env, false)
 		for _, entry := range items {
 			rec.Items = append(rec.Items, hardVerifyItemOf(entry))
 		}

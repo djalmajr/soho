@@ -97,9 +97,9 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 		value = values[key]
 	case key == "once_max_age_days":
 		// once_max_age_days prints what `soho once` reads: the user
-		// configuration file alone (onceMaxAgeDays), never the project
-		// or environment layers.
-		value = strconv.Itoa(onceMaxAgeDays(env))
+		// configuration file alone, never the project or environment
+		// layers.
+		value = strconv.Itoa(core.OnceMaxAgeDays(env))
 	case key == "gate_preflight":
 		// gate.preflight prints what the gate reads: the project layer's
 		// value via core.GatePreflight, never an environment or user value.

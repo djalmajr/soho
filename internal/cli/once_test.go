@@ -8,6 +8,7 @@ import (
 	"strings"
 	"testing"
 
+	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
@@ -22,6 +23,11 @@ func TestParseOnceArgs(t *testing.T) {
 		{[]string{"--again", "why", "--", "true"}, true},
 		{[]string{"--again", "", "--", "true"}, false},
 		{[]string{"--again"}, false},
+		{[]string{"--list"}, true},
+		{[]string{"--list", "--json"}, true},
+		{[]string{"--list", "--check"}, false},
+		{[]string{"--list", "--again", "why"}, false},
+		{[]string{"--list", "--", "true"}, false},
 		{[]string{"--bogus", "--", "true"}, false},
 		{[]string{"true"}, false},
 		{[]string{"--"}, false},
@@ -38,7 +44,7 @@ func TestParseOnceArgs(t *testing.T) {
 func TestOnceCLIHelpAndUsage(t *testing.T) {
 	env, cwd := commandFixture(t)
 	code, out, errOut := runIn(t, []string{"once", "--help"}, env, cwd)
-	if code != 0 || errOut != "" || !strings.HasPrefix(out, "  soho once [--check] [--again <reason>] [--json] -- <command> [args…]") {
+	if code != 0 || errOut != "" || !strings.HasPrefix(out, "  soho once [--list [--json]] | [--check] [--again <reason>] [--json] -- <command> [args…]") {
 		t.Fatalf("once --help code=%d out=%q err=%q", code, out, errOut)
 	}
 	code, _, _ = runIn(t, []string{"once", "--json", "--", "true"}, env, cwd)
@@ -105,16 +111,16 @@ func TestOnceMaxAgeConfig(t *testing.T) {
 	env, cwd := commandFixture(t)
 	userFile := platform.UserConfigPath(platform.Current(), env)
 	writeConfigFile(t, userFile, "once_max_age_days=7\n")
-	if got := onceMaxAgeDays(env); got != 7 {
+	if got := core.OnceMaxAgeDays(env); got != 7 {
 		t.Fatalf("onceMaxAgeDays=%d, want 7 from user file", got)
 	}
 	// Project layer does not supply it.
 	writeConfigFile(t, filepath.Join(cwd, ".agents", "soho.conf"), "once_max_age_days=30\n")
-	if got := onceMaxAgeDays(env); got != 7 {
+	if got := core.OnceMaxAgeDays(env); got != 7 {
 		t.Fatalf("onceMaxAgeDays=%d, want 7 (project layer ignored)", got)
 	}
 	writeConfigFile(t, userFile, "once_max_age_days=999\n")
-	if got := onceMaxAgeDays(env); got != 14 {
+	if got := core.OnceMaxAgeDays(env); got != 14 {
 		t.Fatalf("onceMaxAgeDays=%d, want default 14 for out-of-range", got)
 	}
 }

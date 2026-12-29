@@ -194,7 +194,7 @@ func runVerifyItemCore(child *verifyCore, dir, logDir, agent string, n int, v br
 			// child ends by itself — the gate inside it applies the bound
 			// (SIGTERM to the process group, grace, SIGKILL) — even without
 			// an address for the wait to close it with.
-			return verifyItem(v, "not-run", "child outcome unknown")
+			return verifyItem(v, "not-run", verifyChildUnknownReason)
 		}
 		// The bound expired — the item is not-run (timeout); the cleanup
 		// above closed the child through its address.

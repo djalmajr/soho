@@ -1,8 +1,10 @@
 package wait
 
 import (
+	"github.com/djalmajr/soho/internal/gotest"
 	"os"
 	"path/filepath"
+	"strings"
 	"testing"
 )
 
@@ -24,7 +26,7 @@ func TestVerifyNoTestsGoTestJSONFixtures(t *testing.T) {
 			if err != nil {
 				t.Fatalf("read fixture: %v", err)
 			}
-			if got := verifyNoTestRanJSON(string(data)); got != tc.noRun {
+			if got := gotest.NoTestRan(strings.Fields("go test -json ./x/"), string(data)); got != tc.noRun {
 				t.Fatalf("%s (%s): verifyNoTestRanJSON = %v, want %v", tc.file, tc.reason, got, tc.noRun)
 			}
 		})
@@ -38,7 +40,7 @@ func TestVerifyNoTestsGoTestJSONTestLevelSkip(t *testing.T) {
 	// would set ran, so this stream carries neither run nor pass for the test.
 	output := "{\"Action\":\"skip\",\"Package\":\"example/x\",\"Test\":\"TestSkipped\",\"Elapsed\":0}\n" +
 		"{\"Action\":\"pass\",\"Package\":\"example/x\",\"Elapsed\":0.01}\n"
-	if !verifyNoTestRanJSON(output) {
+	if !gotest.NoTestRan(strings.Fields("go test -json ./x/"), output) {
 		t.Fatalf("test-level skip plus package pass: verifyNoTestRanJSON = false, want true (no-run)")
 	}
 }

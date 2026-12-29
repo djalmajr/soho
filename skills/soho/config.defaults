@@ -204,6 +204,9 @@ verify=on
 # Seconds each Verify: command may run before it is stopped (not-run
 # (timeout)); positive integer, a larger value runs as 3600.
 verify_timeout_seconds=300
+# Whether the Verify: run reuses a `soho once` pass with the same base
+# (every key input except PATH) for ok / exit 0 lines; off always runs.
+verify_once=on
 
 # `soho once`: how long a recorded pass counts, in days (user file only;
 # default 14, range 1 to 365). An older record does not count.

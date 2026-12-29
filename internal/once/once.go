@@ -30,15 +30,17 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/gitenv"
+	"github.com/djalmajr/soho/internal/gotest"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
 // DefaultMaxAgeDays is the record age limit when once_max_age_days is unset.
 const DefaultMaxAgeDays = 14
 
-// Schema is the record format version. Records of schema 1 (the
-// temporary-index tree) never answer: a doubt runs and heals.
-const Schema = 2
+// Schema is the record format version. Records of an older schema never
+// answer: they do not count and are not an error, so a run replaces
+// them when it passes.
+const Schema = 3
 
 const recordLimit = 1 << 20
 const saltMinBytes = 16
@@ -60,6 +62,7 @@ type Options struct {
 	EnvNames   string // project once.env, comma-separated names
 	Files      string // project once.files, comma-separated relative paths
 	AllowWrite bool
+	List       bool // --list: print the passes reusable on this content
 	Now        func() time.Time
 }
 
@@ -73,6 +76,7 @@ type FileHash struct {
 type Record struct {
 	Schema   int        `json:"schema"`
 	Key      string     `json:"key"`
+	Base     string     `json:"base"`
 	Project  string     `json:"project"`
 	Worktree string     `json:"worktree"`
 	Tree     string     `json:"tree"`
@@ -94,6 +98,7 @@ type Record struct {
 // KeyInfo is the computed identity of one invocation.
 type KeyInfo struct {
 	Key        string
+	Base       string // digest of every key input except PATH
 	Tree       string
 	Commit     string
 	Project    string
@@ -116,8 +121,15 @@ func Run(opts Options) int {
 	if opts.Stderr == nil {
 		opts.Stderr = io.Discard
 	}
+	if opts.List {
+		if opts.Check || opts.Again != "" || len(opts.Argv) > 0 {
+			fmt.Fprintln(opts.Stderr, "usage: soho once [--list [--json]] | [--check] [--again <reason>] [--json] -- <command> [args…]")
+			return 2
+		}
+		return runList(opts)
+	}
 	if len(opts.Argv) == 0 {
-		fmt.Fprintln(opts.Stderr, "usage: soho once [--check] [--again <reason>] [--json] -- <command> [args…]")
+		fmt.Fprintln(opts.Stderr, "usage: soho once [--list [--json]] | [--check] [--again <reason>] [--json] -- <command> [args…]")
 		return 2
 	}
 	if opts.Check && opts.Again != "" {
@@ -202,16 +214,31 @@ func Run(opts Options) int {
 		return 0
 	}
 	// An old pass leaves before the run and not after it: a run that is ended
-	// halfway must not leave it behind.
-	if err := removeRecord(dir, info.Key); err != nil {
+	// halfway must not leave it behind. Every pass of this base leaves, not
+	// only the one with this PATH.
+	if err := RemoveByBase(dir, info.Base); err != nil {
 		fmt.Fprintf(opts.Stderr, "soho once: could not remove the old record for this content (%s)\n", sanitize(err.Error()))
 	}
 	started := now()
-	code := runPayload(opts.Argv, absCwd, opts.Env.List(), opts.Stdout, opts.Stderr)
+	var code int
+	if gotest.IsGoTestRunCommand(info.Argv) {
+		// A go test run with no test ends with 0 but is not a pass: copy
+		// its output through while watching for the no-run, and record
+		// nothing when no test ran.
+		var noTest bool
+		code, noTest = runPayloadTee(opts.Argv, absCwd, opts.Env.List(), opts.Stdout, opts.Stderr)
+		if code == 0 && noTest {
+			fmt.Fprintln(opts.Stderr, "soho once: no test ran; not recorded")
+			return 0
+		}
+	} else {
+		code = runPayload(opts.Argv, absCwd, opts.Env.List(), opts.Stdout, opts.Stderr)
+	}
 	elapsed := now().Sub(started)
 	if code != 0 {
-		// A later failure removes the pass (D1): the next call must run.
-		if err := removeRecord(dir, info.Key); err != nil {
+		// A failure removes every pass of this content, whatever PATH
+		// recorded it: the next call must run.
+		if err := RemoveByBase(dir, info.Base); err != nil {
 			fmt.Fprintf(opts.Stderr, "soho once: could not remove the old record for this content (%s)\n", sanitize(err.Error()))
 		}
 		return code
@@ -229,13 +256,13 @@ func Run(opts Options) int {
 	}
 	host, _ := os.Hostname()
 	record := Record{
-		Schema: Schema, Key: info.Key, Project: info.Project, Worktree: info.Worktree,
+		Schema: Schema, Key: info.Key, Base: info.Base, Project: info.Project, Worktree: info.Worktree,
 		Tree: info.Tree, Commit: info.Commit, Dir: info.Dir, Argv: info.Argv,
 		OS: info.OS, Arch: info.Arch, Program: info.Program, EnvNames: info.EnvNames,
 		Files: info.Files, Started: started.UTC().Format(time.RFC3339Nano),
 		Duration: elapsed.Milliseconds(), Exit: 0, Host: host, Again: opts.Again,
 	}
-	if err := writeRecord(dir, record); err != nil {
+	if err := writeRecord(dir, record, maxAge); err != nil {
 		fmt.Fprintf(opts.Stderr, "soho once: could not record the pass (%s)\n", sanitize(err.Error()))
 	}
 	return 0
@@ -417,15 +444,29 @@ func projectOf(info repoInfo) string {
 	return info.top
 }
 
-func computeKey(opts Options, repo repoInfo, cwd string, createSalt bool) (*KeyInfo, error) {
-	argv := stripNice(opts.Argv)
-	if len(argv) == 0 {
-		return nil, fmt.Errorf("empty command after stripping nice")
-	}
-	program, programAbs, err := resolveProgram(argv[0], cwd, repo.top, opts.Env)
-	if err != nil {
-		return nil, err
-	}
+// contentParts is the argv-independent part of a key: the tree, the
+// call folder, the OS and the declared environment and files. A
+// --list run computes it once and keys each record's argv against it.
+type contentParts struct {
+	tree      string
+	commit    string
+	project   string
+	worktree  string
+	relDir    string
+	osVersion string
+	envNames  []string
+	files     []FileHash
+	salt      []byte
+	// programHashes caches each program's bytes for this call: a
+	// --list run keys many records against the same program.
+	programHashes map[string]string
+}
+
+// readProgramFile is the program-byte reader of a key computation;
+// tests count it to prove the cheap scan reads no program.
+var readProgramFile = hashFile
+
+func computeContent(opts Options, repo repoInfo, cwd string, createSalt bool) (*contentParts, error) {
 	tree, err := hashContent(opts.Env, repo)
 	if err != nil {
 		return nil, err
@@ -477,12 +518,40 @@ func computeKey(opts Options, repo repoInfo, cwd string, createSalt bool) (*KeyI
 	if err != nil {
 		return nil, err
 	}
+	return &contentParts{tree: tree, commit: repo.commit, project: projectOf(repo), worktree: repo.top, relDir: relDir, osVersion: osVersion, envNames: envNames, files: files, salt: salt}, nil
+}
+
+func computeKey(opts Options, repo repoInfo, cwd string, createSalt bool) (*KeyInfo, error) {
+	parts, err := computeContent(opts, repo, cwd, createSalt)
+	if err != nil {
+		return nil, err
+	}
+	return parts.key(opts, opts.Argv, cwd)
+}
+
+// key computes the full key and the base for argv against parts.
+func (c *contentParts) key(opts Options, rawArgv []string, cwd string) (*KeyInfo, error) {
+	argv := unwrapArgv(rawArgv)
+	if len(argv) == 0 {
+		return nil, fmt.Errorf("empty command after stripping nice")
+	}
+	program, programAbs, err := resolveProgram(argv[0], cwd, c.worktree, opts.Env)
+	if err != nil {
+		return nil, err
+	}
+	tree, relDir, osVersion, envNames, files, salt := c.tree, c.relDir, c.osVersion, c.envNames, c.files, c.salt
+	// The full key and the base share every input except PATH: the
+	// base is what a Verify: reuse compares, so a worker and the
+	// orchestrator with different PATH values still meet on it.
 	h := sha256.New()
+	bh := sha256.New()
 	writeField := func(v string) {
 		var b [8]byte
 		binary.BigEndian.PutUint64(b[:], uint64(len(v)))
 		h.Write(b[:])
 		h.Write([]byte(v))
+		bh.Write(b[:])
+		bh.Write([]byte(v))
 	}
 	writeField("once-key-v1")
 	writeField(tree)
@@ -495,15 +564,47 @@ func computeKey(opts Options, repo repoInfo, cwd string, createSalt bool) (*KeyI
 	writeField(osVersion)
 	writeField(runtime.GOARCH)
 	writeField(program)
-	programHash, err := hashFile(programAbs)
-	if err != nil {
-		return nil, fmt.Errorf("program %s: %v", program, err)
+	programHash, cached := c.programHashes[programAbs]
+	if !cached {
+		programHash, err = readProgramFile(programAbs)
+		if err != nil {
+			return nil, fmt.Errorf("program %s: %v", program, err)
+		}
+		if c.programHashes == nil {
+			c.programHashes = map[string]string{}
+		}
+		c.programHashes[programAbs] = programHash
 	}
 	writeField(programHash)
 	// PATH and declared variables: hashed values only, never stored.
-	writeField(strconv.Itoa(len(envNames)))
+	// The base counts only the declared variables, never PATH.
+	writeOnlyKey := func(v string) {
+		var b [8]byte
+		binary.BigEndian.PutUint64(b[:], uint64(len(v)))
+		h.Write(b[:])
+		h.Write([]byte(v))
+	}
+	writeOnlyKey(strconv.Itoa(len(envNames)))
+	{
+		s := strconv.Itoa(len(envNames) - 1)
+		var b [8]byte
+		binary.BigEndian.PutUint64(b[:], uint64(len(s)))
+		bh.Write(b[:])
+		bh.Write([]byte(s))
+	}
 	for _, name := range envNames {
 		value, present := opts.Env.Lookup(name)
+		if name == "PATH" {
+			writeOnlyKey(name)
+			if !present {
+				writeOnlyKey("0")
+				writeOnlyKey("")
+			} else {
+				writeOnlyKey("1")
+				writeOnlyKey(hex.EncodeToString(envHash(salt, name, value)))
+			}
+			continue
+		}
 		writeField(name)
 		if !present {
 			writeField("0")
@@ -519,8 +620,8 @@ func computeKey(opts Options, repo repoInfo, cwd string, createSalt bool) (*KeyI
 		writeField(f.SHA256)
 	}
 	info := &KeyInfo{
-		Key: hex.EncodeToString(h.Sum(nil)), Tree: tree, Commit: repo.commit,
-		Project: projectOf(repo), Worktree: repo.top, Dir: relDir, Argv: argv,
+		Key: hex.EncodeToString(h.Sum(nil)), Base: hex.EncodeToString(bh.Sum(nil)), Tree: tree, Commit: c.commit,
+		Project: c.project, Worktree: c.worktree, Dir: relDir, Argv: argv,
 		OS: runtime.GOOS, Arch: runtime.GOARCH, Program: program, ProgramAbs: programAbs,
 		EnvNames: envNames, Files: files,
 	}
@@ -927,20 +1028,89 @@ func hashNested(env platform.Env, root, rel, listed string, depth int) (contentE
 	return contentEntry{Path: listed, Kind: "nested", Hash: hex.EncodeToString(h.Sum(nil))}, nil
 }
 
-func stripNice(argv []string) []string {
-	if len(argv) == 0 || filepath.Base(argv[0]) != "nice" {
-		return argv
+// unwrapArgv drops leading nice adjustments and `soho queue run … --` /
+// `soho gate … --` wrappers, repeatedly and on the argument list, the
+// way briefverify.UnwrapQueueGate does on the joined text: a wrapper
+// with no `--` payload, or a `soho` that is neither queue nor gate,
+// stays. What runs does not change; only the key sees the payload.
+func unwrapArgv(argv []string) []string {
+	for {
+		stripped := stripNiceArgv(argv)
+		if len(stripped) < 2 || baseNameArgv(stripped[0]) != "soho" {
+			return stripped
+		}
+		var start int
+		switch {
+		case stripped[1] == "gate":
+			start = 2
+		case stripped[1] == "queue" && len(stripped) > 2 && stripped[2] == "run":
+			start = 3
+		default:
+			return stripped
+		}
+		payload := -1
+		for j := start; j < len(stripped); j++ {
+			if stripped[j] == "--" && j+1 < len(stripped) {
+				payload = j + 1
+				break
+			}
+		}
+		if payload < 0 {
+			return stripped
+		}
+		argv = stripped[payload:]
 	}
-	idx := 1
-	if idx < len(argv) && argv[idx] == "-n" && idx+1 < len(argv) && isDigits(argv[idx+1]) {
-		idx += 2
-	} else if idx < len(argv) && strings.HasPrefix(argv[idx], "-n") && len(argv[idx]) > 2 && isDigits(argv[idx][2:]) {
-		idx++
+}
+
+func baseNameArgv(word string) string {
+	if i := strings.LastIndexAny(word, `/`); i >= 0 {
+		return word[i+1:]
 	}
-	if idx >= len(argv) {
-		return argv
+	if i := strings.LastIndexAny(word, `\`); i >= 0 {
+		return word[i+1:]
 	}
-	return argv[idx:]
+	return word
+}
+
+// stripNiceArgv drops each leading `nice`, with no adjustment or with one
+// of the forms briefverify.skipNiceAdjustment knows (-n N, -nN, -N,
+// --adjustment, --), and returns the rest. A `nice` with another option,
+// or with no command after it, leaves argv unchanged.
+func stripNiceArgv(argv []string) []string {
+	for len(argv) > 0 && baseNameArgv(argv[0]) == "nice" {
+		i := niceCommandIndex(argv)
+		if i >= len(argv) || strings.HasPrefix(argv[i], "-") {
+			return argv
+		}
+		argv = argv[i:]
+	}
+	return argv
+}
+
+// niceCommandIndex is the index of the first word after the adjustments
+// of the `nice` at argv[0].
+func niceCommandIndex(argv []string) int {
+	i := 1
+	for i < len(argv) {
+		tok := argv[i]
+		switch {
+		case tok == "--":
+			return i + 1
+		case tok == "-n" && i+1 < len(argv) && isDigits(strings.TrimPrefix(argv[i+1], "-")):
+			i += 2
+		case strings.HasPrefix(tok, "-n") && len(tok) > 2 && isDigits(tok[2:]):
+			i++
+		case len(tok) > 1 && tok[0] == '-' && tok[1] >= '0' && tok[1] <= '9':
+			i++
+		case strings.HasPrefix(tok, "--adjustment="):
+			i++
+		case tok == "--adjustment" && i+1 < len(argv):
+			i += 2
+		default:
+			return i
+		}
+	}
+	return i
 }
 
 func isDigits(s string) bool {
@@ -1311,12 +1481,19 @@ func readRecord(dir, key string, maxAge time.Duration, at time.Time, removeExpir
 	if err := json.Unmarshal(data, &rec); err != nil {
 		return nil, "", fmt.Errorf("once record %s: invalid JSON", key)
 	}
-	if rec.Schema != Schema || rec.Key != key || rec.Exit != 0 || rec.Started == "" {
+	if rec.Schema != Schema {
+		// An older record does not count, and is not an error.
+		return nil, "no record for this content", nil
+	}
+	if rec.Key != key || rec.Base == "" || rec.Exit != 0 || rec.Started == "" {
 		return nil, "", fmt.Errorf("once record %s: identity does not match", key)
 	}
 	started, err := time.Parse(time.RFC3339Nano, rec.Started)
 	if err != nil {
 		return nil, "", fmt.Errorf("once record %s: invalid start time", key)
+	}
+	if started.After(at) {
+		return nil, "", fmt.Errorf("once record %s: start time is in the future", key)
 	}
 	if at.Sub(started) > maxAge {
 		if removeExpired {
@@ -1327,6 +1504,359 @@ func readRecord(dir, key string, maxAge time.Duration, at time.Time, removeExpir
 	return &rec, "", nil
 }
 
+// resolveCwd resolves the invocation's working directory the way Run does.
+func resolveCwd(opts Options) (string, error) {
+	cwd := opts.Cwd
+	if cwd == "" {
+		dir, err := os.Getwd()
+		if err != nil {
+			return "", err
+		}
+		cwd = dir
+	}
+	absCwd, err := filepath.Abs(cwd)
+	if err != nil {
+		return "", err
+	}
+	if resolved, err := filepath.EvalSymlinks(absCwd); err == nil {
+		absCwd = resolved
+	}
+	return absCwd, nil
+}
+
+// computeKeyFor computes the key for opts in its working directory,
+// creating the local salt only when createSalt is set. It never runs
+// the command.
+func computeKeyFor(opts Options, createSalt bool) (*KeyInfo, error) {
+	absCwd, err := resolveCwd(opts)
+	if err != nil {
+		return nil, err
+	}
+	repo, isRepo, err := discoverRepo(opts.Env, absCwd)
+	if err != nil || !isRepo || repo.bare {
+		return nil, fmt.Errorf("not a Git repository")
+	}
+	return computeKey(opts, repo, absCwd, createSalt)
+}
+
+// ComputeKey computes the key without writing anything: a read-only
+// call never creates the salt, so a key computed before any pass can
+// never match a record.
+func ComputeKey(opts Options) (*KeyInfo, error) {
+	return computeKeyFor(opts, false)
+}
+
+// ComputeKeyCreatingSalt computes the key, creating the local salt
+// when absent. It is the before-key of a verified run that may record.
+func ComputeKeyCreatingSalt(opts Options) (*KeyInfo, error) {
+	return computeKeyFor(opts, true)
+}
+
+// WritePass records before as a pass, but only when the key recomputed
+// after the run is still before's key. An error records nothing and
+// changes nothing else.
+func WritePass(opts Options, before *KeyInfo, started time.Time) error {
+	if before == nil {
+		return fmt.Errorf("no before key to record")
+	}
+	again, err := computeKeyFor(opts, true)
+	if err != nil {
+		return err
+	}
+	if again.Key != before.Key {
+		return fmt.Errorf("content changed during the run; not recorded")
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	elapsed := now().Sub(started)
+	if elapsed < 0 {
+		elapsed = 0
+	}
+	dir, err := defaultRecordDir(opts.Env)
+	if err != nil {
+		return err
+	}
+	host, _ := os.Hostname()
+	record := Record{
+		Schema: Schema, Key: before.Key, Base: before.Base, Project: before.Project, Worktree: before.Worktree,
+		Tree: before.Tree, Commit: before.Commit, Dir: before.Dir, Argv: before.Argv,
+		OS: before.OS, Arch: before.Arch, Program: before.Program, EnvNames: before.EnvNames,
+		Files: before.Files, Started: started.UTC().Format(time.RFC3339Nano),
+		Duration: elapsed.Milliseconds(), Exit: 0, Host: host,
+	}
+	maxAge := time.Duration(opts.MaxAgeDays) * 24 * time.Hour
+	if opts.MaxAgeDays <= 0 {
+		maxAge = DefaultMaxAgeDays * 24 * time.Hour
+	}
+	return writeRecord(dir, record, maxAge)
+}
+
+// LookupReuse answers whether a record with the same base as opts'
+// content still counts. doubt is true when any part of the answer
+// could not be proved (no Git, unreadable record, content that cannot
+// be read): the caller runs instead, and never fails on a doubt.
+func LookupReuse(opts Options) (rec *Record, doubt bool) {
+	absCwd, err := resolveCwd(opts)
+	if err != nil {
+		return nil, true
+	}
+	repo, isRepo, err := discoverRepo(opts.Env, absCwd)
+	if err != nil || !isRepo || repo.bare {
+		return nil, true
+	}
+	info, err := computeKey(opts, repo, absCwd, false)
+	if err != nil {
+		return nil, true
+	}
+	maxAge := time.Duration(opts.MaxAgeDays) * 24 * time.Hour
+	if opts.MaxAgeDays <= 0 {
+		maxAge = DefaultMaxAgeDays * 24 * time.Hour
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	dir, err := defaultRecordDir(opts.Env)
+	if err != nil {
+		return nil, true
+	}
+	if err := validateRecordDir(dir); err != nil {
+		return nil, true
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, false
+		}
+		return nil, true
+	}
+	// A file that cannot be read does not count, and that is all: a
+	// cut, forged, future, linked or oversized record is skipped and
+	// the scan goes on, as --list does. Only a doubt about the present
+	// content (above) makes the caller run. Among several matching
+	// records the newest one wins.
+	var best *Record
+	var bestStarted time.Time
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		rec, err := loadRecordFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			continue
+		}
+		if rec.Schema != Schema || rec.Key == "" || rec.Base == "" || rec.Exit != 0 || rec.Started == "" || len(rec.Argv) == 0 {
+			continue
+		}
+		started, err := time.Parse(time.RFC3339Nano, rec.Started)
+		if err != nil || started.After(now()) {
+			continue
+		}
+		// Cheap comparisons before any digest: tree, folder, system
+		// and arguments. The program bytes were already read once,
+		// for info.
+		if rec.Tree != info.Tree || rec.Dir != info.Dir || rec.OS != info.OS || rec.Arch != info.Arch || !slicesEqual(rec.Argv, info.Argv) || rec.Key+".json" != entry.Name() {
+			continue
+		}
+		if now().Sub(started) > maxAge || rec.Base != info.Base {
+			continue
+		}
+		if best == nil || started.After(bestStarted) {
+			best, bestStarted = rec, started
+		}
+	}
+	return best, false
+}
+
+func slicesEqual(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+// ListPass is one reusable pass of `soho once --list`.
+type ListPass struct {
+	Started   string   `json:"started"`
+	Duration  int64    `json:"duration_ms"`
+	Dir       string   `json:"dir"`
+	Worktree  string   `json:"worktree"`
+	Command   string   `json:"command"`
+	Argv      []string `json:"argv"`
+	OtherPath bool     `json:"other_path"`
+}
+
+// listPasses reads the content once (never writes) and returns every
+// record that would be reused now, newest first, and how many record
+// files could not be read.
+func listPasses(opts Options) ([]ListPass, int, error) {
+	absCwd, err := resolveCwd(opts)
+	if err != nil {
+		return nil, 0, err
+	}
+	repo, isRepo, err := discoverRepo(opts.Env, absCwd)
+	if err != nil || !isRepo || repo.bare {
+		return []ListPass{}, 0, nil
+	}
+	parts, err := computeContent(opts, repo, absCwd, false)
+	if err != nil {
+		return []ListPass{}, 0, nil
+	}
+	maxAge := time.Duration(opts.MaxAgeDays) * 24 * time.Hour
+	if opts.MaxAgeDays <= 0 {
+		maxAge = DefaultMaxAgeDays * 24 * time.Hour
+	}
+	now := opts.Now
+	if now == nil {
+		now = time.Now
+	}
+	dir, err := defaultRecordDir(opts.Env)
+	if err != nil {
+		return []ListPass{}, 0, nil
+	}
+	if err := validateRecordDir(dir); err != nil {
+		return []ListPass{}, 0, nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return []ListPass{}, 0, nil
+		}
+		return []ListPass{}, 0, nil
+	}
+	type dated struct {
+		pass    ListPass
+		started time.Time
+	}
+	var datedPasses []dated
+	skipped := 0
+	for _, entry := range entries {
+		if entry.IsDir() || !strings.HasSuffix(entry.Name(), ".json") {
+			continue
+		}
+		rec, err := loadRecordFile(filepath.Join(dir, entry.Name()))
+		if err != nil {
+			skipped++
+			continue
+		}
+		if rec.Schema != Schema || rec.Key == "" || rec.Base == "" || rec.Exit != 0 || rec.Started == "" || len(rec.Argv) == 0 {
+			continue
+		}
+		started, err := time.Parse(time.RFC3339Nano, rec.Started)
+		if err != nil {
+			skipped++
+			continue
+		}
+		if started.After(now()) || now().Sub(started) > maxAge {
+			continue
+		}
+		// Cheap comparisons before any digest: tree, folder and
+		// system. Only a survivor is keyed, so records of other
+		// contents never read a program's bytes.
+		if rec.Tree != parts.tree || rec.Dir != parts.relDir || rec.OS != runtime.GOOS || rec.Arch != runtime.GOARCH {
+			continue
+		}
+		// The content is read once above; each record's argv is
+		// keyed against it, so only a same-base, same-folder record
+		// would be reused now.
+		info, err := parts.key(opts, rec.Argv, absCwd)
+		if err != nil || rec.Base != info.Base || rec.Dir != info.Dir || rec.Key+".json" != entry.Name() {
+			continue
+		}
+		datedPasses = append(datedPasses, dated{pass: ListPass{
+			Started: rec.Started, Duration: rec.Duration, Dir: rec.Dir, Worktree: rec.Worktree,
+			Command: strings.Join(rec.Argv, " "), Argv: rec.Argv, OtherPath: rec.Key != info.Key,
+		}, started: started})
+	}
+	sort.SliceStable(datedPasses, func(i, j int) bool { return datedPasses[i].started.After(datedPasses[j].started) })
+	passes := make([]ListPass, 0, len(datedPasses))
+	for _, d := range datedPasses {
+		passes = append(passes, d.pass)
+	}
+	return passes, skipped, nil
+}
+
+func runList(opts Options) int {
+	passes, skipped, _ := listPasses(opts)
+	if passes == nil {
+		passes = []ListPass{}
+	}
+	if opts.JSON {
+		data, err := json.Marshal(struct {
+			Schema  int        `json:"schema"`
+			Passes  []ListPass `json:"passes"`
+			Skipped int        `json:"skipped"`
+		}{Schema: Schema, Passes: passes, Skipped: skipped})
+		if err != nil {
+			return 1
+		}
+		fmt.Fprintln(opts.Stdout, string(data))
+		return 0
+	}
+	if len(passes) == 0 {
+		fmt.Fprintln(opts.Stdout, "soho once: no recorded passes on this content")
+		return 0
+	}
+	for _, p := range passes {
+		where := p.Worktree
+		if p.Dir != "." && p.Dir != "" {
+			where += "/" + p.Dir
+		}
+		when := p.Started
+		if parsed, err := time.Parse(time.RFC3339Nano, p.Started); err == nil {
+			when = parsed.Local().Format("15:04")
+		}
+		line := fmt.Sprintf("soho once: passed at %s (%s, %s) %s", when, formatDuration(p.Duration), sanitize(where), sanitize(p.Command))
+		if p.OtherPath {
+			line += " (other PATH)"
+		}
+		fmt.Fprintln(opts.Stdout, line)
+	}
+	return 0
+}
+
+// loadRecordFile reads one record file, refusing non-regular files,
+// oversized files and invalid JSON.
+func loadRecordFile(path string) (*Record, error) {
+	info, err := os.Lstat(path)
+	if err != nil {
+		return nil, err
+	}
+	if info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() {
+		return nil, fmt.Errorf("once record %s: refusing non-regular file", path)
+	}
+	if !ownedByCurrentUser(info) {
+		return nil, fmt.Errorf("once record %s: belongs to another user", path)
+	}
+	f, err := os.Open(path)
+	if err != nil {
+		return nil, err
+	}
+	defer f.Close()
+	data, err := io.ReadAll(io.LimitReader(f, recordLimit+1))
+	if err != nil {
+		return nil, err
+	}
+	if len(data) > recordLimit {
+		return nil, fmt.Errorf("once record %s: too large", path)
+	}
+	var rec Record
+	if err := json.Unmarshal(data, &rec); err != nil {
+		return nil, fmt.Errorf("once record %s: invalid JSON", path)
+	}
+	return &rec, nil
+}
+
+// recordNameRE is the form of a record file name: a 64-digit hex key.
+var recordNameRE = regexp.MustCompile(`^[0-9a-f]{64}\.json$`)
+
 // removeRecord deletes one record file; a missing file is not an error.
 func removeRecord(dir, key string) error {
 	err := os.Remove(filepath.Join(dir, key+".json"))
@@ -1336,7 +1866,77 @@ func removeRecord(dir, key string) error {
 	return nil
 }
 
-func writeRecord(dir string, rec Record) error {
+// RemoveByBase deletes every record file whose base matches, whatever
+// PATH recorded it. A record is data: only entry names from the
+// directory listing are ever removed, never a path taken from a
+// record. Unreadable or forged files are skipped.
+func RemoveByBase(dir, base string) error {
+	if base == "" {
+		return nil
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil
+		}
+		return err
+	}
+	var firstErr error
+	for _, entry := range entries {
+		if entry.IsDir() || !recordNameRE.MatchString(entry.Name()) {
+			continue
+		}
+		rec, err := loadRecordFile(filepath.Join(dir, entry.Name()))
+		if err != nil || rec.Schema != Schema || rec.Base != base {
+			continue
+		}
+		if err := os.Remove(filepath.Join(dir, entry.Name())); err != nil && !os.IsNotExist(err) && firstErr == nil {
+			firstErr = err
+		}
+	}
+	return firstErr
+}
+
+// RemoveByBaseFor resolves the record directory from env and removes
+// every record of base.
+func RemoveByBaseFor(env platform.Env, base string) error {
+	if base == "" {
+		return nil
+	}
+	dir, err := defaultRecordDir(env)
+	if err != nil {
+		return err
+	}
+	return RemoveByBase(dir, base)
+}
+
+// pruneOldRecords removes record files whose change time is older than
+// maxAge, best effort: only regular files of the current user, only
+// names of the form of a record. Errors never change the result.
+func pruneOldRecords(dir string, maxAge time.Duration) {
+	if maxAge <= 0 {
+		maxAge = DefaultMaxAgeDays * 24 * time.Hour
+	}
+	entries, err := os.ReadDir(dir)
+	if err != nil {
+		return
+	}
+	now := time.Now()
+	for _, entry := range entries {
+		if entry.IsDir() || !recordNameRE.MatchString(entry.Name()) {
+			continue
+		}
+		info, err := os.Lstat(filepath.Join(dir, entry.Name()))
+		if err != nil || info.Mode()&os.ModeSymlink != 0 || !info.Mode().IsRegular() || !ownedByCurrentUser(info) {
+			continue
+		}
+		if now.Sub(info.ModTime()) > maxAge {
+			_ = os.Remove(filepath.Join(dir, entry.Name()))
+		}
+	}
+}
+
+func writeRecord(dir string, rec Record, maxAge time.Duration) error {
 	if err := ensureRecordDir(dir); err != nil {
 		return err
 	}
@@ -1369,5 +1969,6 @@ func writeRecord(dir string, rec Record) error {
 		_ = os.Remove(tmpName)
 		return err
 	}
+	pruneOldRecords(dir, maxAge)
 	return nil
 }

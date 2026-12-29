@@ -42,3 +42,57 @@ func runPayload(argv []string, cwd string, envList []string, stdout, stderr io.W
 	}
 	return 0
 }
+
+// runPayloadTee runs argv like runPayload, but copies its stdout and
+// stderr through while watching them for a go test run with no test.
+// A descendant that keeps a stream open never holds the call back
+// for more than 2s after the process exits.
+func runPayloadTee(argv []string, cwd string, envList []string, stdout, stderr io.Writer) (int, bool) {
+	outR, outW, err1 := os.Pipe()
+	if err1 != nil {
+		fmt.Fprintf(stderr, "soho once: cannot run %s: %v\n", argv[0], err1)
+		return 125, false
+	}
+	errR, errW, err2 := os.Pipe()
+	if err2 != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		fmt.Fprintf(stderr, "soho once: cannot run %s: %v\n", argv[0], err2)
+		return 125, false
+	}
+	cmd := exec.Command(argv[0], argv[1:]...)
+	cmd.Dir = cwd
+	cmd.Env = envList
+	cmd.Stdin = os.Stdin
+	cmd.Stdout = outW
+	cmd.Stderr = errW
+	if err := cmd.Start(); err != nil {
+		_ = outR.Close()
+		_ = outW.Close()
+		_ = errR.Close()
+		_ = errW.Close()
+		fmt.Fprintf(stderr, "soho once: cannot run %s: %v\n", argv[0], err)
+		return 125, false
+	}
+	_ = outW.Close()
+	_ = errW.Close()
+	det := newTeeDetector(argv)
+	tracker := newTeePumpTracker()
+	pumpDone := make(chan struct{}, 2)
+	go func() { pumpTee(outR, stdout, det, tracker); pumpDone <- struct{}{} }()
+	go func() { pumpTee(errR, stderr, det, tracker); pumpDone <- struct{}{} }()
+	waitErr := cmd.Wait()
+	// The 2s count only while both pumps wait in a read, as on Unix.
+	// No signal arrives on Windows.
+	_, _ = waitTeePumps(tracker, pumpDone, nil, func() {
+		_ = outR.Close()
+		_ = errR.Close()
+	}, nil)
+	if waitErr != nil {
+		if cmd.ProcessState != nil && cmd.ProcessState.ExitCode() >= 0 {
+			return cmd.ProcessState.ExitCode(), det.noTest()
+		}
+		return 125, false
+	}
+	return 0, det.noTest()
+}
