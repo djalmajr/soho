@@ -42,10 +42,12 @@ func TestPayloadGroupUnderTheQueue(t *testing.T) {
 	for _, tc := range []struct {
 		name   string
 		env    []string
+		slot   bool
 		target func(pid int) int
 	}{
-		{"queue", []string{"SOHO_QUEUE_HELD=1"}, func(pid int) int { return -pid }},
-		{"alone", nil, func(pid int) int { return pid }},
+		{"queue", []string{"SOHO_QUEUE_HELD=1"}, true, func(pid int) int { return -pid }},
+		{"alone", nil, false, func(pid int) int { return pid }},
+		{"the variable with no slot", []string{"SOHO_QUEUE_HELD=1"}, false, func(pid int) int { return pid }},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			dir := t.TempDir()
@@ -54,6 +56,14 @@ func TestPayloadGroupUnderTheQueue(t *testing.T) {
 			cmd := exec.Command(os.Args[0], "--payload-group-helper", "/bin/sh", "-c", script, "sh", terms, pidFile)
 			cmd.Env = append(testenv.CleanEnv(t), tc.env...)
 			cmd.SysProcAttr = &syscall.SysProcAttr{Setpgid: true}
+			if tc.slot {
+				slot, err := os.Create(filepath.Join(dir, "slot"))
+				if err != nil {
+					t.Fatal(err)
+				}
+				defer slot.Close()
+				cmd.ExtraFiles = []*os.File{slot}
+			}
 			if err := cmd.Start(); err != nil {
 				t.Fatal(err)
 			}

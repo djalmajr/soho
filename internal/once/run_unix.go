@@ -102,10 +102,18 @@ func choosePayloadGroup(envList []string) payloadGroup {
 	if terminalForeground() {
 		return groupTerminal
 	}
-	if slices.Contains(envList, "SOHO_QUEUE_HELD=1") && syscall.Getpgrp() == os.Getpid() {
+	if slices.Contains(envList, "SOHO_QUEUE_HELD=1") && syscall.Getpgrp() == os.Getpid() && holdsSlotFile() {
 		return groupQueue
 	}
 	return groupOwn
+}
+
+// holdsSlotFile reports whether descriptor 3 is a regular file, as the slot
+// that the queue gives to its command. The variable alone is no proof: it can
+// stay in the environment of a shell or a daemon after the job.
+func holdsSlotFile() bool {
+	var st syscall.Stat_t
+	return syscall.Fstat(3, &st) == nil && st.Mode&syscall.S_IFMT == syscall.S_IFREG
 }
 
 func (g payloadGroup) prepare(cmd *exec.Cmd) {

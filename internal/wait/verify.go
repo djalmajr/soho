@@ -537,7 +537,8 @@ func verifyCutReason(reason any) bool {
 	case verifyTimeoutReason, verifyChildUnknownReason, verifyEvidenceReason:
 		return true
 	}
-	return strings.HasPrefix(text, verifySignalReason) || strings.HasPrefix(text, verifyWaitFailedReason)
+	return strings.HasPrefix(text, verifySignalReason) || strings.HasPrefix(text, verifyWaitFailedReason) ||
+		strings.HasPrefix(text, verifyGateExitedReason)
 }
 
 // verifyChildRecords reports whether a verified run on the Core child
@@ -583,7 +584,7 @@ func runVerifyItemGate(dir, logDir string, n int, v briefverify.Verify, timeout 
 	}
 	res, err := readGateResult(prefix + ".result.json")
 	if err != nil {
-		reason := fmt.Sprintf("gate exited %d without a result", code)
+		reason := fmt.Sprintf("%s%d without a result", verifyGateExitedReason, code)
 		if msg := strings.TrimSpace(errOut.String()); msg != "" {
 			reason += ": " + msg
 		}
@@ -708,6 +709,7 @@ const (
 	verifyWorktreeReason     = "Worktree line is not an absolute path"
 	verifyStartReason        = "start failed: "
 	verifyWaitFailedReason   = "wait failed: "
+	verifyGateExitedReason   = "gate exited "
 	verifyChildUnknownReason = "child outcome unknown"
 	verifyEvidenceReason     = "gate evidence unreadable"
 	verifyTimeoutReason      = "timeout"

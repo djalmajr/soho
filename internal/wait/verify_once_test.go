@@ -316,7 +316,7 @@ func TestVerifyCutRunRemovesBase(t *testing.T) {
 			}
 		})
 	}
-	for _, reason := range []string{verifyTimeoutReason, verifySignalReason + "killed", "wait failed: x", "child outcome unknown", "gate evidence unreadable"} {
+	for _, reason := range []string{verifyTimeoutReason, verifySignalReason + "killed", "wait failed: x", "child outcome unknown", "gate evidence unreadable", "gate exited 1 without a result: x"} {
 		if !verifyCutReason(reason) {
 			t.Errorf("verifyCutReason(%q) = false, want true", reason)
 		}
