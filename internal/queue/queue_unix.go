@@ -8,6 +8,7 @@ import (
 	"errors"
 	"fmt"
 	"io"
+	"math/rand/v2"
 	"os"
 	"path/filepath"
 	"sort"
@@ -1102,6 +1103,29 @@ func (h *Hold) publishSeen(peak int64, cores *float64, at time.Time) {
 // it to advance time without waiting in real time.
 var machineClock = time.Now
 
+// busyRetryDelay is the wait after a round that found the scan lock
+// busy (tryAcquire returned no hold, no error and rank -1). It is
+// uniform from 1/20 to 1/5 of the poll, never less than 1 ms, so two
+// waiters that wake at the same rhythm do not stay in step. Tests
+// replace it and restore it with t.Cleanup.
+var busyRetryDelay = func(poll time.Duration) time.Duration {
+	if poll <= 0 {
+		return time.Millisecond
+	}
+	lo := poll / 20
+	hi := poll / 5
+	if lo < time.Millisecond {
+		lo = time.Millisecond
+	}
+	if hi < time.Millisecond {
+		hi = time.Millisecond
+	}
+	if hi <= lo {
+		return lo
+	}
+	return lo + time.Duration(rand.Float64()*float64(hi-lo))
+}
+
 // machineWait is the time that a ticket was the head of the line and the
 // machine refused it: the only time that counts toward the maximum.
 type machineWait struct {
@@ -1147,7 +1171,13 @@ func clampMachineInterval(d, poll time.Duration) time.Duration {
 }
 
 // Acquire polls TryAcquire every poll until it gets a hold, calling onWait
-// after each unsuccessful round. When ctx ends first it removes the ticket
+// after each unsuccessful round with a decision. A round that found the
+// scan lock busy (no hold, no error, rank -1) makes no onWait call and
+// retries after busyRetryDelay instead of a whole poll; once a whole
+// poll has passed since Acquire started or since the last onWait call,
+// whichever is later, and every round since then was busy, it calls
+// onWait once with BlockedBy ["the queue is busy"] and the position of
+// the last decision round, or one read then when there was none. When ctx ends first it removes the ticket
 // and returns ctx.Err(); on any other error return it also removes the
 // ticket, so a failed waiter never blocks the queue. A hold won in that
 // round still returns even if ctx ended meanwhile.
@@ -1160,6 +1190,9 @@ func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWa
 	}
 	var waited machineWait
 	warnedUnknown := false
+	startedAt := machineClock()
+	var lastWaitAt time.Time
+	var lastPos *Position
 	for {
 		hold, ok, err, machine, machineHeld, rank, firstGrantable, blockedBy := tryAcquire(o, t, waited.total)
 		if err != nil {
@@ -1178,7 +1211,48 @@ func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWa
 			}
 			return hold, nil
 		}
-		waited.observe(firstGrantable, rank, machineHeld, machineClock(), poll)
+		now := machineClock()
+		waited.observe(firstGrantable, rank, machineHeld, now, poll)
+		if rank < 0 {
+			// Scan lock busy: no decision, so no currentPosition
+			// re-scan and no onWait, except once a whole poll of
+			// busy rounds has passed.
+			if onWait != nil {
+				anchor := startedAt
+				if !lastWaitAt.IsZero() && lastWaitAt.After(anchor) {
+					anchor = lastWaitAt
+				}
+				if !now.Before(anchor.Add(poll)) {
+					// With no decision yet there is no position: the
+					// one read here waits for the lock, once per poll.
+					// Its reasons are dropped, and so is the machine
+					// state of an earlier round.
+					if lastPos == nil {
+						if pos, err := currentPosition(o, t); err == nil {
+							lastPos = &pos
+						}
+					}
+					if lastPos != nil {
+						pos := *lastPos
+						pos.Machine = machine
+						pos.BlockedBy = []string{"the queue is busy"}
+						onWait(pos)
+					}
+					lastWaitAt = machineClock()
+				}
+			}
+			timer := time.NewTimer(busyRetryDelay(poll))
+			select {
+			case <-ctx.Done():
+				timer.Stop()
+				if t != nil {
+					_ = t.Remove()
+				}
+				return nil, ctx.Err()
+			case <-timer.C:
+			}
+			continue
+		}
 		if onWait != nil {
 			if pos, err := currentPosition(o, t); err == nil {
 				pos.Machine = machine
@@ -1189,6 +1263,9 @@ func Acquire(ctx context.Context, o Options, t *Ticket, poll time.Duration, onWa
 					pos.BlockedBy = blockedBy
 				}
 				onWait(pos)
+				lastWaitAt = now
+				saved := pos
+				lastPos = &saved
 			}
 		}
 		timer := time.NewTimer(poll)
