@@ -159,7 +159,7 @@ func TestMemoryMaxResolveCommandPath(t *testing.T) {
 	if got, err := resolveCommandForLimit("linked", dir); err != nil || got != link {
 		t.Fatalf("resolveCommandForLimit(link) = %q, %v, want %q", got, err, link)
 	}
-	if got, err := resolveCommandForLimit("./myprog", dir); err != nil || got != script {
+	if got, err := resolveCommandForLimit("./myprog", dir); err != nil || filepath.Clean(got) != script || !filepath.IsAbs(got) {
 		t.Fatalf("resolveCommandForLimit(./) = %q, %v, want %q", got, err, script)
 	}
 	for _, tc := range []struct {
@@ -389,10 +389,21 @@ func TestMemoryMaxFindsWhatAPlainStartFinds(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
+	// link/.. is the folder that holds the target of the link, not cwd.
+	other := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(other, "deep"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(other, "up-prog"), script, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.Symlink(filepath.Join(other, "deep"), filepath.Join(cwd, "link")); err != nil {
+		t.Fatal(err)
+	}
 	sep := string(os.PathListSeparator)
 	for _, path := range []string{"/usr/bin" + sep + "/bin", "." + sep + "/usr/bin", sep + "/usr/bin", "/usr/bin" + sep, "sub" + sep + "/usr/bin"} {
 		t.Setenv("PATH", path)
-		for _, name := range []string{"true", "here-prog", "sub-prog", "./here-prog", "./group-prog", "./none"} {
+		for _, name := range []string{"true", "here-prog", "sub-prog", "./here-prog", "./group-prog", "./none", "./here-prog/", "link/../up-prog", "link/../here-prog"} {
 			if os.Getuid() == 0 && name == "./group-prog" {
 				continue
 			}

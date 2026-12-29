@@ -2799,13 +2799,16 @@ func splitRawLines(raw []byte) [][]byte {
 // every layer below it.
 func configUnsetStillAppliesLine(key, where string, env platform.Env, cwd string) string {
 	normalized := NormalizeKey(key)
-	if value := env.Get(configEnvName(normalized)); value != "" {
+	// The queue reads its keys only from the user file: a value in another
+	// layer applies to nothing.
+	userOnly := slices.Contains(queueMachineKeys, normalized)
+	if value := env.Get(configEnvName(normalized)); value != "" && !userOnly {
 		return fmt.Sprintf("config unset: %s still applies from env: %s\n", key, value)
 	}
 	ctx := LoadConfig(env, cwd)
 	for i := len(ctx.Layers) - 1; i >= 0; i-- {
 		layer := ctx.Layers[i]
-		if layer.Source == where {
+		if layer.Source == where || (userOnly && layer.Source != "user") {
 			continue
 		}
 		entry, present := layer.Entries[normalized]

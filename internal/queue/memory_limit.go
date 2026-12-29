@@ -226,7 +226,9 @@ func resolveCommandForLimit(name, cwd string) (string, error) {
 	}
 	path := cmd.Path
 	if !filepath.IsAbs(path) {
-		path = filepath.Join(cwd, path)
+		// Not filepath.Join: it would take "link/.." away, which the
+		// system follows, and the slash at the end of a file.
+		path = cwd + string(os.PathSeparator) + path
 	}
 	err := syscall.Access(path, 1) // X_OK
 	if err == nil {

@@ -136,3 +136,31 @@ func TestQueueMachineKeysGoToTheUserFile(t *testing.T) {
 		t.Fatalf("nudge_max: project file=%q err=%v", raw, err)
 	}
 }
+
+// config unset says that a value "still applies" only for the user file: the
+// queue reads no other.
+func TestQueueUnsetNamesOnlyTheUserFile(t *testing.T) {
+	root := t.TempDir()
+	env := platform.Env{"SOHO_DIR": filepath.Join(root, ".soho"), "XDG_CONFIG_HOME": filepath.Join(root, "xdg"), "HOME": root, configEnvName("queue_slots"): "7"}
+	user, project := ConfigFileFor("user", env, root), ConfigFileFor("project", env, root)
+	for _, file := range []string{user, project} {
+		if !strings.HasPrefix(file, root) {
+			t.Fatalf("%q is outside the folder of the test", file)
+		}
+		if err := os.MkdirAll(filepath.Dir(file), 0o700); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := os.WriteFile(project, []byte("queue_slots=3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if line := configUnsetStillAppliesLine("queue_slots", "user", env, root); line != "" {
+		t.Fatalf("after the user file: %q, want nothing", line)
+	}
+	if err := os.WriteFile(user, []byte("queue_slots=2\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if line := configUnsetStillAppliesLine("queue_slots", "project", env, root); line != "config unset: queue_slots still applies from user: 2\n" {
+		t.Fatalf("after the project file: %q, want the user value", line)
+	}
+}
