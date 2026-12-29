@@ -899,7 +899,7 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 	// available memory for check 3 come from it too.
 	var machine MachineState
 	var cap *capacity
-	var fit3 func(w Ticket, committedCores float64) (bool, string)
+	var check3 *check3State
 	if r.machineEnabled() || len(busy) > 0 {
 		m := r.readMachine()
 		if r.machineEnabled() {
@@ -913,45 +913,12 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 			mergeFitUnknown(&machine, !c.MemoryOK || m.MemoryAvailableBytes == nil, !c.CoresOK)
 			// Without the total there is no reserve to keep, so the
 			// check of the available memory is off too.
-			if m.MemoryAvailableBytes != nil && c.MemoryOK {
-				available := m.MemoryAvailableBytes
-				var readingLoaded bool
-				var reading []procInfo
-				var readingFailed bool
-				fit3 = func(w Ticket, committedCores float64) (bool, string) {
-					if !readingLoaded {
-						readingLoaded = true
-						entries, err := readProcTableBounded(r.procReader, procTableBound)
-						if err != nil {
-							readingFailed = true
-						} else {
-							reading = entries
-						}
-					}
-					if readingFailed {
-						return true, ""
-					}
-					// A holder's use counts only when the
-					// process with its PID is the one its
-					// ticket recorded: the start identity
-					// from liveness must be the ticket's
-					// Identity. A stranger with the PID, or
-					// a PID that is gone, counts as zero.
-					uses := make(map[int]int64, len(busy))
-					for _, h := range busy {
-						if h.Ticket.PID <= 0 {
-							continue
-						}
-						identity, live := r.liveness(h.Ticket.PID)
-						if live != platform.ProcRunning || (h.Ticket.Identity != "" && identity != h.Ticket.Identity) {
-							continue
-						}
-						uses[h.Ticket.PID] = subtreeRSS(reading, h.Ticket.PID)
-					}
-					return checkGrowth(w, busy, uses, available, c.ReserveBytes, c.Cores-committedCores, c.CoresOK, r.now())
-				}
-			}
+			check3 = newCheck3State(busy, m.MemoryAvailableBytes, c, r.now(), r.procReader, r.liveness)
 		}
+	}
+	var fit3 func(w Ticket, committedCores float64) (bool, string)
+	if check3 != nil {
+		fit3 = check3.fit3
 	}
 	ctx := grantContext{
 		now:          r.now(),
@@ -961,6 +928,7 @@ func tryAcquire(o Options, t *Ticket, machineWaited time.Duration) (*Hold, bool,
 		gap:          r.startGap,
 		pressureWait: r.pressureWait,
 		fit3:         fit3,
+		check3:       check3,
 	}
 	firstGrantable, reasons := evaluateGrant(ordered, busy, ctx)
 	if rank != firstGrantable {
