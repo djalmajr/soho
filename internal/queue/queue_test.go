@@ -278,6 +278,14 @@ func helperMain(mode string, args []string) int {
 		code := Run([]string{"run", "--label", "inner", "--", os.Args[0], helperFlag + "exit", "5"},
 			RunConfig{Dir: args[0], Slots: slots, Env: platform.EnvFromOS()}, os.Stdout, os.Stderr)
 		return code
+	case "nested-memory-max":
+		// dir slots: a nested `queue run` with --memory-max of an
+		// exit-5 helper. The inner Run must run directly with no
+		// scope and no probe, printing the inside-another-job line.
+		slots, _ := strconv.Atoi(args[1])
+		code := Run([]string{"run", "--memory-max", "64M", "--label", "inner", "--", os.Args[0], helperFlag + "exit", "5"},
+			RunConfig{Dir: args[0], Slots: slots, Env: platform.EnvFromOS()}, os.Stdout, os.Stderr)
+		return code
 	case "queue-run":
 		// args are Run's args (starting at "run"); the queue comes from
 		// TEST_QUEUE_DIR / TEST_QUEUE_SLOTS in the environment.

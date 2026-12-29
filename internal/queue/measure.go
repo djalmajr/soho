@@ -372,13 +372,41 @@ func Weight(rec *weightRecord, declaredMemory int64, declaredCores float64) (int
 	return mem, cores
 }
 
-// WeightWithLimit is Weight with a --memory-max cap: the memory weight
-// is the limit, whatever the record or the declaration says, because
-// the job cannot take more. A limit <= 0 leaves the weight alone.
+// WeightWithLimit is the weight of one job with a --memory-max
+// limit. With a kept run that ended with 0, it is the measured
+// weight (Weight), never above the limit. With no such run — no
+// record, or only failures — it is --memory when given, and
+// otherwise the limit itself: the job cannot take more than the
+// limit, so counting the 4 GB default would let a smaller limit
+// overstate it. Cores follow Weight in the no-pass case: declared,
+// else the default. A limit <= 0 leaves the weight alone.
 func WeightWithLimit(rec *weightRecord, declaredMemory int64, declaredCores float64, limit int64) (int64, float64) {
-	mem, cores := Weight(rec, declaredMemory, declaredCores)
-	if limit > 0 && mem > limit {
+	if limit <= 0 {
+		return Weight(rec, declaredMemory, declaredCores)
+	}
+	hasPass := false
+	if rec != nil {
+		for _, r := range rec.Runs {
+			if r.Exit == 0 {
+				hasPass = true
+				break
+			}
+		}
+	}
+	if hasPass {
+		mem, cores := Weight(rec, declaredMemory, declaredCores)
+		if mem > limit {
+			mem = limit
+		}
+		return mem, cores
+	}
+	mem := declaredMemory
+	if mem <= 0 {
 		mem = limit
+	}
+	cores := declaredCores
+	if cores <= 0 {
+		cores = defaultWeightCores
 	}
 	return mem, cores
 }

@@ -13,6 +13,7 @@ import (
 	"runtime"
 	"strconv"
 	"strings"
+	"syscall"
 	"time"
 )
 
@@ -23,17 +24,16 @@ const memoryLimitBound = 2 * time.Second
 
 // memoryLimitPlan is the memory-limit decision made once, before the
 // job enters the line: whether the command will start under a
-// systemd scope, or run as today with one fallback line. A limit of
-// 0 means no --memory-max was given.
+// systemd scope, or run as today with one fallback line. The
+// command itself is found only at its start, when the limit
+// applies. A limit of 0 means no --memory-max was given.
 type memoryLimitPlan struct {
-	limit      int64
-	text       string // the flag as written, for the over-limit line
-	applied    bool
-	reason     string // when not applied
-	systemd    string // absolute path of systemd-run
-	unit       string // the scope unit for this run, when applied
-	resolved   string // absolute path of the command, when found
-	resolveErr error
+	limit   int64
+	text    string // the flag as written, for the over-limit line
+	applied bool
+	reason  string // when not applied
+	systemd string // absolute path of systemd-run
+	unit    string // the scope unit for this run, when applied
 }
 
 // memoryLimitUnit names the scope of one run: new for each run, from
@@ -86,7 +86,7 @@ var (
 		return string(out), err
 	}
 	memoryLimitControllersOut = func() (string, error) {
-		data, err := os.ReadFile("/sys/fs/cgroup/cgroup.controllers")
+		data, err := os.ReadFile(memoryLimitControllersPath())
 		return string(data), err
 	}
 	memoryLimitProbeRun = func(systemdRun, truePath string, env []string) error {
@@ -113,6 +113,14 @@ var (
 	}
 )
 
+// memoryLimitControllersPath is the cgroup.controllers of the user
+// manager itself, not of the kernel root: the root says what the
+// kernel has, not what the manager may use.
+func memoryLimitControllersPath() string {
+	uid := os.Getuid()
+	return fmt.Sprintf("/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/cgroup.controllers", uid, uid)
+}
+
 // decideMemoryLimit decides, from the OS, the caller's environment
 // and the seams above, whether a limit can be enforced. The probe
 // runs only when every earlier check passes, and only once.
@@ -124,7 +132,10 @@ func decideMemoryLimit(goos string, env []string) (applied bool, reason string, 
 	if err != nil {
 		return false, "systemd-run not found", ""
 	}
-	if envValue(env, "XDG_RUNTIME_DIR") == "" || envValue(env, "DBUS_SESSION_BUS_ADDRESS") == "" {
+	// systemd-run --user works with only one of the two: no manager
+	// is the reason only when both are empty; the probe decides
+	// the rest.
+	if envValue(env, "XDG_RUNTIME_DIR") == "" && envValue(env, "DBUS_SESSION_BUS_ADDRESS") == "" {
 		return false, "no user systemd manager", path
 	}
 	version, err := memoryLimitVersionOut(path, env)
@@ -187,21 +198,14 @@ func envValue(env []string, key string) string {
 	return ""
 }
 
-// planMemoryLimit resolves the command and, when it is found, runs
-// the decision. A command that does not exist keeps resolveErr so
-// the caller still ends 125 with the present message, and no probe
-// runs for it.
-func planMemoryLimit(req runRequest, cwd string, env []string) memoryLimitPlan {
+// planMemoryLimit runs the decision (the one probe) for a
+// --memory-max run. The command is not found here: it is found at
+// its start, so a program built while the job waits still runs.
+func planMemoryLimit(req runRequest, env []string) memoryLimitPlan {
 	plan := memoryLimitPlan{limit: req.memoryMaxBytes, text: req.memoryMaxText}
 	if plan.limit <= 0 || len(req.argv) == 0 {
 		return plan
 	}
-	resolved, err := resolveCommandPath(req.argv[0], cwd, env)
-	if err != nil {
-		plan.resolveErr = err
-		return plan
-	}
-	plan.resolved = resolved
 	applied, reason, systemd := decideMemoryLimit(runtime.GOOS, env)
 	plan.applied = applied
 	plan.reason = reason
@@ -212,17 +216,20 @@ func planMemoryLimit(req runRequest, cwd string, env []string) memoryLimitPlan {
 	return plan
 }
 
-// resolveCommandPath finds req's command the way exec.Command
-// would, from the caller's environment: a name with a separator is
-// a path (relative to cwd), a bare name is searched in PATH. The
-// result is an absolute path to an executable regular file.
-func resolveCommandPath(name, cwd string, env []string) (string, error) {
+// resolveCommandForLimit finds the command at its start, from the
+// caller's environment: a name with a separator is a path (relative
+// to cwd), a bare name is searched in PATH. The result is an
+// absolute path to an executable regular file. Its errors are the
+// ones exec.Command would give at Start — fork/exec for a path,
+// exec: "name" for a bare name — so a missing command says the
+// same with and without a limit.
+func resolveCommandForLimit(name, cwd string, env []string) (string, error) {
 	if strings.ContainsRune(name, os.PathSeparator) {
 		candidate := name
 		if !filepath.IsAbs(candidate) {
 			candidate = filepath.Join(cwd, candidate)
 		}
-		return checkExecutable(candidate)
+		return checkExecutableForLimit(name, candidate)
 	}
 	for _, dir := range strings.Split(envValue(env, "PATH"), string(os.PathListSeparator)) {
 		if dir == "" {
@@ -232,21 +239,27 @@ func resolveCommandPath(name, cwd string, env []string) (string, error) {
 		if !filepath.IsAbs(candidate) {
 			candidate = filepath.Join(cwd, candidate)
 		}
-		if path, err := checkExecutable(candidate); err == nil {
+		if path, err := checkExecutableForLimit(name, candidate); err == nil {
 			return path, nil
 		}
 	}
-	return "", errors.New("executable file not found in $PATH")
+	return "", fmt.Errorf("exec: %q: executable file not found in $PATH", name)
 }
 
-func checkExecutable(candidate string) (string, error) {
+// checkExecutableForLimit names the command as written in its error, as
+// exec.Command does, and keeps the reason of the system.
+func checkExecutableForLimit(name, candidate string) (string, error) {
 	cleaned := filepath.Clean(candidate)
 	info, err := os.Stat(cleaned)
 	if err != nil {
-		return "", err
+		var pathErr *os.PathError
+		if errors.As(err, &pathErr) {
+			err = pathErr.Err
+		}
+		return "", &os.PathError{Op: "fork/exec", Path: name, Err: err}
 	}
 	if info.IsDir() || info.Mode()&0o111 == 0 {
-		return "", &os.PathError{Op: "exec", Path: cleaned, Err: os.ErrPermission}
+		return "", &os.PathError{Op: "fork/exec", Path: name, Err: syscall.EACCES}
 	}
 	return cleaned, nil
 }

@@ -5,6 +5,7 @@ package queue
 import (
 	"bytes"
 	"errors"
+	"fmt"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -62,31 +63,47 @@ func TestParseRunArgsMemoryMax(t *testing.T) {
 	}
 }
 
-// E2: with a limit, the memory weight is the limit, whatever the
-// record or the declaration says.
+// E2: the weight table with a limit. With a kept run that ended
+// with 0, the measured weight stands, never above the limit. With
+// no such run, it is --memory when given, otherwise the limit.
 func TestWeightWithMemoryMax(t *testing.T) {
-	rec := &weightRecord{Schema: 1, Repo: "/r", Label: "x", Runs: []weightRun{
+	pass := &weightRecord{Schema: 1, Repo: "/r", Label: "x", Runs: []weightRun{
 		{Ended: "2026-12-28T00:00:00Z", WallMs: 2000, CpuMs: 3000, PeakBytes: 100 << 20, Exit: 0},
+	}} // measured weight: 150 MiB, 2.25 cores
+	failed := &weightRecord{Schema: 1, Repo: "/r", Label: "x", Runs: []weightRun{
+		{Ended: "2026-12-28T00:00:00Z", WallMs: 50, CpuMs: 1, PeakBytes: 1 << 20, Exit: 1},
 	}}
-	// No record: the limit replaces the 4 GiB default.
-	if mem, cores := WeightWithLimit(nil, 0, 0, 64<<20); mem != 64<<20 || cores != 4 {
-		t.Fatalf("WeightWithLimit(no record) = %d, %v, want 64 MiB, 4", mem, cores)
-	}
-	// Record above the limit (100 MiB -> 150 MiB weight): the limit wins.
-	if mem, _ := WeightWithLimit(rec, 0, 0, 64<<20); mem != 64<<20 {
-		t.Fatalf("WeightWithLimit(record above) = %d, want the 64 MiB limit", mem)
-	}
-	// Record below the limit: the measured weight stands.
-	if mem, _ := WeightWithLimit(rec, 0, 0, 512<<20); mem != 150<<20 {
-		t.Fatalf("WeightWithLimit(record below) = %d, want 150 MiB", mem)
-	}
-	// With --memory below the limit: the declaration stands.
-	if mem, _ := WeightWithLimit(nil, 32<<20, 0, 64<<20); mem != 32<<20 {
-		t.Fatalf("WeightWithLimit(declared below) = %d, want 32 MiB", mem)
-	}
-	// No limit: the plain weight.
-	if mem, _ := WeightWithLimit(rec, 0, 0, 0); mem != 150<<20 {
-		t.Fatalf("WeightWithLimit(no limit) = %d, want 150 MiB", mem)
+	for _, tc := range []struct {
+		name          string
+		rec           *weightRecord
+		declared      int64
+		declaredCores float64
+		limit         int64
+		wantMem       int64
+		wantCores     float64
+	}{
+		// No record.
+		{"no record, no --memory", nil, 0, 0, 8 << 30, 8 << 30, 4},
+		{"no record, --memory", nil, 2 << 30, 0, 8 << 30, 2 << 30, 4},
+		{"no record, no limit", nil, 0, 0, 0, 4 << 30, 4},
+		// Only failures: the same rule as no record.
+		{"only failures, no --memory", failed, 0, 0, 8 << 30, 8 << 30, 4},
+		{"only failures, --memory", failed, 2 << 30, 0, 8 << 30, 2 << 30, 4},
+		{"only failures, no limit", failed, 0, 0, 0, 4 << 30, 4},
+		{"only failures, declared cores", failed, 0, 2, 8 << 30, 8 << 30, 2},
+		// A passing record below the limit: the measured weight.
+		{"record below, no --memory", pass, 0, 0, 512 << 20, 150 << 20, 2.25},
+		{"record below, --memory below measured", pass, 50 << 20, 0, 512 << 20, 150 << 20, 2.25},
+		{"record below, --memory above measured", pass, 200 << 20, 0, 512 << 20, 200 << 20, 2.25},
+		// A passing record above the limit: the limit wins.
+		{"record above, no --memory", pass, 0, 0, 64 << 20, 64 << 20, 2.25},
+		{"record above, --memory below limit", pass, 32 << 20, 0, 64 << 20, 64 << 20, 2.25},
+		// No limit: the plain weight.
+		{"record, no limit", pass, 0, 0, 0, 150 << 20, 2.25},
+	} {
+		if mem, cores := WeightWithLimit(tc.rec, tc.declared, tc.declaredCores, tc.limit); mem != tc.wantMem || cores != tc.wantCores {
+			t.Errorf("%s: WeightWithLimit = %d, %v, want %d, %v", tc.name, mem, cores, tc.wantMem, tc.wantCores)
+		}
 	}
 }
 
@@ -117,8 +134,10 @@ func TestMemoryMaxSystemdRunArgs(t *testing.T) {
 	}
 }
 
-// E3.1: the command is resolved before wrapping: by PATH, as a link,
-// and as a relative path from cwd.
+// E3.1/F6: the command is resolved at its start: by PATH, as a
+// link, and as a relative path from cwd. The errors are the ones
+// exec.Command gives at Start, so a missing command says the same
+// with and without a limit.
 func TestMemoryMaxResolveCommandPath(t *testing.T) {
 	dir := t.TempDir()
 	script := filepath.Join(dir, "myprog")
@@ -126,24 +145,39 @@ func TestMemoryMaxResolveCommandPath(t *testing.T) {
 		t.Fatal(err)
 	}
 	env := []string{"PATH=" + dir + string(os.PathListSeparator) + "/usr/bin"}
-	if got, err := resolveCommandPath("myprog", dir, env); err != nil || got != script {
-		t.Fatalf("resolveCommandPath(PATH) = %q, %v, want %q", got, err, script)
+	if got, err := resolveCommandForLimit("myprog", dir, env); err != nil || got != script {
+		t.Fatalf("resolveCommandForLimit(PATH) = %q, %v, want %q", got, err, script)
 	}
 	link := filepath.Join(dir, "linked")
 	if err := os.Symlink(script, link); err != nil {
 		t.Fatal(err)
 	}
-	if got, err := resolveCommandPath("linked", dir, env); err != nil || got != link {
-		t.Fatalf("resolveCommandPath(link) = %q, %v, want %q", got, err, link)
+	if got, err := resolveCommandForLimit("linked", dir, env); err != nil || got != link {
+		t.Fatalf("resolveCommandForLimit(link) = %q, %v, want %q", got, err, link)
 	}
-	if got, err := resolveCommandPath("./myprog", dir, env); err != nil || got != script {
-		t.Fatalf("resolveCommandPath(./) = %q, %v, want %q", got, err, script)
+	if got, err := resolveCommandForLimit("./myprog", dir, env); err != nil || got != script {
+		t.Fatalf("resolveCommandForLimit(./) = %q, %v, want %q", got, err, script)
 	}
-	if _, err := resolveCommandPath("no-such-prog-xyz", dir, env); err == nil {
-		t.Fatal("resolveCommandPath(missing) succeeded, want an error")
+	for _, tc := range []struct {
+		name, cwd, want string
+	}{
+		{"no-such-prog-xyz", dir, `exec: "no-such-prog-xyz": executable file not found in $PATH`},
+		{"myprog/x", dir, "fork/exec myprog/x: not a directory"},
+		{"./missing", dir, "fork/exec ./missing: no such file or directory"},
+	} {
+		if _, err := resolveCommandForLimit(tc.name, tc.cwd, env); err == nil || err.Error() != tc.want {
+			t.Fatalf("resolveCommandForLimit(%q) err=%v, want %q", tc.name, err, tc.want)
+		}
 	}
-	if _, err := resolveCommandPath("./missing", dir, env); err == nil {
-		t.Fatal("resolveCommandPath(./missing) succeeded, want an error")
+	plain := filepath.Join(dir, "not-executable")
+	if err := os.WriteFile(plain, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := resolveCommandForLimit(plain, dir, env); err == nil || err.Error() != "fork/exec "+plain+": permission denied" {
+		t.Fatalf("resolveCommandForLimit(not executable) err=%v, want permission denied", err)
+	}
+	if _, err := resolveCommandForLimit(dir, dir, env); err == nil || err.Error() != "fork/exec "+dir+": permission denied" {
+		t.Fatalf("resolveCommandForLimit(folder) err=%v, want permission denied", err)
 	}
 }
 
@@ -172,24 +206,38 @@ func TestMemoryMaxDecisionReasons(t *testing.T) {
 	if applied, reason, _ := decideMemoryLimit("linux", env); applied || reason != "systemd-run not found" {
 		t.Fatalf("missing decision = %v, %q, want systemd-run not found", applied, reason)
 	}
-	// No user manager: no XDG_RUNTIME_DIR, then no bus.
+	// No user manager only when both variables are empty; the
+	// probe runs with either one alone.
+	probeRan := false
 	good()
-	if applied, reason, _ := decideMemoryLimit("linux", []string{"DBUS_SESSION_BUS_ADDRESS=unix:path=/x"}); applied || reason != "no user systemd manager" {
-		t.Fatalf("no XDG decision = %v, %q, want no user systemd manager", applied, reason)
+	memoryLimitProbeRun = func(string, string, []string) error { probeRan = true; return nil }
+	if applied, reason, _ := decideMemoryLimit("linux", []string{"PATH=/usr/bin"}); applied || reason != "no user systemd manager" || probeRan {
+		t.Fatalf("neither variable decision = %v, %q probe=%v, want no user systemd manager without a probe", applied, reason, probeRan)
 	}
-	if applied, reason, _ := decideMemoryLimit("linux", []string{"XDG_RUNTIME_DIR=/run/user/1000"}); applied || reason != "no user systemd manager" {
-		t.Fatalf("no bus decision = %v, %q, want no user systemd manager", applied, reason)
+	probeRan = false
+	if applied, reason, _ := decideMemoryLimit("linux", []string{"DBUS_SESSION_BUS_ADDRESS=unix:path=/x"}); !applied || reason != "" || !probeRan {
+		t.Fatalf("bus-only decision = %v, %q probe=%v, want applied after the probe", applied, reason, probeRan)
 	}
+	probeRan = false
+	if applied, reason, _ := decideMemoryLimit("linux", []string{"XDG_RUNTIME_DIR=/run/user/1000"}); !applied || reason != "" || !probeRan {
+		t.Fatalf("XDG-only decision = %v, %q probe=%v, want applied after the probe", applied, reason, probeRan)
+	}
+	good()
 	// Version older than 254.
 	memoryLimitVersionOut = func(string, []string) (string, error) { return "systemd 253 (253-1)", nil }
 	if applied, reason, _ := decideMemoryLimit("linux", env); applied || reason != "systemd version older than 254" {
 		t.Fatalf("old version decision = %v, %q, want older than 254", applied, reason)
 	}
-	// No memory controller.
+	// No memory controller: absent from the manager's file, and
+	// unreadable file, are both the same reason.
 	good()
 	memoryLimitControllersOut = func() (string, error) { return "cpuset cpu io", nil }
 	if applied, reason, _ := decideMemoryLimit("linux", env); applied || reason != "no memory controller" {
 		t.Fatalf("no controller decision = %v, %q, want no memory controller", applied, reason)
+	}
+	memoryLimitControllersOut = func() (string, error) { return "", errors.New("open: no such file") }
+	if applied, reason, _ := decideMemoryLimit("linux", env); applied || reason != "no memory controller" {
+		t.Fatalf("unreadable controllers decision = %v, %q, want no memory controller", applied, reason)
 	}
 	// Probe fails.
 	good()
@@ -201,6 +249,45 @@ func TestMemoryMaxDecisionReasons(t *testing.T) {
 	good()
 	if applied, reason, path := decideMemoryLimit("linux", env); !applied || reason != "" || path != "/usr/bin/systemd-run" {
 		t.Fatalf("good decision = %v, %q, %q, want applied", applied, reason, path)
+	}
+}
+
+// F5: the plan decides without finding the command, so a command
+// that does not exist yet still gets a decision.
+func TestMemoryMaxPlanDoesNotResolveCommand(t *testing.T) {
+	oldLookup, oldVersion, oldControllers, oldProbe := memoryLimitLookup, memoryLimitVersionOut, memoryLimitControllersOut, memoryLimitProbeRun
+	defer func() {
+		memoryLimitLookup, memoryLimitVersionOut, memoryLimitControllersOut, memoryLimitProbeRun = oldLookup, oldVersion, oldControllers, oldProbe
+	}()
+	memoryLimitLookup = func(name string) (string, error) { return "/usr/bin/" + name, nil }
+	memoryLimitVersionOut = func(string, []string) (string, error) { return "systemd 262 (262-2)", nil }
+	memoryLimitControllersOut = func() (string, error) { return "cpuset cpu memory io", nil }
+	memoryLimitProbeRun = func(string, string, []string) error { return nil }
+	// The real GOOS is not Linux on this host, so run the decision
+	// through the same seams decideMemoryLimit uses and check the
+	// plan carries the decision for a command that does not exist.
+	req := runRequest{memoryMaxBytes: 64 << 20, argv: []string{"no-such-prog-xyz"}}
+	plan := planMemoryLimit(req, []string{"XDG_RUNTIME_DIR=/run/user/1000", "PATH=/usr/bin"})
+	if plan.limit != 64<<20 {
+		t.Fatalf("plan limit = %d, want 64 MiB", plan.limit)
+	}
+	// On Linux this plan is applied; here it falls back on the OS.
+	// Either way, no resolution error is recorded and the decision
+	// was made.
+	if plan.applied && plan.unit == "" {
+		t.Fatalf("applied plan carries no unit")
+	}
+	if !plan.applied && plan.reason == "" {
+		t.Fatalf("unapplied plan carries no reason")
+	}
+}
+
+// E3: the controllers come from the user manager's own file, not
+// the kernel root.
+func TestMemoryLimitControllersPath(t *testing.T) {
+	want := fmt.Sprintf("/sys/fs/cgroup/user.slice/user-%d.slice/user@%d.service/cgroup.controllers", os.Getuid(), os.Getuid())
+	if got := memoryLimitControllersPath(); got != want {
+		t.Fatalf("memoryLimitControllersPath() = %q, want %q", got, want)
 	}
 }
 
@@ -243,6 +330,58 @@ func TestMemoryMaxMissingCommand(t *testing.T) {
 	}
 	if !strings.Contains(errBuf.String(), "cannot run") || !strings.Contains(errBuf.String(), missing) {
 		t.Fatalf("stderr = %q, want the present cannot-run message naming the command", errBuf.String())
+	}
+}
+
+// E6: the four missing-command messages are equal with and
+// without a limit: not on PATH, a path that does not exist, a
+// file with no permission to run, a folder.
+func TestMemoryMaxMissingCommandMessagesEqual(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	opts := runTestConfig(qdir)
+	opts.Cwd = p
+	plain := filepath.Join(p, "not-executable")
+	if err := os.WriteFile(plain, []byte("x"), 0o644); err != nil {
+		t.Fatal(err)
+	}
+	cannotRunLine := func(stderr string) string {
+		for _, line := range strings.Split(stderr, "\n") {
+			if strings.Contains(line, "cannot run") {
+				return line
+			}
+		}
+		return ""
+	}
+	for _, cmd := range []string{"no-such-prog-xyz", filepath.Join(p, "does-not-exist"), "./does-not-exist", "not-executable/x", plain, "./not-executable", p} {
+		var plainOut, plainErr, limitedOut, limitedErr bytes.Buffer
+		if code := Run([]string{"run", "--", cmd}, opts, &plainOut, &plainErr); code != 125 {
+			t.Fatalf("Run(no limit, %q) = %d, want 125 (stderr=%q)", cmd, code, plainErr.String())
+		}
+		if code := Run([]string{"run", "--memory-max", "64M", "--", cmd}, opts, &limitedOut, &limitedErr); code != 125 {
+			t.Fatalf("Run(--memory-max, %q) = %d, want 125 (stderr=%q)", cmd, code, limitedErr.String())
+		}
+		if cannotRunLine(plainErr.String()) == "" || cannotRunLine(plainErr.String()) != cannotRunLine(limitedErr.String()) {
+			t.Fatalf("cannot-run for %q: no limit %q, limit %q, want equal", cmd, plainErr.String(), limitedErr.String())
+		}
+	}
+}
+
+// F7: a nested queue run with --memory-max gets no scope and no
+// probe: one inside-another-job line, the payload's code, and no
+// other fallback reason.
+func TestMemoryMaxNestedCallGetsNoScope(t *testing.T) {
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	q := startQueueRun(t, p, qdir, 1, "run", "--label", "outer", "--", os.Args[0], helperFlag+"nested-memory-max", qdir, "1")
+	if code := q.waitCode(t); code != 5 {
+		t.Fatalf("nested --memory-max code = %d, want 5 (stderr=%q)", code, q.stderr())
+	}
+	if !strings.Contains(q.stderr(), "soho queue: memory limit not applied: inside another job") {
+		t.Fatalf("stderr = %q, want the inside-another-job line", q.stderr())
+	}
+	if strings.Contains(q.stderr(), "not Linux") || strings.Contains(q.stderr(), "probe failed") {
+		t.Fatalf("stderr = %q, want no probe or other fallback reason", q.stderr())
 	}
 }
 

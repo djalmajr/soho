@@ -3,12 +3,15 @@
 package queue
 
 import (
+	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
 	"strings"
 	"syscall"
 	"testing"
+	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
 )
@@ -56,7 +59,8 @@ func TestMemoryMaxLinuxRunParity(t *testing.T) {
 			}
 			return strings.TrimSpace(string(data))
 		}
-		return read(".pid") + read(".pgid") + read(".nice") + read(".fd3") + read(".env"), q.stderr(), code
+		// One word per value, so strings.Fields sees all five.
+		return strings.Join([]string{read(".pid"), read(".pgid"), read(".nice"), read(".fd3"), read(".env")}, " "), q.stderr(), code
 	}
 	plain, plainErr, plainCode := runOne("plain")
 	limited, limitedErr, limitedCode := runOne("limited", "--memory-max", "1G")
@@ -76,6 +80,25 @@ func TestMemoryMaxLinuxRunParity(t *testing.T) {
 	}
 	if normalize(plain) != normalize(limited) {
 		t.Fatalf("identity plain=%q limited=%q, want the same pid/pgid, nice, fd 3 and environment", plain, limited)
+	}
+	// The comparison discriminates: a different nice value or a
+	// missing fd 3 must make it fail.
+	niceField := ""
+	for _, f := range strings.Fields(plain) {
+		if strings.HasPrefix(f, "nice=") {
+			niceField = f
+		}
+	}
+	if niceField == "" {
+		t.Fatalf("identity %q carries no nice value to vary", plain)
+	}
+	niceChanged := strings.Replace(plain, niceField, "nice=99", 1)
+	if normalize(niceChanged) == normalize(limited) {
+		t.Fatalf("comparison accepts a different nice value: %q vs %q", niceChanged, limited)
+	}
+	fidChanged := strings.Replace(plain, "fd3=yes", "fd3=no", 1)
+	if normalize(fidChanged) == normalize(limited) {
+		t.Fatalf("comparison accepts a missing fd 3: %q vs %q", fidChanged, limited)
 	}
 	// pid == pgid in background mode (own group), for both runs.
 	for _, s := range []string{plain, limited} {
@@ -119,6 +142,72 @@ func TestMemoryMaxLinuxSignalParity(t *testing.T) {
 	}
 }
 
+// F5.1: a command made while the job waits runs, with and without
+// the limit: a relative command and one found by PATH.
+func TestMemoryMaxLinuxLateCommand(t *testing.T) {
+	requireMemoryLimitProbe(t)
+	qdir, _ := queueDir(t)
+	p := projectDir(t)
+	late := func(t *testing.T, args []string, env platform.Env, create func()) (int, string) {
+		t.Helper()
+		pidFile := filepath.Join(p, "late-holder.pid")
+		_ = startQueueRun(t, p, qdir, 1, "run", "--label", "late-holder", "--", os.Args[0], helperFlag+"sleep", pidFile)
+		_ = waitFile(t, pidFile)
+		type result struct {
+			code int
+			err  string
+		}
+		done := make(chan result, 1)
+		var errBuf strings.Builder
+		go func() {
+			code := Run(args, RunConfig{Dir: qdir, Slots: 1, Cwd: p, Env: env}, io.Discard, &errBuf)
+			done <- result{code, errBuf.String()}
+		}()
+		// The job waits behind the holder; the command appears
+		// only now, then the holder is killed and the job starts.
+		time.Sleep(300 * time.Millisecond)
+		create()
+		killPayloadPid(t, pidFile)
+		select {
+		case r := <-done:
+			return r.code, r.err
+		case <-time.After(10 * time.Second):
+			t.Fatalf("late command run %v did not finish", args)
+			return 0, ""
+		}
+	}
+	baseEnv := platform.EnvFromOS()
+	baseEnv["SOHO_QUEUE_POLL_MS"] = "50"
+	script := "#!/bin/sh\nexit 0\n"
+	// Relative, with and without the limit.
+	for _, extra := range [][]string{{"--memory-max", "1G"}, nil} {
+		args := append([]string{"run", "--label", "late-relative"}, append(extra, "--", "./late.sh")...)
+		code, errText := late(t, args, baseEnv, func() {
+			if err := os.WriteFile(filepath.Join(p, "late.sh"), []byte(script), 0o755); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if code != 0 {
+			t.Fatalf("late relative %v code = %d, want 0 (stderr=%q)", extra, code, errText)
+		}
+	}
+	// Found by PATH, with the limit.
+	lateDir := filepath.Join(p, "bindir")
+	if err := os.MkdirAll(lateDir, 0o755); err != nil {
+		t.Fatal(err)
+	}
+	pathEnv := baseEnv.Clone()
+	pathEnv["PATH"] = lateDir + string(os.PathListSeparator) + baseEnv.Get("PATH")
+	code, errText := late(t, []string{"run", "--memory-max", "1G", "--label", "late-path", "--", "lateprog"}, pathEnv, func() {
+		if err := os.WriteFile(filepath.Join(lateDir, "lateprog"), []byte(script), 0o755); err != nil {
+			t.Fatal(err)
+		}
+	})
+	if code != 0 {
+		t.Fatalf("late PATH code = %d, want 0 (stderr=%q)", code, errText)
+	}
+}
+
 // E5: a command past 64 MB ends, the line appears, no unit stays,
 // and the slot is free. The parent of a child that goes past dies
 // with it (systemd ends the others of the scope).
@@ -135,14 +224,17 @@ func TestMemoryMaxLinuxOverLimit(t *testing.T) {
 	if !strings.Contains(q.stderr(), "soho queue: over-limit went past its memory limit of 64M") {
 		t.Fatalf("stderr = %q, want the over-limit line", q.stderr())
 	}
-	// No soho-queue unit stays.
+	// No unit of this run's own soho stays: only the PID of the
+	// soho this test started is looked for, so a real job on the
+	// machine with another PID does not make the test fail.
+	prefix := fmt.Sprintf("soho-queue-%d-", q.cmd.Process.Pid)
 	out, err := exec.Command("systemctl", "--user", "list-units", "--all", "--type=scope", "--no-legend").Output()
 	if err != nil {
 		t.Fatalf("systemctl list-units: %v", err)
 	}
 	for _, line := range strings.Split(string(out), "\n") {
-		if strings.Contains(line, "soho-queue-") {
-			t.Fatalf("unit left behind: %q", line)
+		if strings.Contains(line, prefix) {
+			t.Fatalf("unit of this run left behind: %q", line)
 		}
 	}
 	// The slot is free: a plain job starts at once.

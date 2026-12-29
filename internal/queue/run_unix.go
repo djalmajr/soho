@@ -22,8 +22,8 @@ import (
 const queueUnsupported = false
 
 // queueWeightFor is the weight of one job entering the line from
-// cwd, resolved through the queue directory of the run. A
-// --memory-max limit caps the memory weight at the limit.
+// cwd, resolved through the queue directory of the run: the
+// WeightWithLimit rule over its record, with a --memory-max limit.
 func queueWeightFor(opts RunConfig, cwd, label string, mem int64, cores float64, limit int64) (int64, float64) {
 	dir := opts.Dir
 	if dir == "" {
@@ -33,11 +33,7 @@ func queueWeightFor(opts RunConfig, cwd, label string, mem int64, cores float64,
 		}
 		dir = d
 	}
-	memWeight, coreWeight := WeightForCwd(dir, cwd, label, mem, cores)
-	if limit > 0 && memWeight > limit {
-		memWeight = limit
-	}
-	return memWeight, coreWeight
+	return WeightWithLimitForCwd(dir, cwd, label, mem, cores, limit)
 }
 
 func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int {
@@ -53,13 +49,22 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	}
 	label := sanitizeForLine(req.label)
 	maxHoldLimit, _ := req.effectiveMaxHold(opts.MaxHold)
-	// The memory-limit decision (command resolution and the one
-	// probe) happens before the job enters the line, so the weight
-	// below already counts the limit and the fallback line prints
-	// once, before any waiting.
-	plan := planMemoryLimit(req, cwd, opts.envList())
-	if plan.limit > 0 && !plan.applied && plan.resolveErr == nil {
-		_, _ = fmt.Fprintf(stderr, "soho queue: memory limit not applied: %s\n", plan.reason)
+	// Nested detection first: a call inside a job that already
+	// holds a slot runs directly and gets no scope of its own
+	// (it would take it out of the outer job's limit), and no
+	// probe runs for it.
+	nested := env.Get("SOHO_QUEUE_HELD") == "1" && heldSlotVerified(opts)
+	// The memory-limit decision (the one probe) happens before
+	// the job enters the line, so the fallback line prints once,
+	// before any waiting. The command is found only at its start.
+	var plan memoryLimitPlan
+	if nested && req.memoryMaxBytes > 0 {
+		_, _ = fmt.Fprintf(stderr, "soho queue: memory limit not applied: inside another job\n")
+	} else if !nested {
+		plan = planMemoryLimit(req, opts.envList())
+		if plan.limit > 0 && !plan.applied {
+			_, _ = fmt.Fprintf(stderr, "soho queue: memory limit not applied: %s\n", plan.reason)
+		}
 	}
 
 	sigCh := make(chan os.Signal, 4)
@@ -124,7 +129,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 		return outcome.code
 	}
 
-	if env.Get("SOHO_QUEUE_HELD") == "1" && heldSlotVerified(opts) {
+	if nested {
 		_, _ = fmt.Fprintf(stderr, "soho queue: already holding a slot; running %s directly\n", label)
 		outcome, fg := runModeChild(nil)
 		return finishOutcome(outcome, fg)
@@ -364,19 +369,22 @@ func runChild(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-
 }
 
 func runChildNice(req runRequest, cwd string, baseEnv []string, hold *Hold, sigCh <-chan os.Signal, stdout, stderr io.Writer, fg bool, maxHold time.Duration, nice int, measure *measureConfig, plan memoryLimitPlan) childOutcome {
-	if plan.limit > 0 && plan.resolveErr != nil {
-		_, _ = fmt.Fprintf(stderr, "soho queue: cannot run %s: %v\n", req.argv[0], plan.resolveErr)
-		return childOutcome{code: 125}
-	}
 	var cmd *exec.Cmd
 	if plan.limit > 0 && plan.applied {
-		// systemd-run becomes the command: same PID, group, fd 3,
-		// nice, environment and streams as a direct start.
-		argv := append([]string{plan.resolved}, req.argv[1:]...)
+		// The command is found at its start, only when the limit
+		// applies: a program built while the job waited still
+		// runs. systemd-run becomes the command: same PID, group,
+		// fd 3, nice, environment and streams as a direct start.
+		resolved, err := resolveCommandForLimit(req.argv[0], cwd, baseEnv)
+		if err != nil {
+			_, _ = fmt.Fprintf(stderr, "soho queue: cannot run %s: %v\n", req.argv[0], err)
+			return childOutcome{code: 125}
+		}
+		argv := append([]string{resolved}, req.argv[1:]...)
 		cmd = exec.Command(plan.systemd, systemdRunArgs(plan.unit, plan.limit, argv)...)
-	} else if plan.resolved != "" {
-		cmd = exec.Command(plan.resolved, req.argv[1:]...)
 	} else {
+		// No limit, or the limit does not apply: the start of
+		// today, with the name as written.
 		cmd = exec.Command(req.argv[0], req.argv[1:]...)
 	}
 	cmd.Dir = cwd
