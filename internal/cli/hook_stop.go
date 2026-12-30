@@ -153,7 +153,8 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 			// The report a settle would read: the protected mirror when
 			// a scratch report is gone, and the renamed form, so the
 			// final-form check below reads the same file a wait reads.
-			if current := waitpkg.CurrentReport(stateDir, name, &ctx, readEnv, cwd); current != "" {
+			// No transport call: the session comes from the state directory.
+			if current := waitpkg.PresentReport(stateDir, name, func() platform.Env { return readEnv }); current != "" {
 				report = current
 			}
 			ordered = append(ordered, hookStopAgent{name: name, report: report})

@@ -310,6 +310,8 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 				kept = append(kept, agent)
 			}
 			agents = kept
+			// carried names what the new child watches, so not the ones left out.
+			carried = slices.DeleteFunc(carried, func(agent string) bool { return excludedSet[agent] })
 		}
 	}
 	// The default checkpoint belongs to the final watch set, including the
@@ -1053,7 +1055,7 @@ func alreadyCompleteReportRead(sd, agent string, ctx *core.Config, workspaceEnv 
 	if submitFailureState(sd, agent, nil) != "" {
 		return "", false, false
 	}
-	report := currentReportForComplete(sd, agent, ctx, workspaceEnv)
+	report := PresentReport(sd, agent, workspaceEnv)
 	if report == "" || strings.HasSuffix(report, ".part") {
 		return "", false, false
 	}
@@ -1066,24 +1068,19 @@ func alreadyCompleteReportRead(sd, agent string, ctx *core.Config, workspaceEnv 
 	return "", false, false
 }
 
-// currentReportForComplete resolves the agent's present report the way a
-// settle finds it: the pointer, the protected mirror when a scratch
-// report is gone, and the renamed form. The workspace for the mirror
-// check comes from the derived workspace env the wake and the Stop hook
-// already resolved; without one the mirror check cannot place the
-// scratch report and the pointer stands.
-func currentReportForComplete(sd, agent string, ctx *core.Config, workspaceEnv func() platform.Env) string {
+// PresentReport resolves the agent's present report the way a settle finds
+// it: the pointer, the protected mirror when a scratch report is gone, and the
+// renamed form. The session of the mirror check is the last element of the
+// state directory (settledWorkspaceID, as in the settle paths), so nothing
+// here asks the transport: the Stop hook reads it under its own time bound.
+// workspaceEnv can cost a call, so it is asked only when there is a report.
+func PresentReport(sd, agent string, workspaceEnv func() platform.Env) string {
 	report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
 	if report == "" {
 		return ""
 	}
-	env := workspaceEnv()
-	// The session for the mirror check is the state dir's last element
-	// (settledWorkspaceID, as the settle paths do): no transport call
-	// and no HERDR_* read here.
-	session := func() string { return settledWorkspaceID(sd) }
-	report = observeReportSession(sd, agent, report, session)
-	return ResolveRenamedReport(sd, agent, report, env)
+	report = observeReportSession(sd, agent, report, func() string { return settledWorkspaceID(sd) })
+	return ResolveRenamedReport(sd, agent, report, workspaceEnv())
 }
 
 // alreadyCompleteReport keeps the package-local name used by the wake paths;
