@@ -45,4 +45,5 @@ func checkFindingMarks(sd, agent, report, text string, header *reportscan.Review
 		}
 	}
 	checkReviewReach(sd, agent, report, text, header, cwd, env)
+	checkSeverityFacts(sd, agent, report, text, header, line, cwd, env)
 }

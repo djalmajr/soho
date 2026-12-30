@@ -230,7 +230,9 @@ func (f *diffFixture) wait(t *testing.T) (map[string]any, string, string) {
 	if value["status"] != "done" {
 		t.Fatalf("wait changed status=%v", value)
 	}
-	return value, out.String(), stderr.String()
+	// The audit reads the Files changed section, so many of these reports leave
+	// it out on purpose; the warning about that is not of the audit.
+	return value, out.String(), strings.ReplaceAll(stderr.String(), "soho: warning: report of 'worker' has no \"## Files changed\" section; the role requires that exact title\n", "")
 }
 
 func TestDiffReportSettle(t *testing.T) {

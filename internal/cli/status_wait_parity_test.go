@@ -856,7 +856,7 @@ func TestWaitReportMirrorCommandCases(t *testing.T) {
 		}
 		report := filepath.Join(tmpReports, "worker-20260925T100000.md")
 		composed := filepath.Join(tmpReports, "worker-20260925T100000.brief.md")
-		if err := os.WriteFile(report, []byte("# Report\n\ndone.\n"), 0o600); err != nil {
+		if err := os.WriteFile(report, []byte("# Report\n\n## Files changed\n\ndone.\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(composed, []byte("# Role: implementer\n\nprompt\n"), 0o600); err != nil {
@@ -872,7 +872,7 @@ func TestWaitReportMirrorCommandCases(t *testing.T) {
 		}
 		stateReport := filepath.Join(f.state, "reports", "worker-20260925T100000.md")
 		stateBrief := filepath.Join(f.state, "briefs", "worker-20260925T100000.md")
-		for path, want := range map[string]string{stateReport: "# Report\n\ndone.\n", stateBrief: "# Role: implementer\n\nprompt\n", report: "# Report\n\ndone.\n"} {
+		for path, want := range map[string]string{stateReport: "# Report\n\n## Files changed\n\ndone.\n", stateBrief: "# Role: implementer\n\nprompt\n", report: "# Report\n\n## Files changed\n\ndone.\n"} {
 			if got, err := os.ReadFile(path); err != nil || string(got) != want {
 				t.Fatalf("%s=%q err=%v", path, got, err)
 			}
@@ -963,7 +963,7 @@ func TestWaitReportMirrorCommandCases(t *testing.T) {
 		stem := "worker-20260925T100000"
 		report, composed, sidecar := filepath.Join(tmpReports, stem+".md"), filepath.Join(tmpReports, stem+".brief.md"), filepath.Join(tmpReports, stem+".dispatch.json")
 		sidecarBody := "{\"version\":1,\"kind\":\"grok\",\"model\":\"grok-4.7\",\"effort\":\"high\",\"submission\":\"accepted\"}\n"
-		for path, body := range map[string]string{report: "# Report\n\ndone.\n", composed: "# Role: implementer\n\nprompt\n", sidecar: sidecarBody} {
+		for path, body := range map[string]string{report: "# Report\n\n## Files changed\n\ndone.\n", composed: "# Role: implementer\n\nprompt\n", sidecar: sidecarBody} {
 			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -1009,7 +1009,7 @@ func TestWaitReportMirrorCommandCases(t *testing.T) {
 		}
 		stem := "worker-20260925T100000"
 		report, composed := filepath.Join(tmpReports, stem+".md"), filepath.Join(tmpReports, stem+".brief.md")
-		for path, body := range map[string]string{report: "# Report\n\ndone.\n", composed: "# Role: implementer\n\nprompt\n"} {
+		for path, body := range map[string]string{report: "# Report\n\n## Files changed\n\ndone.\n", composed: "# Role: implementer\n\nprompt\n"} {
 			if err := os.WriteFile(path, []byte(body), 0o600); err != nil {
 				t.Fatal(err)
 			}
@@ -1021,7 +1021,7 @@ func TestWaitReportMirrorCommandCases(t *testing.T) {
 		if code != 0 || stderr != "" || !strings.Contains(out, `"status":"done"`) {
 			t.Fatalf("code=%d out=%q stderr=%q", code, out, stderr)
 		}
-		if got, err := os.ReadFile(filepath.Join(f.state, "reports", stem+".md")); err != nil || string(got) != "# Report\n\ndone.\n" {
+		if got, err := os.ReadFile(filepath.Join(f.state, "reports", stem+".md")); err != nil || string(got) != "# Report\n\n## Files changed\n\ndone.\n" {
 			t.Fatalf("report=%q err=%v", got, err)
 		}
 		if _, err := os.Stat(filepath.Join(f.state, "briefs", stem+".dispatch.json")); !os.IsNotExist(err) {

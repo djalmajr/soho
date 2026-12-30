@@ -116,7 +116,7 @@ func TestDispatchHeadWait(t *testing.T) {
 					t.Fatalf("identity=%v want tree=%s head=%s branch=%q", side, tree, old, branch)
 				}
 			}
-			reopenDispatchWrite(t, report, "Completed.\n")
+			reopenDispatchWrite(t, report, "## Files changed\n\nCompleted.\n")
 			// Capture the exact pre-feature output through the same public CLI.
 			saved, err := os.ReadFile(path)
 			if err != nil {
@@ -218,7 +218,7 @@ func TestCollectHead(t *testing.T) {
 			f.env["SOHO_SETTLED_GRACE"], f.env["SOHO_WAIT_POLL_MS"] = "0", "1"
 			old := headInit(t, f.env, f.root)
 			composed, report := firstDispatch(t, f)
-			reopenDispatchWrite(t, report, "Completed.\n")
+			reopenDispatchWrite(t, report, "## Files changed\n\nCompleted.\n")
 			next := old
 			if name != "unchanged" {
 				headGit(t, f.env, f.root, "commit", "--allow-empty", "-m", "worker commit")

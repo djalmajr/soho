@@ -48,7 +48,7 @@ import (
 	"github.com/djalmajr/soho/internal/worktask"
 )
 
-var dispatchWaitFiles = []string{"size", "screen", "since", "settled-at", "blocked", "approvals", "quota", "provider", "provider-cause", "capacity-retries", "capacity-at", "question", "stuck-hash", "stuck-since", "stuck-warned", "activity-at", "probe-at", "not-received", "queued", "enter-retry", "approve-screen"}
+var dispatchWaitFiles = []string{"size", "screen", "since", "settled-at", "blocked", "approvals", "quota", "provider", "provider-cause", "capacity-retries", "capacity-at", "question", "stuck-hash", "stuck-since", "stuck-warned", "activity-at", "probe-at", "not-received", "queued", "enter-retry", "approve-screen", "auto-block-until", "blocked-announced"}
 
 // dispatchWaitFor is the blocking dispatch's foreground settlement. The
 // default is the matcher-aware wait, so the same read-only behavior guard
@@ -4107,7 +4107,7 @@ func emitDispatchResultW(agent, role, kind, composed, report, taskReport, status
 		out.Set("amend", true)
 	}
 	if last != nil {
-		for _, key := range []string{"dialog", "hard_failed", "verdict", "findings", "severity", "partial", "verdict_effective", "reference_parity", "test_layers", "validation", "finding_marks", "review_responses", "evidence_references", "env", "decisions", "ruled_out", "idle_alerts", "behavior_changes_omitted", "stale_values"} {
+		for _, key := range []string{"dialog", "hard_failed", "verdict", "findings", "severity", "partial", "verdict_effective", "reference_parity", "test_layers", "validation", "finding_marks", "severity_facts", "review_responses", "evidence_references", "env", "decisions", "ruled_out", "idle_alerts", "behavior_changes_omitted", "stale_values"} {
 			if v, ok := last.Get(key); ok {
 				out.Set(key, v)
 			}
