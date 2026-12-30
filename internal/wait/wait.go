@@ -847,6 +847,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		// pair the grace path needs.
 		atomicFinal := atomicAssignedReport(sd, agent, report, env)
 		if atomicFinal || (ok && strings.TrimSpace(prev) == size) || hasTimer || final == identity || settled == identity {
+			clearBlockedState(sd, agent)
 			return reportAgentState(sd, agent, report, ctx, svc, env, true, identity, atomicFinal)
 		}
 		removeWaitFile(sd, agent, "report-stable-at")
@@ -864,11 +865,13 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 	queuedFile := filepath.Join(sd, "wait", agent+".queued")
 	retryFile := filepath.Join(sd, "wait", agent+".enter-retry")
 	if st.State == "gone" {
+		clearBlockedState(sd, agent)
 		_ = os.Remove(queuedFile)
 		_ = os.Remove(retryFile)
 		return "gone"
 	}
 	if st.State == "unavailable" {
+		clearBlockedState(sd, agent)
 		return "unavailable\t" + st.Cause
 	}
 	// DJA-605 amendment: under hc an `error` state word is the assistant's
@@ -888,6 +891,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		}
 		cause = appendMissingKeyHint(cause, text.RedactSecrets(st.Msg), loginShellAdvice(core.RosterLine(sd, agent), ctx, env))
 		writeWaitFile(sd, agent, "provider-cause", cause+"\n")
+		clearBlockedState(sd, agent)
 		return "provider-error"
 	}
 	// The cursor/Windows startup guard (issue #59): the verified workspace
@@ -955,6 +959,9 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 			if sample != nil {
 				sample.approval = tool
 			}
+			if autoBlockDeferReading(sd, agent, probeKind, svc) {
+				return "working"
+			}
 			sendWarning(fmt.Sprintf("agent '%s' is waiting for approval of tool %s; no input is sent — answer it in the terminal", agent, tool))
 			return "blocked"
 		}
@@ -997,15 +1004,22 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 				}
 			}
 			if count >= 3 {
+				if autoBlockDeferForScreen(sd, agent, probeKind, visible) {
+					return "working"
+				}
 				sendWarning(fmt.Sprintf("auto_approve: the same dialog came back 3 times for '%s'; leaving it blocked", agent))
 				clearQueued()
 				return "blocked"
 			}
 			if !TryAutoApprove(sd, agent, ctx, env) {
+				if autoBlockDeferForScreen(sd, agent, probeKind, visible) {
+					return "working"
+				}
 				clearQueued()
 				return "blocked"
 			}
 			writeWaitFile(sd, agent, "approve-screen", fmt.Sprintf("%d\t%s\n", count, h))
+			clearBlockedState(sd, agent)
 			clearQueued()
 			return "working"
 		}
@@ -1013,6 +1027,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		return "working"
 	}
 	removeWaitFile(sd, agent, "blocked")
+	clearBlockedState(sd, agent)
 	pfile := filepath.Join(sd, "wait", agent+".provider")
 	// The cause belongs to a terminal provider outcome only: a capacity
 	// stop that recovers and a worker back at work must leave no claim on
@@ -1964,7 +1979,15 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				mirrorReport(sd, agent, report, ctx, env, cwd)
 				settle(agent)
 			case "blocked":
-				blockedVisible, _ := readScreen(svc, agent, "visible", nil)
+				blockedVisible, blockedOK := readScreen(svc, agent, "visible", nil)
+				if observe && blockedOK && blockedAnnouncedMatch(sd, agent, "blocked", blockedVisible) {
+					last[agent] = "blocked"
+					pending = append(pending, agent)
+					break
+				}
+				if blockedOK {
+					writeBlockedAnnounced(sd, agent, "blocked", blockedVisible)
+				}
 				dialog := lastNonEmpty(blockedVisible, 20)
 				blockedLine := jsonjs.O("agent", agent, "status", "blocked", "report", report, "dialog", dialog)
 				if sample.approval != "" {
@@ -1976,6 +1999,15 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 					rc = 7
 				}
 			case "question":
+				questionVisible, questionOK := readScreen(svc, agent, "visible", nil)
+				if observe && questionOK && blockedAnnouncedMatch(sd, agent, "question", questionVisible) {
+					last[agent] = "question"
+					pending = append(pending, agent)
+					break
+				}
+				if questionOK {
+					writeBlockedAnnounced(sd, agent, "question", questionVisible)
+				}
 				q, _ := readWaitFile(sd, agent, "question")
 				jsonLine(jsonjs.O("agent", agent, "status", "question", "report", report, "question", q))
 				settle(agent)

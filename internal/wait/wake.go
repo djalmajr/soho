@@ -359,7 +359,7 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	for _, agent := range agents {
 		if state, ok := settled[agent]; ok && !warned[agent] {
 			warned[agent] = true
-			wakeSettledWarning(agent, state)
+			wakeSettledWarning(sd, agent, state)
 		}
 	}
 	armLine := jsonjs.O("wake", "armed", "agents", stringsAny(agents), "terminal", rep.Value, "name", name, "timeout_ms", ms, "replaced", stringsAny(replaced))
@@ -1018,8 +1018,19 @@ func wakeSettledState(sd, agent string, env platform.Env) string {
 // wakeSettledWarning is the one stderr line SOH-814 prints for an armed
 // agent whose current task already reached another final state: the agent is
 // armed anyway (warn, never exclude), and the line says why an --any wake
-// can end at once on it.
-func wakeSettledWarning(agent, state string) {
+// can end at once on it. A blocked agent inside its auto-block countdown
+// says nothing, and one already announced says the wake ends when its
+// screen changes instead of ending at once.
+func wakeSettledWarning(sd, agent, state string) {
+	if state == "blocked" {
+		if autoBlockUntilActive(sd, agent, platform.Now().Unix()) {
+			return
+		}
+		if blockedAnnouncedPresent(sd, agent) {
+			fmt.Fprintf(platform.Stderr, "soho: wait: agent '%s' was already announced as blocked; arming it anyway, and the wake ends when its screen changes\n", agent)
+			return
+		}
+	}
 	fmt.Fprintf(platform.Stderr, "soho: wait: agent '%s' already reached a final state (%s); arming it anyway, and an --any wake can end at once on it\n", agent, state)
 }
 
