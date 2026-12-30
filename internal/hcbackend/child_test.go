@@ -253,3 +253,19 @@ func TestRunChildStateDirEnv(t *testing.T) {
 		})
 	}
 }
+
+// SOH-1039: a child of a check goes out with the task number, next to the PATH
+// that the check hands over.
+func TestRunChildQueueTaskEnv(t *testing.T) {
+	env, conn, _ := startEnv(t, nil)
+	b := newBackend(env, conn)
+	rep := b.RunChild(context.Background(), transport.ChildRun{Name: "verify-w1-1", Program: "/x", Cwd: "/p", QueueTask: 42, Env: map[string]string{"PATH": "/bin"}}, transport.Call{})
+	if rep.Err != nil || !rep.Valid {
+		t.Fatalf("rep: %+v", rep)
+	}
+	_, params := parseTerminalRunReq(t, conn.getWritten())
+	want := map[string]any{"SOHO_TRANSPORT": "hc", "SOHO_QUEUE_TASK": "42", "PATH": "/bin"}
+	if !reflect.DeepEqual(params["env"], want) {
+		t.Fatalf("env=%v want %v", params["env"], want)
+	}
+}

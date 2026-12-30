@@ -33,16 +33,19 @@ import (
 	"github.com/djalmajr/soho/internal/opencodestate"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/provider"
+	"github.com/djalmajr/soho/internal/queue"
 	"github.com/djalmajr/soho/internal/rounds"
 	"github.com/djalmajr/soho/internal/spawn"
 	"github.com/djalmajr/soho/internal/spawn/codexhooks"
 	"github.com/djalmajr/soho/internal/startup"
 	"github.com/djalmajr/soho/internal/stats"
 	"github.com/djalmajr/soho/internal/taskreport"
+	"github.com/djalmajr/soho/internal/tasks"
 	"github.com/djalmajr/soho/internal/text"
 	"github.com/djalmajr/soho/internal/transcript"
 	"github.com/djalmajr/soho/internal/transport"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
+	"github.com/djalmajr/soho/internal/worktask"
 )
 
 var dispatchWaitFiles = []string{"size", "screen", "since", "settled-at", "blocked", "approvals", "quota", "provider", "provider-cause", "capacity-retries", "capacity-at", "question", "stuck-hash", "stuck-since", "stuck-warned", "activity-at", "probe-at", "not-received", "queued", "enter-retry", "approve-screen"}
@@ -302,7 +305,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		switch {
-		case a == "--role" || a == "--timeout" || a == "--cwd" || a == "--format":
+		case a == "--role" || a == "--timeout" || a == "--cwd" || a == "--format" || a == "--task":
 			options = append(options, a)
 			if i+1 < len(argv) {
 				i++
@@ -338,17 +341,27 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	noWait, amend, compact, resend, queue, allowFullContext := false, false, false, false, false, false
 	whenIdle := false
 	timeoutGiven := false
+	var dispatchTaskID int64
+	dispatchTaskGiven := false
 	argv = options
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		switch a {
-		case "--role", "--timeout", "--format":
+		case "--role", "--timeout", "--format", "--task":
 			if i+1 >= len(argv) {
 				core.DieFriction("dispatch: "+a+" expects a value", 2, frictionLogPath, "dispatch")
 			}
 			i++
 			v := argv[i]
 			switch a {
+			case "--task":
+				// Parsed before any store is opened: a number that
+				// is not positive is wrong use, with nothing taken.
+				n, ok := parseTaskNumber(v)
+				if !ok {
+					core.DieFriction(fmt.Sprintf("dispatch: --task: %q is not a positive task number", v), 2, frictionLogPath, "dispatch")
+				}
+				dispatchTaskID, dispatchTaskGiven = n, true
 			case "--format":
 				// SOH-769: parsed once, before any effect: an invalid value
 				// exits 2 here, with no task file and no send.
@@ -394,6 +407,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			other = "--amend"
 		}
 		core.DieFriction("dispatch: --when-idle cannot be combined with "+other, 2, frictionLogPath, "dispatch")
+	}
+	// An amendment goes on in the task the worker holds; a handover by
+	// number takes the task for the worker itself after the waits. The
+	// two never combine, and the refusal comes before any take or send.
+	if dispatchTaskGiven && amend {
+		core.DieFriction("dispatch: --task cannot be combined with --amend", 2, frictionLogPath, "dispatch")
 	}
 	// Run has already made a read-only state probe. Its friction log is set
 	// only for an existing state directory, so use that result without
@@ -469,6 +488,41 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		defer unlockLifecycle()
 	}
+	// A --task dispatch takes the task for the worker after the waits
+	// for the worker and before anything is published or sent. If this
+	// dispatch took it and no handover was attempted (the pointer was
+	// restored, or the dispatch ended before the send), a task that
+	// was free goes back to To do and one @orchestrator held goes
+	// back to @orchestrator. This defer is registered before
+	// beginWorkerTask's, so it runs after it: a Begin attempted on a
+	// published pointer keeps the task, whatever the send proved.
+	var dispatchTaskTaken bool
+	var dispatchTaskWasHeld bool
+	var dispatchTaskBeginAttempted bool
+	var dispatchTaskClaim tasks.Claim
+	defer func() {
+		if !dispatchTaskTaken || dispatchTaskBeginAttempted {
+			return
+		}
+		store, err := tasks.Open(context.Background(), env, version)
+		if err != nil {
+			return
+		}
+		if dispatchTaskWasHeld {
+			_, _ = store.Reassign(context.Background(), dispatchTaskClaim, tasks.Orchestrator, worktask.Lease)
+		} else {
+			_ = store.GiveBack(context.Background(), dispatchTaskClaim)
+		}
+		_ = store.Close()
+	}()
+	// The worker task follows the task pointer: on every way out, also an
+	// uncertain send or a refusal after it, the task begins when the pointer
+	// names the report of this dispatch. A send that is proved refused before
+	// it wrote begins none. It is registered before the ceiling
+	// handler below, so it runs after that handler restored the pointer of a
+	// send that never went out, and while the lifecycle lock is still held.
+	beginWorkerTask := func() {}
+	defer func() { beginWorkerTask() }()
 	if noWait {
 		// GitHub #62 review F1: registered after the lifecycle-unlock defer
 		// so panic unwinding runs it first: an expiry that claimed task
@@ -529,6 +583,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 				core.DieFriction(fmt.Sprintf("dispatch: --amend needs an open task on '%s'; its last task was retired with the worker that ran it (nothing to amend)", agent), 2, frictionLogPath, "dispatch")
 			}
 		}
+	}
+	// A --task that cannot be handed over ends the dispatch here, before any
+	// wait for the worker. This is the one place a database can stop a
+	// dispatch, because the user named the task by its number.
+	if dispatchTaskGiven {
+		checkDispatchTask(env, cwd, sd, dispatchTaskID)
 	}
 	cols := strings.Split(line, "\t")
 	at := func(i int) string {
@@ -1301,9 +1361,49 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	priorPointer := taskreport.ReadTaskReportPointer(sd, agent)
 	ceilingPrior = priorPointer
 	ceilingClaimed = true
+	// The inputs of the worker task are settled now, before the pointer
+	// changes: PreviousComplete is the report-ready test soho status uses,
+	// applied to the report of the previous pointer.
+	previousReport := pointerCurrent(priorPointer)
+	if priorPointer == nil {
+		previousReport = oldReport
+	}
+	previousComplete := false
+	if followed := core.FollowReportPointer(sd, agent, previousReport); followed != "" {
+		previousComplete = waitpkg.ReportReady(sd, agent, followed)
+	}
+	workerTaskFriction := worktask.NewFriction(worktask.FrictionPath(sd), "dispatch")
+	workerTaskRequest := tasks.BeginRequest{
+		Holder:           tasks.Holder{State: sd, Agent: agent},
+		New:              tasks.New{Project: platform.StateProjectRoot(env, cwd), Title: dispatchWorkerTaskTitle(sd, agent, role, brief, amend), CreatedBy: core.WorkspaceID(ctx, env, cwd)},
+		Key:              worktask.KeyFor(core.RoleIsEdit(role, env, cwd), dispatch.DeclaredSlice(briefRaw).Key, dispatch.DeclaredSlice(briefRaw).WellFormed, briefSHA, agent),
+		Continue:         amend,
+		PreviousComplete: previousComplete,
+		Task:             dispatchTaskID,
+	}
+	workerTaskBegun := false
+	beginWorkerTask = func() {
+		if workerTaskBegun || pointerCurrent(taskreport.ReadTaskReportPointer(sd, agent)) != report {
+			return
+		}
+		workerTaskBegun = true
+		dispatchTaskBeginAttempted = true
+		worktask.Begin(env, workerTaskRequest, version, workerTaskFriction)
+	}
 	taskReport := taskReportAfterDispatch(sd, report, amend, priorPointer)
 	taskReport = filepath.Join(reportDir, filepath.Base(taskReport))
 	authorContext := dispatchAuthorContext{stateDir: sd, env: env, cwd: cwd}
+	// --task takes the task for the worker after the waits for the
+	// worker, which can be longer than a lease, and before anything is
+	// published or sent: a refusal here ends the dispatch with nothing
+	// sent and no file of the task changed, and a later refusal before
+	// the send returns the task (see the defer above).
+	if dispatchTaskGiven {
+		claim, wasHeld := takeDispatchTask(env, cwd, sd, agent, dispatchTaskID)
+		dispatchTaskClaim = claim
+		dispatchTaskWasHeld = wasHeld
+		dispatchTaskTaken = true
+	}
 	if err := writeDispatchSidecarAttempt(authorContext, sidecar, kind, model, effort, taskReport, briefSHA, session, role, classVariantIDs, dispatchRoundIdentityFor(briefRaw, sd, role, env, cwd, taskReport, report)); err != nil {
 		return writeDispatchError(agent, role, kind, composed, report, taskReport, sd, "couldn't write the attempt sidecar: "+sanitizeDispatchCause(err.Error()), 4,
 			fmt.Sprintf("could not write the attempt sidecar %s: %s", sidecar, sanitizeDispatchCause(err.Error())), writer)
@@ -1794,6 +1894,11 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// not-received exit: JSON line, marker, sidecar and task state as any 15,
 	// with the already-read sequence instead of a fresh transport read.
 	sendNotReceivedAtCeiling := func() int {
+		if hcbackend.SendRefusedBeforeWrite(promptRep.Err) {
+			// The worker received nothing, so no task begins, although the
+			// pointer stays for the inspection that the message names.
+			beginWorkerTask = func() {}
+		}
 		return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "the send did not prove receipt before the --no-wait ceiling", writer, before.Seq)
 	}
 	sendReachedCeiling := func(rep transport.Reply[string]) bool {
@@ -2432,6 +2537,8 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	} else {
 		finishAgyDelivery()
 	}
+	// Before the wait for the report, which can take hours.
+	beginWorkerTask()
 	recordDispatchTask(sd, agent, role, brief, amend, env)
 	gittree.Preserve(sidecar, gitFields)
 	var last *jsonjs.Object
@@ -3372,6 +3479,66 @@ func writeTaskTitleFile(path, value string) error { return platform.AtomicWrite(
 // next wait reads it, and a plain write would show it an empty or mixed value.
 func writeNotReceivedMarker(path, value string) error { return platform.AtomicWrite(path, value) }
 
+// checkDispatchTask reads task id and refuses, with the exit code of the task
+// command, one that the dispatch cannot hand over: 3 for a number that does not
+// exist, 2 for another project, 17 for a task that is done, waits, or is held by
+// a worker (this one included) or by @orchestrator of another session, and 4
+// for the database. It
+// changes nothing.
+func checkDispatchTask(env platform.Env, cwd, sd string, id int64) tasks.Task {
+	refuse := func(code int, format string, args ...any) {
+		core.DieFriction(queue.SanitizeForLine(fmt.Sprintf("dispatch: --task %d: ", id)+fmt.Sprintf(format, args...)+"; nothing was sent"), code, frictionLogPath, "dispatch")
+	}
+	task, err := tasks.Get(context.Background(), env, id)
+	project := platform.StateProjectRoot(env, cwd)
+	switch {
+	case errors.Is(err, tasks.ErrUnknown):
+		refuse(3, "no such task: create the task first")
+	case err != nil:
+		refuse(4, "%v", err)
+	case filepath.Clean(task.Project) != filepath.Clean(project):
+		refuse(2, "it belongs to project %s, not %s: hand over a task of the project being dispatched", task.Project, project)
+	case task.State == tasks.StateDone:
+		refuse(17, "the task is done: create a new task instead")
+	case task.State == tasks.StateWorking && task.Holder != (tasks.Holder{State: sd, Agent: tasks.Orchestrator}):
+		refuse(17, "the task is held by %s of %s: wait for its lease to end", task.Holder.Agent, task.Holder.State)
+	case len(task.WaitsFor) > 0:
+		refuse(17, "the task waits for its needs (%s)", taskNeedsCell(task.WaitsFor))
+	}
+	return task
+}
+
+// takeDispatchTask takes task id for the worker agent in the session
+// at sd, after the waits for the worker. A free task is taken for the
+// worker; one @orchestrator of this session holds is moved to the
+// worker with Reassign, only on the claim number the check read. The
+// write is one store transaction, so two dispatches of the same
+// session, to two workers, leave one winner and one held refusal.
+// wasHeld reports the @orchestrator case, so a dispatch that sends
+// nothing can move the task back with Reassign instead of GiveBack.
+func takeDispatchTask(env platform.Env, cwd, sd, agent string, id int64) (claim tasks.Claim, wasHeld bool) {
+	ctx := context.Background()
+	task := checkDispatchTask(env, cwd, sd, id)
+	store, err := tasks.Open(ctx, env, version)
+	if err == nil {
+		if task.State == tasks.StateWorking {
+			claim, wasHeld = tasks.Claim{Task: id, Number: task.Claim}, true
+			claim, err = store.Reassign(ctx, claim, agent, worktask.Lease)
+		} else {
+			claim, err = store.Take(ctx, id, tasks.Holder{State: sd, Agent: agent}, worktask.Lease)
+		}
+		_ = store.Close()
+	}
+	if err != nil {
+		code := 4
+		if errors.Is(err, tasks.ErrClosed) || errors.Is(err, tasks.ErrHeld) || errors.Is(err, tasks.ErrWaiting) || errors.Is(err, tasks.ErrLost) {
+			code = 17
+		}
+		core.DieFriction(queue.SanitizeForLine(fmt.Sprintf("dispatch: --task %d: %v; nothing was sent", id, err)), code, frictionLogPath, "dispatch")
+	}
+	return claim, wasHeld
+}
+
 func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *jsonjs.Object, priorSnap []byte) error {
 	// SOH-944: the kept Hard verify: lines of the task that was not sent go
 	// with its pointer; the previous task keeps its own.
@@ -3626,9 +3793,10 @@ func dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, sta
 // and shows no sign of the prompt: the one case whose text was typed.
 const whyWorkingNoEvidence = "the working target showed no prompt evidence"
 
-// recordDispatchTask writes the task title of a dispatch (task-<agent> and the
-// pane title, "<role>: <task>"); an amend keeps the title already there.
-func recordDispatchTask(sd, agent, role, brief string, amend bool, env platform.Env) {
+// dispatchWorkerTaskTitle is the title a dispatch computes for the
+// pane: "<role>: <task>", with an amend keeping the title already
+// there.
+func dispatchWorkerTaskTitle(sd, agent, role, brief string, amend bool) string {
 	title := fmt.Sprintf("%s: %s", role, core.BriefTask(brief))
 	if amend {
 		if b, e := platform.ReadTextFile(filepath.Join(sd, "task-"+agent)); e == nil {
@@ -3644,6 +3812,13 @@ func recordDispatchTask(sd, agent, role, brief string, amend bool, env platform.
 			}
 		}
 	}
+	return title
+}
+
+// recordDispatchTask writes the task title of a dispatch (task-<agent> and the
+// pane title, "<role>: <task>"); an amend keeps the title already there.
+func recordDispatchTask(sd, agent, role, brief string, amend bool, env platform.Env) {
+	title := dispatchWorkerTaskTitle(sd, agent, role, brief, amend)
 	if err := writeTaskTitleFile(filepath.Join(sd, "task-"+agent), title+"\n"); err != nil {
 		panic(err)
 	}

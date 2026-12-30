@@ -36,6 +36,8 @@ import (
 	"github.com/djalmajr/soho/internal/once"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/reportscan"
+	"github.com/djalmajr/soho/internal/tasks"
+	"github.com/djalmajr/soho/internal/worktask"
 )
 
 const (
@@ -297,6 +299,28 @@ func runVerifyItems(sd, agent, body string, verifies []briefverify.Verify, first
 		return allVerifyItems(verifies, fmt.Sprintf("worktree %s does not exist", dir)), logDir
 	}
 	timeout := verifyBound(verifyTimeoutSeconds(ctx, env))
+	// Hand the gate the task number of the agent whose report is
+	// checked, the way the gate hands its child the turn file: the
+	// child terminal gets it in its environment, and the in-process
+	// gate reads the process environment, so it is set here for the
+	// run and restored after it.
+	queueTask := worktask.CurrentNumber(env, tasks.Holder{State: sd, Agent: agent})
+	if child != nil {
+		child.queueTask = queueTask
+	}
+	previousTask, hadPreviousTask := os.LookupEnv(gate.QueueTaskEnvVar)
+	if queueTask > 0 {
+		_ = os.Setenv(gate.QueueTaskEnvVar, strconv.FormatInt(queueTask, 10))
+	} else {
+		_ = os.Unsetenv(gate.QueueTaskEnvVar)
+	}
+	defer func() {
+		if hadPreviousTask {
+			_ = os.Setenv(gate.QueueTaskEnvVar, previousTask)
+		} else {
+			_ = os.Unsetenv(gate.QueueTaskEnvVar)
+		}
+	}()
 	items := make([]any, 0, len(verifies))
 	for n, v := range verifies {
 		items = append(items, runVerifyItemOnce(dir, logDir, agent, first+n, v, timeout, child, ctx, env, reuse))

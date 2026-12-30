@@ -26,9 +26,11 @@ import (
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/spawn"
 	"github.com/djalmajr/soho/internal/taskreport"
+	"github.com/djalmajr/soho/internal/tasks"
 	"github.com/djalmajr/soho/internal/text"
 	"github.com/djalmajr/soho/internal/transport"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
+	"github.com/djalmajr/soho/internal/worktask"
 )
 
 func cmdRelease(argv []string, ctx *core.Config, env platform.Env, cwd string) int {
@@ -38,6 +40,9 @@ func cmdRelease(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 type releaseTarget struct {
 	stateDir string
 	row      string
+	// redispatch says that the same brief goes out again to the new worker:
+	// the task goes on, also when the old worker had finished a report.
+	redispatch bool
 }
 
 // piCloseBounds returns the single short deadline and poll interval for the
@@ -528,9 +533,16 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 		core.PaneTaskTitle(sd, agent, nil, env)
 	}
 
+	// The report of the open task is read before the pointer is
+	// retired, by the same report-ready test soho status uses.
+	releaseComplete := false
+	if followed := core.FollowReportPointer(sd, agent, report); followed != "" && !expected.redispatch {
+		releaseComplete = waitpkg.ReportReady(sd, agent, followed)
+	}
 	if err := taskreport.RetireTaskReportPointer(sd, agent); err != nil {
 		core.DieFriction("release: could not retire task pointer: "+err.Error(), 4, frictionLogPath, "release")
 	}
+	worktask.End(env, tasks.Holder{State: sd, Agent: agent}, releaseComplete, worktask.NewFriction(worktask.FrictionPath(sd), "release"))
 	if err := releaseCopies(sd, agent, keepCopies || copiesBusy, env, cwd, svc); err != nil {
 		_, _ = fmt.Fprintln(platform.Stderr, err)
 		return 4

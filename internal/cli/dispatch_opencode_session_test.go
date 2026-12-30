@@ -76,7 +76,7 @@ func (of opencodeDispatchFixture) recordPath() string {
 
 // TestOpenCodeDispatchFixtureContainsXDGRoots simulates a host that exports the
 // XDG roots (the SOH-661 incident): the fixture must still resolve opencode's
-// database and tabs under its own root and must never write the sentinel.
+// database and tabs under its own folders and must never write the sentinel.
 // Mutation captured: dropping the fixture's pins and CleanEnv's filter lets
 // newOpenCodeDispatchFixture truncate the sentinel database.
 func TestOpenCodeDispatchFixtureContainsXDGRoots(t *testing.T) {
@@ -98,9 +98,15 @@ func TestOpenCodeDispatchFixtureContainsXDGRoots(t *testing.T) {
 	of := newOpenCodeDispatchFixture(t)
 	dbPath, tabsPath := opencodestate.Paths(of.f.env)
 	for _, path := range []string{dbPath, tabsPath} {
-		rel, err := filepath.Rel(of.f.root, path)
+		// The state root is a folder of this test beside the fixture root,
+		// so the bound is the folder that holds both, without the sentinel.
+		folders := filepath.Dir(of.f.root)
+		rel, err := filepath.Rel(folders, path)
 		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(os.PathSeparator)) {
-			t.Fatalf("%q is outside the fixture root %q: rel=%q err=%v", path, of.f.root, rel, err)
+			t.Fatalf("%q is outside the folders of the test %q: rel=%q err=%v", path, folders, rel, err)
+		}
+		if strings.HasPrefix(path, sentinelRoot+string(os.PathSeparator)) {
+			t.Fatalf("%q is under the exported root %q", path, sentinelRoot)
 		}
 	}
 	got, err := os.ReadFile(sentinelDB)

@@ -323,7 +323,7 @@ func cmdReopen(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	oldOut := platform.Stdout
 	platform.Stdout = releaseDiscardWriter{}
 	defer func() { platform.Stdout = oldOut }()
-	code := cmdReleaseWithExpectedRow(releaseArgs, ctx, env, cwd, releaseTarget{stateDir: sd, row: line})
+	code := cmdReleaseWithExpectedRow(releaseArgs, ctx, env, cwd, releaseTarget{stateDir: sd, row: line, redispatch: redispatch})
 	// Successful release retires the task pointer before the replacement
 	// starts; spawn also retires legacy pointers on every new-agent path.
 	platform.Stdout = oldOut

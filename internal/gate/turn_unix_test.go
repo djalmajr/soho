@@ -31,7 +31,7 @@ func TestGateQueueWaitWritesTurnFile(t *testing.T) {
 	}
 	done := make(chan outcome, 1)
 	go func() {
-		release, err := waitForSlot(context.Background(), opts, dir, 5*time.Millisecond, &errBuf, turnPath)
+		release, err := waitForSlot(context.Background(), opts, dir, 5*time.Millisecond, &errBuf, turnPath, 0)
 		done <- outcome{release, err}
 	}()
 	deadline := time.Now().Add(5 * time.Second)

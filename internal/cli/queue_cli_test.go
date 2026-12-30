@@ -18,7 +18,7 @@ func TestQueueCLIHelpAndRefusals(t *testing.T) {
 	if code != 0 || errOut != "" {
 		t.Fatalf("queue --help code=%d err=%q, want 0 silent stderr", code, errOut)
 	}
-	if !strings.Contains(out, "soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--memory-max <N>M|G] [--cores <N>] [--short] [--max-wait <duration>] [--once] -- <command> [args…]") || !strings.Contains(out, "soho queue status [--json]") || !strings.Contains(out, "soho queue weights [--json]") {
+	if !strings.Contains(out, "soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--memory-max <N>M|G] [--cores <N>] [--short] [--max-wait <duration>] [--once] [--test] -- <command> [args…]") || !strings.Contains(out, "soho queue status [--json]") || !strings.Contains(out, "soho queue weights [--json]") {
 		t.Fatalf("queue --help out=%q, want the queue usage block listing all forms", out)
 	}
 	// SOH-687: the CLI help (internal/cli/usage.go), not only

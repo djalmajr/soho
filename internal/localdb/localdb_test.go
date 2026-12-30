@@ -95,8 +95,8 @@ func TestPathUnixRules(t *testing.T) {
 func TestOpenCreatesAndMigrates(t *testing.T) {
 	env := testEnv(t)
 	db := openEnv(t, env)
-	if v := pragmaValue(t, db.SQL(), "user_version"); v != "1" {
-		t.Fatalf("user_version = %q, want 1", v)
+	if v := pragmaValue(t, db.SQL(), "user_version"); v != "2" {
+		t.Fatalf("user_version = %q, want 2", v)
 	}
 	if v := pragmaValue(t, db.SQL(), "application_id"); v != strconv.FormatInt(ApplicationID, 10) {
 		t.Fatalf("application_id = %q, want %d", v, ApplicationID)
@@ -146,8 +146,8 @@ func TestOpenExistingIsIdempotent(t *testing.T) {
 	db := openEnv(t, env)
 	_ = db.Close()
 	db2 := openEnv(t, env)
-	if v := pragmaValue(t, db2.SQL(), "user_version"); v != "1" {
-		t.Fatalf("user_version = %q, want 1", v)
+	if v := pragmaValue(t, db2.SQL(), "user_version"); v != "2" {
+		t.Fatalf("user_version = %q, want 2", v)
 	}
 }
 
@@ -200,8 +200,8 @@ func TestReadHealthyAndNoWrite(t *testing.T) {
 	if err != nil {
 		t.Fatalf("Read: %v", err)
 	}
-	if version != "1" {
-		t.Fatalf("user_version = %q, want 1", version)
+	if version != "2" {
+		t.Fatalf("user_version = %q, want 2", version)
 	}
 	after, err := os.ReadFile(path)
 	if err != nil {
@@ -225,7 +225,7 @@ func TestReadHealthyAndNoWrite(t *testing.T) {
 func TestNewerFileUnchanged(t *testing.T) {
 	env := testEnv(t)
 	db := openEnv(t, env)
-	if _, err := db.SQL().Exec("PRAGMA user_version = 2"); err != nil {
+	if _, err := db.SQL().Exec("PRAGMA user_version = 3"); err != nil {
 		t.Fatalf("bump version: %v", err)
 	}
 	_ = db.Close()
@@ -322,8 +322,8 @@ func TestZeroByteFileIsNew(t *testing.T) {
 		t.Fatal(err)
 	}
 	db := openEnv(t, env)
-	if v := pragmaValue(t, db.SQL(), "user_version"); v != "1" {
-		t.Fatalf("user_version = %q, want 1", v)
+	if v := pragmaValue(t, db.SQL(), "user_version"); v != "2" {
+		t.Fatalf("user_version = %q, want 2", v)
 	}
 }
 
@@ -413,8 +413,8 @@ func TestPathWithSpaces(t *testing.T) {
 	env := testEnv(t)
 	setState(env, filepath.Join(t.TempDir(), "state with spaces"))
 	db := openEnv(t, env)
-	if v := pragmaValue(t, db.SQL(), "user_version"); v != "1" {
-		t.Fatalf("user_version = %q, want 1", v)
+	if v := pragmaValue(t, db.SQL(), "user_version"); v != "2" {
+		t.Fatalf("user_version = %q, want 2", v)
 	}
 }
 
@@ -703,8 +703,8 @@ func TestProcessesCreateFromAbsent(t *testing.T) {
 		}
 	}
 	db := openEnv(t, env)
-	if v := pragmaValue(t, db.SQL(), "user_version"); v != "1" {
-		t.Fatalf("user_version = %q, want 1", v)
+	if v := pragmaValue(t, db.SQL(), "user_version"); v != "2" {
+		t.Fatalf("user_version = %q, want 2", v)
 	}
 }
 
@@ -821,8 +821,8 @@ func TestDSNPathEscaping(t *testing.T) {
 	}
 	setState(env, filepath.Join(t.TempDir(), name))
 	db := openEnv(t, env)
-	if v := pragmaValue(t, db.SQL(), "user_version"); v != "1" {
-		t.Fatalf("user_version = %q, want 1", v)
+	if v := pragmaValue(t, db.SQL(), "user_version"); v != "2" {
+		t.Fatalf("user_version = %q, want 2", v)
 	}
 	path, _ := Path(env)
 	if info, err := os.Stat(path); err != nil {
@@ -980,7 +980,7 @@ func TestApplyMigrationNewerCheckedFirst(t *testing.T) {
 	if _, err := raw.Exec("PRAGMA application_id = " + strconv.FormatInt(ApplicationID, 10)); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := raw.Exec("PRAGMA user_version = 2"); err != nil {
+	if _, err := raw.Exec("PRAGMA user_version = 3"); err != nil {
 		t.Fatal(err)
 	}
 	_ = raw.Close()
@@ -1104,7 +1104,7 @@ func TestProbeDoesNotCheckpointPendingWAL(t *testing.T) {
 		_ = cmd.Wait()
 		t.Fatal(err)
 	}
-	if _, err := raw.Exec("PRAGMA user_version = 2"); err != nil {
+	if _, err := raw.Exec("PRAGMA user_version = 3"); err != nil {
 		_ = raw.Close()
 		_ = cmd.Process.Kill()
 		_ = cmd.Wait()
@@ -1396,7 +1396,7 @@ func leaveWALWithoutSHM(t *testing.T, env platform.Env, applicationID int) strin
 	for _, q := range []string{
 		"CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
 		"PRAGMA application_id = " + strconv.Itoa(applicationID),
-		"PRAGMA user_version = 1",
+		"PRAGMA user_version = 2",
 		"PRAGMA wal_checkpoint(TRUNCATE)",
 		"INSERT INTO meta (key, value) VALUES ('only', 'in the -wal')",
 	} {
@@ -1551,5 +1551,88 @@ func TestWALIsCutAfterLargeCommit(t *testing.T) {
 	}
 	if size := walAfter("INSERT INTO rows VALUES (1)"); size > limit {
 		t.Fatalf("-wal after the next commit = %d bytes, want at most %d", size, limit)
+	}
+}
+
+// A real format 1 file migrates to format 2 and keeps its rows: the meta
+// table survives and the tasks tables appear.
+func TestOpenMigratesFormat1File(t *testing.T) {
+	env := testEnv(t)
+	path, err := Path(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.MkdirAll(filepath.Dir(path), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	raw, err := sql.Open("sqlite", "file:"+path)
+	if err != nil {
+		t.Fatal(err)
+	}
+	for _, q := range []string{
+		"CREATE TABLE meta (key TEXT PRIMARY KEY, value TEXT NOT NULL)",
+		"INSERT INTO meta (key, value) VALUES ('version', 'v1-test')",
+		"INSERT INTO meta (key, value) VALUES ('probe', 'keep me')",
+		"PRAGMA application_id = " + strconv.FormatInt(ApplicationID, 10),
+		"PRAGMA user_version = 1",
+	} {
+		if _, err := raw.Exec(q); err != nil {
+			_ = raw.Close()
+			t.Fatalf("%s: %v", q, err)
+		}
+	}
+	if err := raw.Close(); err != nil {
+		t.Fatal(err)
+	}
+	db := openEnv(t, env)
+	if v := pragmaValue(t, db.SQL(), "user_version"); v != "2" {
+		t.Fatalf("user_version after migration = %q, want 2", v)
+	}
+	var probe string
+	if err := db.SQL().QueryRow("SELECT value FROM meta WHERE key = 'probe'").Scan(&probe); err != nil || probe != "keep me" {
+		t.Fatalf("meta probe row = %q, %v, want it kept", probe, err)
+	}
+	for _, name := range []string{"tasks", "task_needs"} {
+		var n int
+		if err := db.SQL().QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'table' AND name = ?", name).Scan(&n); err != nil || n != 1 {
+			t.Fatalf("table %s present = %v, %v, want 1", name, n, err)
+		}
+	}
+	var indexes int
+	if err := db.SQL().QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('tasks_holder_idx', 'tasks_project_idx', 'tasks_project_key_idx')").Scan(&indexes); err != nil || indexes != 3 {
+		t.Fatalf("tasks indexes = %v, %v, want 3", indexes, err)
+	}
+	var keyColumn int
+	if err := db.SQL().QueryRow(`SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'key' AND type = 'TEXT' AND "notnull" = 1`).Scan(&keyColumn); err != nil || keyColumn != 1 {
+		t.Fatalf("tasks key column present = %v, %v, want 1", keyColumn, err)
+	}
+	// The outcome/state check refuses a done task without an outcome.
+	if err := db.Tx(context.Background(), func(tx *sql.Tx) error {
+		_, err := tx.Exec("INSERT INTO tasks (project, title, state, outcome) VALUES ('/p', 't', 'done', '')")
+		return err
+	}); err == nil {
+		t.Fatal("insert of a done task without an outcome succeeded")
+	}
+}
+
+// An SQLite error inside a write transaction is classified as in Read: its
+// text, which can hold names from the file, is not printed. An error of the
+// caller comes back as it is.
+func TestTxClassifiesErrorOfFn(t *testing.T) {
+	db := openEnv(t, testEnv(t))
+	err := db.Tx(context.Background(), func(tx *sql.Tx) error {
+		_, err := tx.Exec("INSERT INTO secret_name VALUES (1)")
+		return err
+	})
+	var de *sqlite.Error
+	if !errors.As(err, &de) {
+		t.Fatalf("the driver error is not reachable: %v", err)
+	}
+	if strings.Contains(err.Error(), "secret_name") || !strings.Contains(err.Error(), "cannot write to the database") {
+		t.Fatalf("message = %q", err)
+	}
+	own := errors.New("own error")
+	if err := db.Tx(context.Background(), func(*sql.Tx) error { return own }); err != own {
+		t.Fatalf("error of the caller = %v, want it unchanged", err)
 	}
 }

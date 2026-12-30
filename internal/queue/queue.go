@@ -123,6 +123,11 @@ type Ticket struct {
 	// time of the record's passing runs (0 when there is none).
 	Short       bool
 	UsualWallMs int64
+	// Task is the number of the caller's current task, when the caller
+	// is a worker with one; 0 means no task. Test says the command is
+	// a test (--test, --once, or this soho's once/validate).
+	Task int64
+	Test bool
 
 	dir string
 }
@@ -229,6 +234,13 @@ type ticketJSON struct {
 	// record without them reads as not short with no usual time.
 	Short       json.RawMessage `json:"short,omitempty"`
 	UsualWallMs json.RawMessage `json:"usual_wall_ms,omitempty"`
+	// Task and Test are new fields, decoded tolerantly like Short and
+	// UsualWallMs: a `task` that is not a whole number above zero and
+	// a `test` that is not the JSON boolean true count as absent, so
+	// a foreign record still reads. An older record without them
+	// reads with no task and not a test.
+	Task json.RawMessage `json:"task,omitempty"`
+	Test json.RawMessage `json:"test,omitempty"`
 }
 
 type holderJSON struct {
@@ -267,6 +279,8 @@ func (t ticketJSON) toTicket(name, dir string) Ticket {
 		WeightCoresGuess:  t.WeightCoresGuess,
 		Short:             parseShortRaw(t.Short),
 		UsualWallMs:       parseUsualRaw(t.UsualWallMs),
+		Task:              parseTaskRaw(t.Task),
+		Test:              parseTestRaw(t.Test),
 		dir:               dir,
 	}
 }
@@ -283,6 +297,39 @@ func usualRaw(v int64) json.RawMessage {
 		return nil
 	}
 	return json.RawMessage(strconv.FormatInt(v, 10))
+}
+
+func taskRaw(v int64) json.RawMessage {
+	if v <= 0 {
+		return nil
+	}
+	return json.RawMessage(strconv.FormatInt(v, 10))
+}
+
+func testRaw(b bool) json.RawMessage {
+	if b {
+		return json.RawMessage("true")
+	}
+	return nil
+}
+
+// parseTaskRaw reads a whole number above zero as a task; anything
+// else (missing, negative, not a number, not whole) counts as absent.
+func parseTaskRaw(raw json.RawMessage) int64 {
+	if len(raw) == 0 {
+		return 0
+	}
+	v, err := strconv.ParseInt(string(raw), 10, 64)
+	if err != nil || v <= 0 {
+		return 0
+	}
+	return v
+}
+
+// parseTestRaw reads only the JSON boolean true as a test mark: any
+// other value counts as not a test.
+func parseTestRaw(raw json.RawMessage) bool {
+	return string(raw) == "true"
 }
 
 // parseShortRaw reads only the JSON boolean true as short: any
@@ -339,6 +386,8 @@ func ticketFromTicket(t Ticket) ticketJSON {
 		WeightCoresGuess:  t.WeightCoresGuess,
 		Short:             shortRaw(t.Short),
 		UsualWallMs:       usualRaw(t.UsualWallMs),
+		Task:              taskRaw(t.Task),
+		Test:              testRaw(t.Test),
 	}
 }
 

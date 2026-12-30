@@ -33,8 +33,10 @@ import (
 	"github.com/djalmajr/soho/internal/spawn/cursorapproval"
 	"github.com/djalmajr/soho/internal/startup"
 	"github.com/djalmajr/soho/internal/taskreport"
+	"github.com/djalmajr/soho/internal/tasks"
 	"github.com/djalmajr/soho/internal/text"
 	"github.com/djalmajr/soho/internal/transport"
+	"github.com/djalmajr/soho/internal/worktask"
 )
 
 const enterRetryLimit = 3
@@ -1488,6 +1490,20 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 	// and a stable phase is not repeated on every poll.
 	seenCollab := map[string]string{}
 	idleAlerts := map[string]*idleAlert{}
+	// The last worker-task heartbeat check per agent: at most one
+	// check for each agent in five minutes.
+	workerTaskHeartbeatAt := map[string]time.Time{}
+	// The last @orchestrator heartbeat check for this state folder:
+	// at most one check in five minutes for the whole run, on the
+	// readings the loop already took.
+	orchestratorHeartbeatAt := started
+	workerTaskFriction := worktask.NewFriction(worktask.FrictionPath(sd), "wait")
+	// Renew @orchestrator once at the start, on the reading this run
+	// already took, before any early return in the loop; the loop's
+	// own check renews again only after five minutes.
+	if sd != "" {
+		worktask.Heartbeat(env, tasks.Holder{State: sd, Agent: tasks.Orchestrator}, workerTaskFriction)
+	}
 	loopSamplers := map[string]*loopSampler{}
 	queuedAlerts := map[queuedAlertIdentity]bool{}
 	claudeStreams := map[string]claudeStreamProbe{}
@@ -1618,6 +1634,21 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 			// without a visible read may use the once-per-minute fallback only
 			// when the probe confirmed the native working state for this poll.
 			now := platform.Now()
+			// The orchestrator is alive while it waits: renew the tasks
+			// of this state folder's @orchestrator, at most once in
+			// five minutes for the run, on this same reading.
+			if sd != "" && now.Sub(orchestratorHeartbeatAt) >= 5*time.Minute {
+				orchestratorHeartbeatAt = now
+				worktask.Heartbeat(env, tasks.Holder{State: sd, Agent: tasks.Orchestrator}, workerTaskFriction)
+			}
+			// A probe that found the agent alive renews its worker
+			// task, at most one check for each agent in five
+			// minutes; gone and unavailable probes renew nothing. As in
+			// status, a finished report keeps the task until accept.
+			if tag != "gone" && tag != "unavailable" && now.Sub(workerTaskHeartbeatAt[agent]) >= 5*time.Minute {
+				workerTaskHeartbeatAt[agent] = now
+				worktask.Heartbeat(env, tasks.Holder{State: sd, Agent: agent}, workerTaskFriction)
+			}
 			if tag == "working" && sample.nativeWorking {
 				observeQueuedPrompt(queuedAlerts, sd, agent, now, idleMinutes)
 			}

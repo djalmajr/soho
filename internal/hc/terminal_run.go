@@ -12,6 +12,7 @@ import (
 	"os"
 	"os/exec"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -47,6 +48,7 @@ var (
 	errLaunchProfileInvalid = errors.New("terminal run: invalid launch profile name")
 	errRegistryDirInvalid   = errors.New("terminal run: SOHO_REGISTRY_DIR must be an absolute path without NUL, CR or LF")
 	errAgentInvalid         = errors.New("terminal run: SOHO_AGENT must be a valid terminal name")
+	errQueueTaskInvalid     = errors.New("terminal run: SOHO_QUEUE_TASK must not be negative")
 	errStateDirInvalid      = errors.New("terminal run: SOHO_STATE_DIR must be an absolute path without NUL, CR or LF")
 )
 
@@ -112,6 +114,13 @@ type TerminalRun struct {
 	// empty value adds nothing to the env.
 	RegistryDir string
 	Agent       string
+
+	// QueueTask, when above zero, is sent to the child as SOHO_QUEUE_TASK:
+	// the number of the task that the child works for, which the heavy queue
+	// shows. Like StateDir it is a dedicated field, not an EnvOverrides entry.
+	// Zero adds nothing to the env, and a negative number is refused before
+	// Connect.
+	QueueTask int64
 }
 
 // runParams is the by-name parameter struct sent to the Core's terminal.run RPC.
@@ -301,6 +310,9 @@ func (c *Client) RunTerminal(ctx context.Context, input TerminalRun) (string, er
 	if input.Agent != "" {
 		env["SOHO_AGENT"] = input.Agent
 	}
+	if input.QueueTask > 0 {
+		env["SOHO_QUEUE_TASK"] = strconv.FormatInt(input.QueueTask, 10)
+	}
 
 	// The labels are exactly the existing session label plus, only when a
 	// validated nonempty profile was supplied, the launch profile label;
@@ -433,6 +445,9 @@ func validateTerminalRun(input TerminalRun) error {
 		if !utf8.ValidString(input.Agent) || strings.ContainsAny(input.Agent, "\x00\r\n") || !transport.ValidTerminalName(input.Agent) {
 			return errAgentInvalid
 		}
+	}
+	if input.QueueTask < 0 {
+		return errQueueTaskInvalid
 	}
 	return nil
 }

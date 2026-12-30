@@ -24,7 +24,9 @@ The report file remains the completion signal for a delegated task. Herdr agent 
 
 ## Local database
 
-soho keeps one local SQLite database per user and machine, `soho.db` in the per-user state folder (`$XDG_STATE_HOME/soho/` when that is absolute, else `$HOME/.local/state/soho/`; `%LOCALAPPDATA%\soho\` on Windows), opened in pure Go by `internal/localdb` with WAL, a 10-second busy timeout and format migrations stamped in `PRAGMA user_version`. It holds the messages and tasks of later cards; no command depends on it yet, and `soho doctor` only checks it through `localdb.Read`, which never creates or changes the file. soho never deletes, renames or repairs the file by itself: a newer, foreign or corrupt file is reported and left unchanged.
+soho keeps one local SQLite database per user and machine, `soho.db` in the per-user state folder (`$XDG_STATE_HOME/soho/` when that is absolute, else `$HOME/.local/state/soho/`; `%LOCALAPPDATA%\soho\` on Windows), opened in pure Go by `internal/localdb` with WAL, a 10-second busy timeout and format migrations stamped in `PRAGMA user_version`. Format 2 adds the numbered task store of `internal/tasks` (`tasks` and `task_needs`): create, take with a lease, renew, finish, give back and cancel, with reads that need no store handle. The messages of later cards still follow; `soho doctor` only checks it through `localdb.Read`, which never creates or changes the file. soho never deletes, renames or repairs the file by itself: a newer, foreign or corrupt file is reported and left unchanged.
+
+A task is now the life of one worker's work: `dispatch` begins it under a key that names its slice or its brief and agent, `wait` and `status` renew its lease while the worker is alive, and `accept`, `release`, `clean` and a fresh `spawn` end it. No command depends on the database to work: `internal/worktask` records these transitions best-effort on a two-second bound and every command answers exactly as it would with no database at all.
 
 ## Native distribution and tests
 

@@ -31,9 +31,11 @@ import (
 	"github.com/djalmajr/soho/internal/spawn/codexhooks"
 	"github.com/djalmajr/soho/internal/startup"
 	"github.com/djalmajr/soho/internal/taskreport"
+	"github.com/djalmajr/soho/internal/tasks"
 	"github.com/djalmajr/soho/internal/text"
 	"github.com/djalmajr/soho/internal/transport"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
+	"github.com/djalmajr/soho/internal/worktask"
 )
 
 var busyRetryDelay = time.Second
@@ -2220,9 +2222,16 @@ func cmdSpawnPrepared(argv []string, ctx *core.Config, env platform.Env, cwd str
 	}
 	// Reuse paths returned above. This path starts a new agent, including
 	// fresh spawns reusing an old name whose pointer predates retirement.
+	// The report of the open task is read before the pointer is
+	// retired, by the same report-ready test soho status uses.
+	spawnComplete := false
+	if followed := core.FollowReportPointer(sd, o.name, core.LastReport(sd, o.name)); followed != "" {
+		spawnComplete = waitpkg.ReportReady(sd, o.name, followed)
+	}
 	if err := taskreport.RetireTaskReportPointer(sd, o.name); err != nil {
 		core.DieFriction("spawn: could not retire task pointer: "+err.Error(), 4, "", "")
 	}
+	worktask.End(env, tasks.Holder{State: sd, Agent: o.name}, spawnComplete, worktask.NewFriction(worktask.FrictionPath(sd), "spawn"))
 	if kind == "grok" && o.model != "" && o.effort != "" {
 		// Issue #565: one bounded catalog query through the transport, after
 		// placement, so it runs in the execution context this worker is about

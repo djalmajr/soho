@@ -28,7 +28,7 @@ import (
 const ApplicationID = 0x534F484F
 
 // CurrentVersion is the newest format version this build migrates to.
-const CurrentVersion = 1
+const CurrentVersion = 2
 
 // SQLite primary result codes, used to classify driver errors. The primary
 // code is code & 0xff of the driver's code.
@@ -418,6 +418,10 @@ func (d *DB) Tx(ctx context.Context, fn func(*sql.Tx) error) error {
 	}
 	if err := fn(tx); err != nil {
 		_ = tx.Rollback()
+		var de *sqlite.Error
+		if errors.As(err, &de) {
+			return classifyErr(d.path, "cannot write to the database", err)
+		}
 		return err
 	}
 	if err := tx.Commit(); err != nil {
@@ -743,6 +747,7 @@ type migration struct {
 
 var migrations = []migration{
 	{version: 1, apply: migrateV1},
+	{version: 2, apply: migrateV2},
 }
 
 // applyMigration runs one migration in its own BEGIN IMMEDIATE transaction
@@ -792,6 +797,46 @@ func migrateV1(ctx context.Context, tx *sql.Tx, path, version string) error {
 	}
 	if _, err := tx.ExecContext(ctx, "INSERT INTO meta (key, value) VALUES ('version', ?)", version); err != nil {
 		return classifyErr(path, "cannot record the creating version", err)
+	}
+	return nil
+}
+
+// migrateV2 creates the numbered task store: tasks and the needs they
+// depend on. Needs are given only when a task is created, so no cycle
+// can form; the primary key of task_needs keeps one row per pair.
+func migrateV2(ctx context.Context, tx *sql.Tx, path, version string) error {
+	statements := []string{
+		`CREATE TABLE IF NOT EXISTS tasks (
+			id INTEGER PRIMARY KEY AUTOINCREMENT,
+			project TEXT NOT NULL,
+			title TEXT NOT NULL,
+			key TEXT NOT NULL DEFAULT '',
+			state TEXT NOT NULL CHECK (state IN ('todo', 'working', 'done')),
+			outcome TEXT NOT NULL DEFAULT '' CHECK (outcome IN ('', 'finished', 'failed', 'canceled')),
+			created_by TEXT NOT NULL DEFAULT '',
+			created_ns INTEGER NOT NULL DEFAULT 0,
+			updated_ns INTEGER NOT NULL DEFAULT 0,
+			claim INTEGER NOT NULL DEFAULT 0,
+			holder_state TEXT NOT NULL DEFAULT '',
+			holder_agent TEXT NOT NULL DEFAULT '',
+			taken_ns INTEGER NOT NULL DEFAULT 0,
+			lease_until_ns INTEGER NOT NULL DEFAULT 0,
+			CHECK ((outcome <> '') = (state = 'done'))
+		)`,
+		`CREATE TABLE IF NOT EXISTS task_needs (
+			task INTEGER NOT NULL REFERENCES tasks(id),
+			needs INTEGER NOT NULL REFERENCES tasks(id),
+			PRIMARY KEY (task, needs),
+			CHECK (task <> needs)
+		)`,
+		"CREATE INDEX IF NOT EXISTS tasks_holder_idx ON tasks (holder_state, holder_agent, taken_ns)",
+		"CREATE INDEX IF NOT EXISTS tasks_project_idx ON tasks (project, id)",
+		"CREATE INDEX IF NOT EXISTS tasks_project_key_idx ON tasks (project, key)",
+	}
+	for _, statement := range statements {
+		if _, err := tx.ExecContext(ctx, statement); err != nil {
+			return classifyErr(path, "cannot create the tasks tables", err)
+		}
 	}
 	return nil
 }
