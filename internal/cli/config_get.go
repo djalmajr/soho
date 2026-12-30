@@ -178,20 +178,27 @@ func queueMachineValues(env platform.Env) (map[string]string, error) {
 // queue_dir expands a leading ~ from the selected home; empty stays
 // empty so queue.DefaultDir decides.
 func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
+	cfg, problem, code := queueRunConfig(env)
+	if problem != "" {
+		_, _ = fmt.Fprintln(platform.Stderr, problem)
+	}
+	return cfg, code
+}
+
+// queueRunConfig is buildQueueRunConfig without the output: it returns the
+// line of the problem, for a caller that only reads the queue.
+func queueRunConfig(env platform.Env) (queue.RunConfig, string, int) {
 	values, err := queueMachineValues(env)
 	if err != nil {
 		var platformExit *platform.ExitError
 		if errors.As(err, &platformExit) && platformExit != nil {
-			_, _ = fmt.Fprintf(platform.Stderr, "soho: %s\n", platformExit.Msg)
-			return queue.RunConfig{}, platformExit.Code
+			return queue.RunConfig{}, "soho: " + platformExit.Msg, platformExit.Code
 		}
-		_, _ = fmt.Fprintf(platform.Stderr, "soho queue: %v\n", err)
-		return queue.RunConfig{}, 2
+		return queue.RunConfig{}, fmt.Sprintf("soho queue: %v", err), 2
 	}
 	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes", "queue_nice", "queue_reserve_percent", "queue_start_gap_seconds"} {
 		if !core.ConfigValueOk(key, values[key], nil, "") {
-			_, _ = fmt.Fprintf(platform.Stderr, "soho queue: invalid %s %q\n", key, values[key])
-			return queue.RunConfig{}, 2
+			return queue.RunConfig{}, fmt.Sprintf("soho queue: invalid %s %q", key, values[key]), 2
 		}
 	}
 	dir := values["queue_dir"]
@@ -226,7 +233,7 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 		OnceLookup:       queueOnceLookup,
 		OnceProgram:      os.Executable,
 		Task:             func() int64 { return queueTaskForEnv(env) },
-	}, 0
+	}, "", 0
 }
 
 // queueOnceOptions builds the once.Options for a `queue run --once`

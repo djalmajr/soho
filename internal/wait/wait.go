@@ -1611,14 +1611,6 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 			}
 			sample := probeScreen{claudeStream: claudeStreams[agent]}
 			state := probeAgent(sd, agent, report, ctx, svc, env, &sample)
-			// A probe that found the agent alive renews its worker
-			// task, at most one check for each agent in five
-			// minutes; gone and unavailable probes renew nothing. As in
-			// status, a finished report keeps the task until accept.
-			if probeTag := strings.SplitN(state, "\t", 2)[0]; probeTag != "gone" && probeTag != "unavailable" && platform.Now().Sub(workerTaskHeartbeatAt[agent]) >= 5*time.Minute {
-				workerTaskHeartbeatAt[agent] = platform.Now()
-				worktask.Heartbeat(env, tasks.Holder{State: sd, Agent: agent}, workerTaskFriction)
-			}
 			if sample.claudeStream.size != 0 {
 				nextClaudeStreams[agent] = sample.claudeStream
 			}
@@ -1632,6 +1624,14 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 			// without a visible read may use the once-per-minute fallback only
 			// when the probe confirmed the native working state for this poll.
 			now := platform.Now()
+			// A probe that found the agent alive renews its worker
+			// task, at most one check for each agent in five
+			// minutes; gone and unavailable probes renew nothing. As in
+			// status, a finished report keeps the task until accept.
+			if tag != "gone" && tag != "unavailable" && now.Sub(workerTaskHeartbeatAt[agent]) >= 5*time.Minute {
+				workerTaskHeartbeatAt[agent] = now
+				worktask.Heartbeat(env, tasks.Holder{State: sd, Agent: agent}, workerTaskFriction)
+			}
 			if tag == "working" && sample.nativeWorking {
 				observeQueuedPrompt(queuedAlerts, sd, agent, now, idleMinutes)
 			}

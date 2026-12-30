@@ -84,7 +84,12 @@ func parseTaskArgs(args []string, valued, bare map[string]bool) (taskOptions, []
 	var positional []string
 	for i := 0; i < len(args); i++ {
 		arg := args[i]
-		if !strings.HasPrefix(arg, "--") || arg == "--" {
+		if arg == "--" {
+			// What follows is text, also a title that starts with a dash.
+			positional = append(positional, args[i+1:]...)
+			break
+		}
+		if !strings.HasPrefix(arg, "--") {
 			positional = append(positional, arg)
 			continue
 		}
@@ -173,9 +178,16 @@ func taskCaller(env platform.Env, cwd string) (holder tasks.Holder, sessionID st
 	if sd := registryDestination(env); sd != "" {
 		return tasks.Holder{}, "", fmt.Sprintf("the roster of that session (%s) does not have this caller: run `soho init` first", sd)
 	}
+	if sd := env.Get("SOHO_REGISTRY_DIR"); sd != "" {
+		return tasks.Holder{}, "", fmt.Sprintf("the session folder of this worker (%s) is gone: run `soho init` in a new session", sd)
+	}
 	cfg := core.LoadConfigFor(env, cwd, core.UserSelection{})
 	var ownFail string
-	if id, err := core.WorkspaceIDOrError(env); err == nil && sessionmeta.ValidSessionID(id) {
+	id, err := core.WorkspaceIDOrError(env)
+	if err == nil && !sessionmeta.ValidSessionID(id) {
+		err = fmt.Errorf("%q is not the id of a session", id)
+	}
+	if err == nil {
 		if sd := filepath.Join(core.StateRootPath(&cfg, env, cwd), id); isTaskDir(sd) {
 			return tasks.Holder{State: sd, Agent: "@orchestrator"}, id, ""
 		} else {
@@ -227,7 +239,7 @@ func isTaskDir(dir string) bool {
 
 // taskNoCaller prints the one session-failure message and returns 3.
 func taskNoCaller(subcommand, fail string) int {
-	_, _ = fmt.Fprintf(platform.Stderr, "soho task %s: %s\n", subcommand, fail)
+	_, _ = fmt.Fprintf(platform.Stderr, "soho task %s: %s\n", subcommand, queue.SanitizeForLine(fail))
 	return 3
 }
 
@@ -252,6 +264,15 @@ func resolveTaskProject(env platform.Env, cwd, project string, set bool) (string
 	if err != nil || !info.IsDir() {
 		return "", taskUsageError(fmt.Sprintf("--project %q does not exist", project))
 	}
+	// A link to a folder inside a repository gives the repository: Git answers
+	// with paths from the real folder. Outside Git the folder keeps the name
+	// it was given, which is the one its own session uses.
+	if real, err := filepath.EvalSymlinks(abs); err == nil && real != abs {
+		root := platform.StateProjectRoot(env, real)
+		if _, err := os.Stat(filepath.Join(root, ".git")); root != "" && err == nil {
+			return root, 0
+		}
+	}
 	if root := platform.StateProjectRoot(env, abs); root != "" {
 		return root, 0
 	}
@@ -265,16 +286,16 @@ func resolveTaskProject(env platform.Env, cwd, project string, set bool) (string
 func taskStoreError(err error) int {
 	switch {
 	case errors.Is(err, tasks.ErrInvalid):
-		_, _ = fmt.Fprintf(platform.Stderr, "soho task: %v\n", err)
+		_, _ = fmt.Fprintf(platform.Stderr, "soho task: %s\n", queue.SanitizeForLine(err.Error()))
 		return 2
 	case errors.Is(err, tasks.ErrUnknown):
-		_, _ = fmt.Fprintf(platform.Stderr, "soho task: %v\n", err)
+		_, _ = fmt.Fprintf(platform.Stderr, "soho task: %s\n", queue.SanitizeForLine(err.Error()))
 		return 3
 	case errors.Is(err, tasks.ErrClosed), errors.Is(err, tasks.ErrHeld), errors.Is(err, tasks.ErrWaiting), errors.Is(err, tasks.ErrLost):
-		_, _ = fmt.Fprintf(platform.Stderr, "soho task: %v\n", err)
+		_, _ = fmt.Fprintf(platform.Stderr, "soho task: %s\n", queue.SanitizeForLine(err.Error()))
 		return 17
 	default:
-		_, _ = fmt.Fprintf(platform.Stderr, "soho task: %v\n", err)
+		_, _ = fmt.Fprintf(platform.Stderr, "soho task: %s\n", queue.SanitizeForLine(err.Error()))
 		return 4
 	}
 }
@@ -305,20 +326,12 @@ func emptyTaskQueueInfo() taskQueueInfo {
 // read as working: the queue never blocks a task read.
 func readTaskQueue(env platform.Env) taskQueueInfo {
 	info := emptyTaskQueueInfo()
-	values, err := queueMachineValues(env)
-	if err != nil {
+	cfg, problem, _ := queueRunConfig(env)
+	if problem != "" {
 		return info
 	}
-	dir := values["queue_dir"]
-	if dir == "~" {
-		dir = core.SelectedHomeDir(platform.Current(), env, core.UserSelection{})
-	} else if rest, ok := strings.CutPrefix(dir, "~/"); ok {
-		dir = filepath.Join(core.SelectedHomeDir(platform.Current(), env, core.UserSelection{}), filepath.FromSlash(rest))
-	} else if rest, ok := strings.CutPrefix(dir, `~\`); ok {
-		dir = filepath.Join(core.SelectedHomeDir(platform.Current(), env, core.UserSelection{}), filepath.FromSlash(strings.ReplaceAll(rest, `\`, "/")))
-	}
-	slots, _ := strconv.Atoi(values["queue_slots"])
-	snap, err := queue.ReadOnly(queue.Options{Dir: dir, Slots: slots, Env: env})
+	// No slot limit: the held slots are read whatever their number.
+	snap, err := queue.ReadOnly(queue.Options{Dir: cfg.Dir, Env: env})
 	if err != nil {
 		return info
 	}
@@ -595,7 +608,7 @@ func taskHeldByCaller(ctx context.Context, env platform.Env, holder tasks.Holder
 	}
 	if task.State != tasks.StateWorking || task.Holder != holder || time.Now().UnixNano() >= task.LeaseUntilNs {
 		if task.State == tasks.StateWorking && task.Holder.Agent != "" {
-			_, _ = fmt.Fprintf(platform.Stderr, "soho task: task %d is held by %s: wait for its lease to end\n", id, task.Holder.Agent)
+			_, _ = fmt.Fprintf(platform.Stderr, "soho task: task %d is held by %s: wait for its lease to end\n", id, queue.SanitizeForLine(task.Holder.Agent))
 		} else if len(task.WaitsFor) > 0 {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho task: task %d waits for its needs (%s): take it after they finish\n", id, taskNeedsCell(task.WaitsFor))
 		} else {
@@ -728,6 +741,10 @@ func cmdTaskCancel(args []string, env platform.Env, cwd string, ctx context.Cont
 	}
 	if _, _, fail := taskCaller(env, cwd); fail != "" {
 		return taskNoCaller("cancel", fail)
+	}
+	// The read comes first: a number that does not exist creates no database.
+	if _, code := getTaskForOutput(ctx, env, id); code != 0 {
+		return code
 	}
 	store, code := openTaskStore(ctx, env)
 	if store == nil {

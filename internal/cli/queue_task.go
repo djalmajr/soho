@@ -23,11 +23,12 @@ import (
 // number that the check handed over (gate.QueueTaskEnvVar): a Verify:
 // line can be a `soho queue run` itself, and it runs for that agent.
 func queueTaskForEnv(env platform.Env) int64 {
-	holder, ok := workerHolder(env)
-	if !ok {
-		return gate.HandedQueueTask(env)
+	if holder, ok := workerHolder(env); ok {
+		if task := worktask.CurrentNumber(env, holder); task > 0 {
+			return task
+		}
 	}
-	return worktask.CurrentNumber(env, holder)
+	return gate.HandedQueueTask(env)
 }
 
 // workerHolder is the one worker identity rule: the state folder in

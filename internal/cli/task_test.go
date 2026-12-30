@@ -873,3 +873,181 @@ func TestTaskCommandHostileTitleText(t *testing.T) {
 	}
 	_ = doc
 }
+
+// cancel needs a session, and a number that does not exist creates nothing.
+func TestTaskCommandCancelRefusals(t *testing.T) {
+	env, cwd := commandFixture(t)
+	if code, _, errOut := runIn(t, []string{"task", "cancel", "1"}, env, cwd); code != 3 || !strings.Contains(errOut, "soho init") {
+		t.Fatalf("cancel without session code=%d err=%q, want 3 naming soho init", code, errOut)
+	}
+	env, cwd, _ = taskCmdEnv(t, true)
+	if code, _, errOut := taskCmdRun(t, env, cwd, "cancel", "1"); code != 3 || !strings.Contains(errOut, "no such task") {
+		t.Fatalf("cancel of an unknown task code=%d err=%q, want 3", code, errOut)
+	}
+	if db := filepath.Join(env.Get("HOME"), ".local", "state", "soho", "soho.db"); fileExists(db) {
+		t.Fatalf("cancel of an unknown task created %s", db)
+	}
+}
+
+func fileExists(path string) bool {
+	_, err := os.Lstat(path)
+	return err == nil
+}
+
+// Done tasks are listed only with --done.
+func TestTaskCommandListDone(t *testing.T) {
+	env, cwd, _ := taskCmdEnv(t, true)
+	taskCmdCreateJSON(t, env, cwd, "over")
+	taskCmdCreateJSON(t, env, cwd, "open")
+	for _, args := range [][]string{{"take", "1"}, {"finish", "1"}} {
+		if code, _, errOut := taskCmdRun(t, env, cwd, args...); code != 0 {
+			t.Fatalf("%v code=%d err=%q", args, code, errOut)
+		}
+	}
+	if _, out, _ := taskCmdRun(t, env, cwd, "list"); strings.Contains(out, "over") || !strings.Contains(out, "open") {
+		t.Fatalf("list = %q, want only the open task", out)
+	}
+	if _, out, _ := taskCmdRun(t, env, cwd, "list", "--done"); !strings.Contains(out, "over") || !strings.Contains(out, "open") {
+		t.Fatalf("list --done = %q, want both", out)
+	}
+}
+
+// A ticket of a task that nobody holds does not change its state.
+func TestTaskCommandQueueStateNeedsHolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("queue is not supported on Windows")
+	}
+	env, cwd, _ := taskCmdEnv(t, true)
+	qdir := filepath.Join(t.TempDir(), "queue")
+	writeConfigFile(t, platform.UserConfigPath(platform.Current(), env),
+		"queue_dir="+qdir+"\nqueue_slots=1\nqueue_pressure_wait_minutes=0\n")
+	id := int64(taskCmdCreateJSON(t, env, cwd, "free")["task"].(float64))
+	opts := queue.Options{Dir: qdir, Slots: 1, Env: env}
+	ticket, err := queue.EnqueueWith(opts, queue.PriorityNormal, "old", "proj", queue.EnqueueSpec{Task: id, Test: true})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got := taskCmdShowJSON(t, env, cwd, id); got["state"] != "todo" {
+		t.Fatalf("free task with a waiting ticket = %v, want todo", got["state"])
+	}
+	hold, err := queue.Acquire(context.Background(), opts, ticket, 10*time.Millisecond, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = hold.Release() }()
+	if got := taskCmdShowJSON(t, env, cwd, id); got["state"] != "todo" {
+		t.Fatalf("free task with a held slot = %v, want todo", got["state"])
+	}
+}
+
+// The text of an error has no terminal escape, whatever the name of the holder
+// or the folder of the session.
+func TestTaskCommandErrorsHaveNoEscape(t *testing.T) {
+	env, cwd, _ := taskCmdEnv(t, true)
+	taskCmdCreateJSON(t, env, cwd, "held")
+	store, err := tasks.Open(context.Background(), env, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other := tasks.Holder{State: filepath.Join(t.TempDir(), "s"), Agent: "bad\x1b[31m"}
+	if _, err := store.Take(context.Background(), 1, other, time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+	for _, args := range [][]string{{"finish", "1"}, {"take", "1"}, {"cancel", "1"}} {
+		code, _, errOut := taskCmdRun(t, env, cwd, args...)
+		if code != 17 || strings.Contains(errOut, "\x1b") {
+			t.Fatalf("%v code=%d err=%q, want 17 without an escape", args, code, errOut)
+		}
+	}
+}
+
+// A worker whose session folder is gone is not the orchestrator.
+func TestTaskCommandRegistryGone(t *testing.T) {
+	env, cwd := commandFixture(t)
+	if err := os.MkdirAll(filepath.Join(env.Get("SOHO_DIR"), "ws"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if code, _, errOut := taskCmdCreate(t, env, cwd, "orchestrator"); code != 0 {
+		t.Fatalf("control create code=%d err=%q", code, errOut)
+	}
+	for _, dir := range []string{filepath.Join(t.TempDir(), "gone"), "relative"} {
+		env["SOHO_REGISTRY_DIR"] = dir
+		if code, _, errOut := taskCmdCreate(t, env, cwd, "worker"); code != 3 || !strings.Contains(errOut, "is gone") {
+			t.Fatalf("SOHO_REGISTRY_DIR=%s: create code=%d err=%q, want 3", dir, code, errOut)
+		}
+	}
+}
+
+// A link to a subfolder of a repository names the repository.
+func TestTaskCommandProjectLinkToSubfolder(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("symbolic links need a privilege on Windows")
+	}
+	env, cwd, _ := taskCmdEnv(t, true)
+	project := taskCmdMakeProject(t, "linked")
+	sub := filepath.Join(project, "sub")
+	if err := os.MkdirAll(sub, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	link := filepath.Join(t.TempDir(), "alias")
+	if err := os.Symlink(sub, link); err != nil {
+		t.Fatal(err)
+	}
+	direct := taskCmdCreateJSON(t, env, cwd, "direct", "--project", project)
+	linked := taskCmdCreateJSON(t, env, cwd, "linked", "--project", link)
+	if direct["project"] != linked["project"] {
+		t.Fatalf("project by link = %v, want %v", linked["project"], direct["project"])
+	}
+}
+
+// A wrong queue configuration does not stop a read.
+func TestTaskCommandWrongQueueConfig(t *testing.T) {
+	env, cwd, _ := taskCmdEnv(t, true)
+	taskCmdCreateJSON(t, env, cwd, "held")
+	if code, _, errOut := taskCmdRun(t, env, cwd, "take", "1"); code != 0 {
+		t.Fatalf("take code=%d err=%q", code, errOut)
+	}
+	for _, line := range []string{"queue_slots=9223372036854775807", "queue_dir=relative-queue"} {
+		writeConfigFile(t, platform.UserConfigPath(platform.Current(), env), line+"\n")
+		code, out, errOut := taskCmdRun(t, env, cwd, "list")
+		if code != 0 || !strings.Contains(out, "working") || errOut != "" {
+			t.Fatalf("%s: list code=%d out=%q err=%q, want working and no message", line, code, out, errOut)
+		}
+	}
+}
+
+// After -- everything is the title.
+func TestTaskCommandTitleWithDashes(t *testing.T) {
+	env, cwd, _ := taskCmdEnv(t, true)
+	if doc := taskCmdCreateJSON(t, env, cwd, "--", "--memory-max is ignored"); doc["title"] != "--memory-max is ignored" {
+		t.Fatalf("title = %v", doc["title"])
+	}
+}
+
+// Every form answers 4 for a database that cannot be used, and every form that
+// writes is refused by SOHO_NOWRITE.
+func TestTaskCommandDatabaseFailures(t *testing.T) {
+	env, cwd, _ := taskCmdEnv(t, true)
+	taskCmdCreateJSON(t, env, cwd, "one")
+	db := filepath.Join(env.Get("HOME"), ".local", "state", "soho", "soho.db")
+	writes := [][]string{{"create", "x"}, {"take", "1"}, {"finish", "1"}, {"give-back", "1"}, {"cancel", "1"}}
+	env["SOHO_NOWRITE"] = "1"
+	for _, args := range writes {
+		if code, _, errOut := taskCmdRun(t, env, cwd, args...); code != 2 || !strings.Contains(errOut, "SOHO_NOWRITE") {
+			t.Fatalf("NOWRITE %v code=%d err=%q, want 2", args, code, errOut)
+		}
+	}
+	delete(env, "SOHO_NOWRITE")
+	for _, suffix := range []string{"-wal", "-shm"} {
+		_ = os.Remove(db + suffix)
+	}
+	if err := os.WriteFile(db, []byte(strings.Repeat("this is not a database\n", 400)), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	for _, args := range append(writes, []string{"list"}, []string{"show", "1"}) {
+		if code, _, errOut := taskCmdRun(t, env, cwd, args...); code != 4 || errOut == "" {
+			t.Fatalf("damaged %v code=%d err=%q, want 4 with a message", args, code, errOut)
+		}
+	}
+}

@@ -228,3 +228,14 @@ func TestQueueTaskForEnvHandedByACheck(t *testing.T) {
 		t.Fatalf("a wrong handed value = %d, want 0", got)
 	}
 }
+
+// A worker of the roster with no task of its own keeps the handed number.
+func TestQueueTaskForEnvHandedToWorkerWithoutTask(t *testing.T) {
+	env, sd, _ := queueTaskFixture(t)
+	env["HERDR_PANE_ID"] = "pane-1"
+	worktask.End(env, tasks.Holder{State: sd, Agent: "worker"}, true, nil)
+	env[gate.QueueTaskEnvVar] = "4242"
+	if got := queueTaskForEnv(env); got != 4242 {
+		t.Fatalf("worker without a task below a check = %d, want 4242", got)
+	}
+}
