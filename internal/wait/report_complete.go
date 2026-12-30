@@ -103,13 +103,9 @@ func hasFilesChangedHeading(text string) bool {
 			continue
 		}
 		trimmed := strings.TrimRight(line, "\r")
-		// Up to three leading spaces only: a four-space indented line is
-		// a code block, not a heading (filesChangedHeading trims).
-		indent := 0
-		for indent < len(trimmed) && trimmed[indent] == ' ' {
-			indent++
-		}
-		if indent >= 4 {
+		// Up to three leading spaces only: more, or a tab, is a code block.
+		title := strings.TrimLeft(trimmed, " ")
+		if len(trimmed)-len(title) >= 4 || strings.HasPrefix(title, "\t") {
 			continue
 		}
 		if _, changed := filesChangedHeading(strings.TrimSpace(trimmed)); changed {
