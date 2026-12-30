@@ -146,6 +146,9 @@ type verifySummary struct {
 	// HardFailed counts the Hard verify: lines that did not pass (SOH-944).
 	// They stay out of the counts above and out of Ran.
 	HardFailed int
+	// Gone says that the worker was closed before the lines started (an
+	// accept beside this wait): no line ran and no claim was made.
+	Gone bool
 }
 
 // checkVerify is the wait's done-case call (decision 9): for an implementer
@@ -172,6 +175,9 @@ func checkVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *core.
 	verifies, _ := briefverify.Parse(body)
 	if len(verifies) == 0 {
 		return verifySummary{}
+	}
+	if !verifyPresentTask(sd, agent, report, env) {
+		return verifySummary{Gone: true}
 	}
 	// The Core path resolves before the claim (third review F1): resolving
 	// the launcher or the state root can end the run (an invalid SOHO_BIN),

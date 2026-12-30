@@ -38,12 +38,9 @@
 // the host could prove; a wait before the report is written, which the settle
 // model has; and the bound of a line (verify_timeout_seconds), a clock.
 //
-// Left out as a defect of soho (SOH-1012): a wait that loses the lock of the result to an
-// accept that passes. The accept closes the worker and drops the result, so the
-// wait finds none and starts the lines again, for a report that is accepted.
-// With no Worktree: line it has no folder left to run them in and exits 16, and
-// that exit is taken; with one, a line would run twice, so no brief of this
-// model has a Worktree: line.
+// A wait that loses the lock of the result to an accept that passes
+// answers gone (SOH-1013 E3): it starts no line and writes no record,
+// also when the brief has a Worktree: line. Some briefs of this model do.
 package main
 
 import (
@@ -87,13 +84,15 @@ var verifySignals = map[string]syscall.Signal{"TERM": syscall.SIGTERM, "KILL": s
 
 // verifyAction is one action.
 type verifyAction struct {
-	Op     string `json:"op"` // spawn | dispatch | report | change | set | wait | kill | open | accept | release
-	Lines  int    `json:"lines,omitempty"`
-	Line   int    `json:"line,omitempty"`   // set, kill: the line, from 1
-	Pass   bool   `json:"pass,omitempty"`   // set
-	Signal string `json:"signal,omitempty"` // kill: TERM or KILL
-	Later  bool   `json:"later,omitempty"`  // kill: the gate opens in a later action
-	With   string `json:"with,omitempty"`   // "wait": a wait at the same time
+	Op       string `json:"op"` // spawn | dispatch | report | change | set | wait | kill | open | accept | release
+	Lines    int    `json:"lines,omitempty"`
+	Line     int    `json:"line,omitempty"`     // set, kill, change-while-held: the line, from 1
+	Pass     bool   `json:"pass,omitempty"`     // set
+	Signal   string `json:"signal,omitempty"`   // kill: TERM or KILL
+	Later    bool   `json:"later,omitempty"`    // kill: the gate opens in a later action
+	With     string `json:"with,omitempty"`     // "wait": a wait at the same time
+	Worktree bool   `json:"worktree,omitempty"` // dispatch: the brief names the trial project
+	Change   bool   `json:"change,omitempty"`   // wait, accept: rewrite the report while a line is held
 }
 
 // verifyAnswer is one result that soho gave: the run behind each line, by its
@@ -171,6 +170,7 @@ func (m *verifyModel) choices() []any {
 		}
 		for lines := 1; lines <= len(m.pass); lines++ {
 			add(weight, verifyAction{Op: "dispatch", Lines: lines})
+			add(1, verifyAction{Op: "dispatch", Lines: lines, Worktree: true})
 		}
 		add(1, verifyAction{Op: "release"})
 	}
@@ -186,6 +186,10 @@ func (m *verifyModel) choices() []any {
 	add(3, verifyAction{Op: "wait", With: "wait"})
 	add(2, verifyAction{Op: "accept"})
 	add(2, verifyAction{Op: "accept", With: "wait"})
+	if task.answer == nil {
+		add(2, verifyAction{Op: "wait", Line: 1, Change: true})
+		add(2, verifyAction{Op: "accept", Line: 1, Change: true})
+	}
 	if task.answer == nil {
 		for line := 1; line <= task.lines; line++ {
 			for _, signal := range []string{"TERM", "KILL"} {
@@ -205,6 +209,9 @@ func (m *verifyModel) reachKey(a verifyAction) string {
 	switch a.Op {
 	case "dispatch":
 		key += ":" + strconv.Itoa(a.Lines) + "-line"
+		if a.Worktree {
+			key += "-worktree"
+		}
 	case "set":
 		key += map[bool]string{true: ":pass", false: ":fail"}[a.Pass]
 	case "kill":
@@ -217,6 +224,9 @@ func (m *verifyModel) reachKey(a verifyAction) string {
 	case "wait", "accept":
 		if a.With != "" {
 			key += " + " + a.With
+		}
+		if a.Change {
+			key += ":changed-while-held"
 		}
 		key += map[bool]string{true: ":runs", false: ":kept"}[m.task.answer == nil]
 	}
@@ -327,9 +337,14 @@ func (t *trial) setVerifyCode(line int, pass bool) error {
 // ---------------------------------------------------------------------------------------------
 // The actions.
 
-// verifyBrief is the brief of one task, with its lines.
-func verifyBrief(n, lines int) string {
+// verifyBrief is the brief of one task, with its lines. When worktree is
+// set, the brief names the trial project as Worktree:, so the lines run
+// there and a wait beside an accept has a folder left to run them in.
+func verifyBrief(n, lines int, worktree string) string {
 	brief := strings.Replace(settleBrief(n), "SOH-823 settle", "SOH-998 verify", 1)
+	if worktree != "" {
+		brief = strings.Replace(brief, "## Goal", "Worktree: "+worktree+"\n\n## Goal", 1)
+	}
 	for line := 1; line <= lines; line++ {
 		brief += "\nHard verify: " + programName("verifyline", runtime.GOOS) + " " + filepath.Join("..", "lines", strconv.Itoa(line)) + " → ok\n"
 	}
@@ -353,6 +368,9 @@ func (t *trial) verifyAct(id int, a verifyAction) (*Reply, error) {
 		"wait": reported, "accept": reported, "release": m.rostered,
 		"kill": reported && m.task.answer == nil && a.Line >= 1 && a.Line <= m.task.lines && verifySignals[a.Signal] != 0,
 	}
+	if a.Change && (!reported || m.task.answer != nil) {
+		return defect(fmt.Errorf("%s with a changed report is not possible now", a.Op))
+	}
 	if !allowed[a.Op] {
 		return defect(fmt.Errorf("%s is not possible now", a.Op))
 	}
@@ -373,7 +391,11 @@ func (t *trial) verifyAct(id int, a verifyAction) (*Reply, error) {
 			c.args = []string{"spawn", "implementer", "--kind", "pi", "--name", verifyWorker, "--fresh"}
 		case "dispatch":
 			brief := filepath.Join(t.dir, "briefs", strconv.Itoa(m.reach["dispatch:1-line"]+m.reach["dispatch:2-line"])+".md")
-			if err := writeNew(brief, verifyBrief(1, a.Lines)); err != nil {
+			worktree := ""
+			if a.Worktree {
+				worktree = t.projDir
+			}
+			if err := writeNew(brief, verifyBrief(1, a.Lines, worktree)); err != nil {
 				return defect(err)
 			}
 			c.args = append(c.args, brief, "--no-wait")
@@ -403,18 +425,9 @@ func (t *trial) verifyAct(id int, a verifyAction) (*Reply, error) {
 			m.task = &verifyTask{report: report, lines: a.Lines}
 		}
 	case "report", "change":
-		counts, err := t.verifyCounts()
-		if err != nil {
+		if err := t.verifyRewriteReport(); err != nil {
 			return defect(err)
 		}
-		m.version++
-		body := "# " + verifyWorker + " report " + strconv.Itoa(m.version) + "\n\n## Files changed\n\n- fixture report of the SOH-998 verify model trial.\n\n<!-- soho:report-complete -->\n"
-		if err := writeNew(m.task.report, body); err != nil {
-			return defect(err)
-		}
-		lines, report := m.task.lines, m.task.report
-		m.dropTask()
-		m.task = &verifyTask{report: report, lines: lines, version: m.version, base: counts, kills: make([]int, lines)}
 	case "wait", "accept", "kill":
 		commands := []*copiesCommand{}
 		if a.Op == "accept" {
@@ -454,10 +467,31 @@ func (t *trial) verifyAct(id int, a verifyAction) (*Reply, error) {
 }
 
 // verifyGone tells whether a wait may end so when the accept beside it closed
-// the worker: 6 is the documented gone, 3 the name that left the roster, and 16
-// a defect of soho that the model leaves out (SOH-1012), with its one reason.
+// the worker: 6 is the gone answer of a wait that lost the lock (SOH-1013
+// E3), 3 the name that left the roster before it started. No other exit
+// is acceptable beside a passing accept.
 func verifyGone(code int, out string) bool {
-	return code == 3 || code == 6 || code == hardVerifyExit && strings.Contains(out, `"reason":"worktree  does not exist"`)
+	return code == 3 || code == 6
+}
+
+// verifyRewriteReport writes the next version of the present task's
+// report and resets the record to it: the runs so far are the base of
+// the new content, and no result of the new content exists yet.
+func (t *trial) verifyRewriteReport() error {
+	m := t.verify
+	counts, err := t.verifyCounts()
+	if err != nil {
+		return err
+	}
+	m.version++
+	body := "# " + verifyWorker + " report " + strconv.Itoa(m.version) + "\n\n## Files changed\n\n- fixture report of the SOH-998 verify model trial.\n\n<!-- soho:report-complete -->\n"
+	if err := writeNew(m.task.report, body); err != nil {
+		return err
+	}
+	lines, report := m.task.lines, m.task.report
+	m.dropTask()
+	m.task = &verifyTask{report: report, lines: lines, version: m.version, base: counts, kills: make([]int, lines)}
+	return nil
 }
 
 // writeNew writes a file and its folder.
@@ -481,11 +515,11 @@ func (m *verifyModel) dropTask() {
 }
 
 // runVerify runs the commands. When soho has no result for the report yet, a
-// kill and a pair hold a line: the host sees its start, kills the wait when the
-// action says so, and opens the gate.
+// kill, a pair and a change-while-held hold a line: the host sees its start,
+// rewrites the report when the action says so, and opens the gate.
 func (t *trial) runVerify(a verifyAction, commands []*copiesCommand) (killed bool, err error) {
 	m := t.verify
-	if a.Op != "kill" && (a.With == "" || m.task.answer != nil) {
+	if a.Op != "kill" && !a.Change && (a.With == "" || m.task.answer != nil) {
 		return false, t.sohoTogether(commands)
 	}
 	line := max(a.Line, 1)
@@ -518,6 +552,13 @@ func (t *trial) runVerify(a verifyAction, commands []*copiesCommand) (killed boo
 			return nil // the commands ended with no run: the check judges their answer
 		}
 		m.shut = append(m.shut, gate)
+		if a.Change {
+			// Rewrite the report while the line is held: the base of the
+			// new content counts the held run, which started before it.
+			if err := t.verifyRewriteReport(); err != nil {
+				return err
+			}
+		}
 		if a.Op != "kill" {
 			return os.WriteFile(gate, nil, 0o600)
 		}
@@ -618,6 +659,20 @@ func (t *trial) judgeVerify(a verifyAction, commands []*copiesCommand) (want int
 		m.events = append(m.events, verifyEvent{Accept: true, Exit: commands[0].code, Ended: ended})
 	} else if a.With != "" {
 		m.events = append(m.events, verifyEvent{Pair: true, First: verifyShown(commands[0]), Second: verifyShown(commands[1])})
+	}
+	if a.Change {
+		// The report changed while a line was held: the wait (or the
+		// accept's settle) does not pass, and the next wait runs the
+		// lines for the new text. The kept record answers for the old
+		// identity only, so the new task keeps no answer. The lines
+		// the wait still ran after the rewrite answered the old
+		// identity, so they become the base of the new content.
+		counts, err := t.verifyCounts()
+		if err != nil {
+			return 0, err
+		}
+		m.task.base, m.task.kills, m.task.answer = counts, make([]int, len(counts)), nil
+		return hardVerifyExit, nil
 	}
 	if a.Op == "accept" && commands[0].code == 0 {
 		// The close took the kept result with the worker: the runs above are

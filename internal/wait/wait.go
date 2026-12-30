@@ -1800,7 +1800,22 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				verifyRes := checkVerify(sd, agent, report, role, line, ctx, env)
 				// SOH-944: the Hard verify: lines run right after them, whatever
 				// the verify key says; anything but verified ends the wait with 16.
-				hard := checkHardVerify(sd, agent, report, role, line, ctx, env, cwd)
+				hard := hardVerifyOutcome{Gone: verifyRes.Gone}
+				if !hard.Gone {
+					hard = checkHardVerify(sd, agent, report, role, line, ctx, env, cwd)
+				}
+				if hard.Gone {
+					// The worker left the roster with this report as its
+					// present task while a check was pending (an
+					// accept beside this wait closed it): answer gone
+					// like a worker that is gone, with no hard_failed.
+					jsonLine(jsonjs.O("agent", agent, "status", "gone", "report", report))
+					settle(agent)
+					if WaitRank(6) > WaitRank(rc) {
+						rc = 6
+					}
+					break
+				}
 				verifyRes.HardFailed = len(hard.Failed)
 				if len(hard.Failed) > 0 && WaitRank(HardVerifyExit) > WaitRank(rc) {
 					rc = HardVerifyExit
