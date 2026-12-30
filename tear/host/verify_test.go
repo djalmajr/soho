@@ -74,7 +74,7 @@ func TestVerifyGoneIsNarrow(t *testing.T) {
 		want bool
 	}{
 		{3, "", true}, {6, "", true}, {0, "", false}, {1, "", false},
-		{16, `{"reason":"worktree  does not exist","status":"not-run"}`, true},
+		{16, `{"reason":"worktree  does not exist","status":"not-run"}`, false},
 		{16, `{"reason":"exit 3","status":"failed"}`, false},
 	} {
 		if got := verifyGone(tc.code, tc.out); got != tc.want {
@@ -159,9 +159,15 @@ func TestVerifyOverTheRealSoho(t *testing.T) {
 		return verifyAction{Op: "kill", Line: line, Signal: signal, Later: later}
 	}
 	pair := func(name string) verifyAction { return verifyAction{Op: name, With: "wait"} }
+	changed := func(name string) verifyAction { return verifyAction{Op: name, Line: 1, Change: true} }
 	open := func(t *testing.T, bug string, lines int) verifyDriver {
 		d := verifyDriver{openTrialOf(t, &host{tmp: h.tmp, hcBin: h.hcBin}, verifyTestID, bug)}
 		d.clean(op("spawn"), verifyAction{Op: "dispatch", Lines: lines}, op("report"))
+		return d
+	}
+	openWorktree := func(t *testing.T, lines int) verifyDriver {
+		d := verifyDriver{openTrialOf(t, &host{tmp: h.tmp, hcBin: h.hcBin}, verifyTestID, "")}
+		d.clean(op("spawn"), verifyAction{Op: "dispatch", Lines: lines, Worktree: true}, op("report"))
 		return d
 	}
 	t.Run("orders", func(t *testing.T) {
@@ -221,6 +227,28 @@ func TestVerifyOverTheRealSoho(t *testing.T) {
 			d := open(t, "", 1)
 			d.clean(op("release"), op("spawn"))
 			d.wantRuns(0, 0)
+		})
+		t.Run("a_report_changed_while_a_line_is_held", func(t *testing.T) {
+			t.Parallel()
+			d := openWorktree(t, 1)
+			d.clean(changed("wait"))
+			d.wantRuns(1, 0)
+			d.clean(op("wait"))
+			d.wantRuns(2, 0)
+		})
+		t.Run("an_accept_of_a_report_changed_while_a_line_is_held", func(t *testing.T) {
+			t.Parallel()
+			d := openWorktree(t, 1)
+			d.clean(changed("accept"))
+			d.wantRuns(1, 0)
+			if !d.h.trial.verify.rostered {
+				t.Fatal("accept closed a worker whose report changed during its settle")
+			}
+			d.clean(op("wait"), op("accept"))
+			d.wantRuns(2, 0)
+			if d.h.trial.verify.rostered {
+				t.Fatal("accept left the worker of a report that passed")
+			}
 		})
 		t.Run("the_check_keeps_the_lock_file_of_a_dead_wait", func(t *testing.T) {
 			t.Parallel()
