@@ -40,7 +40,7 @@ func TestComposeEnvironmentAndReferenceContract(t *testing.T) {
 				"prompt":    ComposePrompt(role, "reviewer", "worker", tc.body, "/report.md", ctx, env, "codex", "", "", false),
 				"amendment": ComposeAmendment(tc.body, "/report.md", "", "implementer", ctx, env, "codex", "", "", false),
 			} {
-				if strings.Count(prompt, environment) != 1 || strings.Count(prompt, search) != 1 || strings.Count(prompt, writeScope) != 1 || strings.Count(prompt, varGuard) != 1 || !strings.Contains(prompt, "- Never invent names, endpoints, flags, credentials, URLs or requirements. Never invent data, measurements, records or results: a missing input is `BLOCKED` with the name of what is missing, and the output file is not created; synthetic data only when the brief asks for it, and then the file and the report say that it is synthetic.\n"+environment+search+writeScope+varGuard+"- Stop only processes") {
+				if strings.Count(prompt, environment) != 1 || strings.Count(prompt, search) != 1 || strings.Count(prompt, writeScope) != 1 || strings.Count(prompt, varGuard) != 1 || !strings.Contains(prompt, "- Never invent names, endpoints, flags, credentials, URLs or requirements. Never invent data, measurements, records or results: a missing input is `BLOCKED` with the name of what is missing, and the output file is not created; synthetic data only in a test fixture, or when the brief asks for it; outside a fixture the file and the report say that it is synthetic.\n"+environment+search+writeScope+varGuard+"- Stop only processes") {
 					t.Errorf("%s: environment or search rule missing, duplicated or misplaced", name)
 				}
 				if got := strings.Count(prompt, parity); got != tc.want {

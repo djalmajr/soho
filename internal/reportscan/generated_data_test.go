@@ -34,4 +34,12 @@ func TestHasBlockedMissingInput(t *testing.T) {
 	if HasBlockedMissingInput("- [partial] missing input `data/raw.csv`\n") {
 		t.Fatal("a missing input without BLOCKED must not count")
 	}
+	for _, phrase := range []string{"missing", "absent", "not found", "does not exist", "no input"} {
+		if !HasBlockedMissingInput("- [partial] BLOCKED: `data/raw.csv` " + phrase + "\n") {
+			t.Fatalf("phrase %q must count", phrase)
+		}
+	}
+	if HasBlockedMissingInput("- [partial] BLOCKED: the command failed\n") {
+		t.Fatal("BLOCKED with none of the phrases must not count")
+	}
 }

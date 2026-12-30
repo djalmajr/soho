@@ -2,6 +2,9 @@ package wait
 
 import (
 	"fmt"
+	"os"
+	"path"
+	"path/filepath"
 	"strings"
 
 	"github.com/djalmajr/soho/internal/core"
@@ -25,7 +28,7 @@ var generatedDataExtensions = []string{".jsonl", ".ndjson", ".csv", ".tsv", ".pa
 // extension: package and config manifests and lockfiles.
 var generatedDataExcludedNames = []string{
 	"package.json", "package-lock.json", "composer.json",
-	"deno.json", "components.json",
+	"deno.json", "components.json", "npm-shrinkwrap.json",
 }
 
 // generatedDataExcludedComponents drop a path whose any component names a
@@ -34,27 +37,35 @@ var generatedDataExcludedComponents = []string{
 	"testdata", "fixtures", "__fixtures__", "__snapshots__", "test", "tests", "__tests__", "e2e",
 }
 
+// generatedDataJSONOnlyComponents and the shrinkwrap name drop a `.json`
+// file only: locale, language and schema bundles are inputs the same way
+// manifests are, but a `.csv` under them is still generated output.
+var generatedDataJSONOnlyComponents = []string{
+	"locales", "locale", "i18n", "lang", "schemas", "schema", "config", "configs",
+}
+
 // GeneratedDataWarnings builds at most one warning (SOH-1021 decision 4):
 // every data file the report's `## Files changed` names, in report order,
 // that `## Generated data` does not cover with an item saying something
 // after the path. `newJSON` holds the paths Git says are new against the
 // brief's `Baseline:` (or `HEAD`); a `.json` file outside it — and every
 // `.json` file when `jsonNewOK` is false, because Git could not answer —
-// does not warn. The warning names up to three files and the count of the
-// rest, and says to ask for the origin before the report is accepted; a
-// report with a blocked item for a missing input gets the longer text
-// naming that too. A path is never passed to a shell: Git is only consulted
-// by the caller, once, with argv.
-func GeneratedDataWarnings(agent, text string, newJSON map[string]bool, jsonNewOK bool) []ReportWarning {
-	origins := reportscan.GeneratedDataOrigins(text)
+// does not warn. With a root, paths are made tree-relative (an absolute
+// path inside the tree becomes relative, one outside gives no warning) and
+// a path that is not a file in the tree gives no warning; with no root the
+// present rule applies (paths as written, no existence check). The warning
+// names up to three files and the count of the rest, and says to ask for
+// the origin before the report is accepted; a report with a blocked item
+// for a missing input gets the longer text naming that too. A path is never
+// passed to a shell: Git is only consulted by the caller, once, with argv,
+// and the tree is only ever Lstat-ed.
+func GeneratedDataWarnings(agent, text, root string, newJSON map[string]bool, jsonNewOK bool) []ReportWarning {
+	candidates, origins := resolvedGeneratedData(text, root)
 	missing := []string{}
-	seen := map[string]bool{}
-	for _, name := range citationFilesChangedPaths(text) {
-		p := normalizeGeneratedDataPath(name)
-		if p == "" || seen[p] {
+	for _, p := range candidates {
+		if root != "" && !generatedDataExists(root, p) {
 			continue
 		}
-		seen[p] = true
 		if !generatedDataFile(p, newJSON, jsonNewOK) || origins[p] {
 			continue
 		}
@@ -78,14 +89,205 @@ func GeneratedDataWarnings(agent, text string, newJSON map[string]bool, jsonNewO
 	return []ReportWarning{{WarningGeneratedData, msg}}
 }
 
+// resolvedGeneratedData returns the `## Files changed` candidates and the
+// `## Generated data` origins of a report, each made tree-relative against
+// root when root is set (outside-tree paths drop out of both), in report
+// order without repeats. With no root the paths are only slash-normalized.
+func resolvedGeneratedData(text, root string) ([]string, map[string]bool) {
+	origins := map[string]bool{}
+	for p := range reportscan.GeneratedDataOrigins(text) {
+		if rel, ok := resolveGeneratedDataPath(p, root); ok {
+			origins[rel] = true
+		}
+	}
+	candidates := []string{}
+	seen := map[string]bool{}
+	for _, name := range generatedDataChangedPaths(text) {
+		if rel, ok := resolveGeneratedDataPath(name, root); ok && !seen[rel] {
+			seen[rel] = true
+			candidates = append(candidates, rel)
+		}
+	}
+	return candidates, origins
+}
+
+// generatedDataChangedPaths reads the `## Files changed` section the way
+// the generated-data warning alone needs it: only list items count, and
+// only the first path of an item — the first backticked token, plus each
+// further token of a leading comma-separated list of paths — or, for an
+// item with no backticks, its first field, only when that field carries a
+// data extension. A path named later in the item (after an em dash or
+// other prose) is a reference, not a changed file, and a prose item that
+// names no file contributes nothing. Lines inside fenced code and HTML
+// comments never reach the scan (reportscan.VisibleLines). The citation
+// check keeps its own backticked-only reader.
+func generatedDataChangedPaths(text string) []string {
+	out := []string{}
+	inSection, sectionLevel := false, 0
+	for _, raw := range reportscan.VisibleLines(text) {
+		trim := strings.TrimSpace(raw)
+		if level, ok := filesChangedHeading(trim); ok {
+			inSection, sectionLevel = true, level
+			continue
+		}
+		if level, _ := anyATXHeading(trim); level > 0 {
+			if inSection && level <= sectionLevel {
+				inSection = false
+			}
+			continue
+		}
+		if !inSection || trim == "" {
+			continue
+		}
+		body, isItem := listItemBody(trim)
+		if !isItem {
+			continue
+		}
+		if strings.Contains(body, "`") {
+			out = append(out, leadingBacktickedList(body)...)
+			continue
+		}
+		if fields := strings.Fields(body); len(fields) > 0 {
+			if token := stripCitedLineTail(fields[0]); strings.Contains(token, ".") && hasGeneratedDataExtension(token) {
+				out = append(out, token)
+			}
+		}
+	}
+	return out
+}
+
+// leadingBacktickedList returns the backticked tokens that open a list
+// item: the first span, plus each further span whose separator from the
+// previous span is only commas and whitespace (a list of paths). A span
+// after any other separator is a reference, not a changed file.
+func leadingBacktickedList(body string) []string {
+	var out []string
+	pos := 0
+	for {
+		open := strings.IndexByte(body[pos:], '`')
+		if open < 0 {
+			return out
+		}
+		open += pos
+		run := 0
+		for open+run < len(body) && body[open+run] == '`' {
+			run++
+		}
+		end := strings.Index(body[open+run:], strings.Repeat("`", run))
+		if end < 0 {
+			return out
+		}
+		span := body[open+run : open+run+end]
+		if len(out) > 0 {
+			sep := body[pos:open]
+			for _, r := range sep {
+				if r != ',' && r != ' ' && r != '\t' {
+					return out
+				}
+			}
+		}
+		out = append(out, stripCitedLineTail(span))
+		pos = open + run + end + run
+	}
+}
+
+func hasGeneratedDataExtension(token string) bool {
+	for _, ext := range append(append([]string{}, generatedDataExtensions...), ".json") {
+		if strings.HasSuffix(token, ext) {
+			return true
+		}
+	}
+	return false
+}
+
+// anyATXHeading returns the level of an ATX heading (one to six `#`, then a
+// space), or 0 when trim is not one.
+func anyATXHeading(trim string) (int, bool) {
+	level := 0
+	for level < len(trim) && level < 7 && trim[level] == '#' {
+		level++
+	}
+	if level < 1 || level >= len(trim) || trim[level] != ' ' {
+		return 0, false
+	}
+	return level, true
+}
+
+// listItemBody returns the text after a list marker (`-`, `*`, `+` or a
+// numbered `1.`/`1)`) at the start of trim.
+func listItemBody(trim string) (string, bool) {
+	if len(trim) >= 2 && (trim[0] == '-' || trim[0] == '*' || trim[0] == '+') && (trim[1] == ' ' || trim[1] == '\t') {
+		return strings.TrimSpace(trim[1:]), true
+	}
+	i := 0
+	for i < len(trim) && trim[i] >= '0' && trim[i] <= '9' {
+		i++
+	}
+	if i > 0 && i < len(trim) && (trim[i] == '.' || trim[i] == ')') && i+1 < len(trim) && (trim[i+1] == ' ' || trim[i+1] == '\t') {
+		return strings.TrimSpace(trim[i+1:]), true
+	}
+	return "", false
+}
+
+// resolveGeneratedDataPath makes p tree-relative against root. An absolute
+// path inside the tree becomes relative (symlinks resolved on both sides,
+// so a tree behind `/var` and a file behind `/private/var` still match);
+// one outside the tree, and a relative path whose cleaned form leaves the
+// tree, give no path. With no root the path is only slash-normalized.
+func resolveGeneratedDataPath(p, root string) (string, bool) {
+	p = strings.ReplaceAll(p, "\\", "/")
+	p = strings.TrimPrefix(p, "./")
+	if root == "" {
+		return p, p != ""
+	}
+	if isAbsoluteGeneratedDataPath(p) {
+		base := filepath.Clean(root)
+		if resolved, err := filepath.EvalSymlinks(root); err == nil {
+			base = filepath.Clean(resolved)
+		}
+		target := filepath.FromSlash(p)
+		if resolved, err := filepath.EvalSymlinks(target); err == nil {
+			target = resolved
+		}
+		rel, err := filepath.Rel(base, filepath.Clean(target))
+		if err != nil || rel == ".." || strings.HasPrefix(rel, ".."+string(filepath.Separator)) {
+			return "", false
+		}
+		return filepath.ToSlash(rel), true
+	}
+	rel := path.Clean(p)
+	if rel == "." || rel == ".." || strings.HasPrefix(rel, "../") {
+		return "", false
+	}
+	return rel, true
+}
+
+func isAbsoluteGeneratedDataPath(p string) bool {
+	if strings.HasPrefix(p, "/") {
+		return true
+	}
+	return len(p) > 2 && p[1] == ':' && (p[2] == '/')
+}
+
+// generatedDataExists reports whether rel is a non-directory entry of root,
+// by Lstat only: nothing is opened, and a path that left the tree never
+// reaches here (resolveGeneratedDataPath already rejected it).
+func generatedDataExists(root, rel string) bool {
+	info, err := os.Lstat(filepath.Join(root, filepath.FromSlash(rel)))
+	return err == nil && !info.IsDir()
+}
+
 // generatedDataFile reports whether p is a data file under decision 4: an
 // always-data extension, or a `.json` file Git says is new. Never a path
-// under a test or fixture component, a dot-path, or a manifest/config name.
+// under a test or fixture component, a dot-path, or a manifest/config name;
+// locale, language and schema components and the shrinkwrap name drop a
+// `.json` file only.
 func generatedDataFile(p string, newJSON map[string]bool, jsonNewOK bool) bool {
 	if strings.HasPrefix(p, ".") {
 		return false
 	}
-	for _, component := range strings.Split(p, "/") {
+	components := strings.Split(p, "/")
+	for _, component := range components {
 		for _, excluded := range generatedDataExcludedComponents {
 			if component == excluded {
 				return false
@@ -101,6 +303,15 @@ func generatedDataFile(p string, newJSON map[string]bool, jsonNewOK bool) bool {
 	if strings.HasSuffix(base, ".config.json") || strings.HasPrefix(base, "tsconfig") && strings.HasSuffix(base, ".json") {
 		return false
 	}
+	if strings.HasSuffix(p, ".json") {
+		for _, component := range components {
+			for _, excluded := range generatedDataJSONOnlyComponents {
+				if component == excluded {
+					return false
+				}
+			}
+		}
+	}
 	for _, ext := range generatedDataExtensions {
 		if strings.HasSuffix(p, ext) {
 			return true
@@ -112,37 +323,29 @@ func generatedDataFile(p string, newJSON map[string]bool, jsonNewOK bool) bool {
 	return false
 }
 
-// normalizeGeneratedDataPath mirrors reportscan's normalization so a
-// Files changed path written with backslashes or a leading `./` matches the
-// same file in `## Generated data`.
-func normalizeGeneratedDataPath(p string) string {
-	p = strings.ReplaceAll(p, "\\", "/")
-	return strings.TrimPrefix(p, "./")
-}
-
 // SettledGeneratedDataWarnings reads the settled task at settlement: the
 // composed brief's `Baseline:` and the worktree Git resolves the tree
 // against (the dispatch sidecar's git_tree, else the roster cwd). A role
-// outside the edit set abstains, and Git is asked only when Files changed names
-// a .json file that could be data. The `.json` newness is one `git diff` plus one `git
-// ls-files`, both bounded by gittree's Git helper; a Git failure abstains
-// for `.json` only, never for the other extensions.
-func SettledGeneratedDataWarnings(agent, role, sd, report, text string, env platform.Env) []ReportWarning {
-	if !generatedDataRole(role) {
+// that does not edit abstains (core.RoleIsEdit, documenter included). Git
+// is asked only when a `.json` candidate without an origin could be data;
+// with no root the present rule applies (no Git, no existence check). The
+// `.json` newness is one `git diff` plus one `git ls-files`, both bounded
+// by gittree's Git helper; a Git failure abstains for `.json` only, never
+// for the other extensions.
+func SettledGeneratedDataWarnings(agent, role, sd, report, text string, ctx *core.Config, env platform.Env, cwd string) []ReportWarning {
+	if role != "documenter" && !core.RoleIsEdit(role, env, cwd) {
 		return []ReportWarning{}
-	}
-	// Only a .json file needs the answer of Git, and most reports name none.
-	if !generatedDataNamesJSON(text) {
-		return GeneratedDataWarnings(agent, text, nil, false)
 	}
 	root := gittree.GitTree(sd, report)
 	if root == "" {
 		root = rosterField(sd, agent, 6)
 	}
 	if root == "" {
-		// No tree to ask Git about: only the always-data extensions can
-		// warn, with .json abstaining (jsonNewOK stays false).
-		return GeneratedDataWarnings(agent, text, nil, false)
+		return GeneratedDataWarnings(agent, text, "", nil, false)
+	}
+	candidates, origins := resolvedGeneratedData(text, root)
+	if !generatedDataNeedsGit(candidates, origins) {
+		return GeneratedDataWarnings(agent, text, root, nil, false)
 	}
 	ref := declaredBaselineValue(composedBriefBody(sd, report))
 	if ref == "" {
@@ -156,25 +359,19 @@ func SettledGeneratedDataWarnings(agent, role, sd, report, text string, env plat
 			newJSON[normalizeGeneratedDataPath(f)] = true
 		}
 	}
-	return GeneratedDataWarnings(agent, text, newJSON, jsonNewOK)
+	return GeneratedDataWarnings(agent, text, root, newJSON, jsonNewOK)
 }
 
-// generatedDataNamesJSON tells whether the report names a .json file that would
-// count as data if it were new.
-func generatedDataNamesJSON(text string) bool {
-	for _, name := range citationFilesChangedPaths(text) {
-		p := normalizeGeneratedDataPath(name)
-		if strings.HasSuffix(p, ".json") && generatedDataFile(p, map[string]bool{p: true}, true) {
+// generatedDataNeedsGit reports whether any resolved candidate is a `.json`
+// file that would count as data if Git said it is new and that `## Generated
+// data` does not already cover.
+func generatedDataNeedsGit(candidates []string, origins map[string]bool) bool {
+	for _, p := range candidates {
+		if strings.HasSuffix(p, ".json") && !origins[p] && generatedDataFile(p, map[string]bool{p: true}, true) {
 			return true
 		}
 	}
 	return false
-}
-
-// generatedDataRole gates the warning to the roles that edit, documenter
-// included, like the worktree-escape warning; a read-only role never warns.
-func generatedDataRole(role string) bool {
-	return role != "" && strings.Contains(" "+core.EditRoles+" documenter ", " "+role+" ")
 }
 
 func rosterField(sd, agent string, index int) string {
@@ -183,6 +380,14 @@ func rosterField(sd, agent string, index int) string {
 		return fields[index]
 	}
 	return ""
+}
+
+// normalizeGeneratedDataPath mirrors reportscan's normalization so a path
+// Git reports with backslashes or a leading `./` matches the same file in
+// `## Generated data`.
+func normalizeGeneratedDataPath(p string) string {
+	p = strings.ReplaceAll(p, "\\", "/")
+	return strings.TrimPrefix(p, "./")
 }
 
 // declaredBaselineValue returns the value of the first Baseline: line of a

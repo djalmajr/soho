@@ -10,7 +10,7 @@ import (
 	"github.com/djalmajr/soho/internal/platform"
 )
 
-const soh1021DataSentence = "Never invent data, measurements, records or results: a missing input is `BLOCKED` with the name of what is missing, and the output file is not created; synthetic data only when the brief asks for it, and then the file and the report say that it is synthetic."
+const soh1021DataSentence = "Never invent data, measurements, records or results: a missing input is `BLOCKED` with the name of what is missing, and the output file is not created; synthetic data only in a test fixture, or when the brief asks for it; outside a fixture the file and the report say that it is synthetic."
 
 func TestSoh1021PromptCarriesDataSentence(t *testing.T) {
 	role := filepath.Join(t.TempDir(), "role.md")
@@ -42,13 +42,16 @@ func TestSoh1021RolesCarryDataSentenceAndGeneratedData(t *testing.T) {
 		if got := strings.Count(string(data), soh1021DataSentence); got != 1 {
 			t.Errorf("%s.md: data sentence count=%d, want 1", role, got)
 		}
+		if strings.Contains(string(data), "synthetic data only when the brief asks for it, and then") {
+			t.Errorf("%s.md still carries the old sentence without the fixture carve-out", role)
+		}
 	}
 	for _, role := range []string{"implementer", "critical-implementer", "tester", "tasker", "designer", "documenter"} {
 		data, err := os.ReadFile(filepath.Join("..", "..", "skills", "soho", "roles", role+".md"))
 		if err != nil {
 			t.Fatal(err)
 		}
-		if !strings.Contains(string(data), "## Generated data") || !strings.Contains(string(data), "- <path>: from <input>, with <command>") || !strings.Contains(string(data), "- <path>: synthetic, asked by the brief") {
+		if !strings.Contains(string(data), "## Generated data") || !strings.Contains(string(data), "- <path>: from <input>, with <command>") || !strings.Contains(string(data), "- <path>: synthetic, asked by the brief") || !strings.Contains(string(data), "A fixture needs no item in `## Generated data`") {
 			t.Errorf("%s.md misses the Generated data contract", role)
 		}
 	}

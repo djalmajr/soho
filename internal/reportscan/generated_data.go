@@ -128,17 +128,22 @@ func normalizeGeneratedDataPath(path string) string {
 	return strings.TrimPrefix(path, "./")
 }
 
-// HasBlockedMissingInput reports whether a visible line of the report pairs
-// a BLOCKED marker with a missing input: the line names BLOCKED and a
-// missing or absent input, as in `- [partial] BLOCKED: missing input ...`.
+// HasBlockedMissingInput reports whether a visible line of the report
+// pairs a BLOCKED marker with a missing input: the line names BLOCKED and
+// one of the missing-input phrases (`missing`, `absent`, `not found`,
+// `does not exist`, `no input`), as in `- [partial] BLOCKED: missing input
+// ...` or `BLOCKED: data/raw.csv is missing`. A BLOCKED line with none of
+// the phrases does not count.
 func HasBlockedMissingInput(text string) bool {
 	for _, line := range VisibleLines(text) {
 		lower := lowerASCII(line)
 		if !strings.Contains(lower, "blocked") {
 			continue
 		}
-		if strings.Contains(lower, "missing input") || strings.Contains(lower, "input missing") || strings.Contains(lower, "no input") || strings.Contains(lower, "absent input") {
-			return true
+		for _, phrase := range []string{"missing", "absent", "not found", "does not exist", "no input"} {
+			if strings.Contains(lower, phrase) {
+				return true
+			}
 		}
 	}
 	return false

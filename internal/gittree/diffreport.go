@@ -1533,17 +1533,21 @@ func TrackedFiles(env platform.Env, tree string) ([]string, bool) {
 // NewFiles lists the files that are new against ref: added in the working
 // tree (staged or committed) plus untracked, in `git diff` then
 // `git ls-files` order without repeats. A file that already existed at ref
-// and was only modified is not new. ref is an argv argument only, never a
-// shell word; a ref starting with `-` or carrying whitespace or a control
-// character is refused. ok is false when Git cannot answer, so the caller
-// abstains instead of guessing.
+// and was only modified is not new. `git diff` runs with `--relative`, so
+// the names come out relative to tree even when tree is a folder inside a
+// repository (where a bare `git diff` would name them from the repository
+// top level; `git ls-files` already lists only paths under tree, relative
+// to it), and any name that still escapes tree is left out. ref is an
+// argv argument only, never a shell word; a ref starting with `-` or
+// carrying whitespace or a control character is refused. ok is false when
+// Git cannot answer, so the caller abstains instead of guessing.
 func NewFiles(env platform.Env, tree, ref string) ([]string, bool) {
 	if tree == "" || ref == "" || strings.HasPrefix(ref, "-") || strings.IndexFunc(ref, func(r rune) bool {
 		return r == ' ' || r == '\t' || r == '\r' || r == '\n' || r < ' ' || r == 0x7f
 	}) >= 0 {
 		return nil, false
 	}
-	added, ok := gitOutput(env, tree, "diff", "--name-only", "--diff-filter=A", "-z", ref, "--")
+	added, ok := gitOutput(env, tree, "diff", "--relative", "--name-only", "--diff-filter=A", "-z", ref, "--")
 	if !ok {
 		return nil, false
 	}
@@ -1554,10 +1558,11 @@ func NewFiles(env platform.Env, tree, ref string) ([]string, bool) {
 	seen := map[string]bool{}
 	out := []string{}
 	for _, name := range append(splitNulNames(added), splitNulNames(untracked)...) {
-		if !seen[name] {
-			seen[name] = true
-			out = append(out, name)
+		if name == ".." || strings.HasPrefix(name, "../") || seen[name] {
+			continue
 		}
+		seen[name] = true
+		out = append(out, name)
 	}
 	return out, true
 }

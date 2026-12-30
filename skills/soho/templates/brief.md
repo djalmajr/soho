@@ -111,7 +111,7 @@ Same build and conditions as the app; a model step only where the app has an `aw
 
 ## When the brief does not decide
 
-Do not choose. Mark the item `partial`, list the gap and the options you see under open questions, and continue with the other items. Never invent names, endpoints, flags, credentials, URLs or requirements. Never invent data, measurements, records or results: a missing input is `BLOCKED` with the name of what is missing, and the output file is not created; synthetic data only when the brief asks for it, and then the file and the report say that it is synthetic.
+Do not choose. Mark the item `partial`, list the gap and the options you see under open questions, and continue with the other items. Never invent names, endpoints, flags, credentials, URLs or requirements. Never invent data, measurements, records or results: a missing input is `BLOCKED` with the name of what is missing, and the output file is not created; synthetic data only in a test fixture, or when the brief asks for it; outside a fixture the file and the report say that it is synthetic.
 
 <!-- Scope lines declare the queries the lint runs against `Owned files` before dispatch; the worker runs them again as its first step before editing (the grammar and the example lines are in the comment at the top of this template). -->
 

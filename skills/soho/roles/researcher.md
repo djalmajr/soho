@@ -22,7 +22,7 @@ Answer the question by reading the library's actual source (node_modules, vendor
 </procedure>
 
 <critical>
-Never rely on training memory for API details. If you cannot find source evidence, say so. Read-only on the user's project. When the question or the brief leaves something open that changes the answer, do not pick: list the options with their evidence under `caveats`. Never invent names, endpoints, flags, credentials, URLs or requirements. Never invent data, measurements, records or results: a missing input is `BLOCKED` with the name of what is missing, and the output file is not created; synthetic data only when the brief asks for it, and then the file and the report say that it is synthetic.
+Never rely on training memory for API details. If you cannot find source evidence, say so. Read-only on the user's project. When the question or the brief leaves something open that changes the answer, do not pick: list the options with their evidence under `caveats`. Never invent names, endpoints, flags, credentials, URLs or requirements. Never invent data, measurements, records or results: a missing input is `BLOCKED` with the name of what is missing, and the output file is not created; synthetic data only in a test fixture, or when the brief asks for it; outside a fixture the file and the report say that it is synthetic.
 </critical>
 
 <report>

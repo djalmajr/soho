@@ -17,7 +17,7 @@ Role: <role> · Agent: <agent-name> · Kind: <kind> · Run: <run-id>
 
 ## Generated data
 
-Omit this section when the report creates or changes no data file. Otherwise, one item per data file, naming its origin or marking it synthetic as the brief asked:
+Omit this section when the report creates or changes no data file. A fixture needs no item in this section. Otherwise, one item per data file, naming its origin or marking it synthetic as the brief asked:
 
 - `out/data.jsonl`: from `data/raw.csv`, with `go run ./cmd/convert`
 - `out/synthetic.csv`: synthetic, asked by the brief
