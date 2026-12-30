@@ -213,3 +213,31 @@ func TestRunTerminal_RegistryDirAndAgentRefusals(t *testing.T) {
 		})
 	}
 }
+
+// SOH-1039: the task number rides in its own field, because the override map
+// refuses the reserved name and with it the whole launch.
+func TestRunTerminal_QueueTask(t *testing.T) {
+	for task, want := range map[int64]map[string]any{
+		0:  {"SOHO_TRANSPORT": "hc"},
+		42: {"SOHO_TRANSPORT": "hc", "SOHO_QUEUE_TASK": "42"},
+	} {
+		input := validTerminalRunInput()
+		input.QueueTask = task
+		if params := runFlagsRequest(t, input); !reflect.DeepEqual(params["env"], want) {
+			t.Fatalf("task %d: env=%v want %v", task, params["env"], want)
+		}
+	}
+	c := &Client{Connect: func(context.Context, platform.Env) (io.WriteCloser, io.Reader, func() error, error) {
+		t.Error("Connect called for a refused run")
+		return nil, nil, nil, errors.New("should not be called")
+	}}
+	negative, override := validTerminalRunInput(), validTerminalRunInput()
+	negative.QueueTask = -1
+	override.EnvOverrides = map[string]string{"SOHO_QUEUE_TASK": "42"}
+	if _, err := c.RunTerminal(context.Background(), negative); !errors.Is(err, errQueueTaskInvalid) {
+		t.Fatalf("negative task: err=%v want %v", err, errQueueTaskInvalid)
+	}
+	if _, err := c.RunTerminal(context.Background(), override); !errors.Is(err, errEnvNameReserved) {
+		t.Fatalf("override: err=%v want %v", err, errEnvNameReserved)
+	}
+}

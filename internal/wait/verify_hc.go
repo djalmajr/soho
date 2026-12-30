@@ -26,7 +26,6 @@ import (
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/briefverify"
 	"github.com/djalmajr/soho/internal/core"
-	"github.com/djalmajr/soho/internal/gate"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	queuepkg "github.com/djalmajr/soho/internal/queue"
@@ -56,7 +55,7 @@ type verifyCore struct {
 	// run wanted them; removeTaken cleans them after the last line.
 	taken []string
 	// queueTask is the task number of the agent whose report is checked,
-	// handed to the gate child through gate.QueueTaskEnvVar.
+	// handed to the gate child as SOHO_QUEUE_TASK.
 	queueTask int64
 }
 
@@ -152,12 +151,6 @@ func runVerifyItemCore(child *verifyCore, dir, logDir, agent string, n int, v br
 	if child.path != "" {
 		childEnv = map[string]string{"PATH": child.path}
 	}
-	if child.queueTask > 0 {
-		if childEnv == nil {
-			childEnv = map[string]string{}
-		}
-		childEnv[gate.QueueTaskEnvVar] = strconv.FormatInt(child.queueTask, 10)
-	}
 	launch := func(name string) transport.Reply[string] {
 		return child.runner.RunChild(context.Background(), transport.ChildRun{
 			Name:          name,
@@ -168,6 +161,7 @@ func runVerifyItemCore(child *verifyCore, dir, logDir, agent string, n int, v br
 			NotifyCaller:  false,
 			OutliveCaller: false,
 			StateDir:      child.stateDir,
+			QueueTask:     child.queueTask,
 		}, transport.Call{})
 	}
 	rep := launch(name)

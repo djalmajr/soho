@@ -3123,6 +3123,7 @@ func (b *backend) RunChild(ctx context.Context, run transport.ChildRun, call tra
 		NotifyCaller:  run.NotifyCaller,
 		EndWithCaller: !run.OutliveCaller,
 		StateDir:      run.StateDir,
+		QueueTask:     run.QueueTask,
 		EnvOverrides:  run.Env,
 	})
 	runCancel()

@@ -4,7 +4,7 @@ import (
 	"context"
 	"os"
 	"path/filepath"
-	"strconv"
+	"strings"
 	"testing"
 
 	"github.com/djalmajr/soho/internal/briefverify"
@@ -59,8 +59,14 @@ func TestQueueTaskVerifyHandsTaskToGateChild(t *testing.T) {
 	if len(runs) != 1 {
 		t.Fatalf("%d ChildRuns recorded, want 1", len(runs))
 	}
-	if got := runs[0].Env[gate.QueueTaskEnvVar]; got != strconv.FormatInt(current.ID, 10) {
-		t.Fatalf("child env %s=%q, want task %d", gate.QueueTaskEnvVar, got, current.ID)
+	if runs[0].QueueTask != current.ID {
+		t.Fatalf("child QueueTask=%d, want %d", runs[0].QueueTask, current.ID)
+	}
+	// A backend refuses the reserved names in Env, and with them the child.
+	for name := range runs[0].Env {
+		if strings.HasPrefix(name, "SOHO_") {
+			t.Fatalf("child Env carries the reserved name %s", name)
+		}
 	}
 	if got := platform.EnvFromOS().Get(gate.QueueTaskEnvVar); got != "999" {
 		t.Fatalf("QueueTaskEnvVar after runVerifyItems=%q, want the previous value restored", got)

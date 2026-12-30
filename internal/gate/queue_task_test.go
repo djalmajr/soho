@@ -70,3 +70,10 @@ func TestQueueTaskHandedEnvVar(t *testing.T) {
 		}
 	}
 }
+
+// The Core client sends the number under this literal name.
+func TestQueueTaskEnvVarName(t *testing.T) {
+	if QueueTaskEnvVar != "SOHO_QUEUE_TASK" {
+		t.Fatalf("QueueTaskEnvVar = %q: change the name in internal/hc too", QueueTaskEnvVar)
+	}
+}

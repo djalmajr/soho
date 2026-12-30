@@ -449,3 +449,35 @@ func TestWorkerTaskReopenRedispatchKeepsTask(t *testing.T) {
 		t.Fatalf("tasks after the redispatch = %+v, want only task %d, working", list, claim.Task)
 	}
 }
+
+// A send that Core refused before it wrote begins no task, also when the
+// refusal arrives at the end of the ceiling.
+func TestWorkerTaskRefusedSendAtCeilingBeginsNone(t *testing.T) {
+	f, _, _, _ := newHcAmendCeilingFixture(t, []fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
+		{Argv: []string{"send"}, ArgvPrefix: true, Code: 10, Stderr: `{"error":{"kind":"status_mismatch","message":"busy"}}`},
+	})
+	sent := func() bool {
+		for _, call := range f.hcCalls(t) {
+			if len(call.Argv) > 1 && call.Argv[0] == "send" && call.Argv[1] == "--if" {
+				return true
+			}
+		}
+		return false
+	}
+	oldNow := dispatchCeilingNow
+	t.Cleanup(func() { dispatchCeilingNow = oldNow })
+	dispatchCeilingNow = func() time.Time {
+		if sent() {
+			return oldNow().Add(time.Hour)
+		}
+		return oldNow()
+	}
+	code, out, stderr := f.run(t, "worker", f.brief, "--amend", "--no-wait")
+	if code != 15 || !sent() {
+		t.Fatalf("dispatch code=%d sent=%v out=%q stderr=%q", code, sent(), out, stderr)
+	}
+	if list := workerTaskList(t, f.env); len(list) != 0 {
+		t.Fatalf("tasks after a refused send = %+v, want none", list)
+	}
+}

@@ -473,7 +473,8 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	}
 	// The worker task follows the task pointer: on every way out, also an
 	// uncertain send or a refusal after it, the task begins when the pointer
-	// names the report of this dispatch. It is registered before the ceiling
+	// names the report of this dispatch. A send that is proved refused before
+	// it wrote begins none. It is registered before the ceiling
 	// handler below, so it runs after that handler restored the pointer of a
 	// send that never went out, and while the lifecycle lock is still held.
 	beginWorkerTask := func() {}
@@ -1830,6 +1831,11 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	// not-received exit: JSON line, marker, sidecar and task state as any 15,
 	// with the already-read sequence instead of a fresh transport read.
 	sendNotReceivedAtCeiling := func() int {
+		if hcbackend.SendRefusedBeforeWrite(promptRep.Err) {
+			// The worker received nothing, so no task begins, although the
+			// pointer stays for the inspection that the message names.
+			beginWorkerTask = func() {}
+		}
 		return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "the send did not prove receipt before the --no-wait ceiling", writer, before.Seq)
 	}
 	sendReachedCeiling := func(rep transport.Reply[string]) bool {
