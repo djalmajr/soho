@@ -26,6 +26,7 @@ import (
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/briefverify"
 	"github.com/djalmajr/soho/internal/core"
+	"github.com/djalmajr/soho/internal/gate"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
 	queuepkg "github.com/djalmajr/soho/internal/queue"
@@ -54,6 +55,9 @@ type verifyCore struct {
 	// taken are the first names that another terminal still held when this
 	// run wanted them; removeTaken cleans them after the last line.
 	taken []string
+	// queueTask is the task number of the agent whose report is checked,
+	// handed to the gate child through gate.QueueTaskEnvVar.
+	queueTask int64
 }
 
 // verifyCorePath resolves the Core path once per run: the ChildRunner comes
@@ -147,6 +151,12 @@ func runVerifyItemCore(child *verifyCore, dir, logDir, agent string, n int, v br
 	var childEnv map[string]string
 	if child.path != "" {
 		childEnv = map[string]string{"PATH": child.path}
+	}
+	if child.queueTask > 0 {
+		if childEnv == nil {
+			childEnv = map[string]string{}
+		}
+		childEnv[gate.QueueTaskEnvVar] = strconv.FormatInt(child.queueTask, 10)
 	}
 	launch := func(name string) transport.Reply[string] {
 		return child.runner.RunChild(context.Background(), transport.ChildRun{

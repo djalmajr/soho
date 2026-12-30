@@ -225,6 +225,7 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 		StartGap:         time.Duration(startGap) * time.Second,
 		OnceLookup:       queueOnceLookup,
 		OnceProgram:      os.Executable,
+		Task:             func() int64 { return queueTaskForEnv(env) },
 	}, 0
 }
 

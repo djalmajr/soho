@@ -160,6 +160,12 @@ var allowedSites = []allowedSite{
 		rules:    "2",
 		reason:   "the sanctioned child-environment exception: the HERDR_WORKSPACE_ID presence decides whether the id is derived and written into the clone the collaboration helpers take",
 	},
+	{
+		file:     "internal/cli/queue_task.go",
+		function: "workerQueueTask",
+		rules:    "2",
+		reason:   "the queue task lookup names the caller from the environment alone: HERDR_PANE_ID selects the roster row of SOHO_REGISTRY_DIR, with no herdr or hc call, so a worker's queue run carries its current task number",
+	},
 }
 
 type finding struct {

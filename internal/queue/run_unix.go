@@ -259,6 +259,10 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 	options.MaxHold = maxHoldLimit
 	repo, worktree := ResolveIdentity(cwd)
 	weightMem, weightCores, short, usual, memGuess, coresGuess := queueEntryStats(opts, cwd, req.label, req.memoryBytes, req.cores, req.short, req.memoryMaxBytes)
+	var task int64
+	if opts.Task != nil {
+		task = opts.Task()
+	}
 	ticket, err := EnqueueWith(options, req.priority, req.label, project, EnqueueSpec{
 		Locks: req.locks, Alone: req.alone, Parallel: req.parallel,
 		Repo: repo, Worktree: worktree,
@@ -266,6 +270,7 @@ func runWithQueue(req runRequest, opts RunConfig, stdout, stderr io.Writer) int 
 		WeightMemoryBytes: weightMem, WeightCores: weightCores,
 		WeightMemoryGuess: memGuess, WeightCoresGuess: coresGuess,
 		Short: short, UsualWallMs: usual,
+		Task: task, Test: testMark(req, opts),
 	})
 	if err != nil {
 		_, _ = fmt.Fprintf(stderr, "soho queue: %v\n", err)

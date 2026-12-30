@@ -21,6 +21,28 @@ import (
 	queuepkg "github.com/djalmajr/soho/internal/queue"
 )
 
+// QueueTaskEnvVar names the environment variable a wait hands the gate
+// the task number of the agent whose report it checks, the way the
+// gate hands its child SOHO_TURN_FILE. A value that is not a whole
+// number above zero counts as no handoff.
+const QueueTaskEnvVar = "SOHO_QUEUE_TASK"
+
+// HandedQueueTask reads the task number handed over through
+// QueueTaskEnvVar, or 0 when none was handed over.
+func HandedQueueTask(env platform.Env) int64 {
+	n, err := strconv.ParseInt(strings.TrimSpace(env.Get(QueueTaskEnvVar)), 10, 64)
+	if err != nil || n <= 0 {
+		return 0
+	}
+	return n
+}
+
+// The gate takes its task number only from the handoff: the CLI
+// hands the caller's current task over through QueueTaskEnvVar when
+// it starts `soho gate`, and the wait hands the checked agent's
+// number over the same way when it starts a Verify: gate. A gate
+// started any other way carries no task.
+
 // gateGOOS is the platform the queue branch reads (SOH-540 F4);
 // tests swap it to exercise the Windows warning on any host.
 var gateGOOS = runtime.GOOS
@@ -242,17 +264,18 @@ func acquireQueueSlot(ctx context.Context, workdir string, stderr io.Writer, tur
 			return nil, err
 		}
 	}
-	return waitForSlot(ctx, opts, project, 2*time.Second, stderr, turnPath)
+	return waitForSlot(ctx, opts, project, 2*time.Second, stderr, turnPath, HandedQueueTask(env))
 }
 
 // waitForSlot queues one ticket of the gate and waits for its turn, with the
 // waiting lines on stderr. When turnPath is set it writes `waiting` on the
 // first unsuccessful round and `running` once the slot is held, so a wait
 // watching the gate sees the queue wait like a child queue run's.
-func waitForSlot(ctx context.Context, opts queuepkg.Options, project string, poll time.Duration, stderr io.Writer, turnPath string) (func(), error) {
+func waitForSlot(ctx context.Context, opts queuepkg.Options, project string, poll time.Duration, stderr io.Writer, turnPath string, task int64) (func(), error) {
 	// gate.queue=on enqueues with the repository and worktree of
 	// its folder and no lock names, with the weight of the same
-	// path `soho queue run` uses.
+	// path `soho queue run` uses. A gate is a test: its ticket
+	// always carries the test mark, and the task of its caller.
 	repo, worktree := queuepkg.ResolveIdentity(project)
 	dir := opts.Dir
 	if dir == "" {
@@ -266,6 +289,7 @@ func waitForSlot(ctx context.Context, opts queuepkg.Options, project string, pol
 		Repo: repo, Worktree: worktree,
 		WeightMemoryBytes: weightMem, WeightCores: weightCores,
 		WeightMemoryGuess: memGuess, WeightCoresGuess: coresGuess,
+		Task: task, Test: true,
 	})
 	if err != nil {
 		return nil, err

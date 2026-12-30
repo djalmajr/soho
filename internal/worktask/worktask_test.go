@@ -245,6 +245,121 @@ func TestEndThroughWorktask(t *testing.T) {
 	}
 }
 
+func TestCurrentNumberReturnsHeldTask(t *testing.T) {
+	env, sd := worktaskEnv(t)
+	holder := tasks.Holder{State: sd, Agent: "worker"}
+	Begin(env, tasks.BeginRequest{
+		Holder: holder,
+		New:    tasks.New{Project: abs("/proj"), Title: "work"},
+		Key:    "slice:x",
+	}, "test", nil)
+	if got := CurrentNumber(env, holder); got <= 0 {
+		t.Fatalf("CurrentNumber=%d, want the held task number", got)
+	}
+	if got := CurrentNumber(env, tasks.Holder{State: sd, Agent: "other"}); got != 0 {
+		t.Fatalf("CurrentNumber for other holder=%d, want 0", got)
+	}
+	if got := CurrentNumber(env, tasks.Holder{}); got != 0 {
+		t.Fatalf("CurrentNumber for empty holder=%d, want 0", got)
+	}
+}
+
+func TestCurrentNumberFindsAndRenewsExpiredLease(t *testing.T) {
+	env, sd := worktaskEnv(t)
+	holder := tasks.Holder{State: sd, Agent: "worker"}
+	store, err := tasks.Open(context.Background(), env, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := store.Begin(context.Background(), tasks.BeginRequest{
+		Holder: holder,
+		New:    tasks.New{Project: abs("/proj"), Title: "work"},
+		Key:    "slice:x",
+	}, time.Minute)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+	raw, err := localdb.Open(context.Background(), env, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := raw.SQL().Exec("UPDATE tasks SET lease_until_ns = 1 WHERE id = ?", claim.Task); err != nil {
+		t.Fatal(err)
+	}
+	_ = raw.Close()
+	if got := CurrentNumber(env, holder); got != claim.Task {
+		t.Fatalf("CurrentNumber after expiry=%d, want task %d", got, claim.Task)
+	}
+	current, found, err := tasks.Current(context.Background(), env, holder)
+	if err != nil || !found || current.Claim != claim.Number+1 {
+		t.Fatalf("after CurrentNumber current=%+v found=%v err=%v, want renewed claim %d", current, found, err, claim.Number+1)
+	}
+}
+
+func TestCurrentNumberNoDatabaseAndNowriteRead(t *testing.T) {
+	env, sd := worktaskEnv(t)
+	if got := CurrentNumber(env, tasks.Holder{State: sd, Agent: "worker"}); got != 0 {
+		t.Fatalf("CurrentNumber without database=%d, want 0", got)
+	}
+	path, err := localdb.Path(env)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := os.Stat(path); !os.IsNotExist(err) {
+		t.Fatalf("CurrentNumber created the database: %v", err)
+	}
+	Begin(env, tasks.BeginRequest{
+		Holder: tasks.Holder{State: sd, Agent: "worker"},
+		New:    tasks.New{Project: abs("/proj"), Title: "work"},
+		Key:    "slice:x",
+	}, "test", nil)
+	env["SOHO_NOWRITE"] = "1"
+	if got := CurrentNumber(env, tasks.Holder{State: sd, Agent: "worker"}); got <= 0 {
+		t.Fatalf("CurrentNumber under SOHO_NOWRITE=%d, want the held task (read still works)", got)
+	}
+}
+
+func TestCurrentNumberLockedDatabaseReturnsQuickly(t *testing.T) {
+	env, sd := worktaskEnv(t)
+	holder := tasks.Holder{State: sd, Agent: "worker"}
+	store, err := tasks.Open(context.Background(), env, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	// A short lease makes Heartbeat attempt a write, which the lock
+	// refuses; a fresh lease would leave Heartbeat a no-op.
+	if _, err := store.Begin(context.Background(), tasks.BeginRequest{
+		Holder: holder,
+		New:    tasks.New{Project: abs("/proj"), Title: "work"},
+		Key:    "slice:x",
+	}, time.Minute); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+	db, err := localdb.Open(context.Background(), env, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = db.Close() }()
+	conn, err := db.SQL().Conn(context.Background())
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = conn.Close() }()
+	if _, err := conn.ExecContext(context.Background(), "BEGIN IMMEDIATE"); err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _, _ = conn.ExecContext(context.Background(), "ROLLBACK") }()
+	start := time.Now()
+	if got := CurrentNumber(env, holder); got != 0 {
+		t.Fatalf("CurrentNumber on locked database=%d, want 0", got)
+	}
+	if elapsed := time.Since(start); elapsed > 3*time.Second {
+		t.Fatalf("CurrentNumber on locked database took %v, want at most 3s", elapsed)
+	}
+}
+
 func abs(path string) string {
 	if runtime.GOOS == "windows" {
 		return `C:` + filepath.FromSlash(path)

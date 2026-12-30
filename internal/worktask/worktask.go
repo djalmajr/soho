@@ -186,6 +186,32 @@ func Heartbeat(env platform.Env, holder tasks.Holder, friction *Friction) {
 	}
 }
 
+// CurrentNumber renews holder's tasks with Heartbeat, because the
+// caller is alive, then returns the number of the task holder took
+// last, or 0 when there is none. It keeps the package rules: one
+// two-second budget for both steps, silence after a refusal, nothing
+// on stdout or stderr, never creates the database, and no write
+// under SOHO_NOWRITE=1 (the read still works).
+func CurrentNumber(env platform.Env, holder tasks.Holder) int64 {
+	defer func() { _ = recover() }()
+	if holder.State == "" || holder.Agent == "" {
+		return 0
+	}
+	start := time.Now()
+	Heartbeat(env, holder, nil)
+	remaining := callTimeout - time.Since(start)
+	if remaining <= 0 {
+		return 0
+	}
+	ctx, cancel := context.WithTimeout(context.Background(), remaining)
+	defer cancel()
+	current, found, err := tasks.Current(ctx, env, holder)
+	if err != nil || !found {
+		return 0
+	}
+	return current.ID
+}
+
 // End ends every task holder holds, finished when complete and back
 // to todo otherwise. With no database file it does nothing and
 // creates nothing.

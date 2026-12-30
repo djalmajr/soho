@@ -74,6 +74,10 @@ type EnqueueSpec struct {
 	// the record's median passing wall time, computed at entry.
 	Short       bool
 	UsualWallMs int64
+	// Task is the caller's current task number (0: no task) and Test
+	// marks a test command, both computed at entry.
+	Task int64
+	Test bool
 }
 
 // ResolveIdentity returns the repository (common Git folder) and the

@@ -345,7 +345,7 @@ func TestGateMachineBusyLineOnce(t *testing.T) {
 		},
 	}
 	var errBuf strings.Builder
-	if _, err := waitForSlot(ctx, opts, t.TempDir(), 5*time.Millisecond, &errBuf, ""); err != context.Canceled {
+	if _, err := waitForSlot(ctx, opts, t.TempDir(), 5*time.Millisecond, &errBuf, "", 0); err != context.Canceled {
 		t.Fatalf("waitForSlot err=%v, want context.Canceled", err)
 	}
 	if got := strings.Count(errBuf.String(), "machine busy:"); got != 1 || rounds < 4 {

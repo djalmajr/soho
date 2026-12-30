@@ -19,7 +19,7 @@ import (
 
 // QueueUsage is the one-line usage printed (to stderr, exit 2) for every
 // malformed `soho queue` invocation; it lists both subcommands.
-const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--memory-max <N>M|G] [--cores <N>] [--short] [--max-wait <duration>] [--once] -- <command> [args…] | soho queue status [--json] | soho queue weights [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
+const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--memory-max <N>M|G] [--cores <N>] [--short] [--max-wait <duration>] [--once] [--test] -- <command> [args…] | soho queue status [--json] | soho queue weights [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
 
 // maxHoldWarnRepeat is how often the over-limit warning repeats while a
 // payload still holds the slot. Tests shorten it (restored with cleanup).
@@ -70,6 +70,11 @@ type RunConfig struct {
 	// run end 125 with one line.
 	OnceLookup  func(argv []string, cwd string, env platform.Env, stdout, stderr io.Writer) bool
 	OnceProgram func() (string, error)
+	// Task reports the caller's current task number, called once when
+	// the command enters the line. The caller (the CLI) supplies it
+	// over the task store, so this package never imports it; nil or
+	// a return of 0 records no task.
+	Task func() int64
 }
 
 func (c RunConfig) options() Options {
@@ -121,6 +126,7 @@ type runRequest struct {
 	maxWait        time.Duration
 	hasMaxWait     bool
 	once           bool
+	test           bool
 }
 
 // effectiveMaxHold resolves the per-call --max-hold override over the
@@ -152,6 +158,29 @@ func parseMaxHoldValue(v string) (time.Duration, string) {
 		return 0, fmt.Sprintf("invalid --max-hold %q: must be a duration from 1s to 24h, or 0", v)
 	}
 	return d, ""
+}
+
+// testMark reports whether the command is a test: --test, --once, or
+// this soho itself (`soho`, `soho.exe` or the running program's path)
+// with `once` or `validate` as its first argument. Nothing else is
+// guessed from the command.
+func testMark(req runRequest, opts RunConfig) bool {
+	if req.test || req.once {
+		return true
+	}
+	if len(req.argv) < 2 || (req.argv[1] != "once" && req.argv[1] != "validate") {
+		return false
+	}
+	switch filepath.Base(req.argv[0]) {
+	case "soho", "soho.exe":
+		return true
+	}
+	if opts.OnceProgram != nil {
+		if program, err := opts.OnceProgram(); err == nil && program != "" && filepath.Clean(req.argv[0]) == filepath.Clean(program) {
+			return true
+		}
+	}
+	return false
 }
 
 func parseMaxWaitValue(v string) (time.Duration, string) {
@@ -200,6 +229,7 @@ func parseRunArgs(args []string) (runRequest, string) {
 	var maxWait time.Duration
 	hasMaxWait := false
 	once := false
+	test := false
 	sep := -1
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
@@ -312,6 +342,8 @@ func parseRunArgs(args []string) (runRequest, string) {
 			short = true
 		case arg == "--once":
 			once = true
+		case arg == "--test":
+			test = true
 		case arg == "--max-wait" || strings.HasPrefix(arg, "--max-wait="):
 			v := strings.TrimPrefix(arg, "--max-wait=")
 			if arg == "--max-wait" {
@@ -351,7 +383,7 @@ func parseRunArgs(args []string) (runRequest, string) {
 		return runRequest{}, "--once does not go with a command that is already soho once"
 	}
 	normalized, _ := NormalizeLocks(locks)
-	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop, locks: normalized, alone: alone, parallel: parallel, memoryBytes: memoryBytes, memoryMaxBytes: memoryMaxBytes, memoryMaxText: memoryMaxText, cores: cores, short: short, maxWait: maxWait, hasMaxWait: hasMaxWait, once: once}, ""
+	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop, locks: normalized, alone: alone, parallel: parallel, memoryBytes: memoryBytes, memoryMaxBytes: memoryMaxBytes, memoryMaxText: memoryMaxText, cores: cores, short: short, maxWait: maxWait, hasMaxWait: hasMaxWait, once: once, test: test}, ""
 }
 
 // Run executes `soho queue run …` (args are what follows `queue`) and

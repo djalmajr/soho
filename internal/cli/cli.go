@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 
 	"github.com/djalmajr/soho/internal/backend"
@@ -366,6 +367,19 @@ func Run(args []string, env platform.Env) (code int) {
 		if len(args) > 1 && (args[1] == "--help" || args[1] == "-h") {
 			_, _ = io.WriteString(platform.Stdout, commandHelp(command))
 			return 0
+		}
+		// Hand the gate the caller's current task number the way it
+		// hands its child the turn file, for the run and no longer.
+		previousTask, hadPreviousTask := os.LookupEnv(gate.QueueTaskEnvVar)
+		if task := queueTaskForEnv(decisionEnv); task > 0 {
+			_ = os.Setenv(gate.QueueTaskEnvVar, strconv.FormatInt(task, 10))
+			defer func() {
+				if hadPreviousTask {
+					_ = os.Setenv(gate.QueueTaskEnvVar, previousTask)
+				} else {
+					_ = os.Unsetenv(gate.QueueTaskEnvVar)
+				}
+			}()
 		}
 		return gate.Run(args[1:], platform.Stdout, platform.Stderr)
 	}
