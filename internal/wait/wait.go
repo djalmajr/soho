@@ -1911,6 +1911,11 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				for _, warning := range SettledWorktreeEscapeWarnings(agent, role, sd, report, env) {
 					sendWarning(warning.Message)
 				}
+				// SOH-1021: a data file in `## Files changed` without an
+				// origin in `## Generated data`. Warnings only, once per report.
+				for _, warning := range generatedDataWarningsOnce(sd, agent, report, SettledGeneratedDataWarnings(agent, role, sd, report, text, ctx, env, cwd)) {
+					sendWarning(warning.Message)
+				}
 				// SOH-430: evidence cited inside the worker's own registered
 				// mutation copy does not survive release; what was not kept
 				// above is named, once per report.

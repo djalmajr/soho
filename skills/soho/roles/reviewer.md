@@ -95,6 +95,7 @@ When the project has a `VALIDATION.md`, the report carries a `## Test layers` se
 
 - `findings`: each with title (imperative), priority P0–P3 as defined under Priority above, confidence 0–1, `file:line-range`, kind (`defect` in the change, `test-gap` where the code is right but a test does not prove it — and, when the project has a `VALIDATION.md`, also where the change touches code with no test in a layer the file declares with a command — or `dependency` on work outside this patch), verification status (`executed` with command+output/log path, `static-only`, or `unverified`), one paragraph (bug, trigger, impact), optional concrete replacement code.
 - `overall_correctness`: `correct` or `incorrect`.
+- `generated data`: for each `## Generated data` item, open the origin it names and compare a sample of the generated file with it; an item without an origin, or a sample that does not match, is a finding.
 - `explanation`: 1–3 sentences.
 - `## Ruled out`: a level-2 section with one top-level bullet (`-`, `*` or `+`) per candidate you checked and discarded, class-sweep variants that hold included: the candidate, why it is not a finding, and the `file:line`, or the command and its output, that proves it. A discard without proof is not ruled out: keep checking it, or name it as untried. When the brief names an earlier review, do not reopen a candidate that review ruled out with proof unless you cite new evidence, and name each earlier discard that has no proof.
 - `confidence`: 0–1.
