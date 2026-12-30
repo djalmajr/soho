@@ -14,6 +14,7 @@ import (
 func TestDispatchResultCopiesFindingMarks(t *testing.T) {
 	last := jsonjs.O("status", "done", "report", "/tmp/report.md")
 	last.Set("finding_marks", jsonjs.O("brief", 1, "impl", 1, "unknown", 0, "unmarked", 1))
+	last.Set("severity_facts", jsonjs.O("checked", 2, "to_confirm_outside", 0))
 	want := `"finding_marks":{"brief":1,"impl":1,"unknown":0,"unmarked":1}`
 
 	t.Run("emitDispatchResult copies the key", func(t *testing.T) {
@@ -28,6 +29,9 @@ func TestDispatchResultCopiesFindingMarks(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing finding_marks in dispatch output: %s", out.String())
+		}
+		if !strings.Contains(out.String(), `"severity_facts":{"checked":2,"to_confirm_outside":0}`) {
+			t.Fatalf("missing severity_facts in dispatch output: %s", out.String())
 		}
 	})
 	t.Run("emitDuplicateDispatchResult copies the key", func(t *testing.T) {
@@ -44,6 +48,9 @@ func TestDispatchResultCopiesFindingMarks(t *testing.T) {
 		}
 		if !strings.Contains(out.String(), want) {
 			t.Fatalf("missing finding_marks in duplicate dispatch output: %s", out.String())
+		}
+		if !strings.Contains(out.String(), `"severity_facts":{"checked":2,"to_confirm_outside":0}`) {
+			t.Fatalf("missing severity_facts in duplicate dispatch output: %s", out.String())
 		}
 	})
 	t.Run("a wait line without the key keeps none", func(t *testing.T) {

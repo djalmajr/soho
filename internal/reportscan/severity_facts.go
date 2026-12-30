@@ -23,15 +23,17 @@ import (
 //
 // The reader mirrors the P2 normal-path reader (internal/wait/review_reach.go):
 // only a later line inside a finding's span counts — the span runs from the
-// finding's line to the next counted finding line, the next level-2 heading
+// finding's line, or a later line or heading with its number, to the next one of
+// another finding, the next level-2 heading
 // or the end of the report — and a line inside fenced code, an HTML comment
 // or ## Ruled out, on the finding's own line or before the finding, counts
 // for no finding.
 
 var (
-	severityListPrefixRE = regexp.MustCompile(`^[ \t]*(?:[-*+][ \t]+|[0-9]+[.)][ \t]+)?[ \t]*`)
-	severityHeading2RE   = regexp.MustCompile(`^ {0,3}##([ \t].*)?$`)
-	severityPriorityRE   = regexp.MustCompile(`(^|[^A-Za-z0-9])P([0-3])($|[^A-Za-z0-9])`)
+	severityListPrefixRE     = regexp.MustCompile(`^[ \t]*(?:[-*+][ \t]+|[0-9]+[.)][ \t]+)?[ \t]*`)
+	severityFindingHeadingRE = regexp.MustCompile(`^ {0,3}#{1,6}[ \t]+(?:\[F[0-9]+\]|F[0-9]+)`)
+	severityHeading2RE       = regexp.MustCompile(`^ {0,3}##([ \t].*)?$`)
+	severityPriorityRE       = regexp.MustCompile(`(^|[^A-Za-z0-9])P([0-3])($|[^A-Za-z0-9])`)
 )
 
 // SeverityFacts is one parsed `Facts:` line.
@@ -100,7 +102,8 @@ var (
 // otherwise-valued key, an upper-case value or no value is a Facts: line
 // that is not well formed.
 func ParseSeverityFactsLine(masked string) (SeverityFacts, bool, bool) {
-	rest := severityListPrefixRE.ReplaceAllString(masked, "")
+	// A comment on the line is masked with NUL bytes: they read as spaces.
+	rest := severityListPrefixRE.ReplaceAllString(strings.ReplaceAll(masked, "\x00", " "), "")
 	if !strings.HasPrefix(rest, "Facts:") {
 		return SeverityFacts{}, false, false
 	}
@@ -236,13 +239,20 @@ func SeverityFactsFor(text string, hasCommandLayer bool) SeverityFactsResult {
 		ok    bool
 	}
 	factsOf := make([]findingFacts, len(fls))
-	next, open := 0, -1
+	index := make(map[int]int, len(fls))
+	for i, fl := range fls {
+		index[fl.Number] = i
+	}
+	open := -1
 	for i, masked := range MaskedLines(text) {
 		if masked == "" || i >= len(ruledOut) || !ruledOut[i] {
 			continue
 		}
-		if next < len(fls) && masked == fls[next].Line {
-			open, next = next, next+1
+		if n, ok := severityFindingStart(masked); ok {
+			open = -1
+			if at, known := index[n]; known {
+				open = at
+			}
 			continue
 		}
 		if severityHeading2RE.MatchString(masked) {
@@ -313,6 +323,20 @@ func severityAgrees(declared, derived string) bool {
 	return false
 }
 
+// severityFindingStart names the finding whose text starts at the line: a
+// counted finding line, or a heading that opens with the number. A report can
+// list its findings and give each one its detail further down, so a number
+// that comes again opens the same finding again.
+func severityFindingStart(line string) (int, bool) {
+	if n, ok := countedFindingLine(line); ok {
+		return n, true
+	}
+	if severityFindingHeadingRE.MatchString(line) {
+		return findingLineNumber(line)
+	}
+	return 0, false
+}
+
 type severityItem struct {
 	section string
 	first   string
@@ -338,10 +362,15 @@ func severityOutsideConfirms(text string) []SeverityOutside {
 		}
 		item = nil
 	}
+	last := sectionOutside
 	for _, raw := range strings.Split(text, "\n") {
 		section, content := walker.advance(raw)
-		if section == sectionOutside {
+		if section != last {
+			// The next section does not speak of the item of this one.
 			flush()
+			last = section
+		}
+		if section == sectionOutside {
 			continue
 		}
 		if !content || walker.scanLine == "" {

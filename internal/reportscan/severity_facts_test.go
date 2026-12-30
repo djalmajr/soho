@@ -293,3 +293,36 @@ func TestSeverityFactsOutsideBulletedLine(t *testing.T) {
 		}
 	}
 }
+
+// Report shapes that a reviewer writes: the list first and the details after,
+// a comment at the end of the line, and two sections in a row.
+func TestSeverityFactsReportShapes(t *testing.T) {
+	const one = "- [F1] [origin: impl] [class: missing-bound] P2 — first\n"
+	const two = "- [F2] [origin: impl] [class: doc-drift] P2 — second\n"
+	const rare = "Facts: reach=unusual-config; impact=wrong-result; baseline=new"
+	const usual = "Facts: reach=normal; impact=wrong-result; baseline=new"
+	for name, body := range map[string]string{
+		"a marked detail":   one + two + "\n### [F1] [origin: impl] [class: missing-bound] P2 — first\n" + rare + "\n\n### [F2] [origin: impl] [class: doc-drift] P2 — second\n" + usual + "\n",
+		"a plain heading":   one + two + "\n### F1 — first\n" + rare + "\n\n### F2 — second\n" + usual + "\n",
+		"a level-2 heading": one + two + "\n## F1 — first\n\n" + rare + "\n\n## F2 — second\n\n" + usual + "\n",
+		"the other order":   one + two + "\n### F2\n" + usual + "\n\n### F1\n" + rare + "\n",
+		"a last comment":    one + "  " + rare + " <!-- checked -->\n" + two + "  " + usual + "\n",
+	} {
+		t.Run(name, func(t *testing.T) {
+			got := SeverityFactsFor(severityFactsHeader+body, false)
+			if got.Checked != 2 || len(got.Missing) != 0 || len(got.Malformed) != 0 || len(got.Differs) != 1 || got.Differs[0].Finding != 1 {
+				t.Fatalf("%+v, want both checked and only F1 different", got)
+			}
+		})
+	}
+	t.Run("two sections in a row", func(t *testing.T) {
+		got := SeverityFactsFor(severityFactsHeader+"\n## Follow-ups\n\n- Old item\n\n## Ruled out\n\nFacts: reach=unknown; impact=wrong-result; baseline=new\n", false).ToConfirmOutside
+		if len(got) != 1 || got[0].First != "" || got[0].Section != "## Ruled out" {
+			t.Errorf("%+v, want one item with no words, of ## Ruled out", got)
+		}
+		got = SeverityFactsFor(severityFactsHeader+"\n## Follow-ups\n\n- Old item\n  Facts: reach=unknown; impact=wrong-result; baseline=new\n\n## Ruled out\n\n"+rare+"\n", false).ToConfirmOutside
+		if len(got) != 1 || got[0].First != "Old item" || got[0].Section != "## Follow-ups" {
+			t.Errorf("%+v, want the item of ## Follow-ups", got)
+		}
+	})
+}
