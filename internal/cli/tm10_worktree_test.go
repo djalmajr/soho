@@ -59,7 +59,7 @@ func TestTM10WorktreeCommandsReadMainState(t *testing.T) {
 			t.Fatal(err)
 		}
 		report := filepath.Join(state, "reports", "build.md")
-		if err := os.WriteFile(report, []byte("completed\n"), 0o600); err != nil {
+		if err := os.WriteFile(report, []byte("## Files changed\n\ncompleted\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(state, "last-report-build"), []byte(report+"\n"), 0o600); err != nil {

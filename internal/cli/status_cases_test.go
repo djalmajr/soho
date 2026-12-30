@@ -607,7 +607,7 @@ func TestWaitJavaScriptTimeoutAndAnyCases(t *testing.T) {
 		if err := os.MkdirAll(filepath.Dir(writeReport), 0o700); err != nil {
 			t.Fatal(err)
 		}
-		if err := os.WriteFile(writeReport, []byte("done\n"), 0o600); err != nil {
+		if err := os.WriteFile(writeReport, []byte("## Files changed\n\ndone\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		if err := os.WriteFile(filepath.Join(f.state, "last-report-ready"), []byte(writeReport+"\n"), 0o600); err != nil {

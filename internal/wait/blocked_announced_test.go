@@ -446,3 +446,16 @@ func TestBlockedAnnouncedWarningsComeWithTheAnnouncement(t *testing.T) {
 		t.Fatalf("announced block: code=%d stderr=%q, want 9 and no warning", code, stderr)
 	}
 }
+
+// A countdown longer than the bound of one hour does not hold the wait: its end
+// would never be read back, and a frozen screen would never expire.
+func TestBlockedAnnouncedCountdownLongerThanTheBoundIsAnnounced(t *testing.T) {
+	fixed := time.Unix(2_000_000_000, 0)
+	blockedAnnouncedSetNow(t, &fixed)
+	for countdown, want := range map[string]string{"99:00": "blocked", "59:46": "blocked", "59:45": "working"} {
+		f := newQueuedProbeFixture(t, "blocked", "5", "will automatically block this request in "+countdown+"\n> 1. Yes\n", map[string]string{"blocked": "\n"})
+		if got := f.probe(""); got != want {
+			t.Errorf("%s: probe=%q, want %s", countdown, got, want)
+		}
+	}
+}

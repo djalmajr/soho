@@ -978,6 +978,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 			_ = os.Remove(queuedFile)
 			_ = os.Remove(retryFile)
 			writeWaitFile(sd, agent, "provider-cause", p.Cause+"\n")
+			removeWaitFile(sd, agent, "auto-block-until")
 			return p.Status
 		}
 		_ = os.Remove(retryFile)
@@ -998,6 +999,8 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 			if provider.DialogKind(kind, visible) == "question" {
 				writeWaitFile(sd, agent, "question", provider.QuestionText(visible)+"\n")
 				clearQueued()
+				// A countdown after the question is of another request.
+				removeWaitFile(sd, agent, "auto-block-until")
 				return "question"
 			}
 			h := strconv.FormatUint(uint64(CksumField(NormalizeApproveScreen(visible))), 10)

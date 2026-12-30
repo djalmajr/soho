@@ -84,6 +84,10 @@ func autoBlockDeferForScreen(sd, agent, kind, screen string) bool {
 	}
 	now := platform.Now().Unix()
 	end := now + remaining + autoBlockSlackSeconds
+	if end-now > autoBlockMaxAheadSeconds {
+		// Longer than the bound that the stored end is read with.
+		return false
+	}
 	if stored, ok := autoBlockUntil(sd, agent, now); ok && stored <= end {
 		return stored > now
 	}
