@@ -4,19 +4,17 @@ package wait
 // work, even when its titles do not match the recorded role's final form
 // (a Portuguese `Arquivos alterados` section, or `- Files changed: …` as a
 // list item). The settle writes a mark in <state>/wait/ naming the report
-// path and its identity; AlreadyCompleteReport answers from the mark (or
-// from an acceptance record) before falling back to the final form, which
+// path and its identity; AlreadyCompleteReport answers from the mark before falling back to the final form, which
 // stays the rule for a report nobody read. Release removes every
 // <agent>.* file under wait/, so the mark ends with the worker like the
 // other wait files; a new dispatch points at another path and a rewritten
-// report has another identity, so both read as pending again.
+// report has another identity, so both read as pending again. `soho accept`
+// settles through the same wait, so an accepted report has the mark too; its
+// own record names only a path and is not looked at here.
 
 import (
 	"encoding/hex"
-	"os"
-	"path/filepath"
 	"strings"
-	"time"
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/reportscan"
@@ -67,39 +65,6 @@ func reportReadMarked(sd, agent, report string) bool {
 	return ok && id == parts[1]
 }
 
-// acceptedReportNames reports whether <state>/accepted/<agent> names
-// report: the record's first tab-separated field is the settled report
-// path and its second field is the RFC3339 acceptance time. A malformed
-// record counts as absent.
-func acceptedReportNames(sd, agent, report string) bool {
-	if report == "" {
-		return false
-	}
-	raw, err := os.ReadFile(filepath.Join(sd, "accepted", agent))
-	if err != nil {
-		return false
-	}
-	line := strings.TrimSuffix(string(raw), "\n")
-	if strings.ContainsAny(line, "\r\n") {
-		return false
-	}
-	parts := strings.Split(line, "\t")
-	if len(parts) < 2 || parts[0] != report {
-		return false
-	}
-	_, parseErr := time.Parse(time.RFC3339, parts[1])
-	return parseErr == nil
-}
-
-// reportAlreadyRead reports whether report was already read: the settle
-// mark names it with its present identity, or an acceptance record names
-// its path. The present report is the one the caller resolved as the
-// current report, so a scratch report read from its protected mirror and
-// a renamed report both answer from the path the settle marked.
-func reportAlreadyRead(sd, agent, report string) bool {
-	return reportReadMarked(sd, agent, report) || acceptedReportNames(sd, agent, report)
-}
-
 // ReportWithoutFinalForm reports whether report has text, its recorded
 // role declares a final form, and the text does not hold it. An unreadable
 // or empty report, a .part, and a role with no declared shape answer
@@ -131,8 +96,7 @@ func finalFormWarning(agent, role, text string) (string, bool) {
 		}
 		return "report of '" + agent + "' has no \"## Files changed\" section; the role requires that exact title", true
 	case shapeValidationLine:
-		// Without the review header, HeaderWarnings already speaks.
-		if _, ok := reportscan.ValidationLine(text); reportscan.ReviewHeader(text) == nil || ok {
+		if _, ok := reportscan.ValidationLine(text); ok {
 			return "", false
 		}
 		return "report of '" + agent + "' has no validation line; the role requires that exact line", true

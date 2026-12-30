@@ -1028,8 +1028,7 @@ func wakeSettledWarning(agent, state string) {
 // AlreadyCompleteReport names the agent's current task report when that
 // report is already complete. After the collaboration and failed-submission
 // checks below, a report a settle already read (report_read.go: the
-// settle mark names the present report with its present identity, or an
-// acceptance record names its path) is complete whatever its titles
+// settle mark names the present report with its present identity) is complete whatever its titles
 // hold; for a report nobody read, the tests stay the same a foreground
 // wait uses to settle one (report_complete.go): the recorded-role final
 // shape (reportCompleteForTask) or the atomic completion marker with its
@@ -1045,8 +1044,8 @@ func AlreadyCompleteReport(sd, agent string, ctx *core.Config, workspaceEnv func
 }
 
 // alreadyCompleteReportRead is AlreadyCompleteReport with the read
-// distinction the wake keeps: read is true only when the settle mark or
-// an acceptance record proves this report was read, not when the final
+// distinction the wake keeps: read is true only when the settle mark
+// proves this report was read, not when the final
 // form alone makes it complete.
 func alreadyCompleteReportRead(sd, agent string, ctx *core.Config, workspaceEnv func() platform.Env, active ...func(string) bool) (string, bool, bool) {
 	if alreadyCompleteCollaboration(sd, agent, ctx, workspaceEnv, active...) {
@@ -1059,7 +1058,7 @@ func alreadyCompleteReportRead(sd, agent string, ctx *core.Config, workspaceEnv 
 	if report == "" || strings.HasSuffix(report, ".part") {
 		return "", false, false
 	}
-	if reportAlreadyRead(sd, agent, report) {
+	if reportReadMarked(sd, agent, report) {
 		return report, true, true
 	}
 	if reportCompleteForTask(sd, agent, report) || atomicReportFinished(sd, agent, report) {

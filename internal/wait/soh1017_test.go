@@ -120,7 +120,9 @@ func TestReadReportMalformedMarksCountAbsent(t *testing.T) {
 	}
 }
 
-func TestReadReportAcceptedRecordMakesAlreadyComplete(t *testing.T) {
+// The record of an acceptance names a path only: a kept worker that rewrites
+// its report has work that nobody read.
+func TestReadReportAcceptedRecordAloneIsPending(t *testing.T) {
 	s := newReadReportState(t, "implementer", readReportPortuguese)
 	if err := os.MkdirAll(filepath.Join(s.sd, "accepted"), 0o700); err != nil {
 		t.Fatal(err)
@@ -128,32 +130,8 @@ func TestReadReportAcceptedRecordMakesAlreadyComplete(t *testing.T) {
 	if err := os.WriteFile(filepath.Join(s.sd, "accepted", "worker"), []byte(s.report+"\t2026-12-30T06:29:15Z\tkeep: reason\n"), 0o600); err != nil {
 		t.Fatal(err)
 	}
-	report, read, complete := s.complete(t)
-	if !complete || !read || report != s.report {
-		t.Fatalf("accepted report = %q read=%v complete=%v, want complete and read", report, read, complete)
-	}
-}
-
-func TestReadReportMalformedAcceptedRecordsCountAbsent(t *testing.T) {
-	for _, tc := range []struct{ name, record string }{
-		{"other path", "/some/other/report.md\t2026-12-30T06:29:15Z\n"},
-		{"bad time", "/x\tnot-a-time\n"},
-		{"no time", "/x\n"},
-		{"two lines", "/x\t2026-12-30T06:29:15Z\nextra\t2026-12-30T06:29:15Z\n"},
-	} {
-		t.Run(tc.name, func(t *testing.T) {
-			s := newReadReportState(t, "implementer", readReportPortuguese)
-			if err := os.MkdirAll(filepath.Join(s.sd, "accepted"), 0o700); err != nil {
-				t.Fatal(err)
-			}
-			record := strings.Replace(tc.record, "/x", s.report, 1)
-			if err := os.WriteFile(filepath.Join(s.sd, "accepted", "worker"), []byte(record), 0o600); err != nil {
-				t.Fatal(err)
-			}
-			if _, read, complete := s.complete(t); complete || read {
-				t.Fatalf("malformed accepted record counted complete")
-			}
-		})
+	if _, read, complete := s.complete(t); read || complete {
+		t.Fatalf("read=%v complete=%v, want pending", read, complete)
 	}
 }
 
@@ -188,7 +166,7 @@ func TestReadReportMarkRoundTrip(t *testing.T) {
 	if !markReportRead(s.sd, "worker", s.report, readReportPortuguese) {
 		t.Fatal("markReportRead refused a readable report")
 	}
-	if !reportAlreadyRead(s.sd, "worker", s.report) {
+	if !reportReadMarked(s.sd, "worker", s.report) {
 		t.Fatal("written mark does not answer reportAlreadyRead")
 	}
 }
@@ -221,6 +199,7 @@ func TestReadReportFinalFormWarning(t *testing.T) {
 		{"reviewer", "## Items\n- [done] x\n", ""},
 		{"validator", "findings: 0 (P0 0, P1 0, P2 0, P3 0) | verdict: pass\n", "report of 'worker' has no validation line; the role requires that exact line"},
 		{"validator", "findings: 0 (P0 0, P1 0, P2 0, P3 0) | verdict: pass\nvalidation: PASS\n", ""},
+		{"validator", "## Items\n- [done] x\n", "report of 'worker' has no validation line; the role requires that exact line"},
 		{"scouter", "no shape\n", ""},
 	} {
 		t.Run(tc.role+"/"+tc.want, func(t *testing.T) {

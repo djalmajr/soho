@@ -90,6 +90,11 @@ func TestReportCompleteShape(t *testing.T) {
 	if reportIsComplete("implementer", "## Items\n    ## Files changed\n") {
 		t.Error("four-space indented code-line heading counted complete")
 	}
+	for _, indent := range []string{"\t", " \t", "   \t"} {
+		if reportIsComplete("implementer", "## Items\n"+indent+"## Files changed\n") {
+			t.Errorf("a code line indented with %q counted complete", indent)
+		}
+	}
 	if !reportIsComplete("implementer", "### Files changed\n- a — b\n") {
 		t.Error("level-3 heading counted incomplete (SOH-1017: levels 1 to 3)")
 	}
