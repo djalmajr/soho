@@ -69,24 +69,24 @@ func autoBlockUntilActive(sd, agent string, now int64) bool {
 // autoBlockDeferForScreen defers a blocked claude dialog whose screen shows
 // an auto-block countdown: it records the end (countdown plus slack) in
 // <state>/wait/<agent>.auto-block-until and reports whether the poll should
-// answer working. A later reading in one unbroken block can only move the
-// stored end earlier, never later, so a frozen screen expires at the first
-// end. Once the stored end has passed, a fresh reading does not revive it.
-// Non-claude workers, screens without a countdown, and malformed stored
-// ends (absent) never defer.
+// answer working. A later reading in one unbroken block can only bring the
+// stored end forward, so a frozen screen expires at the first end, and a
+// passed end is not revived. A screen without the countdown never defers,
+// also with an end still stored: another dialog took its place. The same for
+// another kind of worker; a malformed stored end counts as absent.
 func autoBlockDeferForScreen(sd, agent, kind, screen string) bool {
 	if kind != "claude" {
 		return false
-	}
-	now := platform.Now().Unix()
-	if end, ok := autoBlockUntil(sd, agent, now); ok {
-		return end > now
 	}
 	remaining, ok := autoBlockCountdownSeconds(screen)
 	if !ok {
 		return false
 	}
+	now := platform.Now().Unix()
 	end := now + remaining + autoBlockSlackSeconds
+	if stored, ok := autoBlockUntil(sd, agent, now); ok && stored <= end {
+		return stored > now
+	}
 	writeWaitFile(sd, agent, "auto-block-until", strconv.FormatInt(end, 10)+"\n")
 	return true
 }
@@ -149,4 +149,25 @@ func blockedAnnouncedPresent(sd, agent string) bool {
 	}
 	parts := strings.Split(raw, "\t")
 	return len(parts) == 2 && (parts[0] == "blocked" || parts[0] == "question") && parts[1] != ""
+}
+
+// warnBlocked keeps a warning about a blocked worker for the line that
+// announces the block (flushBlocked): a wake child that stays with a block that
+// was already announced, and a wait inside the countdown, probe the same screen
+// many times, and each probe would say it again. Outside the wait loop it goes
+// out at once.
+func warnBlocked(sample *probeScreen, message string) {
+	if sample == nil || !sample.holdBlocked {
+		sendWarning(message)
+		return
+	}
+	sample.blockedWarnings = append(sample.blockedWarnings, message)
+}
+
+// flushBlocked sends the warnings that this probe kept.
+func (s *probeScreen) flushBlocked() {
+	for _, message := range s.blockedWarnings {
+		sendWarning(message)
+	}
+	s.blockedWarnings = nil
 }

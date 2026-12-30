@@ -231,3 +231,33 @@ func TestReadReportWakeAnyBlockedStillArmedWithOthers(t *testing.T) {
 		t.Fatalf("agents=%v, want [a1 a2] (blocked unchanged)", got)
 	}
 }
+
+// The agent that an earlier wake watched and whose dispatch was not received is
+// left out like a named one, and the line of the arming does not call it
+// carried.
+func TestReadReportWakeAnyCarriedSubmitFailedLeftOut(t *testing.T) {
+	f, conn := wakeCarryFixture(t, map[string]string{"t9": "a1\n", "t10": "a2\n"}, notFoundRule(WakeName([]string{"a3", "a2"})))
+	if err := os.MkdirAll(filepath.Join(f.sd, "wait"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "wait", "a1.submit-failed"), []byte(fmt.Sprintf("123 %s -\n", strings.Repeat("a", 64))), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	code, msg, out, stderr := f.cmd(t, "a3", "--wake", "--any", "--timeout", "600000")
+	if code != 0 || msg != "" {
+		t.Fatalf("code=%d msg=%q stderr=%q out=%q", code, msg, stderr, out)
+	}
+	lines := wakeJSONLines(t, out)
+	if len(lines) != 2 || lines[0]["agent"] != "a1" || lines[0]["status"] != "not-armed" || lines[0]["state"] != "submit-failed" {
+		t.Fatalf("lines=%v, want a1 not-armed and the arming", lines)
+	}
+	if got := stringsOf(lines[1]["agents"]); !reflect.DeepEqual(got, []string{"a3", "a2"}) {
+		t.Errorf("agents=%v, want [a3 a2]", got)
+	}
+	if got := stringsOf(lines[1]["carried"]); !reflect.DeepEqual(got, []string{"a2"}) {
+		t.Errorf("carried=%v, want [a2]", got)
+	}
+	if runs := conn.runs(t); len(runs) != 1 {
+		t.Errorf("runs=%v, want one child", runs)
+	}
+}

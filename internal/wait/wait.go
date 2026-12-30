@@ -450,6 +450,10 @@ func retiredWorkerBlocked(sd, agent string) bool {
 }
 
 func TryAutoApprove(sd, agent string, ctx *core.Config, env platform.Env) bool {
+	return tryAutoApprove(sd, agent, ctx, env, sendWarning)
+}
+
+func tryAutoApprove(sd, agent string, ctx *core.Config, env platform.Env, warnLimit func(string)) bool {
 	svc := backend.New(env)
 	if core.CfgDefault(ctx, "auto_approve", env) != "on" {
 		return false
@@ -471,7 +475,7 @@ func TryAutoApprove(sd, agent string, ctx *core.Config, env platform.Env) bool {
 		}
 	}
 	if n >= max {
-		sendWarning(fmt.Sprintf("auto_approve: %s reached max_auto_approvals=%s; leaving it blocked", agent, maxRaw))
+		warnLimit(fmt.Sprintf("auto_approve: %s reached max_auto_approvals=%s; leaving it blocked", agent, maxRaw))
 		return false
 	}
 	line := strings.Split(core.RosterLine(sd, agent), "\t")
@@ -778,6 +782,9 @@ type probeScreen struct {
 	nativeWorking bool
 	claudeStream  claudeStreamProbe
 	approval      string
+	// The wait loop holds the warnings of a block until it announces it.
+	holdBlocked     bool
+	blockedWarnings []string
 }
 
 // waitStartupStop uses the quota viewport as a cheap first check. On
@@ -912,19 +919,19 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		capture(cursorScreen, cursorScreenOK)
 		if ev := cursorapproval.Evaluate(probeKind, st.State, cursorScreen, cursorScreenOK); ev.Verdict == startup.VerdictBlocked || ev.Reason == startup.ReasonScreenIncomplete {
 			if ev.Reason == "mcp-approval" {
-				sendWarning(fmt.Sprintf("agent '%s' requires approval of MCP servers; no input is sent — the operator must answer in the pane", agent))
+				warnBlocked(sample, fmt.Sprintf("agent '%s' requires approval of MCP servers; no input is sent — the operator must answer in the pane", agent))
 				return "blocked"
 			}
 			// An incomplete screen that is not the clipped trust dialog is
 			// a clipped or wrapped dialog the check cannot name.
 			if ev.Reason == startup.ReasonScreenIncomplete && !startup.PartialTrustDialog(cursorScreen) {
-				sendWarning(fmt.Sprintf("agent '%s' screen does not allow confirming there is no dialog; no input was sent — read the pane and answer it yourself", agent))
+				warnBlocked(sample, fmt.Sprintf("agent '%s' screen does not allow confirming there is no dialog; no input was sent — read the pane and answer it yourself", agent))
 				return "blocked"
 			}
 			if hint := ev.TrustHint(agent); hint != "" {
-				sendWarning(fmt.Sprintf("agent '%s' is on the cursor workspace trust dialog; no approval key is sent — read the pane; %s", agent, hint))
+				warnBlocked(sample, fmt.Sprintf("agent '%s' is on the cursor workspace trust dialog; no approval key is sent — read the pane; %s", agent, hint))
 			} else {
-				sendWarning(fmt.Sprintf("agent '%s' is on the cursor workspace trust dialog; no approval key is sent — read the pane and answer it yourself (herdr agent send-keys %s <keys>)", agent, agent))
+				warnBlocked(sample, fmt.Sprintf("agent '%s' is on the cursor workspace trust dialog; no approval key is sent — read the pane and answer it yourself (herdr agent send-keys %s <keys>)", agent, agent))
 			}
 			return "blocked"
 		}
@@ -962,7 +969,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 			if autoBlockDeferReading(sd, agent, probeKind, svc) {
 				return "working"
 			}
-			sendWarning(fmt.Sprintf("agent '%s' is waiting for approval of tool %s; no input is sent — answer it in the terminal", agent, tool))
+			warnBlocked(sample, fmt.Sprintf("agent '%s' is waiting for approval of tool %s; no input is sent — answer it in the terminal", agent, tool))
 			return "blocked"
 		}
 		blockedRecent, _ := readScreen(svc, agent, "recent-unwrapped", intPtr(40))
@@ -1007,11 +1014,11 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 				if autoBlockDeferForScreen(sd, agent, probeKind, visible) {
 					return "working"
 				}
-				sendWarning(fmt.Sprintf("auto_approve: the same dialog came back 3 times for '%s'; leaving it blocked", agent))
+				warnBlocked(sample, fmt.Sprintf("auto_approve: the same dialog came back 3 times for '%s'; leaving it blocked", agent))
 				clearQueued()
 				return "blocked"
 			}
-			if !TryAutoApprove(sd, agent, ctx, env) {
+			if !tryAutoApprove(sd, agent, ctx, env, func(message string) { warnBlocked(sample, message) }) {
 				if autoBlockDeferForScreen(sd, agent, probeKind, visible) {
 					return "working"
 				}
@@ -1634,7 +1641,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				settle(agent)
 				continue
 			}
-			sample := probeScreen{claudeStream: claudeStreams[agent]}
+			sample := probeScreen{claudeStream: claudeStreams[agent], holdBlocked: true}
 			state := probeAgent(sd, agent, report, ctx, svc, env, &sample)
 			if sample.claudeStream.size != 0 {
 				nextClaudeStreams[agent] = sample.claudeStream
@@ -1985,6 +1992,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 					pending = append(pending, agent)
 					break
 				}
+				sample.flushBlocked()
 				if blockedOK {
 					writeBlockedAnnounced(sd, agent, "blocked", blockedVisible)
 				}

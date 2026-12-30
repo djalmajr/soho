@@ -403,3 +403,46 @@ func TestBlockedAnnouncedArmingWarning(t *testing.T) {
 		t.Fatalf("countdown warning=%q, want silence", got)
 	}
 }
+
+// Another dialog takes the place of the one with the countdown: it is a block
+// of its own and is announced, also while the stored end is ahead.
+func TestBlockedAnnouncedCountdownGoneFromTheScreenIsAnnounced(t *testing.T) {
+	fixed := time.Unix(2_000_000_000, 0)
+	blockedAnnouncedSetNow(t, &fixed)
+	f := newQueuedProbeFixture(t, "blocked", "5", "Do you trust this folder?\n> 1. Yes\n  2. No\n", map[string]string{"blocked": "\n", "auto-block-until": strconv.FormatInt(fixed.Unix()+90, 10) + "\n"})
+	if got := f.probe(""); got != "blocked" {
+		t.Fatalf("probe=%q, want blocked", got)
+	}
+}
+
+// A shorter countdown in the same block brings the end forward.
+func TestBlockedAnnouncedCountdownShorterReadingBringsTheEndForward(t *testing.T) {
+	fixed := time.Unix(2_000_000_000, 0)
+	blockedAnnouncedSetNow(t, &fixed)
+	f := newQueuedProbeFixture(t, "blocked", "5", blockedAnnouncedScreen, map[string]string{"blocked": "\n", "auto-block-until": strconv.FormatInt(fixed.Unix()+900, 10) + "\n"})
+	if got := f.probe(""); got != "working" {
+		t.Fatalf("probe=%q, want working", got)
+	}
+	if got, want := blockedAnnouncedMarker(t, f, "auto-block-until"), strconv.FormatInt(fixed.Unix()+98+15, 10); got != want {
+		t.Fatalf("auto-block-until=%q, want %q", got, want)
+	}
+}
+
+// The wake child that stays with an announced block says nothing at each
+// probe; the wait that announces it says the warning once.
+func TestBlockedAnnouncedWarningsComeWithTheAnnouncement(t *testing.T) {
+	const limit = "reached max_auto_approvals"
+	f := newAnyFinalFixture(t, "blocked", "waiting for approval\n")
+	if err := os.WriteFile(filepath.Join(f.sd, "wait", "settled.approvals"), []byte("999\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	f.ctx.Entries["auto_approve"] = core.ConfigEntry{Value: "on"}
+	_, _, stderr := runAnyFinalWait(t, f, "settled", "working", "--any", "--observe", "--timeout", "2000")
+	if got := strings.Count(stderr, limit); got != 1 {
+		t.Fatalf("announcement: %d warnings in %q, want 1", got, stderr)
+	}
+	code, _, stderr := runAnyFinalWait(t, f, "settled", "working", "--any", "--observe", "--timeout", "300")
+	if code != 9 || strings.Contains(stderr, limit) {
+		t.Fatalf("announced block: code=%d stderr=%q, want 9 and no warning", code, stderr)
+	}
+}
