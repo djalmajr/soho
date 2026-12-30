@@ -4,6 +4,7 @@ import (
 	"context"
 	"crypto/sha256"
 	"encoding/hex"
+	"fmt"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -16,6 +17,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djalmajr/soho/internal/kinds"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/tasks"
 	"github.com/djalmajr/soho/internal/testutil/fakecli"
@@ -509,5 +511,75 @@ func TestDispatchTaskAbsentOutputUnchanged(t *testing.T) {
 	code2, out2, err2 := run(true)
 	if code1 != code2 || out1 != out2 || err1 != err2 {
 		t.Fatalf("without --task: no-database (%d, %q, %q) != with-database (%d, %q, %q)", code1, out1, err1, code2, out2, err2)
+	}
+}
+
+// The wait for a busy worker can be longer than a lease, so the task stays in
+// To do until the worker is idle. When another session takes it meanwhile, the
+// dispatch is refused and nothing is sent.
+func TestDispatchTaskTakenAfterTheWait(t *testing.T) {
+	for _, stolen := range []bool{false, true} {
+		t.Run(fmt.Sprintf("stolen=%v", stolen), func(t *testing.T) {
+			gate := filepath.Join(t.TempDir(), "gate")
+			record := func(state string) string {
+				return hcOpencodeGet(hcOpencodeRecord{address: "t7", nativeState: "live", state: state, reported: true, app: "opencode", profile: kinds.OpenCodePrimaryProfile})
+			}
+			f := newDispatchHcOpencodeFixture(t, append(guardProbeRules(), []fakecli.Rule{
+				{Argv: []string{"get", "t7", "--json"}, ArgvPrefix: true, Stdout: record("working")},
+				{Argv: []string{"get", "worker", "--json"}, Call: 1, Stdout: record("working")},
+				{Argv: []string{"get", "worker", "--json"}, Call: 2, WaitFile: gate, Stdout: record("idle")},
+				{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: record("idle")},
+				{Argv: []string{"send", "--if", "idle", "--json", "--", "worker"}, ArgvPrefix: true, Stdout: `{"turn":7,"started":true}`},
+				{Argv: []string{"read", "worker"}, ArgvPrefix: true},
+			}...))
+			f.env["SOHO_PROMPT_CHECK_SECONDS"] = "30"
+			f.env["FAKECLI_WAIT_FILE_TIMEOUT_MS"] = "10000"
+			id := createDispatchTask(t, f.env, f.root, "asked", "orch")
+			during := make(chan tasks.Task, 1)
+			go func() {
+				defer func() { _ = os.WriteFile(gate, []byte("ready"), 0o600) }()
+				for deadline := time.Now().Add(8 * time.Second); time.Now().Before(deadline); time.Sleep(5 * time.Millisecond) {
+					calls, err := fakecli.ReadCallsForConfig(filepath.Join(f.bin, "hc.json"))
+					reads := 0
+					for _, call := range calls {
+						if len(call.Argv) > 1 && call.Argv[0] == "get" && call.Argv[1] == "worker" {
+							reads++
+						}
+					}
+					if err != nil || reads < 2 {
+						continue
+					}
+					task, _ := tasks.Get(context.Background(), f.env, id)
+					during <- task
+					if stolen {
+						store, err := tasks.Open(context.Background(), f.env, "test")
+						if err != nil {
+							return
+						}
+						_, _ = store.Take(context.Background(), id, tasks.Holder{State: filepath.Join(f.root, "other"), Agent: tasks.Orchestrator}, time.Hour)
+						_ = store.Close()
+					}
+					return
+				}
+				during <- tasks.Task{}
+			}()
+			code, out, stderr := f.run(t, "worker", f.brief, "--no-wait", "--when-idle", "--task", strconv.FormatInt(id, 10))
+			if task := <-during; task.State != tasks.StateTodo {
+				t.Fatalf("task during the wait = %+v, want todo", task)
+			}
+			want, holder := 0, tasks.Holder{State: f.sd, Agent: "worker"}
+			if stolen {
+				want, holder = 17, tasks.Holder{State: filepath.Join(f.root, "other"), Agent: tasks.Orchestrator}
+			}
+			if code != want {
+				t.Fatalf("code=%d, want %d; out=%s stderr=%s", code, want, out, stderr)
+			}
+			if sends := len(hcSends(f.hcCalls(t))); (sends > 0) == stolen {
+				t.Fatalf("sends=%d with stolen=%v", sends, stolen)
+			}
+			if task := getDispatchTask(t, f.env, id); task.Holder != holder {
+				t.Fatalf("holder=%+v, want %+v", task.Holder, holder)
+			}
+		})
 	}
 }
