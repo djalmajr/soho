@@ -510,6 +510,35 @@ func TestHardVerifyAmendmentCarriesAMalformedLine(t *testing.T) {
 	}
 }
 
+// A report without hard lines that changes during the settle (a Verify:
+// line rewrites it) is not accepted as the text that was settled: accept
+// exits 9, nothing is recorded, and the worker stays. The next accept,
+// with the report still as the settle left it, accepts.
+func TestAcceptReportChangedDuringSettleExits9(t *testing.T) {
+	hardVerifyPOSIXOnly(t)
+	f := soh269AcceptFixture(t, "idle", true)
+	report := filepath.Join(f.state, "reports", "worker.md")
+	dir := t.TempDir()
+	script := filepath.Join(dir, "rewrite-report.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'changed during the settle\\n' > \"$1\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reopenDispatchWrite(t, filepath.Join(f.state, "reports", "worker.brief.md"),
+		"Worktree: "+dir+"\n\nVerify: "+script+" "+report+" → ok\n")
+	r := f.runCommand(t, "accept", "worker")
+	if r.code != 9 || !strings.Contains(r.stderr, "changed while it was accepted") || !strings.Contains(r.stderr, "run soho wait worker and accept again") {
+		t.Fatalf("accept exit=%d stdout=%q stderr=%q; want 9 naming the change and the retry", r.code, r.stdout, r.stderr)
+	}
+	if hardAccepted(f) || core.RosterLine(f.state, "worker") == "" || len(callsTo(r.calls, "pane", "close", "p-worker")) != 0 {
+		t.Fatalf("a changed accept wrote the record or closed the worker: %v", r.calls)
+	}
+	// The verify claim keeps the line from running again, so the report
+	// stays as the settle left it and this accept takes it.
+	if r = f.runCommand(t, "accept", "worker"); r.code != 0 || !hardAccepted(f) {
+		t.Fatalf("second accept exit=%d stdout=%q stderr=%q; want 0 with a record", r.code, r.stdout, r.stderr)
+	}
+}
+
 // Kept lines that are gone cannot be carried over, so the amendment is refused
 // and the task stays as it was.
 func TestHardVerifyAmendmentOfLostLinesIsRefused(t *testing.T) {

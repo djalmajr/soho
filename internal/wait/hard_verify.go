@@ -74,12 +74,15 @@ type hardVerifyRecord struct {
 }
 
 // hardVerifyOutcome is what one settle learned: the lines that did not pass,
-// out of Total, the evidence directory and the report's identity.
+// out of Total, the evidence directory and the report's identity. Gone says
+// the worker is no longer in the roster with this report as its present
+// task: the wait answers gone (exit 6) and prints no hard_failed.
 type hardVerifyOutcome struct {
 	Failed   []hardVerifyItem
 	Total    int
 	Log      string
 	Identity string
+	Gone     bool
 }
 
 // HardVerifyKey is the task pointer field that says the dispatch kept Hard
@@ -321,11 +324,18 @@ func checkHardVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *c
 		case unread != "":
 			out.Failed = plan.failAll(unread)
 		default:
-			out.Failed, out.Log = settleHardVerify(sd, agent, report, plan, reportID, identity, ctx, env)
+			out.Failed, out.Log, out.Gone = settleHardVerify(sd, agent, report, plan, reportID, identity, ctx, env)
 		}
 	}
 	if len(out.Failed) == 0 {
 		return out
+	}
+	// A failure of a report whose worker has left the roster (or whose present
+	// task is another report) answers gone, not 16. Release removes the roster
+	// row before the kept result and the kept lines, so what is missing after
+	// it never reads as a failed check.
+	if !hardVerifyPresentTask(sd, agent, report, env) {
+		return hardVerifyOutcome{Total: out.Total, Identity: identity, Gone: true}
 	}
 	items := make([]any, 0, len(out.Failed))
 	for _, item := range out.Failed {
@@ -362,16 +372,51 @@ func keptHardVerifyFailure(sd, agent, report, reportID string, plan hardVerifyPl
 	return failed, len(rec.Items), rec.Log
 }
 
+// hardVerifyPresentTask reports whether the worker is still in the roster
+// with report as its present task: the roster row, and the report as the
+// dispatched path (LastReport, or the task pointer's current), or as the
+// renamed version of that path the wait follows. A worker of the same name
+// with another present task is another task.
+func hardVerifyPresentTask(sd, agent, report string, env platform.Env) bool {
+	if core.RosterLine(sd, agent) == "" {
+		return false
+	}
+	dispatched := core.LastReport(sd, agent)
+	if dispatched == report {
+		return true
+	}
+	if pointer := taskreport.ReadTaskReportPointer(sd, agent); pointer != nil {
+		if current, ok := sidecarString(pointer, "current"); ok && current != "" {
+			if current == report {
+				return true
+			}
+			if current != dispatched {
+				return false
+			}
+		}
+	}
+	if dispatched == "" {
+		return false
+	}
+	resolved, _ := resolveRenamedReport(sd, agent, dispatched, env)
+	return resolved == report
+}
+
 // settleHardVerify answers from the kept result, or takes the report's lock
-// and runs the lines. It returns the lines that did not pass and the evidence
-// directory.
-func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, reportID, identity string, ctx *core.Config, env platform.Env) ([]hardVerifyItem, string) {
+// and runs the lines. It returns the lines that did not pass, the evidence
+// directory and whether the worker left the roster with this report as its
+// present task while the check was pending (gone: no line ran, no record
+// was written).
+func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, reportID, identity string, ctx *core.Config, env platform.Env) ([]hardVerifyItem, string, bool) {
 	file := hardVerifyFile(sd, agent, report)
 	if rec, found, err := readHardVerifyRecord(file); err == nil && found && rec.Identity == identity && rec.State == hardVerifyDone {
-		return hardVerifyFailures(plan, rec), rec.Log
+		if !hardVerifyPresentTask(sd, agent, report, env) {
+			return nil, "", true
+		}
+		return hardVerifyFailures(plan, rec), rec.Log, false
 	}
 	if core.Nowrite(env) {
-		return plan.failAll("SOHO_NOWRITE=1: the check cannot run"), ""
+		return plan.failAll("SOHO_NOWRITE=1: the check cannot run"), "", false
 	}
 	// The holder runs every line within its own bound; past the sum of them
 	// the loser stops waiting and fails closed. A line may wait for its
@@ -386,23 +431,29 @@ func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, reportID, i
 			break
 		}
 		if !errors.Is(err, core.ErrWorkerLifecycleBusy) {
-			return plan.failAll("the result cannot be kept: " + err.Error()), ""
+			return plan.failAll("the result cannot be kept: " + err.Error()), "", false
 		}
 		if !time.Now().Before(deadline) {
-			return plan.failAll("another wait still holds the check of this report"), ""
+			return plan.failAll("another wait still holds the check of this report"), "", false
 		}
 		time.Sleep(hardVerifyPoll)
 	}
 	defer unlock()
+	// The lock is held: a wait that lost it to an accept that closed the
+	// worker finds no present task here. Answer gone before any line
+	// starts, and write no record.
+	if !hardVerifyPresentTask(sd, agent, report, env) {
+		return nil, "", true
+	}
 	rec, found, err := readHardVerifyRecord(file)
 	if err != nil {
-		return plan.failAll("the kept result cannot be read: " + err.Error()), ""
+		return plan.failAll("the kept result cannot be read: " + err.Error()), "", false
 	}
 	// The lock is free, so a record of this report that still says running
 	// belongs to a wait that was killed: its lines run again.
 	died := found && rec.Identity == identity && rec.State == hardVerifyRunning
 	if found && rec.Identity == identity && !died {
-		return hardVerifyFailures(plan, rec), rec.Log
+		return hardVerifyFailures(plan, rec), rec.Log, false
 	}
 	attempt := 0
 	if died {
@@ -419,7 +470,7 @@ func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, reportID, i
 	child := verifyCorePath(ctx, env)
 	rec = hardVerifyRecord{Version: 1, Identity: identity, Report: reportID, Attempt: attempt, State: hardVerifyRunning}
 	if err := writeHardVerifyRecord(file, rec); err != nil {
-		return plan.failAll("the result cannot be kept: " + err.Error()), ""
+		return plan.failAll("the result cannot be kept: " + err.Error()), "", false
 	}
 	// A report that changed no file still runs the lines: their result decides.
 	if skip := verifyReportSkipReason(verifyReportText(sd, agent, report)); skip == verifySkipBlocked {
@@ -439,12 +490,19 @@ func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, reportID, i
 				_ = child.runner.RemoveFinishedChild(context.Background(), verifyChildName(agent, n), transport.Call{})
 			}
 		}
+		// The report is the identity the lines answered for: if it changed
+		// while they ran, this wait does not pass. The kept result stays
+		// under the old identity (the running record just written), so the
+		// next wait runs the lines for the new text.
+		if _, again, unread := hardVerifyIdentity(sd, agent, report, plan); unread != "" || again != identity {
+			return plan.failAll(hardVerifyChanged), rec.Log, false
+		}
 	}
 	rec.State = hardVerifyDone
 	if err := writeHardVerifyRecord(file, rec); err != nil {
-		return plan.failAll("the result cannot be kept: " + err.Error()), rec.Log
+		return plan.failAll("the result cannot be kept: " + err.Error()), rec.Log, false
 	}
-	return hardVerifyFailures(plan, rec), rec.Log
+	return hardVerifyFailures(plan, rec), rec.Log, false
 }
 
 // hardVerifyLockDeadline is how long a wait that lost the lock of the
@@ -489,20 +547,42 @@ func hardVerifyItemOf(entry any) hardVerifyItem {
 	return item
 }
 
-// hardVerifyIdentity ties a kept result to one report file, and to the lines
-// it answers: a path that is used again has another time or content.
-func hardVerifyIdentity(sd, agent, report string, plan hardVerifyPlan) (reportID, identity, reason string) {
+// reportFileIdentity hashes one report file alone: its path, size, mtime and
+// text, so a path reused for another report (or rewritten) has another
+// identity. A report that cannot be read has none.
+func reportFileIdentity(sd, agent, report string) (string, string) {
 	info, err := core.StatReport(sd, agent, report)
 	if err != nil {
-		return "", "", "the report cannot be read: " + err.Error()
+		return "", "the report cannot be read: " + err.Error()
 	}
 	text, err := core.ReadReportText(sd, agent, report)
 	if err != nil {
-		return "", "", "the report cannot be read: " + err.Error()
+		return "", "the report cannot be read: " + err.Error()
 	}
 	h := sha256.New()
 	_, _ = fmt.Fprintf(h, "%q %d %d %q", report, info.Size(), info.ModTime().UnixNano(), text)
-	reportID = hex.EncodeToString(h.Sum(nil))
+	return hex.EncodeToString(h.Sum(nil)), ""
+}
+
+// ReportIdentity is reportFileIdentity for callers outside this package
+// (`soho accept`): the identity of a report before a settle and right
+// before the acceptance record, so a report that changed in between is
+// never accepted as the text that was settled.
+func ReportIdentity(sd, agent, report string) (string, bool) {
+	id, reason := reportFileIdentity(sd, agent, report)
+	return id, reason == ""
+}
+
+// hardVerifyIdentity ties a kept result to one report file, and to the lines
+// it answers: a path that is used again has another time or content.
+func hardVerifyIdentity(sd, agent, report string, plan hardVerifyPlan) (reportID, identity, reason string) {
+	reportID, reason = reportFileIdentity(sd, agent, report)
+	if reason != "" {
+		return "", "", reason
+	}
+	h := sha256.New()
+	// The identity joins the report file's identity to the lines it answers.
+	_, _ = fmt.Fprintf(h, "%s", reportID)
 	for _, v := range plan.lines {
 		_, _ = fmt.Fprintf(h, " %+q", []string{strconv.Itoa(v.Line), v.Command, v.Expect, strconv.Itoa(v.ExitCode), v.Text})
 	}
@@ -568,6 +648,7 @@ func warnHardVerify(sd, agent string, out hardVerifyOutcome) {
 const (
 	hardVerifyMalformed = "malformed Hard verify line: "
 	hardVerifyLost      = "the Hard verify lines of the task cannot be read"
+	hardVerifyChanged   = "the report changed while the check ran"
 )
 
 // HardVerifyNext says what the orchestrator can do with the failures of one
@@ -581,10 +662,12 @@ func HardVerifyNext(agent string, failed [][2]string) string {
 }
 
 func hardVerifyNext(agent string, failed []hardVerifyItem) string {
-	var correction, hang, maybeLine, line, environment, lost bool
+	var correction, hang, maybeLine, line, environment, lost, changed bool
 	for _, item := range failed {
 		reason := item.Reason
 		switch {
+		case reason == hardVerifyChanged:
+			changed = true
 		case reason == hardVerifyLost:
 			lost = true
 		case reason == verifySkipBlocked:
@@ -621,6 +704,9 @@ func hardVerifyNext(agent string, failed []hardVerifyItem) string {
 	}
 	if lost {
 		parts = append(parts, "dispatch the brief again, not as an amendment")
+	}
+	if changed {
+		parts = append(parts, fmt.Sprintf("read the new report and run 'soho wait %s' again; no correction is asked from the worker", agent))
 	}
 	return strings.Join(append(parts, fmt.Sprintf("or close the worker without acceptance: soho release %s --close", agent)), "; ")
 }
