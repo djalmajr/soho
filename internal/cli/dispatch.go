@@ -471,6 +471,13 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		defer unlockLifecycle()
 	}
+	// The worker task follows the task pointer: on every way out, also an
+	// uncertain send or a refusal after it, the task begins when the pointer
+	// names the report of this dispatch. It is registered before the ceiling
+	// handler below, so it runs after that handler restored the pointer of a
+	// send that never went out, and while the lifecycle lock is still held.
+	beginWorkerTask := func() {}
+	defer func() { beginWorkerTask() }()
 	if noWait {
 		// GitHub #62 review F1: registered after the lifecycle-unlock defer
 		// so panic unwinding runs it first: an expiry that claimed task
@@ -1303,10 +1310,9 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	priorPointer := taskreport.ReadTaskReportPointer(sd, agent)
 	ceilingPrior = priorPointer
 	ceilingClaimed = true
-	// The worker task begins once the send can no longer be undone
-	// (see the defer below). Its inputs are settled now, before the
-	// pointer changes: PreviousComplete is the report-ready test
-	// soho status uses, applied to the previous pointer's report.
+	// The inputs of the worker task are settled now, before the pointer
+	// changes: PreviousComplete is the report-ready test soho status uses,
+	// applied to the report of the previous pointer.
 	previousReport := pointerCurrent(priorPointer)
 	if priorPointer == nil {
 		previousReport = oldReport
@@ -1323,26 +1329,14 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		Continue:         amend,
 		PreviousComplete: previousComplete,
 	}
-	workerTaskBegun, workerTaskSent, workerTaskUndone := false, false, false
-	beginWorkerTask := func() {
-		if workerTaskBegun {
+	workerTaskBegun := false
+	beginWorkerTask = func() {
+		if workerTaskBegun || pointerCurrent(taskreport.ReadTaskReportPointer(sd, agent)) != report {
 			return
 		}
 		workerTaskBegun = true
 		worktask.Begin(env, workerTaskRequest, version, workerTaskFriction)
 	}
-	// Early returns after an accepted send keep the pointer, so the
-	// task begins even when arrival is not proved or the command ends
-	// by a refusal after the send; a send that was undone
-	// (workerTaskUndone) leaves the database as it was. A panic
-	// needs no special case: the defer runs while it unwinds.
-	// The explicit call before the wait below covers the path that
-	// waits.
-	defer func() {
-		if workerTaskSent && !workerTaskUndone {
-			beginWorkerTask()
-		}
-	}()
 	taskReport := taskReportAfterDispatch(sd, report, amend, priorPointer)
 	taskReport = filepath.Join(reportDir, filepath.Base(taskReport))
 	authorContext := dispatchAuthorContext{stateDir: sd, env: env, cwd: cwd}
@@ -2062,7 +2056,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		return writeDispatchError(agent, role, kind, composed, report, taskReport, sd, promptRep.Err.Message, 4, warning, writer)
 	}
 	ceilingSubmitted = true
-	workerTaskSent = true
 	providerStopResult := func(d *provider.Detection) int {
 		finishAgyDelivery()
 		recordDispatchTask(sd, agent, role, brief, amend, env)
@@ -2136,7 +2129,6 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// startup observation. This branch never sends a key or resends.
 		started, sendTurn, sendTurnOK := hcSendResult(promptRep.Value)
 		if amend && !started {
-			workerTaskUndone = true
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 			markSubmitFailed()
 			return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "hc did not confirm a started turn; inspect the worker before retrying", writer, before.Seq)
@@ -2476,6 +2468,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	} else {
 		finishAgyDelivery()
 	}
+	// Before the wait for the report, which can take hours.
 	beginWorkerTask()
 	recordDispatchTask(sd, agent, role, brief, amend, env)
 	gittree.Preserve(sidecar, gitFields)

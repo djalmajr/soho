@@ -215,7 +215,9 @@ func CmdStatus(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		}
 		// An agent the resolution found alive renews its worker
 		// task; gone, unavailable, unknown and outside-lane
-		// resolutions renew nothing.
+		// resolutions renew nothing. A finished report renews it too,
+		// also with the worker closed: the work is done and waits for
+		// accept, so the task must not go back to todo.
 		if !res.outsideLane && res.state != "" && res.state != "gone" && res.state != "unavailable" && res.state != "not-in-roster" && res.state != "unknown-agent" && res.state != "unknown" {
 			worktask.Heartbeat(env, tasks.Holder{State: sd, Agent: agent}, workerTaskFriction)
 		}

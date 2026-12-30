@@ -1613,7 +1613,8 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 			state := probeAgent(sd, agent, report, ctx, svc, env, &sample)
 			// A probe that found the agent alive renews its worker
 			// task, at most one check for each agent in five
-			// minutes; gone and unavailable probes renew nothing.
+			// minutes; gone and unavailable probes renew nothing. As in
+			// status, a finished report keeps the task until accept.
 			if probeTag := strings.SplitN(state, "\t", 2)[0]; probeTag != "gone" && probeTag != "unavailable" && platform.Now().Sub(workerTaskHeartbeatAt[agent]) >= 5*time.Minute {
 				workerTaskHeartbeatAt[agent] = platform.Now()
 				worktask.Heartbeat(env, tasks.Holder{State: sd, Agent: agent}, workerTaskFriction)

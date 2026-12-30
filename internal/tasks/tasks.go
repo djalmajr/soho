@@ -297,6 +297,10 @@ func (s *Store) Begin(ctx context.Context, req BeginRequest, lease time.Duration
 	if req.Key == "" {
 		return Claim{}, fmt.Errorf("%w: key is empty: begin the task with a key", ErrInvalid)
 	}
+	if len(req.New.Needs) > 0 {
+		// A task that waits for others cannot be held at once.
+		return Claim{}, fmt.Errorf("%w: a task that begins has no needs: create it with its needs and take it later", ErrInvalid)
+	}
 	project, title, err := checkProjectTitle(req.New.Project, req.New.Title)
 	if err != nil {
 		return Claim{}, err

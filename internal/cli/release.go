@@ -40,6 +40,9 @@ func cmdRelease(argv []string, ctx *core.Config, env platform.Env, cwd string) i
 type releaseTarget struct {
 	stateDir string
 	row      string
+	// redispatch says that the same brief goes out again to the new worker:
+	// the task goes on, also when the old worker had finished a report.
+	redispatch bool
 }
 
 // piCloseBounds returns the single short deadline and poll interval for the
@@ -533,7 +536,7 @@ func cmdReleaseWithExpectedRow(argv []string, ctx *core.Config, env platform.Env
 	// The report of the open task is read before the pointer is
 	// retired, by the same report-ready test soho status uses.
 	releaseComplete := false
-	if followed := core.FollowReportPointer(sd, agent, report); followed != "" {
+	if followed := core.FollowReportPointer(sd, agent, report); followed != "" && !expected.redispatch {
 		releaseComplete = waitpkg.ReportReady(sd, agent, followed)
 	}
 	if err := taskreport.RetireTaskReportPointer(sd, agent); err != nil {

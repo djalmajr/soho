@@ -285,3 +285,20 @@ func TestEndNothingHeldIsNoOp(t *testing.T) {
 		t.Fatalf("End with nothing held: %v", err)
 	}
 }
+
+// A task that waits for others cannot be held at once, so Begin refuses needs
+// instead of dropping them.
+func TestBeginRefusesNeeds(t *testing.T) {
+	now := baseTime
+	env := testEnv(t)
+	s := openStore(t, env, &now)
+	need := mustCreate(t, s, New{Project: abs("/p"), Title: "need"})
+	req := beginReq(holder("/s", "a"), "slice:dependent")
+	req.New.Needs = []int64{need}
+	if _, err := s.Begin(context.Background(), req, time.Hour); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Begin with needs = %v, want ErrInvalid", err)
+	}
+	if list, err := List(context.Background(), env, ""); err != nil || len(list) != 1 {
+		t.Fatalf("tasks = %+v, %v; want only the need", list, err)
+	}
+}

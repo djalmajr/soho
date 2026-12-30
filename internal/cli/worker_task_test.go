@@ -403,3 +403,49 @@ func TestWorkerTaskLockedDatabaseDispatchUnchanged(t *testing.T) {
 		t.Fatalf("friction log = %q, want exactly one worktask line", raw)
 	}
 }
+
+// A send that reaches the ceiling is uncertain: the pointer stays, so the
+// task begins.
+func TestWorkerTaskUncertainSendBegins(t *testing.T) {
+	f, _, _, _ := newHcAmendCeilingFixture(t, []fakecli.Rule{
+		{Argv: []string{"get", "worker", "--json"}, ArgvPrefix: true, Stdout: hcWorkerGet(7, "idle")},
+		{Argv: []string{"send"}, ArgvPrefix: true, Delay: 1300, Code: 1, Stderr: "send did not finish\n"},
+	})
+	code, out, stderr := f.run(t, "worker", f.brief, "--amend", "--no-wait")
+	if code != 15 {
+		t.Fatalf("dispatch code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if list := workerTaskList(t, f.env); len(list) != 1 || list[0].State != tasks.StateWorking || list[0].Holder.Agent != "worker" {
+		t.Fatalf("tasks after an uncertain send = %+v, want one held by the worker", list)
+	}
+}
+
+// reopen --redispatch sends the same brief again: the task goes on, with and
+// without a finished report of the old worker.
+func TestWorkerTaskReopenRedispatchKeepsTask(t *testing.T) {
+	f := newReopenHcFixture(t)
+	composed := filepath.Join(f.sd, "briefs", "worker-20261119T210000.md")
+	raw := "# Role: implementer\n\n# Brief\n\n# Goal\n\nRedispatch this brief.\nSlice: my-slice\n\n# Report contract\n\nwrite it\n"
+	if err := os.WriteFile(composed, []byte(raw), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	store, err := tasks.Open(context.Background(), f.env, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	claim, err := store.Begin(context.Background(), tasks.BeginRequest{
+		Holder: tasks.Holder{State: f.sd, Agent: "worker"},
+		New:    tasks.New{Project: f.root, Title: "work", CreatedBy: "orch"},
+		Key:    "slice:my-slice",
+	}, 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+	if code, out, stderr := f.run(t, "reopen", "worker", "--kind", "claude", "--redispatch"); code != 0 {
+		t.Fatalf("reopen code=%d out=%q stderr=%q", code, out, stderr)
+	}
+	if list := workerTaskList(t, f.env); len(list) != 1 || list[0].ID != claim.Task || list[0].State != tasks.StateWorking {
+		t.Fatalf("tasks after the redispatch = %+v, want only task %d, working", list, claim.Task)
+	}
+}
