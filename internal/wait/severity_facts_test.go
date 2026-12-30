@@ -89,8 +89,9 @@ func TestSeverityFactsFieldAndWarning(t *testing.T) {
 	t.Run("a P2 finding without the line is missing, a P3 one is not", func(t *testing.T) {
 		body := "- [F1] [origin: impl] [class: missing-bound] P2 — a process left alive\n" +
 			"- [F2] [origin: impl] [class: doc-drift] P3 — a wrong result\n" +
-			"  Facts: reach=test-only; impact=wrong-result; baseline=new\n"
-		f := severityFactsFixture(t, severityFactsReport("findings: 2 (P0 0, P1 0, P2 1, P3 1) | verdict: fail", body), "")
+			"  Facts: reach=test-only; impact=wrong-result; baseline=new\n" +
+			"- [F3] [origin: impl] [class: doc-drift] P3 — a note without facts\n"
+		f := severityFactsFixture(t, severityFactsReport("findings: 3 (P0 0, P1 0, P2 1, P3 2) | verdict: fail", body), "")
 		out, errText, rc := f.run(t)
 		if rc != 0 || !strings.Contains(out, `"missing":[1]`) || strings.Contains(out, `"missing":[1,2]`) {
 			t.Fatalf("rc=%d out=%q", rc, out)
