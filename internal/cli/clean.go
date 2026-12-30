@@ -12,8 +12,10 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/taskreport"
+	"github.com/djalmajr/soho/internal/tasks"
 	"github.com/djalmajr/soho/internal/text"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
+	"github.com/djalmajr/soho/internal/worktask"
 )
 
 var cleanDaysPattern = regexp.MustCompile(`^[0-9]+$`)
@@ -82,6 +84,12 @@ func cmdClean(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 			if nameInUse {
 				return "", 0
 			}
+			// The report of the open task is read before the pointer is
+			// retired, by the same report-ready test soho status uses.
+			cleanComplete := false
+			if followed := core.FollowReportPointer(sd, name, core.LastReport(sd, name)); followed != "" {
+				cleanComplete = waitpkg.ReportReady(sd, name, followed)
+			}
 			if err := taskreport.RetireTaskReportPointer(sd, name); err != nil {
 				// Without the marker, the missing-roster fallback cannot bind
 				// a stale report if the pointer write itself fails.
@@ -89,6 +97,7 @@ func cmdClean(argv []string, ctx *core.Config, env platform.Env, cwd string) {
 				_ = os.Remove(core.LastReportPath(sd, name))
 				return "clean: could not retire task pointer: " + text.SanitizeCause(err.Error()), 4
 			}
+			worktask.End(env, tasks.Holder{State: sd, Agent: name}, cleanComplete, worktask.NewFriction(worktask.FrictionPath(sd), "clean"))
 			return "", 0
 		})
 		if removeErr != nil {

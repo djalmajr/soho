@@ -24,7 +24,9 @@ import (
 	"github.com/djalmajr/soho/internal/provider"
 	"github.com/djalmajr/soho/internal/sessionref"
 	"github.com/djalmajr/soho/internal/taskreport"
+	"github.com/djalmajr/soho/internal/tasks"
 	"github.com/djalmajr/soho/internal/transport"
+	"github.com/djalmajr/soho/internal/worktask"
 )
 
 // probeNotInRoster runs the D11 agent get for an agent outside the roster
@@ -156,6 +158,7 @@ func CmdStatus(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	// caller's session on first need (core.WorkspaceID), never per agent.
 	session := func() string { return core.WorkspaceID(ctx, env, cwd) }
 	workspaceEnv := derivedWorkspaceEnv(ctx, env, cwd)
+	workerTaskFriction := worktask.NewFriction(worktask.FrictionPath(sd), "status")
 	rc := 0
 	for _, agent := range argv {
 		var res agentStatusResult
@@ -209,6 +212,12 @@ func CmdStatus(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		}
 		if res.line != "" {
 			fmt.Fprint(platform.Stdout, res.line)
+		}
+		// An agent the resolution found alive renews its worker
+		// task; gone, unavailable, unknown and outside-lane
+		// resolutions renew nothing.
+		if !res.outsideLane && res.state != "" && res.state != "gone" && res.state != "unavailable" && res.state != "not-in-roster" && res.state != "unknown-agent" && res.state != "unknown" {
+			worktask.Heartbeat(env, tasks.Holder{State: sd, Agent: agent}, workerTaskFriction)
 		}
 		if res.restartValid {
 			restartStates[agent] = res.restart
@@ -901,6 +910,13 @@ func observeReportInspect(req agentStatusRequest, agent, report string) (string,
 // reportNonEmptyFor reports a nonempty observed report: the ordinary stat
 // on the command path, the confined metadata observation on the
 // inspection path (size only, never the report bytes).
+// ReportReady is the report-ready test soho status uses: the
+// current report of agent is a nonempty regular file. Dispatch,
+// release, clean and spawn ask it before they retire a pointer.
+func ReportReady(sd, agent, report string) bool {
+	return reportNonEmpty(sd, agent, report)
+}
+
 func reportNonEmptyFor(req agentStatusRequest, agent, report string) bool {
 	if report == "" {
 		return false

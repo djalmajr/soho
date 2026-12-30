@@ -13,7 +13,9 @@ import (
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/tasks"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
+	"github.com/djalmajr/soho/internal/worktask"
 )
 
 // cmdReleaseOrAccept routes the release case: accept is release's
@@ -91,6 +93,7 @@ func cmdAccept(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if err := writeAcceptanceRecord(sd, agent, report, keep, keepSet); err != nil {
 		core.DieFriction("accept: cannot write acceptance record: "+err.Error(), 4, frictionLogPath, "accept")
 	}
+	worktask.End(env, tasks.Holder{State: sd, Agent: agent}, true, worktask.NewFriction(worktask.FrictionPath(sd), "accept"))
 	if keepSet {
 		_, _ = fmt.Fprintf(platform.Stdout, "kept %s: %s\n", agent, keep)
 		return 0

@@ -22,6 +22,8 @@ type mTask struct {
 	id           int64
 	project      string
 	title        string
+	key          string
+	createdBy    string
 	state        State
 	outcome      Outcome
 	createdNs    int64
@@ -45,8 +47,8 @@ func newModel(now time.Time) *model {
 
 func (m *model) view(t *mTask) Task {
 	out := Task{
-		ID: t.id, Project: t.project, Title: t.title, State: t.state,
-		Outcome: t.outcome, CreatedNs: t.createdNs, UpdatedNs: t.updatedNs,
+		ID: t.id, Project: t.project, Title: t.title, Key: t.key, State: t.state,
+		Outcome: t.outcome, CreatedBy: t.createdBy, CreatedNs: t.createdNs, UpdatedNs: t.updatedNs,
 		Claim: t.claim, Holder: t.holder, TakenNs: t.takenNs, LeaseUntilNs: t.leaseUntilNs,
 	}
 	if t.state == StateWorking && m.now >= t.leaseUntilNs {
@@ -207,6 +209,153 @@ func (m *model) cancel(id int64) error {
 	return nil
 }
 
+func (m *model) endHeld(holder Holder, complete bool, exceptID int64) {
+	for _, t := range m.tasks {
+		if t.state != StateWorking || t.holder != holder || t.id == exceptID {
+			continue
+		}
+		if complete {
+			t.state = StateDone
+			t.outcome = Finished
+		} else {
+			t.state = StateTodo
+		}
+		t.holder = Holder{}
+		t.takenNs, t.leaseUntilNs = 0, 0
+		t.updatedNs = m.now
+	}
+}
+
+// modelTake mirrors takeClaim: it is used by Begin and Heartbeat
+// after the caller has settled which task to take.
+func (m *model) modelTake(t *mTask, holder Holder, lease time.Duration, allowSame bool) (Claim, error) {
+	if t.state == StateDone {
+		return Claim{}, ErrClosed
+	}
+	same := t.state == StateWorking && t.holder == holder
+	if t.state == StateWorking && m.now < t.leaseUntilNs && !(allowSame && same) {
+		return Claim{}, ErrHeld
+	}
+	for _, need := range t.needs {
+		nt := m.tasks[need]
+		if nt == nil || nt.state != StateDone || nt.outcome != Finished {
+			return Claim{}, ErrWaiting
+		}
+	}
+	taken := m.now
+	for _, other := range m.tasks {
+		if other.holder == holder && other.takenNs >= taken {
+			taken = other.takenNs + 1
+		}
+	}
+	t.state = StateWorking
+	t.holder = holder
+	t.takenNs = taken
+	t.leaseUntilNs = m.now + lease.Nanoseconds()
+	t.claim++
+	t.updatedNs = m.now
+	return Claim{Task: t.id, Number: t.claim}, nil
+}
+
+func (m *model) begin(req BeginRequest, lease time.Duration) (Claim, error) {
+	if lease <= 0 || req.Holder.State == "" || req.Holder.Agent == "" || req.Key == "" || req.New.Project == "" || req.New.Title == "" {
+		return Claim{}, ErrInvalid
+	}
+	var held []*mTask
+	for _, t := range m.tasks {
+		if t.state == StateWorking && t.holder == req.Holder {
+			held = append(held, t)
+		}
+	}
+	sortHeldDesc(held)
+	if req.Continue && len(held) > 0 {
+		cont := held[0]
+		m.endHeld(req.Holder, req.PreviousComplete, cont.id)
+		if m.now < cont.leaseUntilNs {
+			if until := m.now + lease.Nanoseconds(); until > cont.leaseUntilNs {
+				cont.leaseUntilNs = until
+			}
+			cont.updatedNs = m.now
+			return Claim{Task: cont.id, Number: cont.claim}, nil
+		}
+		return m.modelTake(cont, req.Holder, lease, false)
+	}
+	var cand *mTask
+	for _, t := range m.tasks {
+		if t.state == StateDone || t.project != req.New.Project || t.key != req.Key || t.key == "" {
+			continue
+		}
+		if t.state != StateTodo && m.now < t.leaseUntilNs && t.holder != req.Holder {
+			continue
+		}
+		if cand == nil || t.id > cand.id {
+			cand = t
+		}
+	}
+	if cand == nil {
+		cand = &mTask{id: m.next, project: req.New.Project, title: req.New.Title, key: req.Key, createdBy: req.New.CreatedBy, state: StateTodo, createdNs: m.now, updatedNs: m.now}
+		m.tasks[cand.id] = cand
+		m.next++
+	}
+	m.endHeld(req.Holder, req.PreviousComplete, cand.id)
+	return m.modelTake(cand, req.Holder, lease, true)
+}
+
+func (m *model) heartbeat(holder Holder, lease time.Duration) error {
+	if lease <= 0 || holder.State == "" || holder.Agent == "" {
+		return ErrInvalid
+	}
+	var held []*mTask
+	for _, t := range m.tasks {
+		if t.state == StateWorking && t.holder == holder {
+			held = append(held, t)
+		}
+	}
+	sortHeldDesc(held)
+	// An expired task with an unfinished need fails the whole
+	// heartbeat: the store rolls its transaction back.
+	for _, t := range held {
+		if m.now < t.leaseUntilNs {
+			continue
+		}
+		for _, need := range t.needs {
+			nt := m.tasks[need]
+			if nt == nil || nt.state != StateDone || nt.outcome != Finished {
+				return ErrWaiting
+			}
+		}
+	}
+	for _, t := range held {
+		if m.now < t.leaseUntilNs {
+			if until := m.now + lease.Nanoseconds(); until > t.leaseUntilNs {
+				t.leaseUntilNs = until
+			}
+			t.updatedNs = m.now
+			continue
+		}
+		if _, err := m.modelTake(t, holder, lease, false); err != nil {
+			return err
+		}
+	}
+	return nil
+}
+
+func (m *model) end(holder Holder, complete bool) error {
+	if holder.State == "" || holder.Agent == "" {
+		return ErrInvalid
+	}
+	m.endHeld(holder, complete, 0)
+	return nil
+}
+
+func sortHeldDesc(held []*mTask) {
+	for i := 1; i < len(held); i++ {
+		for j := i; j > 0 && (held[j].takenNs > held[j-1].takenNs || held[j].takenNs == held[j-1].takenNs && held[j].id > held[j-1].id); j-- {
+			held[j], held[j-1] = held[j-1], held[j]
+		}
+	}
+}
+
 // propEnv and propOpenStore mirror testEnv and openStore for a
 // rapid.T, which has no TempDir or Helper.
 func propEnv(rt *rapid.T) platform.Env {
@@ -247,7 +396,7 @@ func TestPropertyAgainstModel(t *testing.T) {
 		}
 	}
 	defer func() {
-		for _, name := range []string{"create", "take", "renew", "finish", "give back", "cancel"} {
+		for _, name := range []string{"create", "take", "renew", "finish", "give back", "cancel", "begin", "heartbeat", "end"} {
 			if !t.Failed() && succeeded[name] == 0 {
 				t.Errorf("%s never succeeded in the whole run: %v", name, succeeded)
 			}
@@ -277,7 +426,7 @@ func TestPropertyAgainstModel(t *testing.T) {
 		}
 		steps := rapid.IntRange(10, 20).Draw(rt, "steps")
 		for step := 0; step < steps; step++ {
-			kind := rapid.SampledFrom([]int{1, 2, 3, 4, 1, 6, 0, 1, 5, 2}).Draw(rt, "kind")
+			kind := rapid.SampledFrom([]int{1, 2, 3, 4, 1, 6, 0, 1, 5, 2, 7, 7, 8, 9, 7, 8}).Draw(rt, "kind")
 			switch kind {
 			case 0: // create
 				project := rapid.SampledFrom([]string{abs("/a"), abs("/a"), abs("/b"), abs("/b"), ""}).Draw(rt, "project")
@@ -337,6 +486,48 @@ func TestPropertyAgainstModel(t *testing.T) {
 				d := time.Duration(rapid.IntRange(0, 12).Draw(rt, "advance")) * time.Minute
 				now = now.Add(d)
 				m.now += d.Nanoseconds()
+			case 7: // begin
+				holder := Holder{
+					State: rapid.SampledFrom([]string{"/s1", "/s1", "/s2", "/s2"}).Draw(rt, "bhstate"),
+					Agent: rapid.SampledFrom([]string{"a", "a", "b", "b"}).Draw(rt, "bhagent"),
+				}
+				req := BeginRequest{
+					Holder: holder,
+					New: New{
+						Project:   rapid.SampledFrom([]string{abs("/a"), abs("/a"), abs("/b")}).Draw(rt, "bproject"),
+						Title:     rapid.SampledFrom([]string{"one", "two"}).Draw(rt, "btitle"),
+						CreatedBy: "prop",
+					},
+					Key:              rapid.SampledFrom([]string{"slice:x", "slice:x", "slice:y", "brief:h:a", ""}).Draw(rt, "bkey"),
+					Continue:         rapid.SampledFrom([]bool{true, false, false}).Draw(rt, "bcontinue"),
+					PreviousComplete: rapid.SampledFrom([]bool{true, false}).Draw(rt, "bprevious"),
+				}
+				lease := rapid.SampledFrom([]time.Duration{10 * time.Minute, time.Minute, 0}).Draw(rt, "blease")
+				want, wantErr := m.begin(req, lease)
+				got, err := s.Begin(context.Background(), req, lease)
+				checkErr(rt, err, wantErr)
+				if wantErr == nil && got != want {
+					rt.Fatalf("step %d: Begin = %v, want %v", step, got, want)
+				}
+				count("begin", wantErr)
+			case 8: // heartbeat
+				holder := Holder{
+					State: rapid.SampledFrom([]string{"/s1", "/s1", "/s2", "/s2"}).Draw(rt, "hbstate"),
+					Agent: rapid.SampledFrom([]string{"a", "a", "b", "b"}).Draw(rt, "hbagent"),
+				}
+				lease := rapid.SampledFrom([]time.Duration{10 * time.Minute, time.Minute, 0}).Draw(rt, "hbleases")
+				wantErr := m.heartbeat(holder, lease)
+				checkErr(rt, s.Heartbeat(context.Background(), holder, lease), wantErr)
+				count("heartbeat", wantErr)
+			case 9: // end
+				holder := Holder{
+					State: rapid.SampledFrom([]string{"/s1", "/s1", "/s2", "/s2"}).Draw(rt, "estate"),
+					Agent: rapid.SampledFrom([]string{"a", "a", "b", "b"}).Draw(rt, "eagent"),
+				}
+				complete := rapid.SampledFrom([]bool{true, false}).Draw(rt, "ecomplete")
+				wantErr := m.end(holder, complete)
+				checkErr(rt, s.End(context.Background(), holder, complete), wantErr)
+				count("end", wantErr)
 			}
 			if step%5 == 4 || step == steps-1 {
 				verifyAll(rt, env, m)

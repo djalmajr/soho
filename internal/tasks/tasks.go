@@ -85,6 +85,7 @@ type Task struct {
 	ID           int64
 	Project      string
 	Title        string
+	Key          string
 	State        State
 	Outcome      Outcome
 	CreatedBy    string
@@ -125,20 +126,30 @@ func (s *Store) Close() error {
 	return s.db.Close()
 }
 
+// checkProjectTitle is the one project and title rule of Create
+// and Begin: an absolute project and a title that survives
+// cleaning. It returns the cleaned project and title.
+func checkProjectTitle(project, title string) (string, string, error) {
+	if project == "" || !filepath.IsAbs(project) {
+		return "", "", fmt.Errorf("%w: project is empty or not an absolute path: use an absolute project", ErrInvalid)
+	}
+	cleaned := cleanTitle(title)
+	if cleaned == "" {
+		return "", "", fmt.Errorf("%w: title is empty: give the task a title", ErrInvalid)
+	}
+	return filepath.Clean(project), cleaned, nil
+}
+
 // Create adds a task and returns its number. Needs are checked inside
 // the same transaction: a missing need creates nothing.
 func (s *Store) Create(ctx context.Context, n New) (int64, error) {
-	if n.Project == "" || !filepath.IsAbs(n.Project) {
-		return 0, fmt.Errorf("%w: project is empty or not an absolute path: create the task in an absolute project", ErrInvalid)
+	project, title, err := checkProjectTitle(n.Project, n.Title)
+	if err != nil {
+		return 0, err
 	}
-	title := cleanTitle(n.Title)
-	if title == "" {
-		return 0, fmt.Errorf("%w: title is empty: give the task a title", ErrInvalid)
-	}
-	project := filepath.Clean(n.Project)
 	needs := dedup(n.Needs)
 	var id int64
-	err := s.db.Tx(ctx, func(tx *sql.Tx) error {
+	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
 		now := s.now().UnixNano()
 		for _, need := range needs {
 			var found int
@@ -191,47 +202,282 @@ func (s *Store) Take(ctx context.Context, id int64, holder Holder, lease time.Du
 		if !found {
 			return fmt.Errorf("%w: task %d: no such task: create the task first", ErrUnknown, id)
 		}
-		if row.State == StateDone {
-			return fmt.Errorf("%w: task %d: the task is done: create a new task instead", ErrClosed, id)
-		}
-		if row.State == StateWorking && now.UnixNano() < row.LeaseUntilNs {
-			return fmt.Errorf("%w: task %d: the claim is still alive: wait for the lease to end", ErrHeld, id)
-		}
-		waiting, err := unfinishedNeeds(ctx, tx, id)
-		if err != nil {
-			return err
-		}
-		if len(waiting) > 0 {
-			return fmt.Errorf("%w: task %d: a need is not finished: wait for its needs to finish", ErrWaiting, id)
-		}
-		// Current gives the task taken last. Two takes of one holder can
-		// read the same time on a coarse clock, or an earlier one after the
-		// clock went back: the later take always gets the later time.
-		taken := now.UnixNano()
-		var last int64
-		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(taken_ns), 0) FROM tasks WHERE holder_state = ? AND holder_agent = ?", holder.State, holder.Agent).Scan(&last); err != nil {
-			return err
-		}
-		if taken <= last {
-			taken = last + 1
-		}
-		claim = Claim{Task: id, Number: row.Claim + 1}
-		res, err := tx.ExecContext(ctx,
-			`UPDATE tasks SET state = 'working', holder_state = ?, holder_agent = ?, taken_ns = ?, lease_until_ns = ?, updated_ns = ?, claim = claim + 1
-			 WHERE id = ? AND claim = ? AND (state = 'todo' OR (state = 'working' AND lease_until_ns <= ?))`,
-			holder.State, holder.Agent, taken, now.Add(lease).UnixNano(), now.UnixNano(), id, row.Claim, now.UnixNano())
-		if err != nil {
-			return err
-		}
-		if n, err := res.RowsAffected(); err != nil || n != 1 {
-			return fmt.Errorf("%w: task %d: the claim is still alive: wait for the lease to end", ErrHeld, id)
-		}
-		return nil
+		claim, err = takeClaim(ctx, tx, row, holder, lease, now, false)
+		return err
 	})
 	if err != nil {
 		return Claim{}, err
 	}
 	return claim, nil
+}
+
+// takeClaim is the check and UPDATE of Take, shared by Begin and
+// Heartbeat: a done task is closed, a living claim is held (unless the
+// holder taking it is the same one), unfinished needs wait, the taken
+// time stays strictly later than the holder's last take, and the claim
+// number grows by one. allowSameHolder lets a task the same holder
+// already holds be taken again: Begin's free rule counts it as free.
+func takeClaim(ctx context.Context, tx *sql.Tx, row storedRow, holder Holder, lease time.Duration, now time.Time, allowSameHolder bool) (Claim, error) {
+	if row.State == StateDone {
+		return Claim{}, fmt.Errorf("%w: task %d: the task is done: create a new task instead", ErrClosed, row.ID)
+	}
+	sameHolder := row.State == StateWorking && row.HolderState == holder.State && row.HolderAgent == holder.Agent
+	if row.State == StateWorking && now.UnixNano() < row.LeaseUntilNs && !(allowSameHolder && sameHolder) {
+		return Claim{}, fmt.Errorf("%w: task %d: the claim is still alive: wait for the lease to end", ErrHeld, row.ID)
+	}
+	waiting, err := unfinishedNeeds(ctx, tx, row.ID)
+	if err != nil {
+		return Claim{}, err
+	}
+	if len(waiting) > 0 {
+		return Claim{}, fmt.Errorf("%w: task %d: a need is not finished: wait for its needs to finish", ErrWaiting, row.ID)
+	}
+	// Current gives the task taken last. Two takes of one holder can
+	// read the same time on a coarse clock, or an earlier one after the
+	// clock went back: the later take always gets the later time.
+	taken := now.UnixNano()
+	var last int64
+	if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(taken_ns), 0) FROM tasks WHERE holder_state = ? AND holder_agent = ?", holder.State, holder.Agent).Scan(&last); err != nil {
+		return Claim{}, err
+	}
+	if taken <= last {
+		taken = last + 1
+	}
+	claim := Claim{Task: row.ID, Number: row.Claim + 1}
+	update := `UPDATE tasks SET state = 'working', holder_state = ?, holder_agent = ?, taken_ns = ?, lease_until_ns = ?, updated_ns = ?, claim = claim + 1
+		 WHERE id = ? AND claim = ? AND ((state = 'todo' OR (state = 'working' AND lease_until_ns <= ?))`
+	args := []any{holder.State, holder.Agent, taken, now.Add(lease).UnixNano(), now.UnixNano(), row.ID, row.Claim, now.UnixNano()}
+	if allowSameHolder {
+		// The same-holder alternative stays inside the outer
+		// parentheses: AND binds before OR, so an unparenthesized
+		// OR would reach every working task of the holder,
+		// whatever its number.
+		update += " OR (state = 'working' AND holder_state = ? AND holder_agent = ?))"
+		args = append(args, holder.State, holder.Agent)
+	} else {
+		update += ")"
+	}
+	res, err := tx.ExecContext(ctx, update, args...)
+	if err != nil {
+		return Claim{}, err
+	}
+	if n, err := res.RowsAffected(); err != nil || n != 1 {
+		return Claim{}, fmt.Errorf("%w: task %d: the claim is still alive: wait for the lease to end", ErrHeld, row.ID)
+	}
+	return claim, nil
+}
+
+// BeginRequest is the request to begin a worker task for a holder: the
+// task to create when none fits, the key that identifies the work, an
+// amendment flag and whether the holder's previous task was complete.
+type BeginRequest struct {
+	Holder           Holder
+	New              New
+	Key              string
+	Continue         bool
+	PreviousComplete bool
+}
+
+// Begin begins the task of a dispatch for holder and returns its claim,
+// in one transaction. With Continue the task the holder holds goes on:
+// the same claim while its lease lives, the next number when it is
+// over; with nothing held it is an ordinary begin. An ordinary begin
+// takes the highest-numbered task that is not done, has the same
+// project and key, and is free — todo, lease over, or held by this
+// same holder — and creates one when there is none. A task another
+// living holder holds is never touched. Every other task the holder
+// held ends in the same transaction as End, with PreviousComplete.
+func (s *Store) Begin(ctx context.Context, req BeginRequest, lease time.Duration) (Claim, error) {
+	if lease <= 0 {
+		return Claim{}, fmt.Errorf("%w: lease is not positive: begin the task with a positive lease", ErrInvalid)
+	}
+	if req.Holder.State == "" || req.Holder.Agent == "" {
+		return Claim{}, fmt.Errorf("%w: holder is empty: begin the task with a state folder and an agent", ErrInvalid)
+	}
+	if req.Key == "" {
+		return Claim{}, fmt.Errorf("%w: key is empty: begin the task with a key", ErrInvalid)
+	}
+	project, title, err := checkProjectTitle(req.New.Project, req.New.Title)
+	if err != nil {
+		return Claim{}, err
+	}
+	var claim Claim
+	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
+		now := s.now()
+		held, err := heldRows(ctx, tx, req.Holder)
+		if err != nil {
+			return err
+		}
+		var continuing *storedRow
+		if req.Continue && len(held) > 0 {
+			continuing = &held[0]
+		}
+		if continuing == nil {
+			row, found, err := freeTaskByKey(ctx, tx, project, req.Key, req.Holder, now.UnixNano())
+			if err != nil {
+				return err
+			}
+			if !found {
+				res, err := tx.ExecContext(ctx,
+					"INSERT INTO tasks (project, title, key, state, outcome, created_by, created_ns, updated_ns) VALUES (?, ?, ?, 'todo', '', ?, ?, ?)",
+					project, title, req.Key, req.New.CreatedBy, now.UnixNano(), now.UnixNano())
+				if err != nil {
+					return err
+				}
+				id, err := res.LastInsertId()
+				if err != nil {
+					return err
+				}
+				row, found, err = selectRow(ctx, tx, id)
+				if err != nil || !found {
+					if err != nil {
+						return err
+					}
+					return fmt.Errorf("%w: task %d: no such task: create the task first", ErrUnknown, id)
+				}
+			}
+			if err := endHeldRows(ctx, tx, req.Holder, req.PreviousComplete, row.ID, now); err != nil {
+				return err
+			}
+			claim, err = takeClaim(ctx, tx, row, req.Holder, lease, now, true)
+			return err
+		}
+		if err := endHeldRows(ctx, tx, req.Holder, req.PreviousComplete, continuing.ID, now); err != nil {
+			return err
+		}
+		if now.UnixNano() < continuing.LeaseUntilNs {
+			// The amendment goes on under the same claim: only the
+			// lease is renewed, never earlier than it already stands.
+			until := now.Add(lease).UnixNano()
+			if until < continuing.LeaseUntilNs {
+				until = continuing.LeaseUntilNs
+			}
+			res, err := tx.ExecContext(ctx,
+				"UPDATE tasks SET lease_until_ns = ?, updated_ns = ? WHERE id = ? AND state = 'working' AND claim = ? AND lease_until_ns > ?",
+				until, now.UnixNano(), continuing.ID, continuing.Claim, now.UnixNano())
+			if err != nil {
+				return err
+			}
+			if n, err := res.RowsAffected(); err != nil || n != 1 {
+				return fmt.Errorf("%w: task %d: claim %d is no longer current: take the task again", ErrLost, continuing.ID, continuing.Claim)
+			}
+			claim = Claim{Task: continuing.ID, Number: continuing.Claim}
+			return nil
+		}
+		claim, err = takeClaim(ctx, tx, *continuing, req.Holder, lease, now, false)
+		return err
+	})
+	if err != nil {
+		return Claim{}, err
+	}
+	return claim, nil
+}
+
+// Heartbeat renews every task whose row still names holder, in one
+// transaction: a living lease is extended, never earlier, and an
+// expired one is taken again with the next number. With nothing held
+// it changes nothing and is not an error.
+func (s *Store) Heartbeat(ctx context.Context, holder Holder, lease time.Duration) error {
+	if lease <= 0 {
+		return fmt.Errorf("%w: lease is not positive: renew the task with a positive lease", ErrInvalid)
+	}
+	if holder.State == "" || holder.Agent == "" {
+		return fmt.Errorf("%w: holder is empty: renew the task with a state folder and an agent", ErrInvalid)
+	}
+	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+		now := s.now()
+		held, err := heldRows(ctx, tx, holder)
+		if err != nil {
+			return err
+		}
+		for _, row := range held {
+			if now.UnixNano() < row.LeaseUntilNs {
+				until := now.Add(lease).UnixNano()
+				if until < row.LeaseUntilNs {
+					until = row.LeaseUntilNs
+				}
+				res, err := tx.ExecContext(ctx,
+					"UPDATE tasks SET lease_until_ns = ?, updated_ns = ? WHERE id = ? AND state = 'working' AND claim = ? AND lease_until_ns > ?",
+					until, now.UnixNano(), row.ID, row.Claim, now.UnixNano())
+				if err != nil {
+					return err
+				}
+				if n, err := res.RowsAffected(); err != nil || n != 1 {
+					return fmt.Errorf("%w: task %d: claim %d is no longer current: take the task again", ErrLost, row.ID, row.Claim)
+				}
+				continue
+			}
+			if _, err := takeClaim(ctx, tx, row, holder, lease, now, false); err != nil {
+				return err
+			}
+		}
+		return nil
+	})
+}
+
+// End ends every task whose row still names holder, also when its
+// lease is over: finished when complete, else back to todo without a
+// holder. With nothing held it changes nothing and is not an error.
+func (s *Store) End(ctx context.Context, holder Holder, complete bool) error {
+	if holder.State == "" || holder.Agent == "" {
+		return fmt.Errorf("%w: holder is empty: end the task with a state folder and an agent", ErrInvalid)
+	}
+	return s.db.Tx(ctx, func(tx *sql.Tx) error {
+		return endHeldRows(ctx, tx, holder, complete, 0, s.now())
+	})
+}
+
+// heldRows lists the working tasks whose row names holder, taken
+// last first.
+func heldRows(ctx context.Context, tx *sql.Tx, holder Holder) ([]storedRow, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE state = 'working' AND holder_state = ? AND holder_agent = ? ORDER BY taken_ns DESC, id DESC", holder.State, holder.Agent)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	var out []storedRow
+	for rows.Next() {
+		var row storedRow
+		if err := scanStoredRow(rows, &row); err != nil {
+			return nil, err
+		}
+		out = append(out, row)
+	}
+	return out, rows.Err()
+}
+
+// freeTaskByKey returns the highest-numbered task that is not done,
+// has project and key, and is free: todo, lease over, or held by
+// holder.
+func freeTaskByKey(ctx context.Context, tx *sql.Tx, project, key string, holder Holder, nowNs int64) (storedRow, bool, error) {
+	var row storedRow
+	err := tx.QueryRowContext(ctx,
+		"SELECT "+taskColumns+" FROM tasks WHERE state <> 'done' AND project = ? AND key = ? AND (state = 'todo' OR lease_until_ns <= ? OR (holder_state = ? AND holder_agent = ?)) ORDER BY id DESC LIMIT 1",
+		project, key, nowNs, holder.State, holder.Agent).Scan(
+		&row.ID, &row.Project, &row.Title, &row.Key, &row.State, &row.Outcome, &row.CreatedBy, &row.CreatedNs, &row.UpdatedNs, &row.Claim, &row.HolderState, &row.HolderAgent, &row.TakenNs, &row.LeaseUntilNs)
+	if errors.Is(err, sql.ErrNoRows) {
+		return storedRow{}, false, nil
+	}
+	if err != nil {
+		return storedRow{}, false, err
+	}
+	return row, true, nil
+}
+
+// endHeldRows ends every working task naming holder except exceptID,
+// finished when complete and todo without a holder otherwise. The
+// claim number stays, so the next take gets the next number.
+func endHeldRows(ctx context.Context, tx *sql.Tx, holder Holder, complete bool, exceptID int64, now time.Time) error {
+	if complete {
+		_, err := tx.ExecContext(ctx,
+			"UPDATE tasks SET state = 'done', outcome = 'finished', holder_state = '', holder_agent = '', taken_ns = 0, lease_until_ns = 0, updated_ns = ? WHERE state = 'working' AND holder_state = ? AND holder_agent = ? AND id <> ?",
+			now.UnixNano(), holder.State, holder.Agent, exceptID)
+		return err
+	}
+	_, err := tx.ExecContext(ctx,
+		"UPDATE tasks SET state = 'todo', holder_state = '', holder_agent = '', taken_ns = 0, lease_until_ns = 0, updated_ns = ? WHERE state = 'working' AND holder_state = ? AND holder_agent = ? AND id <> ?",
+		now.UnixNano(), holder.State, holder.Agent, exceptID)
+	return err
 }
 
 // Renew extends the lease of a claim, never making its limit earlier.
@@ -427,8 +673,8 @@ func Current(ctx context.Context, env platform.Env, holder Holder) (Task, bool, 
 		now := readClock().UnixNano()
 		var row storedRow
 		err := tx.QueryRowContext(ctx,
-			"SELECT id, project, title, state, outcome, created_by, created_ns, updated_ns, claim, holder_state, holder_agent, taken_ns, lease_until_ns FROM tasks WHERE state = 'working' AND holder_state = ? AND holder_agent = ? AND lease_until_ns > ? ORDER BY taken_ns DESC, id DESC LIMIT 1",
-			holder.State, holder.Agent, now).Scan(&row.ID, &row.Project, &row.Title, &row.State, &row.Outcome, &row.CreatedBy, &row.CreatedNs, &row.UpdatedNs, &row.Claim, &row.HolderState, &row.HolderAgent, &row.TakenNs, &row.LeaseUntilNs)
+			"SELECT id, project, title, key, state, outcome, created_by, created_ns, updated_ns, claim, holder_state, holder_agent, taken_ns, lease_until_ns FROM tasks WHERE state = 'working' AND holder_state = ? AND holder_agent = ? AND lease_until_ns > ? ORDER BY taken_ns DESC, id DESC LIMIT 1",
+			holder.State, holder.Agent, now).Scan(&row.ID, &row.Project, &row.Title, &row.Key, &row.State, &row.Outcome, &row.CreatedBy, &row.CreatedNs, &row.UpdatedNs, &row.Claim, &row.HolderState, &row.HolderAgent, &row.TakenNs, &row.LeaseUntilNs)
 		if errors.Is(err, sql.ErrNoRows) {
 			task, found = Task{}, false
 			return nil
@@ -454,10 +700,44 @@ func Current(ctx context.Context, env platform.Env, holder Holder) (Task, bool, 
 	return task, found, nil
 }
 
+// HeldUntil returns the earliest end of lease among the working
+// rows that still name holder, also when it is over: unlike
+// Current it does not hide a task whose lease ended. An absent
+// database gives false.
+func HeldUntil(ctx context.Context, env platform.Env, holder Holder) (time.Time, bool, error) {
+	var earliest sql.NullInt64
+	var found bool
+	err := localdb.Read(ctx, env, func(ctx context.Context, tx *sql.Tx) error {
+		err := tx.QueryRowContext(ctx,
+			"SELECT MIN(lease_until_ns) FROM tasks WHERE state = 'working' AND holder_state = ? AND holder_agent = ?",
+			holder.State, holder.Agent).Scan(&earliest)
+		if err != nil {
+			return err
+		}
+		found = earliest.Valid
+		return nil
+	})
+	var until int64
+	if found {
+		until = earliest.Int64
+	}
+	if errors.Is(err, localdb.ErrAbsent) {
+		return time.Time{}, false, nil
+	}
+	if err != nil {
+		return time.Time{}, false, err
+	}
+	if !found {
+		return time.Time{}, false, nil
+	}
+	return time.Unix(0, until), true, nil
+}
+
 type storedRow struct {
 	ID           int64
 	Project      string
 	Title        string
+	Key          string
 	State        State
 	Outcome      Outcome
 	CreatedBy    string
@@ -470,12 +750,19 @@ type storedRow struct {
 	LeaseUntilNs int64
 }
 
-const taskColumns = "id, project, title, state, outcome, created_by, created_ns, updated_ns, claim, holder_state, holder_agent, taken_ns, lease_until_ns"
+const taskColumns = "id, project, title, key, state, outcome, created_by, created_ns, updated_ns, claim, holder_state, holder_agent, taken_ns, lease_until_ns"
+
+// scanStoredRow scans one row of taskColumns into row.
+func scanStoredRow(scanner interface {
+	Scan(...any) error
+}, row *storedRow) error {
+	return scanner.Scan(&row.ID, &row.Project, &row.Title, &row.Key, &row.State, &row.Outcome, &row.CreatedBy, &row.CreatedNs, &row.UpdatedNs, &row.Claim, &row.HolderState, &row.HolderAgent, &row.TakenNs, &row.LeaseUntilNs)
+}
 
 func selectRow(ctx context.Context, tx *sql.Tx, id int64) (storedRow, bool, error) {
 	var row storedRow
 	err := tx.QueryRowContext(ctx, "SELECT "+taskColumns+" FROM tasks WHERE id = ?", id).Scan(
-		&row.ID, &row.Project, &row.Title, &row.State, &row.Outcome, &row.CreatedBy, &row.CreatedNs, &row.UpdatedNs, &row.Claim, &row.HolderState, &row.HolderAgent, &row.TakenNs, &row.LeaseUntilNs)
+		&row.ID, &row.Project, &row.Title, &row.Key, &row.State, &row.Outcome, &row.CreatedBy, &row.CreatedNs, &row.UpdatedNs, &row.Claim, &row.HolderState, &row.HolderAgent, &row.TakenNs, &row.LeaseUntilNs)
 	if errors.Is(err, sql.ErrNoRows) {
 		return storedRow{}, false, nil
 	}
@@ -501,7 +788,7 @@ func scanTasks(ctx context.Context, tx *sql.Tx, project string) ([]storedRow, er
 	var out []storedRow
 	for rows.Next() {
 		var row storedRow
-		if err := rows.Scan(&row.ID, &row.Project, &row.Title, &row.State, &row.Outcome, &row.CreatedBy, &row.CreatedNs, &row.UpdatedNs, &row.Claim, &row.HolderState, &row.HolderAgent, &row.TakenNs, &row.LeaseUntilNs); err != nil {
+		if err := scanStoredRow(rows, &row); err != nil {
 			return nil, err
 		}
 		out = append(out, row)
@@ -538,7 +825,7 @@ func unfinishedNeeds(ctx context.Context, tx *sql.Tx, id int64) ([]int64, error)
 // is over reads as todo with no holder.
 func computeRow(row storedRow, nowNs int64) Task {
 	task := Task{
-		ID: row.ID, Project: row.Project, Title: row.Title, State: row.State,
+		ID: row.ID, Project: row.Project, Title: row.Title, Key: row.Key, State: row.State,
 		Outcome: row.Outcome, CreatedBy: row.CreatedBy, CreatedNs: row.CreatedNs,
 		UpdatedNs: row.UpdatedNs, Claim: row.Claim,
 		Holder:  Holder{State: row.HolderState, Agent: row.HolderAgent},

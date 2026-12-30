@@ -810,6 +810,7 @@ func migrateV2(ctx context.Context, tx *sql.Tx, path, version string) error {
 			id INTEGER PRIMARY KEY AUTOINCREMENT,
 			project TEXT NOT NULL,
 			title TEXT NOT NULL,
+			key TEXT NOT NULL DEFAULT '',
 			state TEXT NOT NULL CHECK (state IN ('todo', 'working', 'done')),
 			outcome TEXT NOT NULL DEFAULT '' CHECK (outcome IN ('', 'finished', 'failed', 'canceled')),
 			created_by TEXT NOT NULL DEFAULT '',
@@ -830,6 +831,7 @@ func migrateV2(ctx context.Context, tx *sql.Tx, path, version string) error {
 		)`,
 		"CREATE INDEX IF NOT EXISTS tasks_holder_idx ON tasks (holder_state, holder_agent, taken_ns)",
 		"CREATE INDEX IF NOT EXISTS tasks_project_idx ON tasks (project, id)",
+		"CREATE INDEX IF NOT EXISTS tasks_project_key_idx ON tasks (project, key)",
 	}
 	for _, statement := range statements {
 		if _, err := tx.ExecContext(ctx, statement); err != nil {

@@ -39,10 +39,12 @@ import (
 	"github.com/djalmajr/soho/internal/startup"
 	"github.com/djalmajr/soho/internal/stats"
 	"github.com/djalmajr/soho/internal/taskreport"
+	"github.com/djalmajr/soho/internal/tasks"
 	"github.com/djalmajr/soho/internal/text"
 	"github.com/djalmajr/soho/internal/transcript"
 	"github.com/djalmajr/soho/internal/transport"
 	waitpkg "github.com/djalmajr/soho/internal/wait"
+	"github.com/djalmajr/soho/internal/worktask"
 )
 
 var dispatchWaitFiles = []string{"size", "screen", "since", "settled-at", "blocked", "approvals", "quota", "provider", "provider-cause", "capacity-retries", "capacity-at", "question", "stuck-hash", "stuck-since", "stuck-warned", "activity-at", "probe-at", "not-received", "queued", "enter-retry", "approve-screen"}
@@ -1301,6 +1303,46 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	priorPointer := taskreport.ReadTaskReportPointer(sd, agent)
 	ceilingPrior = priorPointer
 	ceilingClaimed = true
+	// The worker task begins once the send can no longer be undone
+	// (see the defer below). Its inputs are settled now, before the
+	// pointer changes: PreviousComplete is the report-ready test
+	// soho status uses, applied to the previous pointer's report.
+	previousReport := pointerCurrent(priorPointer)
+	if priorPointer == nil {
+		previousReport = oldReport
+	}
+	previousComplete := false
+	if followed := core.FollowReportPointer(sd, agent, previousReport); followed != "" {
+		previousComplete = waitpkg.ReportReady(sd, agent, followed)
+	}
+	workerTaskFriction := worktask.NewFriction(worktask.FrictionPath(sd), "dispatch")
+	workerTaskRequest := tasks.BeginRequest{
+		Holder:           tasks.Holder{State: sd, Agent: agent},
+		New:              tasks.New{Project: platform.StateProjectRoot(env, cwd), Title: dispatchWorkerTaskTitle(sd, agent, role, brief, amend), CreatedBy: core.WorkspaceID(ctx, env, cwd)},
+		Key:              worktask.KeyFor(core.RoleIsEdit(role, env, cwd), dispatch.DeclaredSlice(briefRaw).Key, dispatch.DeclaredSlice(briefRaw).WellFormed, briefSHA, agent),
+		Continue:         amend,
+		PreviousComplete: previousComplete,
+	}
+	workerTaskBegun, workerTaskSent, workerTaskUndone := false, false, false
+	beginWorkerTask := func() {
+		if workerTaskBegun {
+			return
+		}
+		workerTaskBegun = true
+		worktask.Begin(env, workerTaskRequest, version, workerTaskFriction)
+	}
+	// Early returns after an accepted send keep the pointer, so the
+	// task begins even when arrival is not proved or the command ends
+	// by a refusal after the send; a send that was undone
+	// (workerTaskUndone) leaves the database as it was. A panic
+	// needs no special case: the defer runs while it unwinds.
+	// The explicit call before the wait below covers the path that
+	// waits.
+	defer func() {
+		if workerTaskSent && !workerTaskUndone {
+			beginWorkerTask()
+		}
+	}()
 	taskReport := taskReportAfterDispatch(sd, report, amend, priorPointer)
 	taskReport = filepath.Join(reportDir, filepath.Base(taskReport))
 	authorContext := dispatchAuthorContext{stateDir: sd, env: env, cwd: cwd}
@@ -2020,6 +2062,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		return writeDispatchError(agent, role, kind, composed, report, taskReport, sd, promptRep.Err.Message, 4, warning, writer)
 	}
 	ceilingSubmitted = true
+	workerTaskSent = true
 	providerStopResult := func(d *provider.Detection) int {
 		finishAgyDelivery()
 		recordDispatchTask(sd, agent, role, brief, amend, env)
@@ -2093,6 +2136,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		// startup observation. This branch never sends a key or resends.
 		started, sendTurn, sendTurnOK := hcSendResult(promptRep.Value)
 		if amend && !started {
+			workerTaskUndone = true
 			_ = restoreTaskDispatch(sd, agent, lastPath, lastData, priorPointer, priorSnap)
 			markSubmitFailed()
 			return dispatchNotReceivedW(agent, role, kind, composed, report, taskReport, sd, sidecar, lane, model, effort, session, briefSHA, env, wasWorking, false, "hc did not confirm a started turn; inspect the worker before retrying", writer, before.Seq)
@@ -2432,6 +2476,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	} else {
 		finishAgyDelivery()
 	}
+	beginWorkerTask()
 	recordDispatchTask(sd, agent, role, brief, amend, env)
 	gittree.Preserve(sidecar, gitFields)
 	var last *jsonjs.Object
@@ -3626,9 +3671,10 @@ func dispatchStartupRefusal(agent, role, kind, composed, report, taskReport, sta
 // and shows no sign of the prompt: the one case whose text was typed.
 const whyWorkingNoEvidence = "the working target showed no prompt evidence"
 
-// recordDispatchTask writes the task title of a dispatch (task-<agent> and the
-// pane title, "<role>: <task>"); an amend keeps the title already there.
-func recordDispatchTask(sd, agent, role, brief string, amend bool, env platform.Env) {
+// dispatchWorkerTaskTitle is the title a dispatch computes for the
+// pane: "<role>: <task>", with an amend keeping the title already
+// there.
+func dispatchWorkerTaskTitle(sd, agent, role, brief string, amend bool) string {
 	title := fmt.Sprintf("%s: %s", role, core.BriefTask(brief))
 	if amend {
 		if b, e := platform.ReadTextFile(filepath.Join(sd, "task-"+agent)); e == nil {
@@ -3644,6 +3690,13 @@ func recordDispatchTask(sd, agent, role, brief string, amend bool, env platform.
 			}
 		}
 	}
+	return title
+}
+
+// recordDispatchTask writes the task title of a dispatch (task-<agent> and the
+// pane title, "<role>: <task>"); an amend keeps the title already there.
+func recordDispatchTask(sd, agent, role, brief string, amend bool, env platform.Env) {
+	title := dispatchWorkerTaskTitle(sd, agent, role, brief, amend)
 	if err := writeTaskTitleFile(filepath.Join(sd, "task-"+agent), title+"\n"); err != nil {
 		panic(err)
 	}

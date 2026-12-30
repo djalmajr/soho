@@ -33,8 +33,10 @@ import (
 	"github.com/djalmajr/soho/internal/spawn/cursorapproval"
 	"github.com/djalmajr/soho/internal/startup"
 	"github.com/djalmajr/soho/internal/taskreport"
+	"github.com/djalmajr/soho/internal/tasks"
 	"github.com/djalmajr/soho/internal/text"
 	"github.com/djalmajr/soho/internal/transport"
+	"github.com/djalmajr/soho/internal/worktask"
 )
 
 const enterRetryLimit = 3
@@ -1488,6 +1490,10 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 	// and a stable phase is not repeated on every poll.
 	seenCollab := map[string]string{}
 	idleAlerts := map[string]*idleAlert{}
+	// The last worker-task heartbeat check per agent: at most one
+	// check for each agent in five minutes.
+	workerTaskHeartbeatAt := map[string]time.Time{}
+	workerTaskFriction := worktask.NewFriction(worktask.FrictionPath(sd), "wait")
 	loopSamplers := map[string]*loopSampler{}
 	queuedAlerts := map[queuedAlertIdentity]bool{}
 	claudeStreams := map[string]claudeStreamProbe{}
@@ -1605,6 +1611,13 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 			}
 			sample := probeScreen{claudeStream: claudeStreams[agent]}
 			state := probeAgent(sd, agent, report, ctx, svc, env, &sample)
+			// A probe that found the agent alive renews its worker
+			// task, at most one check for each agent in five
+			// minutes; gone and unavailable probes renew nothing.
+			if probeTag := strings.SplitN(state, "\t", 2)[0]; probeTag != "gone" && probeTag != "unavailable" && platform.Now().Sub(workerTaskHeartbeatAt[agent]) >= 5*time.Minute {
+				workerTaskHeartbeatAt[agent] = platform.Now()
+				worktask.Heartbeat(env, tasks.Holder{State: sd, Agent: agent}, workerTaskFriction)
+			}
 			if sample.claudeStream.size != 0 {
 				nextClaudeStreams[agent] = sample.claudeStream
 			}

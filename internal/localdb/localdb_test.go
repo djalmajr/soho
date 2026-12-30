@@ -1599,8 +1599,12 @@ func TestOpenMigratesFormat1File(t *testing.T) {
 		}
 	}
 	var indexes int
-	if err := db.SQL().QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('tasks_holder_idx', 'tasks_project_idx')").Scan(&indexes); err != nil || indexes != 2 {
-		t.Fatalf("tasks indexes = %v, %v, want 2", indexes, err)
+	if err := db.SQL().QueryRow("SELECT COUNT(*) FROM sqlite_master WHERE type = 'index' AND name IN ('tasks_holder_idx', 'tasks_project_idx', 'tasks_project_key_idx')").Scan(&indexes); err != nil || indexes != 3 {
+		t.Fatalf("tasks indexes = %v, %v, want 3", indexes, err)
+	}
+	var keyColumn int
+	if err := db.SQL().QueryRow(`SELECT COUNT(*) FROM pragma_table_info('tasks') WHERE name = 'key' AND type = 'TEXT' AND "notnull" = 1`).Scan(&keyColumn); err != nil || keyColumn != 1 {
+		t.Fatalf("tasks key column present = %v, %v, want 1", keyColumn, err)
 	}
 	// The outcome/state check refuses a done task without an outcome.
 	if err := db.Tx(context.Background(), func(tx *sql.Tx) error {
