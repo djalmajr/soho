@@ -1,6 +1,7 @@
 package wait
 
 import (
+	"encoding/json"
 	"fmt"
 	"os"
 	"path/filepath"
@@ -169,5 +170,61 @@ func TestHardVerifyLossAfterReleaseAnswersGone(t *testing.T) {
 				}
 			})
 		}
+	}
+}
+
+// An accept that closed the worker leaves nothing for the wait beside it to
+// run: the ordinary Verify: lines stop there too, with no claim made.
+func TestVerifyLinesStopWhenTheWorkerWasClosed(t *testing.T) {
+	for _, kind := range []string{"Verify", "Hard verify"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			f := hardFixture(t, "# header\n", hardCleanReport, verifyBrief(dir, kind+": "+hardCounted(dir)+" → ok"))
+			// The task that the pointer names is another one, as after a
+			// close; it still tells the role.
+			writeTaskPointer(t, f, filepath.Join(f.sd, "reports", "worker-other.md"))
+			out, _, _, code := f.run(t)
+			if code != 6 || !strings.Contains(out, `"status":"gone"`) || strings.Contains(out, `"verify"`) {
+				t.Fatalf("exit = %d, want 6 gone without a result: %s", code, out)
+			}
+			if n := hardRuns(t, dir); n != 0 {
+				t.Fatalf("the line ran %d times, want 0", n)
+			}
+			if claims, _ := filepath.Glob(filepath.Join(f.sd, "wait", "worker."+verifyClaimPrefix+"*")); len(claims) != 0 {
+				t.Fatalf("claims = %v, want none", claims)
+			}
+		})
+	}
+}
+
+// A roster row can be missing with the task still open, and a wait settles that
+// report (SOH-942): its lines run as before.
+func TestVerifyLinesRunForAnOpenTaskWithoutRosterRow(t *testing.T) {
+	for _, kind := range []string{"Verify", "Hard verify"} {
+		t.Run(kind, func(t *testing.T) {
+			dir := t.TempDir()
+			f := hardFixture(t, "# header\n", completeImplementerReport, verifyBrief(dir, kind+": "+hardCounted(dir)+" → ok"))
+			writeTaskPointer(t, f, f.report)
+			out, _, _, code := f.run(t)
+			if code != 0 || !strings.Contains(out, `"status":"done"`) {
+				t.Fatalf("exit = %d, want 0 done: %s", code, out)
+			}
+			if n := hardRuns(t, dir); n != 1 {
+				t.Fatalf("the line ran %d times, want 1", n)
+			}
+		})
+	}
+}
+
+func writeTaskPointer(t *testing.T, f *verifyFixture, current string) {
+	t.Helper()
+	pointer, err := json.Marshal(map[string]any{
+		"version": 1, "task_report": current, "current": current, "history": []string{}, "role": "implementer",
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(filepath.Join(f.sd, "task-report-worker.json"), pointer, 0o600); err != nil {
+		t.Fatal(err)
 	}
 }

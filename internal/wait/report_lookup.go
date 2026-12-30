@@ -144,6 +144,22 @@ func isRenamedReportName(name, agent string) bool {
 	return err == nil
 }
 
+// CurrentReport is the report that a settle of agent reads now, found as the
+// wait finds it and without a warning: the recorded path, the protected mirror
+// when a scratch report is gone, and the renamed form. "" when there is none.
+func CurrentReport(sd, agent string, ctx *core.Config, env platform.Env, cwd string) string {
+	report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
+	if core.RosterLine(sd, agent) == "" {
+		if complete, ok := completeTaskReportForMissingRoster(sd, agent); ok {
+			report = complete
+		}
+	}
+	if report == "" {
+		return ""
+	}
+	return ResolveRenamedReport(sd, agent, observeReport(sd, agent, report, ctx, env, cwd), env)
+}
+
 // ResolveRenamedReport is the read-only form of resolveRenamedReport for
 // the inspection-path consumers (accept's pre-check through
 // InspectAgentStatus, doctor's done-open check): it returns the exact

@@ -67,12 +67,11 @@ func cmdAccept(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 		platform.Die(fmt.Sprintf("accept: %s has no complete report yet; arm soho wait %s --wake", agent, agent), 9)
 	}
 
-	// The identity of the report this accept settles, read before the
-	// settle: the record below is written only when the report is still
-	// the same one right before it (E2). A report the settle cannot
-	// resolve here keeps the check off: the settle itself names it.
+	// The identity of the report that this accept settles, read before the
+	// settle and found as the wait finds it: the record below is written only
+	// when the report is still the same one right before it.
 	sd := core.StateDirPath(ctx, env, cwd)
-	beforeReport := waitpkg.ResolveRenamedReport(sd, agent, core.FollowReportPointer(sd, agent, core.LastReport(sd, agent)), env)
+	beforeReport := waitpkg.CurrentReport(sd, agent, ctx, env, cwd)
 	beforeID, beforeOK := "", false
 	if beforeReport != "" {
 		beforeID, beforeOK = waitpkg.ReportIdentity(sd, agent, beforeReport)
@@ -103,11 +102,9 @@ func cmdAccept(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	// anyway (a line of the settle ran while the report was rewritten),
 	// refuse the new text. Exit 9, nothing recorded, no task ended, no
 	// worker closed.
-	if beforeOK {
-		afterID, afterOK := waitpkg.ReportIdentity(sd, agent, report)
-		if !afterOK || report != beforeReport || afterID != beforeID {
-			platform.Die(fmt.Sprintf("accept: the report of '%s' changed while it was accepted; run soho wait %s and accept again", agent, agent), 9)
-		}
+	afterID, afterOK := waitpkg.ReportIdentity(sd, agent, report)
+	if !beforeOK || !afterOK || report != beforeReport || afterID != beforeID {
+		platform.Die(fmt.Sprintf("accept: the report of '%s' changed while it was accepted; run soho wait %s and accept again", agent, agent), 9)
 	}
 	if err := writeAcceptanceRecord(sd, agent, report, keep, keepSet); err != nil {
 		core.DieFriction("accept: cannot write acceptance record: "+err.Error(), 4, frictionLogPath, "accept")

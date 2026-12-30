@@ -334,7 +334,7 @@ func checkHardVerify(sd, agent, report, role string, line *jsonjs.Object, ctx *c
 	// task is another report) answers gone, not 16. Release removes the roster
 	// row before the kept result and the kept lines, so what is missing after
 	// it never reads as a failed check.
-	if !hardVerifyPresentTask(sd, agent, report, env) {
+	if !verifyPresentTask(sd, agent, report, env) {
 		return hardVerifyOutcome{Total: out.Total, Identity: identity, Gone: true}
 	}
 	items := make([]any, 0, len(out.Failed))
@@ -372,14 +372,18 @@ func keptHardVerifyFailure(sd, agent, report, reportID string, plan hardVerifyPl
 	return failed, len(rec.Items), rec.Log
 }
 
-// hardVerifyPresentTask reports whether the worker is still in the roster
+// verifyPresentTask reports whether the worker is still in the roster
 // with report as its present task: the roster row, and the report as the
 // dispatched path (LastReport, or the task pointer's current), or as the
 // renamed version of that path the wait follows. A worker of the same name
-// with another present task is another task.
-func hardVerifyPresentTask(sd, agent, report string, env platform.Env) bool {
+// with another present task is another task. A row can also be missing with the
+// task still open (SOH-942), and a wait settles that report: release retires the
+// task pointer before it removes the row, so a pointer that still names the
+// report tells the two apart.
+func verifyPresentTask(sd, agent, report string, env platform.Env) bool {
 	if core.RosterLine(sd, agent) == "" {
-		return false
+		open, ok := completeTaskReportForMissingRoster(sd, agent)
+		return ok && open == report
 	}
 	dispatched := core.LastReport(sd, agent)
 	if dispatched == report {
@@ -398,8 +402,17 @@ func hardVerifyPresentTask(sd, agent, report string, env platform.Env) bool {
 	if dispatched == "" {
 		return false
 	}
-	resolved, _ := resolveRenamedReport(sd, agent, dispatched, env)
-	return resolved == report
+	// The wait reads a scratch report that is gone from its protected mirror.
+	mirror := protectedMirror(sd, dispatched)
+	if mirror == report {
+		return true
+	}
+	for _, path := range []string{dispatched, mirror} {
+		if resolved, _ := resolveRenamedReport(sd, agent, path, env); resolved == report {
+			return true
+		}
+	}
+	return false
 }
 
 // settleHardVerify answers from the kept result, or takes the report's lock
@@ -410,7 +423,7 @@ func hardVerifyPresentTask(sd, agent, report string, env platform.Env) bool {
 func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, reportID, identity string, ctx *core.Config, env platform.Env) ([]hardVerifyItem, string, bool) {
 	file := hardVerifyFile(sd, agent, report)
 	if rec, found, err := readHardVerifyRecord(file); err == nil && found && rec.Identity == identity && rec.State == hardVerifyDone {
-		if !hardVerifyPresentTask(sd, agent, report, env) {
+		if !verifyPresentTask(sd, agent, report, env) {
 			return nil, "", true
 		}
 		return hardVerifyFailures(plan, rec), rec.Log, false
@@ -442,7 +455,7 @@ func settleHardVerify(sd, agent, report string, plan hardVerifyPlan, reportID, i
 	// The lock is held: a wait that lost it to an accept that closed the
 	// worker finds no present task here. Answer gone before any line
 	// starts, and write no record.
-	if !hardVerifyPresentTask(sd, agent, report, env) {
+	if !verifyPresentTask(sd, agent, report, env) {
 		return nil, "", true
 	}
 	rec, found, err := readHardVerifyRecord(file)

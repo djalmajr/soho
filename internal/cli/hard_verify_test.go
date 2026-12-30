@@ -539,6 +539,48 @@ func TestAcceptReportChangedDuringSettleExits9(t *testing.T) {
 	}
 }
 
+// A scratch report that is gone is read from its protected mirror, and the
+// comparison of accept covers that file too.
+func TestAcceptChangedMirrorDuringSettleExits9(t *testing.T) {
+	hardVerifyPOSIXOnly(t)
+	for _, tc := range []struct {
+		kind string
+		code int
+		text string
+	}{{"Verify", 9, "changed while it was accepted"}, {"Hard verify", 16, "is not accepted"}} {
+		t.Run(tc.kind, func(t *testing.T) { acceptChangedMirror(t, tc.kind, tc.code, tc.text) })
+	}
+}
+
+func acceptChangedMirror(t *testing.T, kind string, code int, text string) {
+	t.Helper()
+	f := soh269AcceptFixture(t, "idle", false)
+	report := filepath.Join(f.state, "reports", "worker.md")
+	if err := os.MkdirAll(filepath.Dir(report), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reopenDispatchWrite(t, report, "done\n")
+	scratch := filepath.Join(f.env.Get("TMPDIR"), "soho", "ws", "reports", "worker.md")
+	reopenDispatchWrite(t, core.LastReportPath(f.state, "worker"), scratch+"\n")
+	dir := t.TempDir()
+	script := filepath.Join(dir, "rewrite-report.sh")
+	if err := os.WriteFile(script, []byte("#!/bin/sh\nprintf 'changed during the settle\\n' > \"$1\"\n"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	reopenDispatchWrite(t, filepath.Join(f.state, "reports", "worker.brief.md"),
+		"Worktree: "+dir+"\n\n"+kind+": "+script+" "+report+" → ok\n")
+	r := f.runCommand(t, "accept", "worker")
+	if raw, _ := os.ReadFile(report); string(raw) != "changed during the settle\n" {
+		t.Fatalf("the line did not run: report=%q stdout=%q stderr=%q", raw, r.stdout, r.stderr)
+	}
+	if r.code != code || !strings.Contains(r.stderr, text) {
+		t.Fatalf("accept exit=%d stdout=%q stderr=%q; want %d naming the change", r.code, r.stdout, r.stderr, code)
+	}
+	if hardAccepted(f) || core.RosterLine(f.state, "worker") == "" {
+		t.Fatal("a changed mirror was accepted")
+	}
+}
+
 // Kept lines that are gone cannot be carried over, so the amendment is refused
 // and the task stays as it was.
 func TestHardVerifyAmendmentOfLostLinesIsRefused(t *testing.T) {
