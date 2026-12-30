@@ -304,7 +304,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		switch {
-		case a == "--role" || a == "--timeout" || a == "--cwd" || a == "--format":
+		case a == "--role" || a == "--timeout" || a == "--cwd" || a == "--format" || a == "--task":
 			options = append(options, a)
 			if i+1 < len(argv) {
 				i++
@@ -340,17 +340,27 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	noWait, amend, compact, resend, queue, allowFullContext := false, false, false, false, false, false
 	whenIdle := false
 	timeoutGiven := false
+	var dispatchTaskID int64
+	dispatchTaskGiven := false
 	argv = options
 	for i := 0; i < len(argv); i++ {
 		a := argv[i]
 		switch a {
-		case "--role", "--timeout", "--format":
+		case "--role", "--timeout", "--format", "--task":
 			if i+1 >= len(argv) {
 				core.DieFriction("dispatch: "+a+" expects a value", 2, frictionLogPath, "dispatch")
 			}
 			i++
 			v := argv[i]
 			switch a {
+			case "--task":
+				// Parsed before any store is opened: a number that
+				// is not positive is wrong use, with nothing taken.
+				n, ok := parseTaskNumber(v)
+				if !ok {
+					core.DieFriction(fmt.Sprintf("dispatch: --task: %q is not a positive task number", v), 2, frictionLogPath, "dispatch")
+				}
+				dispatchTaskID, dispatchTaskGiven = n, true
 			case "--format":
 				// SOH-769: parsed once, before any effect: an invalid value
 				// exits 2 here, with no task file and no send.
@@ -396,6 +406,12 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			other = "--amend"
 		}
 		core.DieFriction("dispatch: --when-idle cannot be combined with "+other, 2, frictionLogPath, "dispatch")
+	}
+	// An amendment goes on in the task the worker holds; a handover by
+	// number takes a task from @orchestrator instead. The two never
+	// combine, and the refusal comes before any take or send.
+	if dispatchTaskGiven && amend {
+		core.DieFriction("dispatch: --task cannot be combined with --amend", 2, frictionLogPath, "dispatch")
 	}
 	// Run has already made a read-only state probe. Its friction log is set
 	// only for an existing state directory, so use that result without
@@ -471,6 +487,28 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		defer unlockLifecycle()
 	}
+	// A --task dispatch takes the task for @orchestrator before anything
+	// is published or sent. If this dispatch took it and no handover
+	// was attempted (the pointer was restored, or the dispatch ended
+	// before the send), the task goes back to To do; a task this
+	// session's @orchestrator already held before stays with it. This
+	// defer is registered before beginWorkerTask's, so it runs after
+	// it: a Begin attempted on a published pointer keeps the task,
+	// whatever the send proved.
+	var dispatchTaskTaken bool
+	var dispatchTaskBeginAttempted bool
+	var dispatchTaskClaim tasks.Claim
+	defer func() {
+		if !dispatchTaskTaken || dispatchTaskBeginAttempted {
+			return
+		}
+		store, err := tasks.Open(context.Background(), env, version)
+		if err != nil {
+			return
+		}
+		_ = store.GiveBack(context.Background(), dispatchTaskClaim)
+		_ = store.Close()
+	}()
 	// The worker task follows the task pointer: on every way out, also an
 	// uncertain send or a refusal after it, the task begins when the pointer
 	// names the report of this dispatch. A send that is proved refused before
@@ -538,6 +576,19 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			if cur, ok := ptr.Get("current"); ok && cur == "" {
 				core.DieFriction(fmt.Sprintf("dispatch: --amend needs an open task on '%s'; its last task was retired with the worker that ran it (nothing to amend)", agent), 2, frictionLogPath, "dispatch")
 			}
+		}
+	}
+	// --task takes the task for this session's @orchestrator before
+	// anything is published or sent: a refusal here ends the dispatch
+	// with nothing sent and no file of the task changed, and a later
+	// refusal before the send gives the task back (see the defer above).
+	// This is the one place a database can stop a dispatch, because
+	// the user named the task by its number.
+	if dispatchTaskGiven {
+		if claim, alreadyHeld := takeDispatchTask(env, cwd, sd, dispatchTaskID); alreadyHeld {
+			dispatchTaskClaim = claim
+		} else {
+			dispatchTaskTaken, dispatchTaskClaim = true, claim
 		}
 	}
 	cols := strings.Split(line, "\t")
@@ -1329,6 +1380,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		Key:              worktask.KeyFor(core.RoleIsEdit(role, env, cwd), dispatch.DeclaredSlice(briefRaw).Key, dispatch.DeclaredSlice(briefRaw).WellFormed, briefSHA, agent),
 		Continue:         amend,
 		PreviousComplete: previousComplete,
+		Task:             dispatchTaskID,
 	}
 	workerTaskBegun := false
 	beginWorkerTask = func() {
@@ -1336,6 +1388,7 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 			return
 		}
 		workerTaskBegun = true
+		dispatchTaskBeginAttempted = true
 		worktask.Begin(env, workerTaskRequest, version, workerTaskFriction)
 	}
 	taskReport := taskReportAfterDispatch(sd, report, amend, priorPointer)
@@ -3415,6 +3468,56 @@ func writeTaskTitleFile(path, value string) error { return platform.AtomicWrite(
 // writeNotReceivedMarker replaces the not-received marker in one rename: the
 // next wait reads it, and a plain write would show it an empty or mixed value.
 func writeNotReceivedMarker(path, value string) error { return platform.AtomicWrite(path, value) }
+
+// takeDispatchTask takes task id for @orchestrator of the session at
+// sd, or reports that this session's @orchestrator already holds it
+// (alreadyHeld, with its current claim). The read comes first, so a
+// number that does not exist, a task of another project and a task
+// this session's @orchestrator already holds change no database file
+// at all; the Take itself is one store transaction, so two
+// orchestrators racing on the same number leave one winner and one
+// held refusal. Every refusal dies with the task exit code: 3 for a
+// number that does not exist, 17 for a held, waiting or done task, 4
+// for the database, and 2 when the task belongs to another project.
+func takeDispatchTask(env platform.Env, cwd, sd string, id int64) (tasks.Claim, bool) {
+	ctx := context.Background()
+	holder := tasks.Holder{State: sd, Agent: tasks.Orchestrator}
+	task, err := tasks.Get(ctx, env, id)
+	if err != nil {
+		if errors.Is(err, tasks.ErrUnknown) {
+			core.DieFriction(fmt.Sprintf("dispatch: --task %d: no such task: create the task first", id), 3, frictionLogPath, "dispatch")
+		}
+		core.DieFriction(fmt.Sprintf("dispatch: --task %d: %v", id, err), 4, frictionLogPath, "dispatch")
+	}
+	project := platform.StateProjectRoot(env, cwd)
+	if filepath.Clean(task.Project) != filepath.Clean(project) {
+		core.DieFriction(fmt.Sprintf("dispatch: --task %d belongs to project %s, not %s: hand over a task of the project being dispatched", id, task.Project, project), 2, frictionLogPath, "dispatch")
+	}
+	if task.State == tasks.StateWorking && task.Holder == holder {
+		// Get reads an expired lease as todo, so a working task held
+		// by this session's @orchestrator still holds it here.
+		return tasks.Claim{Task: id, Number: task.Claim}, true
+	}
+	store, err := tasks.Open(ctx, env, version)
+	if err != nil {
+		core.DieFriction(fmt.Sprintf("dispatch: --task %d: %v", id, err), 4, frictionLogPath, "dispatch")
+	}
+	claim, takeErr := store.Take(ctx, id, holder, worktask.Lease)
+	_ = store.Close()
+	if takeErr != nil {
+		switch {
+		case errors.Is(takeErr, tasks.ErrInvalid):
+			core.DieFriction(fmt.Sprintf("dispatch: --task %d: %v", id, takeErr), 2, frictionLogPath, "dispatch")
+		case errors.Is(takeErr, tasks.ErrUnknown):
+			core.DieFriction(fmt.Sprintf("dispatch: --task %d: %v", id, takeErr), 3, frictionLogPath, "dispatch")
+		case errors.Is(takeErr, tasks.ErrClosed), errors.Is(takeErr, tasks.ErrHeld), errors.Is(takeErr, tasks.ErrWaiting), errors.Is(takeErr, tasks.ErrLost):
+			core.DieFriction(fmt.Sprintf("dispatch: --task %d: %v", id, takeErr), 17, frictionLogPath, "dispatch")
+		default:
+			core.DieFriction(fmt.Sprintf("dispatch: --task %d: %v", id, takeErr), 4, frictionLogPath, "dispatch")
+		}
+	}
+	return claim, false
+}
 
 func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *jsonjs.Object, priorSnap []byte) error {
 	// SOH-944: the kept Hard verify: lines of the task that was not sent go

@@ -160,7 +160,7 @@ func TestTakeClaimSameHolderLeavesOtherTaskUnchanged(t *testing.T) {
 		if err != nil || !found {
 			return err
 		}
-		got, err = takeClaim(context.Background(), tx, row, h, 2*time.Hour, s.now(), true)
+		got, err = takeClaim(context.Background(), tx, row, h, 2*time.Hour, s.now(), true, false)
 		return err
 	}); err != nil {
 		t.Fatalf("takeClaim: %v", err)
@@ -283,6 +283,114 @@ func TestEndNothingHeldIsNoOp(t *testing.T) {
 	s := openStore(t, testEnv(t), &now)
 	if err := s.End(context.Background(), holder("/s", "nobody"), true); err != nil {
 		t.Fatalf("End with nothing held: %v", err)
+	}
+}
+
+func TestBeginWithTaskHandsFromOrchestrator(t *testing.T) {
+	now := baseTime
+	env := testEnv(t)
+	s := openStore(t, env, &now)
+	id := mustCreate(t, s, New{Project: abs("/p"), Title: "asked", CreatedBy: "asker"})
+	if _, err := s.Take(context.Background(), id, holder("/s", "@orchestrator"), 2*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	req := beginReq(holder("/s", "a"), "slice:x")
+	req.New.Title = "worker title"
+	req.New.CreatedBy = "worker"
+	req.Task = id
+	claim, err := s.Begin(context.Background(), req, 2*time.Hour)
+	if err != nil || claim.Task != id || claim.Number != 2 {
+		t.Fatalf("Begin with Task = %v, %v, want task %d claim 2", claim, err, id)
+	}
+	task, err := Get(context.Background(), env, id)
+	if err != nil || task.Holder != holder("/s", "a") || task.Key != "slice:x" || task.Title != "asked" || task.CreatedBy != "asker" || task.Project != abs("/p") {
+		t.Fatalf("handed task = %+v, %v, want worker holder, key, and the asker's title, creator and project", task, err)
+	}
+}
+
+func TestBeginWithTaskFromTodoEndsOtherHeld(t *testing.T) {
+	now := baseTime
+	env := testEnv(t)
+	s := openStore(t, env, &now)
+	old, err := s.Begin(context.Background(), beginReq(holder("/s", "a"), "slice:old"), 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	id := mustCreate(t, s, New{Project: abs("/p"), Title: "handed"})
+	req := beginReq(holder("/s", "a"), "slice:handed")
+	req.Task = id
+	if _, err := s.Begin(context.Background(), req, 2*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	previous, err := Get(context.Background(), env, old.Task)
+	if err != nil || previous.State != StateTodo || previous.Holder != (Holder{}) {
+		t.Fatalf("other held task = %+v, %v, want todo without holder", previous, err)
+	}
+}
+
+func TestBeginWithTaskRefusals(t *testing.T) {
+	now := baseTime
+	env := testEnv(t)
+	s := openStore(t, env, &now)
+	id := mustCreate(t, s, New{Project: abs("/p"), Title: "handed"})
+	unknown := beginReq(holder("/s", "a"), "slice:x")
+	unknown.Task = id + 99
+	if _, err := s.Begin(context.Background(), unknown, 2*time.Hour); !errors.Is(err, ErrUnknown) {
+		t.Fatalf("Begin unknown Task err = %v, want ErrUnknown", err)
+	}
+	wrongProject := beginReq(holder("/s", "a"), "slice:x")
+	wrongProject.Task = id
+	wrongProject.New.Project = abs("/other")
+	if _, err := s.Begin(context.Background(), wrongProject, 2*time.Hour); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Begin wrong-project Task err = %v, want ErrInvalid", err)
+	}
+	continuing := beginReq(holder("/s", "a"), "slice:x")
+	continuing.Task = id
+	continuing.Continue = true
+	if _, err := s.Begin(context.Background(), continuing, 2*time.Hour); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Begin Task+Continue err = %v, want ErrInvalid", err)
+	}
+	negative := beginReq(holder("/s", "a"), "slice:x")
+	negative.Task = -1
+	if _, err := s.Begin(context.Background(), negative, 2*time.Hour); !errors.Is(err, ErrInvalid) {
+		t.Fatalf("Begin negative Task err = %v, want ErrInvalid", err)
+	}
+	// Held by another session's @orchestrator: never handed.
+	if _, err := s.Take(context.Background(), id, holder("/other", "@orchestrator"), 2*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	held := beginReq(holder("/s", "a"), "slice:x")
+	held.Task = id
+	if _, err := s.Begin(context.Background(), held, 2*time.Hour); !errors.Is(err, ErrHeld) {
+		t.Fatalf("Begin held Task err = %v, want ErrHeld", err)
+	}
+	got, err := Get(context.Background(), env, id)
+	if err != nil || got.Holder != holder("/other", "@orchestrator") || got.Key != "" {
+		t.Fatalf("refused handover changed the task: %+v, %v", got, err)
+	}
+}
+
+func TestBeginWithTaskKeepsOtherFreeKey(t *testing.T) {
+	now := baseTime
+	env := testEnv(t)
+	s := openStore(t, env, &now)
+	// A free task already carries the brief's key; the handover by
+	// number still takes the named task, and the other keeps its key.
+	other, err := s.Begin(context.Background(), beginReq(holder("/s", "b"), "slice:x"), 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	_ = s.End(context.Background(), holder("/s", "b"), false)
+	id := mustCreate(t, s, New{Project: abs("/p"), Title: "handed"})
+	req := beginReq(holder("/s", "a"), "slice:x")
+	req.Task = id
+	claim, err := s.Begin(context.Background(), req, 2*time.Hour)
+	if err != nil || claim.Task != id {
+		t.Fatalf("Begin with Task = %v, %v, want task %d", claim, err, id)
+	}
+	kept, err := Get(context.Background(), env, other.Task)
+	if err != nil || kept.Key != "slice:x" || kept.State != StateTodo {
+		t.Fatalf("other free task = %+v, %v, want its key kept and todo", kept, err)
 	}
 }
 

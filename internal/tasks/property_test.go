@@ -229,12 +229,13 @@ func (m *model) endHeld(holder Holder, complete bool, exceptID int64) {
 
 // modelTake mirrors takeClaim: it is used by Begin and Heartbeat
 // after the caller has settled which task to take.
-func (m *model) modelTake(t *mTask, holder Holder, lease time.Duration, allowSame bool) (Claim, error) {
+func (m *model) modelTake(t *mTask, holder Holder, lease time.Duration, allowSame, allowOrchestrator bool) (Claim, error) {
 	if t.state == StateDone {
 		return Claim{}, ErrClosed
 	}
 	same := t.state == StateWorking && t.holder == holder
-	if t.state == StateWorking && m.now < t.leaseUntilNs && !(allowSame && same) {
+	fromOrchestrator := t.state == StateWorking && t.holder.State == holder.State && t.holder.Agent == "@orchestrator"
+	if t.state == StateWorking && m.now < t.leaseUntilNs && !(allowSame && same) && !(allowOrchestrator && fromOrchestrator) {
 		return Claim{}, ErrHeld
 	}
 	for _, need := range t.needs {
@@ -259,8 +260,34 @@ func (m *model) modelTake(t *mTask, holder Holder, lease time.Duration, allowSam
 }
 
 func (m *model) begin(req BeginRequest, lease time.Duration) (Claim, error) {
-	if lease <= 0 || req.Holder.State == "" || req.Holder.Agent == "" || req.Key == "" || req.New.Project == "" || req.New.Title == "" {
+	if lease <= 0 || req.Holder.State == "" || req.Holder.Agent == "" || req.Key == "" || req.New.Project == "" || req.New.Title == "" || req.Task < 0 || (req.Task != 0 && req.Continue) {
 		return Claim{}, ErrInvalid
+	}
+	if req.Task != 0 {
+		t, ok := m.tasks[req.Task]
+		if !ok {
+			return Claim{}, ErrUnknown
+		}
+		if t.project != req.New.Project {
+			return Claim{}, ErrInvalid
+		}
+		// The store runs this in one transaction: a refused take
+		// rolls back the key write and the ending of the holder's
+		// other tasks, so the model restores both on error.
+		saved := make(map[int64]*mTask, len(m.tasks))
+		for id, task := range m.tasks {
+			cp := *task
+			cp.needs = append([]int64(nil), task.needs...)
+			saved[id] = &cp
+		}
+		m.endHeld(req.Holder, req.PreviousComplete, t.id)
+		t.key = req.Key
+		t.updatedNs = m.now
+		claim, err := m.modelTake(t, req.Holder, lease, true, true)
+		if err != nil {
+			m.tasks = saved
+		}
+		return claim, err
 	}
 	var held []*mTask
 	for _, t := range m.tasks {
@@ -279,7 +306,7 @@ func (m *model) begin(req BeginRequest, lease time.Duration) (Claim, error) {
 			cont.updatedNs = m.now
 			return Claim{Task: cont.id, Number: cont.claim}, nil
 		}
-		return m.modelTake(cont, req.Holder, lease, false)
+		return m.modelTake(cont, req.Holder, lease, false, false)
 	}
 	var cand *mTask
 	for _, t := range m.tasks {
@@ -299,7 +326,7 @@ func (m *model) begin(req BeginRequest, lease time.Duration) (Claim, error) {
 		m.next++
 	}
 	m.endHeld(req.Holder, req.PreviousComplete, cand.id)
-	return m.modelTake(cand, req.Holder, lease, true)
+	return m.modelTake(cand, req.Holder, lease, true, false)
 }
 
 func (m *model) heartbeat(holder Holder, lease time.Duration) error {
@@ -334,7 +361,7 @@ func (m *model) heartbeat(holder Holder, lease time.Duration) error {
 			t.updatedNs = m.now
 			continue
 		}
-		if _, err := m.modelTake(t, holder, lease, false); err != nil {
+		if _, err := m.modelTake(t, holder, lease, false, false); err != nil {
 			return err
 		}
 	}
@@ -448,7 +475,7 @@ func TestPropertyAgainstModel(t *testing.T) {
 				id := int64(rapid.IntRange(1, int(m.next+1)).Draw(rt, "takeid"))
 				holder := Holder{
 					State: rapid.SampledFrom([]string{"/s1", "/s1", "/s2", "/s2", ""}).Draw(rt, "hstate"),
-					Agent: rapid.SampledFrom([]string{"a", "a", "b", "b", ""}).Draw(rt, "hagent"),
+					Agent: rapid.SampledFrom([]string{"a", "a", "b", "b", "@orchestrator", ""}).Draw(rt, "hagent"),
 				}
 				lease := rapid.SampledFrom([]time.Duration{10 * time.Minute, time.Minute, 0, -time.Minute}).Draw(rt, "lease")
 				want, wantErr := m.take(id, holder, lease)
@@ -502,6 +529,9 @@ func TestPropertyAgainstModel(t *testing.T) {
 					Key:              rapid.SampledFrom([]string{"slice:x", "slice:x", "slice:y", "brief:h:a", ""}).Draw(rt, "bkey"),
 					Continue:         rapid.SampledFrom([]bool{true, false, false}).Draw(rt, "bcontinue"),
 					PreviousComplete: rapid.SampledFrom([]bool{true, false}).Draw(rt, "bprevious"),
+				}
+				if rapid.IntRange(0, 3).Draw(rt, "btaskpick") == 0 {
+					req.Task = int64(rapid.IntRange(1, int(m.next+1)).Draw(rt, "btask"))
 				}
 				lease := rapid.SampledFrom([]time.Duration{10 * time.Minute, time.Minute, 0}).Draw(rt, "blease")
 				want, wantErr := m.begin(req, lease)

@@ -189,7 +189,7 @@ func taskCaller(env platform.Env, cwd string) (holder tasks.Holder, sessionID st
 	}
 	if err == nil {
 		if sd := filepath.Join(core.StateRootPath(&cfg, env, cwd), id); isTaskDir(sd) {
-			return tasks.Holder{State: sd, Agent: "@orchestrator"}, id, ""
+			return tasks.Holder{State: sd, Agent: tasks.Orchestrator}, id, ""
 		} else {
 			ownFail = fmt.Sprintf("the session state folder %s does not exist: run `soho init` first", sd)
 		}
@@ -227,7 +227,7 @@ func adoptTaskParentSession(env platform.Env, cwd string, cfg *core.Config) (tas
 		return tasks.Holder{}, "", false
 	}
 	if sd := filepath.Join(root, parentSession); isTaskDir(sd) {
-		return tasks.Holder{State: sd, Agent: "@orchestrator"}, parentSession, true
+		return tasks.Holder{State: sd, Agent: tasks.Orchestrator}, parentSession, true
 	}
 	return tasks.Holder{}, "", false
 }

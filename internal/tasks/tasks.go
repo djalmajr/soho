@@ -72,6 +72,10 @@ type Holder struct {
 	Agent string
 }
 
+// Orchestrator is the agent name of the orchestrator of a session. No worker
+// can have it: the name of a worker starts with a letter.
+const Orchestrator = "@orchestrator"
+
 // Claim is a take: the task number and the claim number that proves
 // the holder may write to it.
 type Claim struct {
@@ -203,7 +207,7 @@ func (s *Store) Take(ctx context.Context, id int64, holder Holder, lease time.Du
 		if !found {
 			return fmt.Errorf("%w: task %d: no such task: create the task first", ErrUnknown, id)
 		}
-		claim, err = takeClaim(ctx, tx, row, holder, lease, now, false)
+		claim, err = takeClaim(ctx, tx, row, holder, lease, now, false, false)
 		return err
 	})
 	if err != nil {
@@ -214,16 +218,20 @@ func (s *Store) Take(ctx context.Context, id int64, holder Holder, lease time.Du
 
 // takeClaim is the check and UPDATE of Take, shared by Begin and
 // Heartbeat: a done task is closed, a living claim is held (unless the
-// holder taking it is the same one), unfinished needs wait, the taken
-// time stays strictly later than the holder's last take, and the claim
-// number grows by one. allowSameHolder lets a task the same holder
-// already holds be taken again: Begin's free rule counts it as free.
-func takeClaim(ctx context.Context, tx *sql.Tx, row storedRow, holder Holder, lease time.Duration, now time.Time, allowSameHolder bool) (Claim, error) {
+// holder taking it is the same one, or the task is being handed from
+// @orchestrator of the holder's own state folder), unfinished needs
+// wait, the taken time stays strictly later than the holder's last take,
+// and the claim number grows by one. allowSameHolder lets a task the
+// same holder already holds be taken again: Begin's free rule counts it
+// as free. allowOrchestrator lets Begin with a task number take a task
+// the same state folder's @orchestrator holds, still under its lease.
+func takeClaim(ctx context.Context, tx *sql.Tx, row storedRow, holder Holder, lease time.Duration, now time.Time, allowSameHolder, allowOrchestrator bool) (Claim, error) {
 	if row.State == StateDone {
 		return Claim{}, fmt.Errorf("%w: task %d: the task is done: create a new task instead", ErrClosed, row.ID)
 	}
 	sameHolder := row.State == StateWorking && row.HolderState == holder.State && row.HolderAgent == holder.Agent
-	if row.State == StateWorking && now.UnixNano() < row.LeaseUntilNs && !(allowSameHolder && sameHolder) {
+	fromOrchestrator := row.State == StateWorking && row.HolderState == holder.State && row.HolderAgent == Orchestrator
+	if row.State == StateWorking && now.UnixNano() < row.LeaseUntilNs && !(allowSameHolder && sameHolder) && !(allowOrchestrator && fromOrchestrator) {
 		return Claim{}, fmt.Errorf("%w: task %d: the claim is still alive: wait for the lease to end", ErrHeld, row.ID)
 	}
 	waiting, err := unfinishedNeeds(ctx, tx, row.ID)
@@ -248,13 +256,19 @@ func takeClaim(ctx context.Context, tx *sql.Tx, row storedRow, holder Holder, le
 	update := `UPDATE tasks SET state = 'working', holder_state = ?, holder_agent = ?, taken_ns = ?, lease_until_ns = ?, updated_ns = ?, claim = claim + 1
 		 WHERE id = ? AND claim = ? AND ((state = 'todo' OR (state = 'working' AND lease_until_ns <= ?))`
 	args := []any{holder.State, holder.Agent, taken, now.Add(lease).UnixNano(), now.UnixNano(), row.ID, row.Claim, now.UnixNano()}
-	if allowSameHolder {
-		// The same-holder alternative stays inside the outer
-		// parentheses: AND binds before OR, so an unparenthesized
-		// OR would reach every working task of the holder,
-		// whatever its number.
-		update += " OR (state = 'working' AND holder_state = ? AND holder_agent = ?))"
-		args = append(args, holder.State, holder.Agent)
+	if allowSameHolder || allowOrchestrator {
+		// The alternatives stay inside the outer parentheses: AND
+		// binds before OR, so an unparenthesized OR would reach
+		// every working task of the holder, whatever its number.
+		if allowSameHolder {
+			update += " OR (state = 'working' AND holder_state = ? AND holder_agent = ?)"
+			args = append(args, holder.State, holder.Agent)
+		}
+		if allowOrchestrator {
+			update += " OR (state = 'working' AND holder_state = ? AND holder_agent = ?)"
+			args = append(args, holder.State, Orchestrator)
+		}
+		update += ")"
 	} else {
 		update += ")"
 	}
@@ -271,23 +285,33 @@ func takeClaim(ctx context.Context, tx *sql.Tx, row storedRow, holder Holder, le
 // BeginRequest is the request to begin a worker task for a holder: the
 // task to create when none fits, the key that identifies the work, an
 // amendment flag and whether the holder's previous task was complete.
+// Task, when set, names an existing task to hand to the holder instead:
+// the store takes that row, in one transaction, from @orchestrator of
+// the holder's own state folder (or from its free state), gives it the
+// key of the brief and keeps its title and created_by. A Task request
+// never creates a task and never picks another task by key.
 type BeginRequest struct {
 	Holder           Holder
 	New              New
 	Key              string
 	Continue         bool
 	PreviousComplete bool
+	Task             int64
 }
 
 // Begin begins the task of a dispatch for holder and returns its claim,
-// in one transaction. With Continue the task the holder holds goes on:
-// the same claim while its lease lives, the next number when it is
-// over; with nothing held it is an ordinary begin. An ordinary begin
-// takes the highest-numbered task that is not done, has the same
-// project and key, and is free — todo, lease over, or held by this
-// same holder — and creates one when there is none. A task another
-// living holder holds is never touched. Every other task the holder
-// held ends in the same transaction as End, with PreviousComplete.
+// in one transaction. With Task set it hands that exact task to the
+// holder instead, from @orchestrator of the holder's own state folder
+// or from its free state, with a new claim number and the brief's key;
+// its title and created_by stay the ones of who asked. With Continue
+// the task the holder holds goes on: the same claim while its lease
+// lives, the next number when it is over; with nothing held it is an
+// ordinary begin. An ordinary begin takes the highest-numbered task
+// that is not done, has the same project and key, and is free — todo,
+// lease over, or held by this same holder — and creates one when there
+// is none. A task another living holder holds is never touched. Every
+// other task the holder held ends in the same transaction as End, with
+// PreviousComplete.
 func (s *Store) Begin(ctx context.Context, req BeginRequest, lease time.Duration) (Claim, error) {
 	if lease <= 0 {
 		return Claim{}, fmt.Errorf("%w: lease is not positive: begin the task with a positive lease", ErrInvalid)
@@ -302,6 +326,12 @@ func (s *Store) Begin(ctx context.Context, req BeginRequest, lease time.Duration
 		// A task that waits for others cannot be held at once.
 		return Claim{}, fmt.Errorf("%w: a task that begins has no needs: create it with its needs and take it later", ErrInvalid)
 	}
+	if req.Task < 0 {
+		return Claim{}, fmt.Errorf("%w: task %d is not a positive task number: begin with a task number or none", ErrInvalid, req.Task)
+	}
+	if req.Task != 0 && req.Continue {
+		return Claim{}, fmt.Errorf("%w: task %d: a handed task does not continue the holder's task: begin it as a new handover", ErrInvalid, req.Task)
+	}
 	project, title, err := checkProjectTitle(req.New.Project, req.New.Title)
 	if err != nil {
 		return Claim{}, err
@@ -309,6 +339,31 @@ func (s *Store) Begin(ctx context.Context, req BeginRequest, lease time.Duration
 	var claim Claim
 	err = s.db.Tx(ctx, func(tx *sql.Tx) error {
 		now := s.now()
+		if req.Task != 0 {
+			row, found, err := selectRow(ctx, tx, req.Task)
+			if err != nil {
+				return err
+			}
+			if !found {
+				return fmt.Errorf("%w: task %d: no such task: create the task first", ErrUnknown, req.Task)
+			}
+			if filepath.Clean(row.Project) != project {
+				return fmt.Errorf("%w: task %d belongs to project %s, not %s: hand over a task of this project", ErrInvalid, req.Task, row.Project, project)
+			}
+			if err := endHeldRows(ctx, tx, req.Holder, req.PreviousComplete, row.ID, now); err != nil {
+				return err
+			}
+			// Only the key moves: title, created_by, project and
+			// created time stay the ones of who asked. Another free
+			// task with the same key keeps its own key; this handover
+			// is named by number, so the two rows never answer as
+			// one another's key lookup.
+			if _, err := tx.ExecContext(ctx, "UPDATE tasks SET key = ?, updated_ns = ? WHERE id = ? AND claim = ?", req.Key, now.UnixNano(), row.ID, row.Claim); err != nil {
+				return err
+			}
+			claim, err = takeClaim(ctx, tx, row, req.Holder, lease, now, true, true)
+			return err
+		}
 		held, err := heldRows(ctx, tx, req.Holder)
 		if err != nil {
 			return err
@@ -344,7 +399,7 @@ func (s *Store) Begin(ctx context.Context, req BeginRequest, lease time.Duration
 			if err := endHeldRows(ctx, tx, req.Holder, req.PreviousComplete, row.ID, now); err != nil {
 				return err
 			}
-			claim, err = takeClaim(ctx, tx, row, req.Holder, lease, now, true)
+			claim, err = takeClaim(ctx, tx, row, req.Holder, lease, now, true, false)
 			return err
 		}
 		if err := endHeldRows(ctx, tx, req.Holder, req.PreviousComplete, continuing.ID, now); err != nil {
@@ -369,7 +424,7 @@ func (s *Store) Begin(ctx context.Context, req BeginRequest, lease time.Duration
 			claim = Claim{Task: continuing.ID, Number: continuing.Claim}
 			return nil
 		}
-		claim, err = takeClaim(ctx, tx, *continuing, req.Holder, lease, now, false)
+		claim, err = takeClaim(ctx, tx, *continuing, req.Holder, lease, now, false, false)
 		return err
 	})
 	if err != nil {
@@ -412,7 +467,7 @@ func (s *Store) Heartbeat(ctx context.Context, holder Holder, lease time.Duratio
 				}
 				continue
 			}
-			if _, err := takeClaim(ctx, tx, row, holder, lease, now, false); err != nil {
+			if _, err := takeClaim(ctx, tx, row, holder, lease, now, false, false); err != nil {
 				return err
 			}
 		}

@@ -1493,6 +1493,10 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 	// The last worker-task heartbeat check per agent: at most one
 	// check for each agent in five minutes.
 	workerTaskHeartbeatAt := map[string]time.Time{}
+	// The last @orchestrator heartbeat check for this state folder:
+	// at most one check in five minutes for the whole run, on the
+	// reading the loop already took.
+	var orchestratorHeartbeatAt time.Time
 	workerTaskFriction := worktask.NewFriction(worktask.FrictionPath(sd), "wait")
 	loopSamplers := map[string]*loopSampler{}
 	queuedAlerts := map[queuedAlertIdentity]bool{}
@@ -1624,6 +1628,13 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 			// without a visible read may use the once-per-minute fallback only
 			// when the probe confirmed the native working state for this poll.
 			now := platform.Now()
+			// The orchestrator is alive while it waits: renew the tasks
+			// of this state folder's @orchestrator, at most once in
+			// five minutes for the run, on this same reading.
+			if sd != "" && now.Sub(orchestratorHeartbeatAt) >= 5*time.Minute {
+				orchestratorHeartbeatAt = now
+				worktask.Heartbeat(env, tasks.Holder{State: sd, Agent: tasks.Orchestrator}, workerTaskFriction)
+			}
 			// A probe that found the agent alive renews its worker
 			// task, at most one check for each agent in five
 			// minutes; gone and unavailable probes renew nothing. As in

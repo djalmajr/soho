@@ -16,3 +16,11 @@ Asking another project for work looks like this, from project A for project B:
 soho task create "review the new auth flow" --project ../B --needs 7
 soho task list --project ../B
 ```
+
+Handing an existing task to a worker looks like this, from the orchestrator of the project that holds it:
+
+```sh
+soho dispatch worker brief.md --task 7
+```
+
+`--task <n>` takes task `n` for `@orchestrator` of the dispatching session before anything is published or sent, then hands it to the worker after the send with a new claim number and the brief's key, keeping the task's title and `created_by`. A task the session's `@orchestrator` already holds goes on without a new take. A dispatch that sends nothing gives a task it took back to To do; one that `@orchestrator` already held stays with it. An orchestrator that takes a task to do it itself keeps it by using soho or by `soho task take <n>` again. `soho status` and `soho wait` renew the tasks of `@orchestrator` of their state folder, at most once in five minutes for each run and with no output. `--task` with `--amend` is wrong use (exit 2).
