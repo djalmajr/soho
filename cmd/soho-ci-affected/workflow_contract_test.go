@@ -428,3 +428,50 @@ func countOf(text, needle string) int {
 	}
 	return strings.Count(text, needle)
 }
+
+// TestSoh1044ScopedSlowStepIsWhole pins the step that runs the parts line by
+// line: a lost exit check, a lost guard or one more skip would make a part
+// green with tests that failed or never ran. The checkout, the toolchain and
+// the environment are the ones of the scoped job.
+func TestSoh1044ScopedSlowStepIsWhole(t *testing.T) {
+	check := readWorkflow(t, filepath.Join("..", ".."), "check.yml")
+	_, jobs, ok := strings.Cut(check, "\n  scoped:\n")
+	if !ok {
+		t.Fatal("check.yml: no scoped job")
+	}
+	scoped, slow, ok := strings.Cut(jobs, "\n  scoped-slow:\n")
+	if !ok {
+		t.Fatal("check.yml: no scoped-slow job after the scoped job")
+	}
+	const want = `        shell: pwsh
+        run: |
+          $output = go run ./cmd/soho-ci-affected --base "${env:CHECK_BASE}" --head "${env:CHECK_SHA}"
+          if ($LASTEXITCODE -ne 0) { throw "soho-ci-affected failed" }
+          $affected = @($output | Where-Object { $_ -match '\S' })
+          $importPath = (go list '${{ matrix.package }}').Trim()
+          if ($LASTEXITCODE -ne 0) { throw "go list failed" }
+          if ($affected -notcontains $importPath) {
+            Write-Host "Package $importPath is not affected; skipping ${{ matrix.label }} ${{ matrix.part }}/${{ matrix.total }}"
+            exit 0
+          }
+          $pattern = go run ./cmd/soho-ci-affected test-shard '${{ matrix.package }}' '${{ matrix.part }}/${{ matrix.total }}'
+          if ($LASTEXITCODE -ne 0) { throw "soho-ci-affected test-shard failed" }
+          if ([string]::IsNullOrWhiteSpace($pattern)) { throw "soho-ci-affected test-shard printed no pattern" }
+          go test -timeout=30m "-run=$pattern" '${{ matrix.package }}'
+          if ($LASTEXITCODE -ne 0) { throw "go test failed" }`
+	_, step, ok := strings.Cut(slow, "      - name: Scoped slow tests\n")
+	if !ok || strings.TrimRight(step, "\n") != want {
+		t.Errorf("check.yml: the step of the slow parts changed:\n%s", step)
+	}
+	shared := func(job string) string {
+		_, env, _ := strings.Cut(job, "\n    env:\n")
+		_, setup, _ := strings.Cut(env, "    steps:\n")
+		env, _, _ = strings.Cut(env, "    steps:\n")
+		first, rest, _ := strings.Cut(setup, "      - name: Resolve the native Go toolchain\n")
+		second, _, _ := strings.Cut(rest, "      - name: ")
+		return env + first + second
+	}
+	if got := shared(slow); got == "" || got != shared(scoped) {
+		t.Error("check.yml: the environment, the checkout or the toolchain of scoped-slow is not the one of scoped")
+	}
+}
