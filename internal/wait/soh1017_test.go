@@ -218,7 +218,7 @@ func TestReadReportFinalFormWarning(t *testing.T) {
 		{"implementer", readReportPortuguese, "report of 'worker' has no \"## Files changed\" section; the role requires that exact title"},
 		{"implementer", "# Report\n\n## Files changed (3)\n\n- x\n", ""},
 		{"implementer", "# Report\n\n### files changed\n\n- x\n", ""},
-		{"reviewer", "## Items\n- [done] x\n", "report of 'worker' has no review header on its first line; the role requires that exact first line"},
+		{"reviewer", "## Items\n- [done] x\n", ""},
 		{"validator", "findings: 0 (P0 0, P1 0, P2 0, P3 0) | verdict: pass\n", "report of 'worker' has no validation line; the role requires that exact line"},
 		{"validator", "findings: 0 (P0 0, P1 0, P2 0, P3 0) | verdict: pass\nvalidation: PASS\n", ""},
 		{"scouter", "no shape\n", ""},

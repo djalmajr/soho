@@ -121,7 +121,8 @@ func ReportWithoutFinalForm(sd, agent, report string) bool {
 
 // finalFormWarning names the missing final form of a settled report of a
 // role that declares one. The second result is false when the report holds
-// the form, or when the role declares none.
+// the form, or when the role declares none. A missing review header has its
+// own warning (HeaderWarnings), so it is not said twice here.
 func finalFormWarning(agent, role, text string) (string, bool) {
 	switch reportShapes[role] {
 	case shapeFilesChanged:
@@ -129,13 +130,9 @@ func finalFormWarning(agent, role, text string) (string, bool) {
 			return "", false
 		}
 		return "report of '" + agent + "' has no \"## Files changed\" section; the role requires that exact title", true
-	case shapeReviewHeader:
-		if reportscan.ReviewHeader(text) != nil {
-			return "", false
-		}
-		return "report of '" + agent + "' has no review header on its first line; the role requires that exact first line", true
 	case shapeValidationLine:
-		if _, ok := reportscan.ValidationLine(text); reportscan.ReviewHeader(text) != nil && ok {
+		// Without the review header, HeaderWarnings already speaks.
+		if _, ok := reportscan.ValidationLine(text); reportscan.ReviewHeader(text) == nil || ok {
 			return "", false
 		}
 		return "report of '" + agent + "' has no validation line; the role requires that exact line", true
