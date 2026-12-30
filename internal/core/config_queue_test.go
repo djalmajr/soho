@@ -94,7 +94,10 @@ func TestQueueMachineKeysKnownAndValidated(t *testing.T) {
 // the value would look set and change nothing.
 func TestQueueMachineKeysGoToTheUserFile(t *testing.T) {
 	root := t.TempDir()
-	env := platform.Env{"SOHO_DIR": filepath.Join(root, ".soho"), "XDG_CONFIG_HOME": filepath.Join(root, "xdg"), "HOME": root}
+	// USERPROFILE and LOCALAPPDATA are where Windows looks for the home and the
+	// cache of the skill; without them there is no skill directory.
+	env := platform.Env{"SOHO_DIR": filepath.Join(root, ".soho"), "XDG_CONFIG_HOME": filepath.Join(root, "xdg"), "HOME": root,
+		"USERPROFILE": root, "LOCALAPPDATA": filepath.Join(root, "local")}
 	project := filepath.Join(root, ".agents", "soho.conf")
 	user := ConfigFileFor("user", env, root)
 	if !strings.HasPrefix(user, root) {
@@ -141,7 +144,8 @@ func TestQueueMachineKeysGoToTheUserFile(t *testing.T) {
 // queue reads no other.
 func TestQueueUnsetNamesOnlyTheUserFile(t *testing.T) {
 	root := t.TempDir()
-	env := platform.Env{"SOHO_DIR": filepath.Join(root, ".soho"), "XDG_CONFIG_HOME": filepath.Join(root, "xdg"), "HOME": root, configEnvName("queue_slots"): "7"}
+	env := platform.Env{"SOHO_DIR": filepath.Join(root, ".soho"), "XDG_CONFIG_HOME": filepath.Join(root, "xdg"), "HOME": root,
+		"USERPROFILE": root, "LOCALAPPDATA": filepath.Join(root, "local"), configEnvName("queue_slots"): "7"}
 	user, project := ConfigFileFor("user", env, root), ConfigFileFor("project", env, root)
 	for _, file := range []string{user, project} {
 		if !strings.HasPrefix(file, root) {

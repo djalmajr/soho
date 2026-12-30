@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -53,8 +54,8 @@ func TestWorkflowContract(t *testing.T) {
 	if strings.Contains(check, "pull_request.head.sha") {
 		t.Errorf("check.yml: the scoped job must check out github.sha (the merge ref), not the pull request head")
 	}
-	if countOf(check, "CHECK_SHA: ${{ github.sha }}\n") != 2 {
-		t.Errorf("check.yml: both jobs must check out github.sha, got %d", countOf(check, "CHECK_SHA: ${{ github.sha }}\n"))
+	if countOf(check, "CHECK_SHA: ${{ github.sha }}\n") != 3 {
+		t.Errorf("check.yml: all three jobs must check out github.sha, got %d", countOf(check, "CHECK_SHA: ${{ github.sha }}\n"))
 	}
 	// In pwsh a native-command argument like -timeout=$timeout is passed
 	// literally ("$timeout" reached go test and every full-matrix leg failed
@@ -275,6 +276,76 @@ func TestSoh978ScopedJobVetsOtherPlatforms(t *testing.T) {
 	}
 }
 
+// TestSoh1044ScopedSlowWorkflowContract pins the parallel parts of the
+// slow packages (SOH-1044): scoped-slow carries the same condition as
+// scoped, its matrix is complete (every part of internal/cli in 4 and
+// internal/spawn in 3, once each), and scoped leaves out exactly the
+// two packages scoped-slow tests, keeping their subpackages.
+func TestSoh1044ScopedSlowWorkflowContract(t *testing.T) {
+	check := readWorkflow(t, filepath.Join("..", ".."), "check.yml")
+
+	const scopedCondition = "if: ${{ github.event.action != 'ready_for_review' && !(github.event_name == 'push' || (github.base_ref == 'main' && github.event.pull_request.draft == false)) }}\n"
+	if got := countOf(check, scopedCondition); got != 2 {
+		t.Errorf("check.yml: scoped and scoped-slow must share the scoped condition, got %d", got)
+	}
+	if !strings.Contains(check, "  scoped:\n") || !strings.Contains(check, "  scoped-slow:\n") {
+		t.Errorf("check.yml: both the scoped and scoped-slow jobs must exist")
+	}
+	if !strings.Contains(check, "    name: Go (scoped, ${{ matrix.label }} ${{ matrix.part }}/${{ matrix.total }})\n") {
+		t.Errorf("check.yml: scoped-slow must be named Go (scoped, <label> <part>/<total>)")
+	}
+	// The matrix parts, one block each and no others.
+	for _, pkg := range []struct {
+		packagePath string
+		label       string
+		total       int
+	}{
+		{"./internal/cli", "cli", 4},
+		{"./internal/spawn", "spawn", 3},
+	} {
+		for part := 1; part <= pkg.total; part++ {
+			want := "          - package: " + pkg.packagePath + "\n            label: " + pkg.label + "\n            part: " + strconv.Itoa(part) + "\n            total: " + strconv.Itoa(pkg.total) + "\n"
+			if got := countOf(check, want); got != 1 {
+				t.Errorf("check.yml: matrix part %s %d/%d must appear exactly once, got %d", pkg.label, part, pkg.total, got)
+			}
+		}
+	}
+	if got := countOf(check, "          - package: "); got != 7 {
+		t.Errorf("check.yml: scoped-slow matrix must have 7 parts, got %d", got)
+	}
+	// scoped leaves out exactly the two packages scoped-slow tests.
+	scopedStart := strings.Index(check, "  scoped:\n")
+	slowStart := strings.Index(check, "  scoped-slow:\n")
+	if scopedStart < 0 || slowStart < 0 || slowStart <= scopedStart {
+		t.Fatal("check.yml: scoped must come before scoped-slow")
+	}
+	scoped, slow := check[scopedStart:slowStart], check[slowStart:]
+	if !strings.Contains(scoped, "$packages | Where-Object { $_ -notin @('github.com/djalmajr/soho/internal/cli', 'github.com/djalmajr/soho/internal/spawn') }") {
+		t.Errorf("check.yml: scoped must leave out exactly internal/cli and internal/spawn")
+	}
+	if strings.Contains(scoped, "test-shard") {
+		t.Errorf("check.yml: scoped must not run test-shard")
+	}
+	if strings.Contains(slow, "gofmt") || strings.Contains(slow, "go vet") {
+		t.Errorf("check.yml: scoped-slow runs no formatting and no vet")
+	}
+	for _, want := range []string{
+		"      fail-fast: false\n",
+		"    timeout-minutes: 60\n",
+		"    runs-on: ubuntu-24.04\n",
+		"      GOMAXPROCS: 2\n",
+		"test-shard '${{ matrix.package }}' '${{ matrix.part }}/${{ matrix.total }}'",
+		`go test -timeout=30m "-run=$pattern" '${{ matrix.package }}'`,
+		"if ($affected -notcontains $importPath) {",
+		"is not affected",
+		"exit 0",
+	} {
+		if !strings.Contains(slow, want) {
+			t.Errorf("check.yml: scoped-slow missing %q", want)
+		}
+	}
+}
+
 // TestSoh834FuzzWorkflowContract pins the search of the fuzz targets: when it
 // runs, its bound, and that the targets come from the code. A package with a
 // target must also be one whose change starts the workflow.
@@ -356,4 +427,51 @@ func countOf(text, needle string) int {
 		return 0
 	}
 	return strings.Count(text, needle)
+}
+
+// TestSoh1044ScopedSlowStepIsWhole pins the step that runs the parts line by
+// line: a lost exit check, a lost guard or one more skip would make a part
+// green with tests that failed or never ran. The checkout, the toolchain and
+// the environment are the ones of the scoped job.
+func TestSoh1044ScopedSlowStepIsWhole(t *testing.T) {
+	check := readWorkflow(t, filepath.Join("..", ".."), "check.yml")
+	_, jobs, ok := strings.Cut(check, "\n  scoped:\n")
+	if !ok {
+		t.Fatal("check.yml: no scoped job")
+	}
+	scoped, slow, ok := strings.Cut(jobs, "\n  scoped-slow:\n")
+	if !ok {
+		t.Fatal("check.yml: no scoped-slow job after the scoped job")
+	}
+	const want = `        shell: pwsh
+        run: |
+          $output = go run ./cmd/soho-ci-affected --base "${env:CHECK_BASE}" --head "${env:CHECK_SHA}"
+          if ($LASTEXITCODE -ne 0) { throw "soho-ci-affected failed" }
+          $affected = @($output | Where-Object { $_ -match '\S' })
+          $importPath = (go list '${{ matrix.package }}').Trim()
+          if ($LASTEXITCODE -ne 0) { throw "go list failed" }
+          if ($affected -notcontains $importPath) {
+            Write-Host "Package $importPath is not affected; skipping ${{ matrix.label }} ${{ matrix.part }}/${{ matrix.total }}"
+            exit 0
+          }
+          $pattern = go run ./cmd/soho-ci-affected test-shard '${{ matrix.package }}' '${{ matrix.part }}/${{ matrix.total }}'
+          if ($LASTEXITCODE -ne 0) { throw "soho-ci-affected test-shard failed" }
+          if ([string]::IsNullOrWhiteSpace($pattern)) { throw "soho-ci-affected test-shard printed no pattern" }
+          go test -timeout=30m "-run=$pattern" '${{ matrix.package }}'
+          if ($LASTEXITCODE -ne 0) { throw "go test failed" }`
+	_, step, ok := strings.Cut(slow, "      - name: Scoped slow tests\n")
+	if !ok || strings.TrimRight(step, "\n") != want {
+		t.Errorf("check.yml: the step of the slow parts changed:\n%s", step)
+	}
+	shared := func(job string) string {
+		_, env, _ := strings.Cut(job, "\n    env:\n")
+		_, setup, _ := strings.Cut(env, "    steps:\n")
+		env, _, _ = strings.Cut(env, "    steps:\n")
+		first, rest, _ := strings.Cut(setup, "      - name: Resolve the native Go toolchain\n")
+		second, _, _ := strings.Cut(rest, "      - name: ")
+		return env + first + second
+	}
+	if got := shared(slow); got == "" || got != shared(scoped) {
+		t.Error("check.yml: the environment, the checkout or the toolchain of scoped-slow is not the one of scoped")
+	}
 }

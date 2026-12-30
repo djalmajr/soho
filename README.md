@@ -29,7 +29,7 @@ Run the verified download from a temporary directory to install it, supplying th
 
 `--dir PATH` overrides `SOHO_INSTALL_DIR`; the default is `HOME/.local/bin` on POSIX or `LOCALAPPDATA/Programs/soho` on Windows. The native installer downloads the platform artifact and its matching `SHA256SUMS`, requires one valid checksum entry, verifies the bytes before replacement and cleans its own temporary files on failure. Without `--version`, it selects the latest stable release; request a prerelease explicitly. It prints PATH advice and does not change shell configuration or the registry. On Windows, when the destination is running (for example, the installed `soho.exe` running its own `install`) and cannot be replaced directly, the installer renames it to `soho.exe.old` (or the first free `soho.exe.old-<n>` when that name is taken), puts the verified binary in its place, prints that move, and moves it back if the new binary cannot be put in place. Next to each backup it creates a `<backup>.soho-install` marker with the backup's sha256, only if nothing (a file or a link) holds that name, which then counts as taken; the next install renames each marked backup to a check name, removes it only when it is a regular file whose bytes match a marker that is itself a regular file, and otherwise leaves it under the check name, next to its marker, and prints that path; it never renames it back. It never touches a `soho.exe.old*` file without such a marker (a backup whose marker could not be written stays, as the install's output says).
 
-With Go 1.25 or newer, a source checkout is another bootstrap route:
+With Go 1.26 or newer, a source checkout is another bootstrap route:
 
 ```text
 go run ./cmd/soho install --version vX.Y.Z
@@ -161,7 +161,7 @@ The output carries no working, state or report paths, environment, arguments, sc
 
 ## Develop locally
 
-Use Go 1.25 or newer. There are no third-party Go module dependencies and no generator step:
+Use Go 1.26 or newer. The one direct third-party Go module dependency is `modernc.org/sqlite` (pure Go, `CGO_ENABLED=0`), for the local database; there is no generator step:
 
 ```text
 go test ./...
@@ -171,7 +171,7 @@ go build ./cmd/soho
 go run ./cmd/soho-release build --version dev --dest dist
 ```
 
-Run focused tests while editing, then the integrated tests, race detector, formatting and vet gates before shipping. The integrated race suite uses a 60-minute package watchdog because native fixture CLIs are re-executed under instrumentation; individual behavior deadlines remain unchanged. The release tool builds six native artifacts plus `SHA256SUMS` into a fresh directory; it refuses an existing destination. Its publish command requires explicit release authority. Cross-compilation verifies compilation only; affected process, locking, installation and terminal behavior also need native target execution. Frozen compatibility JSON under `internal/testdata/legacy` preserves historical oracle bytes without a JavaScript generator. The [evaluation protocol](docs/evaluation-protocol.md) describes the native evaluator.
+Run focused tests while editing, then the integrated tests, race detector, formatting and vet gates before shipping. The integrated race suite uses a 60-minute package watchdog because native fixture CLIs are re-executed under instrumentation; individual behavior deadlines remain unchanged. The release tool builds six native artifacts, stages `THIRD_PARTY_NOTICES.md` and writes `SHA256SUMS` into a fresh directory; it refuses an existing destination. Its publish command requires explicit release authority. Cross-compilation verifies compilation only; affected process, locking, installation and terminal behavior also need native target execution. Frozen compatibility JSON under `internal/testdata/legacy` preserves historical oracle bytes without a JavaScript generator. The [evaluation protocol](docs/evaluation-protocol.md) describes the native evaluator.
 
 For configuration, commands, and the report contract, see the [guide](docs/guide.md) and the [skill](skills/soho/SKILL.md). The [architecture](docs/architecture.md) explains the boundary between the CLI and optional plugin.
 

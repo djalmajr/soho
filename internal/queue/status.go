@@ -112,6 +112,8 @@ type holderOut struct {
 	CountedMemoryBytes *int64   `json:"counted_memory_bytes,omitempty"`
 	CountedCores       *float64 `json:"counted_cores,omitempty"`
 	UsualWallMs        *int64   `json:"usual_wall_ms,omitempty"`
+	Task               int64    `json:"task,omitempty"`
+	Test               bool     `json:"test,omitempty"`
 }
 
 func overMaxHold(h Holder, now time.Time) bool {
@@ -133,6 +135,8 @@ type waitingOut struct {
 	BlockedBy         []string `json:"blocked_by"`
 	WeightMemoryBytes int64    `json:"weight_memory_bytes"`
 	WeightCores       float64  `json:"weight_cores"`
+	Task              int64    `json:"task,omitempty"`
+	Test              bool     `json:"test,omitempty"`
 }
 
 type machineOut struct {
@@ -303,6 +307,8 @@ func buildStatus(snap Snapshot, now time.Time, opts RunConfig, machine MachineSt
 				usual := h.Ticket.UsualWallMs
 				out.UsualWallMs = &usual
 			}
+			out.Task = h.Ticket.Task
+			out.Test = h.Ticket.Test
 		}
 		holders = append(holders, out)
 	}
@@ -331,6 +337,8 @@ func buildStatus(snap Snapshot, now time.Time, opts RunConfig, machine MachineSt
 			BlockedBy:         blockedBy,
 			WeightMemoryBytes: mem,
 			WeightCores:       cores,
+			Task:              t.Task,
+			Test:              t.Test,
 		})
 	}
 	return statusDocument{Schema: 1, Slots: opts.Slots, Holders: holders, Waiting: waiting, Machine: buildMachineOut(machine), Capacity: buildCapacityOut(cap, holdersHeld(snap.Holders), opts.ReservePercent, now, available, state)}
@@ -417,12 +425,28 @@ func weightCell(mem int64, cores float64) string {
 	return fmt.Sprintf("%s, %.1f cores", formatBytes(mem), cores)
 }
 
+// taskCell is the last column of both status tables: the task
+// number, with " (test)" when the command is a test, "test" when
+// only the test mark is set, or "-" when neither is.
+func taskCell(t Ticket) string {
+	switch {
+	case t.Task > 0 && t.Test:
+		return fmt.Sprintf("%d (test)", t.Task)
+	case t.Task > 0:
+		return fmt.Sprintf("%d", t.Task)
+	case t.Test:
+		return "test"
+	default:
+		return "-"
+	}
+}
+
 func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, opts RunConfig, machine MachineState, cap capacity, available *int64, state *check3State) int {
 	if opts.Slots == 0 && len(snap.Holders) == 0 {
 		_, _ = fmt.Fprintln(stdout, "running: none")
 	} else {
 		w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-		_, _ = fmt.Fprintln(w, "SLOT\tSTATE\tPRIORITY\tLABEL\tPROJECT\tPID\tSINCE\tLOCKS\tWEIGHT\tUSUAL")
+		_, _ = fmt.Fprintln(w, "SLOT\tSTATE\tPRIORITY\tLABEL\tPROJECT\tPID\tSINCE\tLOCKS\tWEIGHT\tUSUAL\tTASK")
 		for _, h := range snap.Holders {
 			state := "free"
 			if h.Held {
@@ -443,11 +467,11 @@ func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, opts RunCon
 				if h.Ticket.UsualWallMs > 0 {
 					usual = formatWall(h.Ticket.UsualWallMs)
 				}
-				_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
+				_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\t%s\n",
 					h.Slot, state, h.Ticket.Priority.String(), sanitizeForLine(h.Ticket.Label),
-					sanitizeForLine(h.Ticket.Project), h.Ticket.PID, sinceCell, locksCell(h.Ticket.Locks), weight, usual)
+					sanitizeForLine(h.Ticket.Project), h.Ticket.PID, sinceCell, locksCell(h.Ticket.Locks), weight, usual, taskCell(h.Ticket))
 			} else {
-				_, _ = fmt.Fprintf(w, "%d\t%s\t-\t-\t-\t-\t-\t-\t-\t-\n", h.Slot, state)
+				_, _ = fmt.Fprintf(w, "%d\t%s\t-\t-\t-\t-\t-\t-\t-\t-\t-\n", h.Slot, state)
 			}
 		}
 		_ = w.Flush()
@@ -462,7 +486,7 @@ func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, opts RunCon
 	ordered := Order(snap.Waiting, now, opts.Aging, opts.PressureWait)
 	_, blocked := evaluateGrant(ordered, snap.Holders, statusGrantContext(now, opts, snap, cap, state))
 	w := tabwriter.NewWriter(stdout, 0, 0, 2, ' ', 0)
-	_, _ = fmt.Fprintln(w, "POS\tPRIORITY\tLABEL\tPROJECT\tPID\tAGE\tLOCKS\tWEIGHT")
+	_, _ = fmt.Fprintln(w, "POS\tPRIORITY\tLABEL\tPROJECT\tPID\tAGE\tLOCKS\tWEIGHT\tTASK")
 	anyAged := false
 	for i, t := range ordered {
 		pri := t.Priority.String()
@@ -471,8 +495,8 @@ func writeStatusText(stdout io.Writer, snap Snapshot, now time.Time, opts RunCon
 			anyAged = true
 		}
 		mem, cores := ticketWeight(t)
-		_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%s\t%s\t%s\n",
-			i+1, pri, sanitizeForLine(t.Label), sanitizeForLine(t.Project), t.PID, formatAge(now, t.Arrival), locksCell(t.Locks), weightCell(mem, cores))
+		_, _ = fmt.Fprintf(w, "%d\t%s\t%s\t%s\t%d\t%s\t%s\t%s\t%s\n",
+			i+1, pri, sanitizeForLine(t.Label), sanitizeForLine(t.Project), t.PID, formatAge(now, t.Arrival), locksCell(t.Locks), weightCell(mem, cores), taskCell(t))
 	}
 	_ = w.Flush()
 	if anyAged {

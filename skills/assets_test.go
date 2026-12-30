@@ -893,14 +893,15 @@ func TestEmbeddedTreeBeforePackageMove(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(files) != 46 {
-		t.Fatalf("embedded file count = %d, want 46", len(files))
+	if len(files) != 47 {
+		t.Fatalf("embedded file count = %d, want 47", len(files))
 	}
 	found := map[string]bool{
 		"SKILL.md":                               false,
 		"roles/implementer.md":                   false,
 		"references/commands.md":                 false,
 		"references/configuration.md":            false,
+		"references/tasks.md":                    false,
 		"templates/omp-managed-v2.yml":           false,
 		"templates/omp-managed-v3.yml":           false,
 		"templates/omp-managed-read-only-v1.yml": false,

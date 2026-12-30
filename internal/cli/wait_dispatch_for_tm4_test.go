@@ -67,7 +67,7 @@ func TestTaskReportCommandLifecycleCases(t *testing.T) {
 		if code != 0 || stderr != "" {
 			t.Fatalf("first dispatch code=%d out=%q stderr=%q", code, out, stderr)
 		}
-		if err := os.WriteFile(first.Report, []byte("# original\n"), 0o600); err != nil {
+		if err := os.WriteFile(first.Report, []byte("# original\n\n## Files changed\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		code, out, stderr = runArrivalCommand(t, f, "wait", "worker", "--timeout", "10000")
@@ -79,7 +79,7 @@ func TestTaskReportCommandLifecycleCases(t *testing.T) {
 		if code != 0 || stderr != "" || second.TaskReport != first.TaskReport {
 			t.Fatalf("amend code=%d first=%+v second=%+v stderr=%q", code, first, second, stderr)
 		}
-		if err := os.WriteFile(second.Report, []byte("# amended\n"), 0o600); err != nil {
+		if err := os.WriteFile(second.Report, []byte("# amended\n\n## Files changed\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		code, out, stderr = runArrivalCommand(t, f, "wait", "worker", "--timeout", "10000")
@@ -89,7 +89,7 @@ func TestTaskReportCommandLifecycleCases(t *testing.T) {
 		code, out, stderr = runArrivalCommand(t, f, "collect", "worker")
 		content, readErr := os.ReadFile(first.TaskReport)
 		info, statErr := os.Lstat(first.TaskReport)
-		if code != 0 || stderr != "" || readErr != nil || string(content) != "# amended\n" || statErr != nil || info.Mode()&os.ModeSymlink != 0 || !strings.Contains(out, "<!-- task report: "+first.TaskReport+" -->") {
+		if code != 0 || stderr != "" || readErr != nil || string(content) != "# amended\n\n## Files changed\n" || statErr != nil || info.Mode()&os.ModeSymlink != 0 || !strings.Contains(out, "<!-- task report: "+first.TaskReport+" -->") {
 			t.Fatalf("collect code=%d out=%q stderr=%q content=%q read=%v lstat=%v", code, out, stderr, content, readErr, statErr)
 		}
 	})
@@ -124,7 +124,7 @@ func TestTaskReportCommandLifecycleCases(t *testing.T) {
 		if pointerErr != nil || activePointer.Current != first.Report || activePointer.TaskReport != stable || len(activePointer.History) != 0 {
 			t.Fatalf("pointer=%q decoded=%+v err=%v", pointerBytes, activePointer, pointerErr)
 		}
-		if err := os.WriteFile(first.Report, []byte("# first report\n"), 0o600); err != nil {
+		if err := os.WriteFile(first.Report, []byte("# first report\n\n## Files changed\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		code, out, stderr = runArrivalCommand(t, f, "wait", "worker", "--timeout", "10000")
@@ -132,7 +132,7 @@ func TestTaskReportCommandLifecycleCases(t *testing.T) {
 		if code != 0 || stderr != "" || waitResult.Status != "done" || waitResult.TaskReport != stable {
 			t.Fatalf("first wait code=%d out=%q stderr=%q", code, out, stderr)
 		}
-		if got, err := os.ReadFile(stable); err != nil || string(got) != "# first report\n" {
+		if got, err := os.ReadFile(stable); err != nil || string(got) != "# first report\n\n## Files changed\n" {
 			t.Fatalf("stable=%q err=%v", got, err)
 		}
 
@@ -147,7 +147,7 @@ func TestTaskReportCommandLifecycleCases(t *testing.T) {
 		if _, err := os.Stat(stable); !os.IsNotExist(err) {
 			t.Fatalf("amendment retained stale stable copy or stat failed: %v", err)
 		}
-		if err := os.WriteFile(second.Report, []byte("# amendment one\n"), 0o600); err != nil {
+		if err := os.WriteFile(second.Report, []byte("# amendment one\n\n## Files changed\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		code, out, stderr = f.run(t, "worker", f.brief, "--no-wait", "--amend")
@@ -170,7 +170,7 @@ func TestTaskReportCommandLifecycleCases(t *testing.T) {
 		if pointer.Version != 1 || pointer.TaskReport != stable || pointer.Current != third.Report || len(pointer.History) != 2 || pointer.History[0] != first.Report || pointer.History[1] != second.Report {
 			t.Fatalf("pointer after amendments: %+v", pointer)
 		}
-		if err := os.WriteFile(third.Report, []byte("# amendment two\n"), 0o600); err != nil {
+		if err := os.WriteFile(third.Report, []byte("# amendment two\n\n## Files changed\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		code, out, stderr = runArrivalCommand(t, f, "wait", "worker", "--timeout", "10000")
@@ -178,7 +178,7 @@ func TestTaskReportCommandLifecycleCases(t *testing.T) {
 		if code != 0 || stderr != "" || waitResult.Report != third.Report || waitResult.TaskReport != stable {
 			t.Fatalf("final wait code=%d out=%q stderr=%q", code, out, stderr)
 		}
-		if got, err := os.ReadFile(stable); err != nil || string(got) != "# amendment two\n" {
+		if got, err := os.ReadFile(stable); err != nil || string(got) != "# amendment two\n\n## Files changed\n" {
 			t.Fatalf("stable=%q err=%v", got, err)
 		}
 		for _, path := range []string{first.Report, second.Report, third.Report} {
@@ -224,7 +224,7 @@ func TestTaskReportCommandLifecycleCases(t *testing.T) {
 			t.Fatalf("stats code=%d out=%q stderr=%q stats=%+v", statsCode, statsOut, statsErr, stats)
 		}
 		// The old mtime intentionally makes clean's retention behavior observable; the stable content must remain exact.
-		if got, err := os.ReadFile(stable); err != nil || string(got) != "# amendment two\n" {
+		if got, err := os.ReadFile(stable); err != nil || string(got) != "# amendment two\n\n## Files changed\n" {
 			t.Fatalf("stable after clean=%q err=%v", got, err)
 		}
 	})
@@ -263,7 +263,7 @@ func TestTaskReportCommandLifecycleCases(t *testing.T) {
 		if pointer.TaskReport != wantStable || pointer.Current != amended.Report || len(pointer.History) != 1 || pointer.History[0] != oldReport {
 			t.Fatalf("legacy pointer=%+v", pointer)
 		}
-		if err := os.WriteFile(amended.Report, []byte("# legacy task amended\n"), 0o600); err != nil {
+		if err := os.WriteFile(amended.Report, []byte("# legacy task amended\n\n## Files changed\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		code, out, stderr = runArrivalCommand(t, f, "wait", "worker", "--timeout", "10000")
@@ -271,7 +271,7 @@ func TestTaskReportCommandLifecycleCases(t *testing.T) {
 		if code != 0 || stderr != "" || waitResult.TaskReport != wantStable {
 			t.Fatalf("wait code=%d out=%q stderr=%q", code, out, stderr)
 		}
-		if got, err := os.ReadFile(wantStable); err != nil || string(got) != "# legacy task amended\n" {
+		if got, err := os.ReadFile(wantStable); err != nil || string(got) != "# legacy task amended\n\n## Files changed\n" {
 			t.Fatalf("stable=%q err=%v", got, err)
 		}
 		if got, err := os.ReadFile(oldReport); err != nil || string(got) != "# legacy version\n" {
@@ -294,7 +294,7 @@ func TestTaskReportNewTaskCommandCase(t *testing.T) {
 			t.Fatalf("first dispatch code=%d out=%q stderr=%q", code, out, stderr)
 		}
 		first := readTaskDispatchResult(t, out)
-		if err := os.WriteFile(first.Report, []byte("# task one\n"), 0o600); err != nil {
+		if err := os.WriteFile(first.Report, []byte("# task one\n\n## Files changed\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		code, out, stderr = runArrivalCommand(t, f, "wait", "worker", "--timeout", "10000")
@@ -302,7 +302,7 @@ func TestTaskReportNewTaskCommandCase(t *testing.T) {
 		if code != 0 || stderr != "" || waitResult.Status != "done" {
 			t.Fatalf("first wait code=%d out=%q stderr=%q", code, out, stderr)
 		}
-		if got, err := os.ReadFile(first.TaskReport); err != nil || string(got) != "# task one\n" {
+		if got, err := os.ReadFile(first.TaskReport); err != nil || string(got) != "# task one\n\n## Files changed\n" {
 			t.Fatalf("first stable=%q err=%v", got, err)
 		}
 		code, out, stderr = f.run(t, "worker", f.brief, "--no-wait")
@@ -313,13 +313,13 @@ func TestTaskReportNewTaskCommandCase(t *testing.T) {
 		if next.TaskReport == first.TaskReport {
 			t.Fatalf("new task reused stable copy %q", next.TaskReport)
 		}
-		if got, err := os.ReadFile(first.TaskReport); err != nil || string(got) != "# task one\n" {
+		if got, err := os.ReadFile(first.TaskReport); err != nil || string(got) != "# task one\n\n## Files changed\n" {
 			t.Fatalf("previous stable=%q err=%v", got, err)
 		}
 		if _, err := os.Stat(next.TaskReport); !os.IsNotExist(err) {
 			t.Fatalf("new stable exists before completion or stat failed: %v", err)
 		}
-		if err := os.WriteFile(next.Report, []byte("# task two\n"), 0o600); err != nil {
+		if err := os.WriteFile(next.Report, []byte("# task two\n\n## Files changed\n"), 0o600); err != nil {
 			t.Fatal(err)
 		}
 		code, out, stderr = runArrivalCommand(t, f, "wait", "worker", "--timeout", "10000")
@@ -327,10 +327,10 @@ func TestTaskReportNewTaskCommandCase(t *testing.T) {
 		if code != 0 || stderr != "" || waitResult.TaskReport != next.TaskReport {
 			t.Fatalf("second wait code=%d out=%q stderr=%q", code, out, stderr)
 		}
-		if got, err := os.ReadFile(next.TaskReport); err != nil || string(got) != "# task two\n" {
+		if got, err := os.ReadFile(next.TaskReport); err != nil || string(got) != "# task two\n\n## Files changed\n" {
 			t.Fatalf("new stable=%q err=%v", got, err)
 		}
-		if got, err := os.ReadFile(first.TaskReport); err != nil || string(got) != "# task one\n" {
+		if got, err := os.ReadFile(first.TaskReport); err != nil || string(got) != "# task one\n\n## Files changed\n" {
 			t.Fatalf("previous stable overwritten: %q err=%v", got, err)
 		}
 	})

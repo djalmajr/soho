@@ -8,6 +8,7 @@ import (
 	"os"
 	"path/filepath"
 	"runtime/debug"
+	"strconv"
 	"strings"
 
 	"github.com/djalmajr/soho/internal/backend"
@@ -48,7 +49,7 @@ var knownCommands = map[string]bool{
 	"procs": true, "install": true, "update": true, "promote": true, "validate": true,
 	"collaborate": true, "capabilities": true, "hook": true, "job": true, "inventory": true,
 	"report": true, "model-set": true, "evidence": true, "release-status": true, "bind": true, "handoff": true,
-	"tmp": true, "worktree": true, "queue": true, "pressure": true, "once": true,
+	"tmp": true, "worktree": true, "queue": true, "pressure": true, "once": true, "task": true,
 }
 
 // unknownCommandAliases maps a retired or natural word to the command that
@@ -366,6 +367,19 @@ func Run(args []string, env platform.Env) (code int) {
 		if len(args) > 1 && (args[1] == "--help" || args[1] == "-h") {
 			_, _ = io.WriteString(platform.Stdout, commandHelp(command))
 			return 0
+		}
+		// Hand the gate the caller's current task number the way it
+		// hands its child the turn file, for the run and no longer.
+		previousTask, hadPreviousTask := os.LookupEnv(gate.QueueTaskEnvVar)
+		if task := queueTaskForEnv(decisionEnv); task > 0 {
+			_ = os.Setenv(gate.QueueTaskEnvVar, strconv.FormatInt(task, 10))
+			defer func() {
+				if hadPreviousTask {
+					_ = os.Setenv(gate.QueueTaskEnvVar, previousTask)
+				} else {
+					_ = os.Unsetenv(gate.QueueTaskEnvVar)
+				}
+			}()
 		}
 		return gate.Run(args[1:], platform.Stdout, platform.Stderr)
 	}
@@ -801,6 +815,8 @@ func Run(args []string, env platform.Env) (code int) {
 		return cmdUpdate(args[1:], decisionEnv)
 	case "release-status":
 		return cmdReleaseStatus(args[1:], decisionEnv)
+	case "task":
+		return cmdTask(args[1:], decisionEnv, commandCwd)
 	}
 	// A registered command without a native case dies with the same
 	// diagnostic as an unknown one: nothing is probed or executed.
@@ -888,7 +904,7 @@ func hcCommandAllowed(command string) bool {
 		// create and register resources under the project root and read and
 		// write soho's own state; they never touch the worker transport.
 		return true
-	case "kinds", "models", "model", "roles", "role", "lint", "install", "update", "env", "validate", "setup", "stats", "once":
+	case "kinds", "models", "model", "roles", "role", "lint", "install", "update", "env", "validate", "setup", "stats", "once", "task":
 		// validate never touches the worker transport: it reads the project's
 		// VALIDATION.md and runs its declared test layers through sh, like env
 		// runs the herdr binary version probe, never the transport.
@@ -1049,6 +1065,50 @@ var nowriteReadShapes = []nowriteReadShape{
 			((args[2] == "--plan" && args[1] != "" && !strings.HasPrefix(args[1], "-")) ||
 				(args[1] == "--plan" && args[2] != "" && !strings.HasPrefix(args[2], "-")))
 	}},
+	{label: "'task list [--project <dir>] [--all] [--done] [--json]'", command: "task", match: func(args []string) bool {
+		return len(args) > 1 && args[1] == "list" && nowriteTaskList(args[2:])
+	}},
+	{label: "'task show <n> [--json]'", command: "task", match: func(args []string) bool {
+		return len(args) > 1 && args[1] == "show" && nowriteTaskShow(args[2:])
+	}},
+}
+
+// nowriteTaskList accepts only the read-only `task list` shape: bare
+// --all, --done and --json, and --project with a value, no positionals.
+func nowriteTaskList(argv []string) bool {
+	for i := 0; i < len(argv); i++ {
+		switch {
+		case argv[i] == "--all", argv[i] == "--done", argv[i] == "--json":
+		case argv[i] == "--project":
+			if i+1 >= len(argv) || argv[i+1] == "" {
+				return false
+			}
+			i++
+		case strings.HasPrefix(argv[i], "--project=") && len(argv[i]) > len("--project="):
+		default:
+			return false
+		}
+	}
+	return true
+}
+
+// nowriteTaskShow accepts only `task show <n> [--json]`: one positive
+// number and nothing else.
+func nowriteTaskShow(argv []string) bool {
+	seenNumber := false
+	for _, arg := range argv {
+		if arg == "--json" {
+			continue
+		}
+		if seenNumber || strings.HasPrefix(arg, "-") {
+			return false
+		}
+		if _, ok := parseTaskNumber(arg); !ok {
+			return false
+		}
+		seenNumber = true
+	}
+	return seenNumber
 }
 
 // nowriteReadList is the refusal message's enumeration of the admitted

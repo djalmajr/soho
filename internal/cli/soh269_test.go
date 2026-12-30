@@ -129,6 +129,12 @@ func TestSoh269AcceptKeepRecordsReasonAndLeavesWorkerOpen(t *testing.T) {
 	if _, err := time.Parse(time.RFC3339, fields[1]); err != nil {
 		t.Fatalf("record time %q does not parse as RFC3339: %v", fields[1], err)
 	}
+	// The kept worker is read: neither a wake nor the Stop hook asks for it
+	// again (SOH-1017), until its report changes.
+	mark, err := os.ReadFile(filepath.Join(f.state, "wait", "worker.report-read"))
+	if err != nil || !strings.HasPrefix(string(mark), report+"\t") {
+		t.Fatalf("read mark=%q err=%v, want one for %s", mark, err, report)
+	}
 }
 
 func TestSoh269AcceptCommandListsAndHelp(t *testing.T) {

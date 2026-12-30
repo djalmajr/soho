@@ -21,7 +21,7 @@ const standingRules = "- Only you write this report, once all of the brief is do
 	"- Report only the current brief and its explicit amendments; do not import unrelated work from earlier briefs retained in a reused session. Mention prior work only when it directly affects this brief, stating the relationship.\n" +
 	"- Command output you put in the report is pasted from the run, never retyped or reconstructed.\n" +
 	"- Nobody watches this terminal: do not ask interactive questions or wait for a confirmation. When the brief does not decide something, follow its \"When the brief does not decide\" section, or mark the item partial and list the gap and the options under open questions.\n" +
-	"- Never invent names, endpoints, flags, credentials, URLs or requirements.\n" +
+	"- Never invent names, endpoints, flags, credentials, URLs or requirements. Never invent data, measurements, records or results: a missing input is `BLOCKED` with the name of what is missing, and the output file is not created; synthetic data only in a test fixture, or when the brief asks for it; outside a fixture the file and the report say that it is synthetic.\n" +
 	"- Never print, log or write the environment as a whole (`env`, `printenv`, `set`, `export -p`, `declare -x`, `Get-ChildItem Env:`, a dump of `os.environ` or `process.env`): it holds credentials. To diagnose, name only the variables you need and leave out any secret value.\n" +
 	"- Never search (grep, rg, find, ls -R, fd) outside the worktree, the directories the brief names and your own throwaway copy: not the home directory, not `/`, not all of `$TMPDIR`, not another repository. If something you need is not there, say so in the report instead of looking for it.\n" +
 	"- Write files only inside the worktree, the report directory, the temporaries the brief names and the copy and cache locations this prompt allows (your mutation copy, the toolchain's default build cache); resolve a symlink's destination before writing through it and treat a destination outside those areas as outside; never create a wrapper, shim or link for an interpreter or binary to get past a gate; a gate blocked by the environment is reported as `[env]` with the command and its output.\n" +
@@ -287,6 +287,11 @@ func ComposeAmend(raw, report, original, role string, ctx *core.Config, env plat
 // publishes.
 const reportPublishNote = "- Write the report in one go, as the last action of your work; the orchestrator treats its existence as completion. Publish it atomically: once your gates are done, write the complete Markdown to a staging file in the report directory whose name ends in `.part` (a draft can be assembled in it; the expected name is the authoritative path plus a `.part` suffix), finish it with the completion marker `<!-- soho:report-complete -->` as your report's final line after all proof, then atomically rename that file to the authoritative report path — the rename is the publication, and wait settles only on the report at that path. Do not message the orchestrator to announce it (no `soho send`, no notice): a busy orchestrator leaves the sender waiting, and the report file is the only signal it needs. Keep the terminal reply path-only.\n"
 
+// reportEnglishTitlesNote is the one sentence every composed prompt and
+// role report contract carries: the titles soho reads stay in English
+// with their exact text, even when the report is in another language.
+const reportEnglishTitlesNote = "- The titles that soho reads in your report — `## Files changed`, the review first line and the validation line — stay in English with their exact text, even when the report is in another language.\n"
+
 func workerMcpNote(agent, stateDir string) string {
 	if agent == "" || stateDir == "" {
 		return ""
@@ -329,6 +334,7 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 	out.WriteString(briefRaw)
 	out.WriteString("\n\n# Report contract\n\n")
 	fmt.Fprintf(&out, "- Write your report as Markdown to `%s` (create parent directories if needed) following the `<report>` section of your role. Give every item its state as `[done]`, `[partial]`, `[env]`, `[skipped]` or `[decision]` (an open decision for the owner or the orchestrator, never a gap), followed by the reason.\n", report)
+	out.WriteString(reportEnglishTitlesNote)
 	out.WriteString("- This report path is authoritative: if the brief names a different report path, ignore it and write to this path; a brief can be hand-written or reused with a stale path, and the dispatch's report path never follows the brief's.\n")
 	// SOH-826 (E2): a declared Worktree: is the edit tree — the state
 	// directory and the report path are not (the card's field report: the
@@ -457,6 +463,7 @@ func composeAmendment(raw, report, original, role string, ctx *core.Config, env 
 	out.WriteString("\n\n# Report contract\n\n")
 	fmt.Fprintf(&out, "- This amendment overrides your current brief where they differ; the rest of that brief still holds.\n- Check every item again against the files as they are now: rerun the checks it needs, and never copy findings, outputs or states from your earlier report.\n- Write your report as Markdown to `%s` (create parent directories if needed). If you have not written the report of your current brief yet, write one report there that covers the brief and this amendment; otherwise report only on the amendment.\n", report)
 	out.WriteString("- This report path is authoritative: if your current brief names a different report path, ignore it and write to this path; a brief can be hand-written or reused with a stale path, and the dispatch's report path never follows the brief's.\n- Give every item its state as `[done]`, `[partial]`, `[env]`, `[skipped]` or `[decision]` (an open decision for the owner or the orchestrator, never a gap), followed by the reason.\n")
+	out.WriteString(reportEnglishTitlesNote)
 	// SOH-826 (E2), the amendment twin: the declared worktree is the
 	// amendment's own when it declares one, else the original brief's (the
 	// line composeAmendment already preserves above); none keeps the

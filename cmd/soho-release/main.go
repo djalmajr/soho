@@ -1,5 +1,6 @@
-// Command soho-release builds the six release binaries and publishes
-// them with the native gh CLI, replacing the Node/Bash release workflow.
+// Command soho-release builds the six release binaries, stages
+// THIRD_PARTY_NOTICES.md, and publishes them with the native gh CLI,
+// replacing the Node/Bash release workflow.
 // Standard library only: go and gh are external Go CLIs invoked by argv,
 // never through a shell, and no credential is ever printed or passed on
 // the command line.
@@ -72,10 +73,10 @@ usage:
   soho-release ci-build [--dest DIR] [--repo DIR]
   soho-release ci-publish [--dest DIR]
 
-build stages the six exact assets (darwin/linux/windows x amd64/arm64) plus
-SHA256SUMS into a fresh sibling directory and moves them into --dest,
-refusing to overwrite existing destination files. publish verifies the
-assets and SHA256SUMS, then runs:
+build stages the six exact assets (darwin/linux/windows x amd64/arm64),
+THIRD_PARTY_NOTICES.md and SHA256SUMS into a fresh sibling directory and
+moves them into --dest, refusing to overwrite existing destination files.
+publish verifies the assets, the notices file and SHA256SUMS, then runs:
   gh release create TAG FILES --repo OWNER/REPO --generate-notes [--prerelease]
 ci-build resolves the version from the event: dev for workflow_dispatch,
 otherwise the validated tag from GITHUB_REF_NAME/GITHUB_REF. ci-publish

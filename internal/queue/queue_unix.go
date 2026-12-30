@@ -226,6 +226,8 @@ func EnqueueWith(o Options, p Priority, label, project string, spec EnqueueSpec)
 			WeightCoresGuess:  spec.WeightCoresGuess,
 			Short:             spec.Short,
 			UsualWallMs:       spec.UsualWallMs,
+			Task:              spec.Task,
+			Test:              spec.Test,
 			dir:               r.dir,
 		}
 		data, err := json.Marshal(ticketFromTicket(t))

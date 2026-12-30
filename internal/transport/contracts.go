@@ -1074,6 +1074,10 @@ type ChildRun struct {
 	// to the child as SOHO_STATE_DIR: absolute, without NUL, CR or LF.
 	// Empty adds nothing, and the child resolves its own root.
 	StateDir string
+	// QueueTask, when above zero, is the number of the task that the child
+	// works for, handed to it as SOHO_QUEUE_TASK. It is a field and not an
+	// Env entry, because a backend refuses the reserved names there.
+	QueueTask int64
 }
 
 // ChildRunner is the optional capability to run a program as a child

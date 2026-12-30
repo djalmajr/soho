@@ -28,7 +28,7 @@ The command validates the fixture manifest, refuses a destination inside the rep
 
 The worker's brief and source are now at the prepared destination. Dispatch exactly the role/brief in that copy, and do not share the writable destination with another run.
 
-The repository tooling requires Go 1.25 or later. Build `./cmd/herdr-soho-eval` to use the native executable directly. When invoking it outside the repository root, pass `--repo <repository-root>` before the subcommand and use explicit fixture and destination paths.
+The repository tooling requires Go 1.26 or later. Build `./cmd/herdr-soho-eval` to use the native executable directly. When invoking it outside the repository root, pass `--repo <repository-root>` before the subcommand and use explicit fixture and destination paths.
 
 ## Run hidden probes
 

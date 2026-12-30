@@ -7,6 +7,7 @@ import (
 	"path/filepath"
 	"runtime"
 	"strings"
+	"sync"
 	"syscall"
 	"testing"
 	"time"
@@ -245,15 +246,7 @@ func TestMutationRunGoTwoLayersEndToEnd(t *testing.T) {
 	_ = os.WriteFile(filepath.Join(copyDir, "main_test.go"), []byte("package main\n\nimport \"testing\"\n\nfunc TestTiny(t *testing.T) {}\n"), 0o644)
 	// Build a real soho binary to run as the mutation-run entry point
 	// (the test binary cannot serve as GOCACHEPROG).
-	_, thisFile, _, _ := runtime.Caller(0)
-	repoRoot := filepath.Dir(filepath.Dir(filepath.Dir(thisFile)))
-	bin := filepath.Join(root, "soho")
-	cmd := exec.Command(goBin, "build", "-o", bin, "github.com/djalmajr/soho/cmd/soho")
-	cmd.Dir = repoRoot
-	cmd.Env = []string{"PATH=" + env["PATH"], "HOME=" + filepath.Join(root, "home"), "GOPROXY=off", "GOTOOLCHAIN=local", "GOCACHE=" + filepath.Join(root, "builder-cache")}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("building soho: %v\n%s", err, out)
-	}
+	bin := buildSohoBinaryForTest(t)
 	shared := env["GOCACHE"]
 	// Warm the shared cache directly.
 	warm := exec.Command(goBin, "build", "-o", filepath.Join(root, "tiny1"), ".")
@@ -408,22 +401,43 @@ func TestFindGoModule(t *testing.T) {
 	})
 }
 
-func buildSohoBinaryForTest(t *testing.T, root string, env platform.Env) string {
+// sohoBinaryForTest is the one soho binary that the tests of this package
+// share: a build takes about a minute of CPU with an empty cache.
+var sohoBinaryForTest struct {
+	once sync.Once
+	path string
+	err  error
+}
+
+func buildSohoBinaryForTest(t *testing.T) string {
 	t.Helper()
 	goBin, err := exec.LookPath("go")
 	if err != nil {
 		t.Skip("go is not in PATH")
 	}
-	_, thisFile, _, _ := runtime.Caller(0)
-	repoRoot := filepath.Dir(filepath.Dir(filepath.Dir(thisFile)))
-	bin := filepath.Join(root, "soho")
-	cmd := exec.Command(goBin, "build", "-o", bin, "github.com/djalmajr/soho/cmd/soho")
-	cmd.Dir = repoRoot
-	cmd.Env = []string{"PATH=" + env["PATH"], "HOME=" + filepath.Join(root, "home"), "GOPROXY=off", "GOTOOLCHAIN=local", "GOCACHE=" + filepath.Join(root, "builder-cache")}
-	if out, err := cmd.CombinedOutput(); err != nil {
-		t.Fatalf("building soho: %v\n%s", err, out)
+	modules := testutil.HostGoModCache(t)
+	sohoBinaryForTest.once.Do(func() {
+		_, thisFile, _, _ := runtime.Caller(0)
+		// TestMain removes the temporary folder of the package.
+		dir, err := os.MkdirTemp("", "soho-binary-")
+		if err != nil {
+			sohoBinaryForTest.err = err
+			return
+		}
+		bin := filepath.Join(dir, "soho")
+		cmd := exec.Command(goBin, "build", "-o", bin, "github.com/djalmajr/soho/cmd/soho")
+		cmd.Dir = filepath.Dir(filepath.Dir(filepath.Dir(thisFile)))
+		cmd.Env = []string{"PATH=" + testutil.HostPath(), "HOME=" + filepath.Join(dir, "home"), "GOPROXY=off", "GOTOOLCHAIN=local", "GOCACHE=" + testutil.HostGoCache(), "GOMODCACHE=" + modules}
+		if out, err := cmd.CombinedOutput(); err != nil {
+			sohoBinaryForTest.err = fmt.Errorf("%w\n%s", err, out)
+			return
+		}
+		sohoBinaryForTest.path = bin
+	})
+	if sohoBinaryForTest.err != nil {
+		t.Fatalf("building soho: %v", sohoBinaryForTest.err)
 	}
-	return bin
+	return sohoBinaryForTest.path
 }
 
 // The layers do not depend on where the module is: here none is in reach of
@@ -490,7 +504,7 @@ func TestMutationRunSubfolderModule(t *testing.T) {
 		return n
 	}
 	before := snapshot()
-	bin := buildSohoBinaryForTest(t, root, env)
+	bin := buildSohoBinaryForTest(t)
 	runEnv := []string{"PATH=" + env["PATH"], "HOME=" + filepath.Join(root, "home"), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local", "GOCACHE=" + shared}
 	// From inside sub, through mutation-run.
 	run := exec.Command(bin, "mutation-run", copyDir, "--", goBin, "test", "-run", "XXX_NONE", "./...")
@@ -537,7 +551,7 @@ func TestMutationRunGoWorkInSubfolder(t *testing.T) {
 	}
 	_ = os.WriteFile(filepath.Join(mod, "go.mod"), []byte("module example.com/workmod\n\ngo 1.25\n"), 0o644)
 	_ = os.WriteFile(filepath.Join(mod, "main.go"), []byte("package main\n\nfunc main() {}\n"), 0o644)
-	bin := buildSohoBinaryForTest(t, root, env)
+	bin := buildSohoBinaryForTest(t)
 	run := exec.Command(bin, "mutation-run", copyDir, "--", goBin, "test", "-run", "XXX_NONE", "./mod")
 	run.Dir = sub
 	run.Env = []string{"PATH=" + env["PATH"], "HOME=" + filepath.Join(root, "home"), "GOPROXY=off", "GOSUMDB=off", "GOTOOLCHAIN=local", "GOCACHE=" + env["GOCACHE"]}

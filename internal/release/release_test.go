@@ -160,6 +160,17 @@ func expectedPayload(osName, arch, version string) string {
 	return fmt.Sprintf("fake artifact %s_%s ldflags=%s\n", osName, arch, fmt.Sprintf(versionLdflags, version))
 }
 
+// writeNoticesFile writes the notices file a release stages, with the
+// exact bytes Build must copy into the destination.
+func writeNoticesFile(t *testing.T, repo string) {
+	t.Helper()
+	if err := os.WriteFile(filepath.Join(repo, noticesFileName), []byte(testNotices), 0o644); err != nil {
+		t.Fatal(err)
+	}
+}
+
+const testNotices = "test third-party notices\n"
+
 // expectedSums is the exact SHA256SUMS content for a version.
 func expectedSums(version string) string {
 	var b strings.Builder
@@ -167,6 +178,8 @@ func expectedSums(version string) string {
 		sum := sha256.Sum256([]byte(expectedPayload(tg.os, tg.arch, version)))
 		fmt.Fprintf(&b, "%x  %s\n", sum, ArtifactName(tg.os, tg.arch))
 	}
+	sum := sha256.Sum256([]byte(testNotices))
+	fmt.Fprintf(&b, "%x  %s\n", sum, noticesFileName)
 	return b.String()
 }
 
@@ -212,6 +225,7 @@ func buildValidDist(t *testing.T, version string) string {
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	writeNoticesFile(t, repo)
 	setBuildLog(t)
 	if _, err := Build(context.Background(), BuildConfig{
 		Version:      version,
@@ -224,12 +238,14 @@ func buildValidDist(t *testing.T, version string) string {
 	return dest
 }
 
-// artifactNames lists the six names in target order.
+// artifactNames lists the six artifact names in target order, then the
+// notices file.
 func artifactNames() []string {
-	names := make([]string, len(targets))
-	for i, tg := range targets {
-		names[i] = ArtifactName(tg.os, tg.arch)
+	names := make([]string, 0, len(targets)+1)
+	for _, tg := range targets {
+		names = append(names, ArtifactName(tg.os, tg.arch))
 	}
+	names = append(names, noticesFileName)
 	return names
 }
 
@@ -242,6 +258,7 @@ func TestBuildProducesSixArtifactsAndExactSums(t *testing.T) {
 			if err := os.MkdirAll(repo, 0o755); err != nil {
 				t.Fatal(err)
 			}
+			writeNoticesFile(t, repo)
 			log := setBuildLog(t)
 			res, err := Build(context.Background(), BuildConfig{
 				Version:      version,
@@ -330,6 +347,7 @@ func TestBuildRejectsInvalidVersionsBeforeExecution(t *testing.T) {
 			if err := os.MkdirAll(repo, 0o755); err != nil {
 				t.Fatal(err)
 			}
+			writeNoticesFile(t, repo)
 			_, err := Build(context.Background(), BuildConfig{
 				Version:      version,
 				RepoDir:      repo,
@@ -354,6 +372,7 @@ func TestBuildRejectsInvalidVersionsBeforeExecution(t *testing.T) {
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	writeNoticesFile(t, repo)
 	_, err := Build(context.Background(), BuildConfig{
 		Version:      DevVersion,
 		RepoDir:      repo,
@@ -442,6 +461,7 @@ func TestBuildRejectsExistingDestBeforeStaging(t *testing.T) {
 		if err := os.MkdirAll(repo, 0o755); err != nil {
 			t.Fatal(err)
 		}
+		writeNoticesFile(t, repo)
 		_, err := Build(context.Background(), BuildConfig{
 			Version:      "v1.2.3",
 			RepoDir:      repo,
@@ -558,6 +578,7 @@ func TestBuildRejectsNonRegularStagedOutput(t *testing.T) {
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	writeNoticesFile(t, repo)
 	setBuildLog(t)
 	t.Setenv("RELEASE_TEST_OUT_MODE", "dir")
 	_, err := Build(context.Background(), BuildConfig{
@@ -587,6 +608,7 @@ func TestBuildRelativeDestAndDifferentRepo(t *testing.T) {
 	if err := os.MkdirAll("repo", 0o755); err != nil {
 		t.Fatal(err)
 	}
+	writeNoticesFile(t, "repo")
 	log := setBuildLog(t)
 	res, err := Build(context.Background(), BuildConfig{
 		Version:      "v1.2.3",
@@ -615,13 +637,13 @@ func TestBuildRelativeDestAndDifferentRepo(t *testing.T) {
 	if err != nil || string(sums) != expectedSums("v1.2.3") {
 		t.Fatalf("SHA256SUMS = %q err=%v", sums, err)
 	}
-	// Nothing leaked into the repo directory.
+	// Nothing leaked into the repo directory beyond the notices source.
 	repoEntries, err := os.ReadDir("repo")
 	if err != nil {
 		t.Fatal(err)
 	}
-	if len(repoEntries) != 0 {
-		t.Fatalf("repo directory not empty: %v", repoEntries)
+	if len(repoEntries) != 1 || repoEntries[0].Name() != noticesFileName {
+		t.Fatalf("repo directory entries = %v, want only %s", repoEntries, noticesFileName)
 	}
 	// The build argv is absolute and never under the repo directory.
 	bl := parseBuildLog(t, log)
@@ -652,6 +674,7 @@ func TestBuildGoExecutablePathLookup(t *testing.T) {
 	if err := os.MkdirAll(repo, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	writeNoticesFile(t, repo)
 	log := setBuildLog(t)
 	_, err := Build(context.Background(), BuildConfig{
 		Version: "v1.2.3",
@@ -670,6 +693,7 @@ func TestBuildGoExecutablePathLookup(t *testing.T) {
 	if err := os.MkdirAll(repo2, 0o755); err != nil {
 		t.Fatal(err)
 	}
+	writeNoticesFile(t, repo2)
 	setBuildLog(t)
 	if _, err := Build(context.Background(), BuildConfig{
 		Version:      "v1.2.3",
@@ -699,8 +723,8 @@ func TestPublishRunsGhWithExactArgv(t *testing.T) {
 		t.Fatalf("result = %+v", res)
 	}
 	fields := ghFields(t, log)
-	// release create TAG <7 files> --repo REPO --generate-notes
-	if len(fields) != 3+7+3 {
+	// release create TAG <8 files> --repo REPO --generate-notes
+	if len(fields) != 3+8+3 {
 		t.Fatalf("gh argv = %v", fields)
 	}
 	if fields[0] != "release" || fields[1] != "create" || fields[2] != "v1.2.3" {
@@ -714,8 +738,8 @@ func TestPublishRunsGhWithExactArgv(t *testing.T) {
 			t.Fatalf("gh argv file %d = %q, want %q", i, fields[3+i], wantFiles[i])
 		}
 	}
-	if fields[10] != "--repo" || fields[11] != "djalmajr/soho" || fields[12] != "--generate-notes" {
-		t.Fatalf("gh argv tail = %v", fields[10:13])
+	if fields[11] != "--repo" || fields[12] != "djalmajr/soho" || fields[13] != "--generate-notes" {
+		t.Fatalf("gh argv tail = %v", fields[11:14])
 	}
 	for _, f := range fields {
 		if f == "--prerelease" {
@@ -768,10 +792,10 @@ func TestPublishPrereleaseOnlyForHyphenTags(t *testing.T) {
 			}
 			fields := ghFields(t, log)
 			if wantPre {
-				if len(fields) != 14 || fields[13] != "--prerelease" {
+				if len(fields) != 15 || fields[14] != "--prerelease" {
 					t.Fatalf("gh argv = %v", fields)
 				}
-			} else if len(fields) != 13 {
+			} else if len(fields) != 14 {
 				t.Fatalf("gh argv = %v", fields)
 			}
 		})
@@ -873,7 +897,7 @@ func TestPublishRefusesBadInputsBeforeGh(t *testing.T) {
 			t.Fatal(err)
 		}
 		err := run(t, "v1.2.3", "djalmajr/soho", dest)
-		if err == nil || !strings.Contains(err.Error(), "exactly 6 entries") {
+		if err == nil || !strings.Contains(err.Error(), "exactly 7 entries") {
 			t.Fatalf("err = %v", err)
 		}
 	})

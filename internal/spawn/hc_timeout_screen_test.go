@@ -207,6 +207,7 @@ func TestSpawnHcTimeoutScreenFrictionCLI(t *testing.T) {
 	env["GOENV"] = "off"
 	env["GOWORK"] = "off"
 	env["GOCACHE"] = strings.TrimSpace(string(cache))
+	env["GOMODCACHE"] = testutil.HostGoModCache(t)
 	cmd := exec.Command(goexe, "run", "./cmd/soho", "spawn", "worker", "--kind", "pi", "--timeout", "300", "--cwd", cwd)
 	cmd.Dir = filepath.Join("..", "..")
 	cmd.Env = env.List()
