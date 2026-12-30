@@ -394,6 +394,10 @@ func TestBlockedAnnouncedArmingWarning(t *testing.T) {
 	if got := runWarning(); !strings.Contains(got, "already reached a final state") {
 		t.Fatalf("unannounced warning=%q, want the SOH-814 line", got)
 	}
+	writeWaitFile(sd, "worker", "blocked-announced", "blocked\tnot-a-sha256\n")
+	if got := runWarning(); !strings.Contains(got, "already reached a final state") {
+		t.Fatalf("damaged mark warning=%q, want the SOH-814 line", got)
+	}
 	writeBlockedAnnounced(sd, "worker", "blocked", "waiting for approval\n")
 	if got := runWarning(); !strings.Contains(got, "already announced") || !strings.Contains(got, "screen changes") {
 		t.Fatalf("announced warning=%q, want already-announced with screen-change wording", got)
@@ -481,5 +485,24 @@ func TestBlockedAnnouncedCountdownAfterAnotherDialogHasItsOwnEnd(t *testing.T) {
 	}
 	if end, ok := autoBlockUntil(sd, "worker", fixed.Unix()); !ok || end != fixed.Unix()+98+15 {
 		t.Fatalf("end=%d ok=%v, want the end of the second countdown %d", end, ok, fixed.Unix()+98+15)
+	}
+}
+
+// A question or a provider refusal that takes the place of the countdown ends
+// it, with the terminal still blocked: the next countdown has its own end.
+func TestBlockedAnnouncedQuestionAndRefusalEndTheCountdown(t *testing.T) {
+	fixed := time.Unix(2_000_000_000, 0)
+	blockedAnnouncedSetNow(t, &fixed)
+	for want, screen := range map[string]string{
+		"question":         "Which branch should I use?\n> 1. main\n  2. release\nEnter to select · Tab/Arrow keys to navigate · Esc to cancel\n",
+		"provider-refusal": refusalScreen,
+	} {
+		f := newQueuedProbeFixture(t, "blocked", "5", screen, map[string]string{"blocked": "\n", "auto-block-until": strconv.FormatInt(fixed.Unix()+100, 10) + "\n"})
+		if got := f.probe(""); got != want {
+			t.Errorf("probe=%q, want %s", got, want)
+		}
+		if _, err := os.Stat(f.marker("auto-block-until")); !os.IsNotExist(err) {
+			t.Errorf("%s left the end of the old countdown: %v", want, err)
+		}
 	}
 }
