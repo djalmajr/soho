@@ -119,9 +119,15 @@ func (m *model) take(id int64, holder Holder, lease time.Duration) (Claim, error
 			return Claim{}, ErrWaiting
 		}
 	}
+	taken := m.now
+	for _, other := range m.tasks {
+		if other.holder == holder && other.takenNs >= taken {
+			taken = other.takenNs + 1
+		}
+	}
 	t.state = StateWorking
 	t.holder = holder
-	t.takenNs = m.now
+	t.takenNs = taken
 	t.leaseUntilNs = m.now + lease.Nanoseconds()
 	t.claim++
 	t.updatedNs = m.now
@@ -231,20 +237,53 @@ func propOpenStore(rt *rapid.T, env platform.Env, now *time.Time) *Store {
 }
 
 func TestPropertyAgainstModel(t *testing.T) {
+	// How often each operation succeeded: a generator that only draws
+	// refused operations would prove nothing about the others. rapid
+	// prefers the first values of a list, so the valid ones come first.
+	succeeded := map[string]int{}
+	count := func(name string, wantErr error) {
+		if wantErr == nil {
+			succeeded[name]++
+		}
+	}
+	defer func() {
+		for _, name := range []string{"create", "take", "renew", "finish", "give back", "cancel"} {
+			if !t.Failed() && succeeded[name] == 0 {
+				t.Errorf("%s never succeeded in the whole run: %v", name, succeeded)
+			}
+		}
+	}()
 	rapid.Check(t, func(rt *rapid.T) {
+		// Claims that Take gave, the lost ones too, newest last.
+		var claims []Claim
+		drawClaim := func(name string) Claim {
+			if len(claims) > 0 && rapid.IntRange(0, 9).Draw(rt, name+"known") < 9 {
+				back := rapid.IntRange(0, min(2, len(claims)-1)).Draw(rt, name+"back")
+				return claims[len(claims)-1-back]
+			}
+			return Claim{Task: int64(rapid.IntRange(1, len(claims)+2).Draw(rt, name+"id")), Number: int64(rapid.IntRange(0, 3).Draw(rt, name+"num"))}
+		}
 		now := baseTime
 		env := propEnv(rt)
 		s := propOpenStore(rt, env, &now)
 		m := newModel(now)
+		// Three tasks from the start, so that the first steps have one to take.
+		for i := 0; i < 3; i++ {
+			n := New{Project: abs("/a"), Title: "start"}
+			wantID, _ := m.create(n)
+			if gotID, err := s.Create(context.Background(), n); err != nil || gotID != wantID {
+				rt.Fatalf("Create at the start = %d, %v; want %d", gotID, err, wantID)
+			}
+		}
 		steps := rapid.IntRange(10, 20).Draw(rt, "steps")
 		for step := 0; step < steps; step++ {
-			kind := rapid.IntRange(0, 6).Draw(rt, "kind")
+			kind := rapid.SampledFrom([]int{1, 2, 3, 4, 1, 6, 0, 1, 5, 2}).Draw(rt, "kind")
 			switch kind {
 			case 0: // create
-				project := rapid.SampledFrom([]string{abs("/a"), abs("/b"), ""}).Draw(rt, "project")
+				project := rapid.SampledFrom([]string{abs("/a"), abs("/a"), abs("/b"), abs("/b"), ""}).Draw(rt, "project")
 				title := rapid.SampledFrom([]string{"one", "two", "three"}).Draw(rt, "title")
 				var needs []int64
-				for i, n := 0, rapid.IntRange(0, 3).Draw(rt, "needcount"); i < n; i++ {
+				for i, n := 0, rapid.SampledFrom([]int{0, 0, 0, 1, 2, 3}).Draw(rt, "needcount"); i < n; i++ {
 					needs = append(needs, int64(rapid.IntRange(0, int(m.next+1)).Draw(rt, "need")))
 				}
 				n := New{Project: project, Title: title, Needs: needs}
@@ -254,35 +293,48 @@ func TestPropertyAgainstModel(t *testing.T) {
 				if wantErr == nil && gotID != wantID {
 					rt.Fatalf("step %d: Create id = %d, want %d", step, gotID, wantID)
 				}
+				count("create", wantErr)
 			case 1: // take
 				id := int64(rapid.IntRange(1, int(m.next+1)).Draw(rt, "takeid"))
 				holder := Holder{
-					State: rapid.SampledFrom([]string{"/s1", "/s2", ""}).Draw(rt, "hstate"),
-					Agent: rapid.SampledFrom([]string{"a", "b", ""}).Draw(rt, "hagent"),
+					State: rapid.SampledFrom([]string{"/s1", "/s1", "/s2", "/s2", ""}).Draw(rt, "hstate"),
+					Agent: rapid.SampledFrom([]string{"a", "a", "b", "b", ""}).Draw(rt, "hagent"),
 				}
-				lease := rapid.SampledFrom([]time.Duration{0, -time.Minute, time.Minute, 10 * time.Minute}).Draw(rt, "lease")
+				lease := rapid.SampledFrom([]time.Duration{10 * time.Minute, time.Minute, 0, -time.Minute}).Draw(rt, "lease")
 				want, wantErr := m.take(id, holder, lease)
 				got, err := s.Take(context.Background(), id, holder, lease)
 				checkErr(rt, err, wantErr)
 				if wantErr == nil && got != want {
 					rt.Fatalf("step %d: Take = %v, want %v", step, got, want)
 				}
+				count("take", wantErr)
+				if wantErr == nil {
+					claims = append(claims, got)
+				}
 			case 2: // renew
-				claim := Claim{Task: int64(rapid.IntRange(1, int(m.next+1)).Draw(rt, "renewid")), Number: int64(rapid.IntRange(0, 3).Draw(rt, "renewnum"))}
-				lease := rapid.SampledFrom([]time.Duration{0, time.Minute, 10 * time.Minute}).Draw(rt, "renewlease")
-				checkErr(rt, s.Renew(context.Background(), claim, lease), m.renew(claim, lease))
+				claim := drawClaim("renew")
+				lease := rapid.SampledFrom([]time.Duration{10 * time.Minute, time.Minute, 0}).Draw(rt, "renewlease")
+				wantErr := m.renew(claim, lease)
+				checkErr(rt, s.Renew(context.Background(), claim, lease), wantErr)
+				count("renew", wantErr)
 			case 3: // finish
-				claim := Claim{Task: int64(rapid.IntRange(1, int(m.next+1)).Draw(rt, "finishid")), Number: int64(rapid.IntRange(0, 3).Draw(rt, "finishnum"))}
+				claim := drawClaim("finish")
 				outcome := rapid.SampledFrom([]Outcome{Finished, Failed, Canceled, "", Outcome("bogus")}).Draw(rt, "outcome")
-				checkErr(rt, s.Finish(context.Background(), claim, outcome), m.finish(claim, outcome))
+				wantErr := m.finish(claim, outcome)
+				checkErr(rt, s.Finish(context.Background(), claim, outcome), wantErr)
+				count("finish", wantErr)
 			case 4: // give back
-				claim := Claim{Task: int64(rapid.IntRange(1, int(m.next+1)).Draw(rt, "giveid")), Number: int64(rapid.IntRange(0, 3).Draw(rt, "giveness"))}
-				checkErr(rt, s.GiveBack(context.Background(), claim), m.giveBack(claim))
+				claim := drawClaim("give")
+				wantErr := m.giveBack(claim)
+				checkErr(rt, s.GiveBack(context.Background(), claim), wantErr)
+				count("give back", wantErr)
 			case 5: // cancel
 				id := int64(rapid.IntRange(1, int(m.next+1)).Draw(rt, "cancelid"))
-				checkErr(rt, s.Cancel(context.Background(), id), m.cancel(id))
+				wantErr := m.cancel(id)
+				checkErr(rt, s.Cancel(context.Background(), id), wantErr)
+				count("cancel", wantErr)
 			case 6: // time passes
-				d := time.Duration(rapid.IntRange(0, 30).Draw(rt, "advance")) * time.Minute
+				d := time.Duration(rapid.IntRange(0, 12).Draw(rt, "advance")) * time.Minute
 				now = now.Add(d)
 				m.now += d.Nanoseconds()
 			}

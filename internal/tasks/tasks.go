@@ -204,11 +204,22 @@ func (s *Store) Take(ctx context.Context, id int64, holder Holder, lease time.Du
 		if len(waiting) > 0 {
 			return fmt.Errorf("%w: task %d: a need is not finished: wait for its needs to finish", ErrWaiting, id)
 		}
+		// Current gives the task taken last. Two takes of one holder can
+		// read the same time on a coarse clock, or an earlier one after the
+		// clock went back: the later take always gets the later time.
+		taken := now.UnixNano()
+		var last int64
+		if err := tx.QueryRowContext(ctx, "SELECT COALESCE(MAX(taken_ns), 0) FROM tasks WHERE holder_state = ? AND holder_agent = ?", holder.State, holder.Agent).Scan(&last); err != nil {
+			return err
+		}
+		if taken <= last {
+			taken = last + 1
+		}
 		claim = Claim{Task: id, Number: row.Claim + 1}
 		res, err := tx.ExecContext(ctx,
 			`UPDATE tasks SET state = 'working', holder_state = ?, holder_agent = ?, taken_ns = ?, lease_until_ns = ?, updated_ns = ?, claim = claim + 1
 			 WHERE id = ? AND claim = ? AND (state = 'todo' OR (state = 'working' AND lease_until_ns <= ?))`,
-			holder.State, holder.Agent, now.UnixNano(), now.Add(lease).UnixNano(), now.UnixNano(), id, row.Claim, now.UnixNano())
+			holder.State, holder.Agent, taken, now.Add(lease).UnixNano(), now.UnixNano(), id, row.Claim, now.UnixNano())
 		if err != nil {
 			return err
 		}
