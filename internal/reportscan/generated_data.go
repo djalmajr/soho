@@ -10,23 +10,12 @@ import (
 // the path (or only a separator after it) names no origin and is left out.
 // The section opens on an ATX heading (one to three `#`, then a space) whose
 // title is "generated data" and closes on a heading of the same or a lower
-// level; fenced code does not count. Paths are slash-normalized and a
+// level; fenced code and HTML comments do not count. Paths are slash-normalized and a
 // leading `./` is dropped, so the same file written either way matches.
 func GeneratedDataOrigins(text string) map[string]bool {
 	origins := map[string]bool{}
 	inSection, sectionLevel := false, 0
-	fence := ""
-	for _, raw := range strings.Split(text, "\n") {
-		if fence != "" {
-			if close := fenceClose.FindStringSubmatch(raw); close != nil && close[1][0] == fence[0] && len(close[1]) >= len(fence) {
-				fence = ""
-			}
-			continue
-		}
-		if open := fenceOpen.FindStringSubmatch(raw); open != nil {
-			fence = open[1]
-			continue
-		}
+	for _, raw := range VisibleLines(text) {
 		trim := strings.TrimSpace(raw)
 		if level, title := generatedDataHeading(trim); level > 0 {
 			if title == "generated data" {

@@ -43,3 +43,11 @@ func TestHasBlockedMissingInput(t *testing.T) {
 		t.Fatal("BLOCKED with none of the phrases must not count")
 	}
 }
+
+func TestGeneratedDataOriginsLeaveOutComments(t *testing.T) {
+	text := "## Generated data\n\n<!-- example:\n- `out/a.jsonl`: from `raw/a.csv`, with `make a`\n-->\n- `out/b.jsonl`: from `raw/b.csv`, with `make b`\n\n```\n- `out/c.jsonl`: from `raw/c.csv`, with `make c`\n```\n"
+	got := GeneratedDataOrigins(text)
+	if len(got) != 1 || !got["out/b.jsonl"] {
+		t.Fatalf("origins = %v, want only out/b.jsonl", got)
+	}
+}

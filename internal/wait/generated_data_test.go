@@ -457,3 +457,20 @@ func TestGeneratedDataAsksGitOnlyForJSON(t *testing.T) {
 		}
 	}
 }
+
+func TestGeneratedDataPlainCommaList(t *testing.T) {
+	f := generatedDataRepo(t)
+	for _, name := range []string{"out/a.jsonl", "out/b.csv", "out/c.csv", "data/input.csv"} {
+		f.write(t, name, "x\n")
+	}
+	for item, want := range map[string]string{
+		"- out/a.jsonl, out/b.csv — made":            "(out/a.jsonl, out/b.csv)",
+		"- out/a.jsonl,out/b.csv, src/x.go — made":   "(out/a.jsonl, out/b.csv)",
+		"- out/c.csv reads data/input.csv, and more": "(out/c.csv)",
+	} {
+		got := f.settle(t, "implementer", "# Report\n\n## Files changed\n\n"+item+"\n")
+		if len(got) != 1 || !strings.Contains(got[0].Message, want) {
+			t.Fatalf("%q: warnings = %+v, want one that names %s", item, got, want)
+		}
+	}
+}
