@@ -336,6 +336,7 @@ func TestSoh1044ScopedSlowWorkflowContract(t *testing.T) {
 		"      GOMAXPROCS: 2\n",
 		"test-shard '${{ matrix.package }}' '${{ matrix.part }}/${{ matrix.total }}'",
 		`go test -timeout=30m "-run=$pattern" '${{ matrix.package }}'`,
+		"if ($affected -notcontains $importPath) {",
 		"is not affected",
 		"exit 0",
 	} {
