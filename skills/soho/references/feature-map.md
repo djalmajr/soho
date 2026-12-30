@@ -148,7 +148,7 @@ For a fresh OpenCode spawn, `model` and `effort` in the JSON describe the reques
 | Notifications | With `notify=on`, `herdr notification show <title> --body <report> --sound done` when `wait` settles a report (`internal/wait/wait.go:1844-1913` `waitForWithGuardOrigin`, `internal/herdr/herdr.go:586-588` `notificationShow`). |
 | What it cannot set | Precedence against a title set by another source: unknown. A failed title call stops `title` with exit 4 (`internal/cli/title.go:72-74` `cmdTitle`); the dispatch and release title calls ignore failure (`internal/core/tasks.go:52` `PaneTaskTitle`). |
 
-| Refusal for a missing name | `dispatch`, `wait`, `release`, `reopen` and `model-set` keep their exit code and first sentence, and append the cause when the name cannot match the spawn rule: a name longer than 32 characters, one that does not start with a lowercase letter, or one with a character outside `a-z`, `0-9`, `_` and `-` (`internal/wait/wait.go:2927` `RosterRefusalHint`, `internal/wait/wait.go:2927` `invalidAgentNameReason`, `internal/spawn/spawn.go:192` `AgentNameRE`). The name in the added reason is flattened to one printable line and cut at 200 characters. |
+| Refusal for a missing name | `dispatch`, `wait`, `release`, `reopen` and `model-set` keep their exit code and first sentence, and append the cause when the name cannot match the spawn rule: a name longer than 32 characters, one that does not start with a lowercase letter, or one with a character outside `a-z`, `0-9`, `_` and `-` (`internal/wait/wait.go:2916` `RosterRefusalHint`, `internal/wait/wait.go:2927` `invalidAgentNameReason`, `internal/spawn/spawn.go:192` `AgentNameRE`). The name in the added reason is flattened to one printable line and cut at 200 characters. |
 
 ### On `hc`
 
