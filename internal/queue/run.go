@@ -13,12 +13,13 @@ import (
 	"unicode"
 
 	"github.com/djalmajr/soho/internal/gitenv"
+	"github.com/djalmajr/soho/internal/hostpressure"
 	"github.com/djalmajr/soho/internal/platform"
 )
 
 // QueueUsage is the one-line usage printed (to stderr, exit 2) for every
 // malformed `soho queue` invocation; it lists both subcommands.
-const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] -- <command> [args…] | soho queue status [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
+const QueueUsage = "usage: soho queue run [--priority release|e2e|normal] [--label <text>] [--max-hold <duration>] [--stop] [--lock <name>]... [--alone] [--parallel] [--memory <N>M|G] [--memory-max <N>M|G] [--cores <N>] [--short] [--max-wait <duration>] [--once] -- <command> [args…] | soho queue status [--json] | soho queue weights [--json] A command started in the background keeps its own process group: bring it to the foreground before its turn if it reads the terminal."
 
 // maxHoldWarnRepeat is how often the over-limit warning repeats while a
 // payload still holds the slot. Tests shorten it (restored with cleanup).
@@ -29,21 +30,53 @@ var maxHoldWarnRepeat = 15 * time.Minute
 var maxHoldStopGrace = 10 * time.Second
 
 // RunConfig carries the resolved machine values for one `queue run`:
-// Dir empty selects DefaultDir, Slots < 1 is treated as 1 by Options,
-// Aging <= 0 disables aging, Env is the caller's environment (empty
-// selects the process environment), and Cwd empty selects the process
-// working directory. cli.go builds it from the user configuration file.
+// Dir empty selects DefaultDir, Slots 0 means no limit, Aging <= 0
+// disables aging, Env is the caller's environment (empty selects the
+// process environment), and Cwd empty selects the process working
+// directory. cli.go builds it from the user configuration file.
 type RunConfig struct {
 	Dir     string
 	Slots   int
 	Aging   time.Duration
 	MaxHold time.Duration // <= 0 disables unless --max-hold overrides
-	Env     platform.Env
-	Cwd     string
+	// Nice is the queue_nice delta added to the caller's own nice
+	// value when the command starts: nil selects the default 10, 0
+	// turns it off, and the result is clamped to 19.
+	Nice *int
+	Env  platform.Env
+	Cwd  string
+	// Machine checks: 0 disables each; PressureWait 0 turns the
+	// whole check off. MachineReader nil reads the real host.
+	MaxLoadPerCore   float64
+	MinMemoryPercent int
+	PressureWait     time.Duration
+	MachineReader    func() hostpressure.Machine
+	// ReservePercent is the part of the memory and of the cores
+	// that stays free for the sessions (0 to 90). StartGap is the
+	// minimum time between two starts while a job runs.
+	ReservePercent int
+	StartGap       time.Duration
+	// ProcReader supplies the process-table reading check 3 uses;
+	// nil reads the real host.
+	ProcReader procReader
+	// OnceLookup reports whether argv already passed on this
+	// content, printing the `soho once` line to stdout when it
+	// did. The caller (the CLI) supplies it over the once
+	// package, so this package never imports it; nil disables
+	// the --once look-ups. OnceProgram gives the path of this
+	// soho program, so a --once run with no pass starts
+	// `<program> once -- <command>` through the same child
+	// path as any other command; nil or an error makes that
+	// run end 125 with one line.
+	OnceLookup  func(argv []string, cwd string, env platform.Env, stdout, stderr io.Writer) bool
+	OnceProgram func() (string, error)
 }
 
 func (c RunConfig) options() Options {
-	return Options{Dir: c.Dir, Slots: c.Slots, Aging: c.Aging, MaxHold: c.MaxHold, Env: c.env()}
+	return Options{Dir: c.Dir, Slots: c.Slots, Aging: c.Aging, MaxHold: c.MaxHold, Env: c.env(),
+		MaxLoadPerCore: c.MaxLoadPerCore, MinMemoryPercent: c.MinMemoryPercent,
+		PressureWait: c.PressureWait, MachineReader: c.MachineReader,
+		ReservePercent: c.ReservePercent, StartGap: c.StartGap, ProcReader: c.ProcReader}
 }
 
 func (c RunConfig) env() platform.Env {
@@ -68,12 +101,26 @@ func (c RunConfig) envList() []string {
 }
 
 type runRequest struct {
-	priority   Priority
-	label      string
-	argv       []string
-	maxHold    time.Duration
-	hasMaxHold bool
-	stop       bool
+	priority    Priority
+	label       string
+	argv        []string
+	maxHold     time.Duration
+	hasMaxHold  bool
+	stop        bool
+	locks       []string
+	alone       bool
+	parallel    bool
+	memoryBytes int64
+	// memoryMaxBytes is --memory-max: the enforced cap (Linux
+	// systemd scope). memoryMaxText keeps the flag as written for
+	// the over-limit line.
+	memoryMaxBytes int64
+	memoryMaxText  string
+	cores          float64
+	short          bool
+	maxWait        time.Duration
+	hasMaxWait     bool
+	once           bool
 }
 
 // effectiveMaxHold resolves the per-call --max-hold override over the
@@ -107,6 +154,14 @@ func parseMaxHoldValue(v string) (time.Duration, string) {
 	return d, ""
 }
 
+func parseMaxWaitValue(v string) (time.Duration, string) {
+	d, err := time.ParseDuration(v)
+	if err != nil || d < time.Second || d > 24*time.Hour {
+		return 0, fmt.Sprintf("invalid --max-wait %q: must be a duration from 1s to 24h", v)
+	}
+	return d, ""
+}
+
 func usageError(stderr io.Writer, problem string) int {
 	if problem != "" {
 		_, _ = fmt.Fprintf(stderr, "soho queue: %s\n", problem)
@@ -134,6 +189,17 @@ func parseRunArgs(args []string) (runRequest, string) {
 	var maxHold time.Duration
 	hasMaxHold := false
 	stop := false
+	var locks []string
+	alone := false
+	parallel := false
+	var memoryBytes int64
+	var memoryMaxBytes int64
+	var memoryMaxText string
+	var cores float64
+	short := false
+	var maxWait time.Duration
+	hasMaxWait := false
+	once := false
 	sep := -1
 	for i := 0; i < len(rest); i++ {
 		arg := rest[i]
@@ -168,8 +234,65 @@ func parseRunArgs(args []string) (runRequest, string) {
 				v = strings.TrimPrefix(arg, "--label=")
 			}
 			label = v
+		case arg == "--alone":
+			alone = true
+		case arg == "--parallel":
+			parallel = true
+		case arg == "--lock" || strings.HasPrefix(arg, "--lock="):
+			v := strings.TrimPrefix(arg, "--lock=")
+			if arg == "--lock" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--lock needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			locks = append(locks, v)
 		case arg == "--stop":
 			stop = true
+		case arg == "--memory" || strings.HasPrefix(arg, "--memory="):
+			v := strings.TrimPrefix(arg, "--memory=")
+			if arg == "--memory" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--memory needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			n, problem := parseMemoryValue(v)
+			if problem != "" {
+				return runRequest{}, problem
+			}
+			memoryBytes = n
+		case arg == "--memory-max" || strings.HasPrefix(arg, "--memory-max="):
+			v := strings.TrimPrefix(arg, "--memory-max=")
+			if arg == "--memory-max" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--memory-max needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			n, problem := parseMemoryMaxValue(v)
+			if problem != "" {
+				return runRequest{}, problem
+			}
+			memoryMaxBytes = n
+			memoryMaxText = v
+		case arg == "--cores" || strings.HasPrefix(arg, "--cores="):
+			v := strings.TrimPrefix(arg, "--cores=")
+			if arg == "--cores" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--cores needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			n, problem := parseCoresValue(v)
+			if problem != "" {
+				return runRequest{}, problem
+			}
+			cores = n
 		case arg == "--max-hold" || strings.HasPrefix(arg, "--max-hold="):
 			v := strings.TrimPrefix(arg, "--max-hold=")
 			if arg == "--max-hold" {
@@ -185,6 +308,25 @@ func parseRunArgs(args []string) (runRequest, string) {
 			}
 			maxHold = d
 			hasMaxHold = true
+		case arg == "--short":
+			short = true
+		case arg == "--once":
+			once = true
+		case arg == "--max-wait" || strings.HasPrefix(arg, "--max-wait="):
+			v := strings.TrimPrefix(arg, "--max-wait=")
+			if arg == "--max-wait" {
+				if i+1 >= len(rest) {
+					return runRequest{}, "--max-wait needs a value"
+				}
+				i++
+				v = rest[i]
+			}
+			d, problem := parseMaxWaitValue(v)
+			if problem != "" {
+				return runRequest{}, problem
+			}
+			maxWait = d
+			hasMaxWait = true
 		default:
 			return runRequest{}, fmt.Sprintf("unknown argument %q", arg)
 		}
@@ -196,10 +338,20 @@ func parseRunArgs(args []string) (runRequest, string) {
 	if len(argv) == 0 || argv[0] == "" {
 		return runRequest{}, "no command after --"
 	}
+	if memoryMaxBytes > 0 && memoryBytes > memoryMaxBytes {
+		return runRequest{}, "--memory must not be above --memory-max"
+	}
 	if label == "" {
 		label = filepath.Base(argv[0])
 	}
-	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop}, ""
+	if _, problem := NormalizeLocks(locks); problem != "" {
+		return runRequest{}, problem
+	}
+	if once && len(argv) >= 2 && filepath.Base(argv[0]) == "soho" && argv[1] == "once" {
+		return runRequest{}, "--once does not go with a command that is already soho once"
+	}
+	normalized, _ := NormalizeLocks(locks)
+	return runRequest{priority: priority, label: label, argv: append([]string(nil), argv...), maxHold: maxHold, hasMaxHold: hasMaxHold, stop: stop, locks: normalized, alone: alone, parallel: parallel, memoryBytes: memoryBytes, memoryMaxBytes: memoryMaxBytes, memoryMaxText: memoryMaxText, cores: cores, short: short, maxWait: maxWait, hasMaxWait: hasMaxWait, once: once}, ""
 }
 
 // Run executes `soho queue run …` (args are what follows `queue`) and
@@ -212,6 +364,9 @@ func Run(args []string, opts RunConfig, stdout, stderr io.Writer) int {
 	if queueUnsupported {
 		_, _ = io.WriteString(stderr, "soho queue: not supported on Windows yet\n")
 		return 2
+	}
+	if len(args) > 0 && args[0] == "weights" {
+		return weightsCmd(args, opts, stdout, stderr)
 	}
 	req, problem := parseRunArgs(args)
 	if problem == "help" {
@@ -280,12 +435,32 @@ func sanitizeForLine(s string) string {
 func envWithHeld(base []string) []string {
 	out := make([]string, 0, len(base)+1)
 	for _, kv := range base {
-		if strings.HasPrefix(kv, "SOHO_QUEUE_HELD=") {
+		if strings.HasPrefix(kv, "SOHO_QUEUE_HELD=") || strings.HasPrefix(kv, TurnEnvVar+"=") {
 			continue
 		}
 		out = append(out, kv)
 	}
 	return append(out, "SOHO_QUEUE_HELD=1")
+}
+
+// defaultNice is queue_nice without a configuration. A variable only for the
+// tests: a run inside the test process would lower the priority of all of them.
+var defaultNice = 10
+
+// niceDelta is the queue_nice value of the config: nil selects the
+// default 10, 0 turns the priority change off, anything else is a
+// delta over the caller's own nice value.
+func (c RunConfig) niceDelta() int {
+	if c.Nice == nil {
+		return defaultNice
+	}
+	if *c.Nice < 0 {
+		return 0
+	}
+	if *c.Nice > 19 {
+		return 19
+	}
+	return *c.Nice
 }
 
 func streamWriter(w io.Writer) io.Writer { return w }

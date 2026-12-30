@@ -225,10 +225,11 @@ func inferredPreflightFailure(workdir string, lookPath func(string) (string, err
 // acquireQueueSlot takes the host-wide heavy slot the gate's main
 // command runs under when gate.queue=on (SOH-540): the same slot
 // `soho queue run` takes, resolved from the user configuration file's
-// four queue machine keys like buildQueueRunConfig in the CLI. The
+// queue machine keys like buildQueueRunConfig in the CLI, with the
+// same machine-wait lines through queuepkg.MachineWaitPrinter. The
 // returned release frees it; the caller defers it, so success,
 // failure and a signal that ends the supervised run all release.
-func acquireQueueSlot(ctx context.Context, workdir string) (func(), error) {
+func acquireQueueSlot(ctx context.Context, workdir string, stderr io.Writer, turnPath string) (func(), error) {
 	env := platform.EnvFromOS()
 	opts, err := gateQueueOptions(env)
 	if err != nil {
@@ -241,21 +242,67 @@ func acquireQueueSlot(ctx context.Context, workdir string) (func(), error) {
 			return nil, err
 		}
 	}
-	ticket, err := queuepkg.Enqueue(opts, queuepkg.PriorityNormal, "gate", project)
+	return waitForSlot(ctx, opts, project, 2*time.Second, stderr, turnPath)
+}
+
+// waitForSlot queues one ticket of the gate and waits for its turn, with the
+// waiting lines on stderr. When turnPath is set it writes `waiting` on the
+// first unsuccessful round and `running` once the slot is held, so a wait
+// watching the gate sees the queue wait like a child queue run's.
+func waitForSlot(ctx context.Context, opts queuepkg.Options, project string, poll time.Duration, stderr io.Writer, turnPath string) (func(), error) {
+	// gate.queue=on enqueues with the repository and worktree of
+	// its folder and no lock names, with the weight of the same
+	// path `soho queue run` uses.
+	repo, worktree := queuepkg.ResolveIdentity(project)
+	dir := opts.Dir
+	if dir == "" {
+		d, err := queuepkg.DefaultDir(opts.Env)
+		if err == nil {
+			dir = d
+		}
+	}
+	weightMem, weightCores, memGuess, coresGuess := queuepkg.WeightForCwdWithGuesses(dir, project, "gate", 0, 0)
+	ticket, err := queuepkg.EnqueueWith(opts, queuepkg.PriorityNormal, "gate", project, queuepkg.EnqueueSpec{
+		Repo: repo, Worktree: worktree,
+		WeightMemoryBytes: weightMem, WeightCores: weightCores,
+		WeightMemoryGuess: memGuess, WeightCoresGuess: coresGuess,
+	})
 	if err != nil {
 		return nil, err
 	}
-	hold, err := queuepkg.Acquire(ctx, opts, ticket, 2*time.Second, nil)
+	printer := queuepkg.NewMachineWaitPrinter("soho: gate: ")
+	wroteWaiting, warned := false, false
+	writeTurn := func(state queuepkg.TurnState) {
+		if turnPath == "" {
+			return
+		}
+		if err := queuepkg.WriteTurnFile(turnPath, state, time.Now()); err != nil && !warned {
+			warned = true
+			_, _ = fmt.Fprintf(stderr, "soho: gate: warning: cannot write turn file %s: %v\n", turnPath, err)
+		}
+	}
+	hold, err := queuepkg.Acquire(ctx, opts, ticket, poll, func(pos queuepkg.Position) {
+		if !wroteWaiting {
+			wroteWaiting = true
+			writeTurn(queuepkg.TurnWaiting)
+		}
+		_ = printer.OnWait(stderr, pos)
+	})
 	if err != nil {
 		return nil, err
 	}
+	writeTurn(queuepkg.TurnRunning)
+	printer.Exceeded(stderr, hold, opts.PressureWait)
 	return func() { _ = hold.Release() }, nil
 }
 
 // gateQueueOptions resolves queue.Options from the user configuration
 // file alone, with the queue machine defaults (queue_dir empty,
-// queue_slots 1, queue_aging_minutes 60, queue_max_hold_minutes 60)
-// and the same validation and ~ expansion `soho queue run` applies.
+// queue_slots 0, queue_aging_minutes 60, queue_max_hold_minutes 60,
+// queue_max_load_per_core 1.5, queue_min_memory_percent 10,
+// queue_pressure_wait_minutes 5, queue_reserve_percent 20,
+// queue_start_gap_seconds 30) and the same validation and ~
+// expansion `soho queue run` applies.
 func gateQueueOptions(env platform.Env) (queuepkg.Options, error) {
 	file := core.EffectiveUserConfigFile(platform.Current(), env, core.UserSelection{})
 	pairs, err := core.ReadConfigFilePairs(file)
@@ -263,10 +310,15 @@ func gateQueueOptions(env platform.Env) (queuepkg.Options, error) {
 		return queuepkg.Options{}, fmt.Errorf("queue: cannot read user configuration: %v", err)
 	}
 	values := map[string]string{
-		"queue_dir":              "",
-		"queue_slots":            "1",
-		"queue_aging_minutes":    "60",
-		"queue_max_hold_minutes": "60",
+		"queue_dir":                   "",
+		"queue_slots":                 "0",
+		"queue_aging_minutes":         "60",
+		"queue_max_hold_minutes":      "60",
+		"queue_max_load_per_core":     "1.5",
+		"queue_min_memory_percent":    "10",
+		"queue_pressure_wait_minutes": "5",
+		"queue_reserve_percent":       "20",
+		"queue_start_gap_seconds":     "30",
 	}
 	seen := map[string]bool{}
 	for _, pair := range pairs {
@@ -291,11 +343,21 @@ func gateQueueOptions(env platform.Env) (queuepkg.Options, error) {
 	slots, _ := strconv.Atoi(values["queue_slots"])
 	agingMin, _ := strconv.Atoi(values["queue_aging_minutes"])
 	maxHoldMin, _ := strconv.Atoi(values["queue_max_hold_minutes"])
+	maxLoad, _ := strconv.ParseFloat(values["queue_max_load_per_core"], 64)
+	minMem, _ := strconv.Atoi(values["queue_min_memory_percent"])
+	pressureMin, _ := strconv.Atoi(values["queue_pressure_wait_minutes"])
+	reserve, _ := strconv.Atoi(values["queue_reserve_percent"])
+	startGap, _ := strconv.Atoi(values["queue_start_gap_seconds"])
 	return queuepkg.Options{
-		Dir:     dir,
-		Slots:   slots,
-		Aging:   time.Duration(agingMin) * time.Minute,
-		MaxHold: time.Duration(maxHoldMin) * time.Minute,
-		Env:     env,
+		Dir:              dir,
+		Slots:            slots,
+		Aging:            time.Duration(agingMin) * time.Minute,
+		MaxHold:          time.Duration(maxHoldMin) * time.Minute,
+		Env:              env,
+		MaxLoadPerCore:   maxLoad,
+		MinMemoryPercent: minMem,
+		PressureWait:     time.Duration(pressureMin) * time.Minute,
+		ReservePercent:   reserve,
+		StartGap:         time.Duration(startGap) * time.Second,
 	}, nil
 }

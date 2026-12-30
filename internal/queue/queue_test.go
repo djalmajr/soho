@@ -3,14 +3,17 @@
 package queue
 
 import (
+	"bytes"
 	"context"
 	"encoding/json"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"runtime"
 	"strconv"
 	"strings"
 	"sync/atomic"
@@ -19,6 +22,7 @@ import (
 	"time"
 
 	"github.com/djalmajr/soho/internal/platform"
+	"github.com/djalmajr/soho/internal/testutil/fakecli"
 	"github.com/djalmajr/soho/internal/testutil/testenv"
 )
 
@@ -27,6 +31,12 @@ const helperFlag = "--queue-helper="
 func TestMain(m *testing.M) {
 	if len(os.Args) > 1 && strings.HasPrefix(os.Args[1], helperFlag) {
 		os.Exit(helperMain(strings.TrimPrefix(os.Args[1], helperFlag), os.Args[2:]))
+	}
+	defaultNice = 0
+	// Under the race detector a program sleeps for 1 second as it exits: the
+	// helpers do not, so a command here ends when its work ends.
+	if err := os.Setenv("GORACE", fakecli.RaceOptions([]string{"GORACE=" + testenv.HostRaceOptions()})); err != nil {
+		panic(err)
 	}
 	os.Exit(m.Run())
 }
@@ -47,6 +57,23 @@ func helperAcquire(dir, label, project string) (*Hold, error) {
 
 func writeMarker(path, content string) error {
 	return os.WriteFile(path, []byte(content), 0o600)
+}
+
+// helperOnceLookup is the --once look-up for helper queue runs:
+// a real `bin once --check`, silent on a miss.
+func helperOnceLookup(bin string) func([]string, string, platform.Env, io.Writer, io.Writer) bool {
+	return func(argv []string, cwd string, env platform.Env, stdout, _ io.Writer) bool {
+		cmd := exec.Command(bin, append([]string{"once", "--check", "--"}, argv...)...)
+		cmd.Dir = cwd
+		cmd.Env = env.List()
+		var out bytes.Buffer
+		cmd.Stdout = &out
+		if err := cmd.Run(); err != nil {
+			return false
+		}
+		_, _ = stdout.Write(out.Bytes())
+		return true
+	}
 }
 
 func signalNotifyForHelper(ch chan os.Signal) {
@@ -138,6 +165,107 @@ func helperMain(mode string, args []string) int {
 	case "exit":
 		code, _ := strconv.Atoi(args[0])
 		return code
+	case "mem-holder":
+		// pidFile: hold 200 MiB resident, publish in <pidFile>.rss how
+		// much this process takes with them, then the pid, and sleep.
+		blob := make([]byte, 200<<20)
+		for i := range blob {
+			blob[i] = byte(i)
+		}
+		var ru syscall.Rusage
+		if err := syscall.Getrusage(syscall.RUSAGE_SELF, &ru); err != nil {
+			return 1
+		}
+		used := int64(ru.Maxrss)
+		if runtime.GOOS != "darwin" {
+			used *= 1024
+		}
+		if err := writeMarker(args[0]+".rss", strconv.FormatInt(used, 10)); err != nil {
+			return 1
+		}
+		if err := writeMarker(args[0], strconv.Itoa(os.Getpid())); err != nil {
+			return 1
+		}
+		time.Sleep(6 * time.Second)
+		return 0
+	case "mem-parent":
+		// pidFile: run a mem-holder grandchild, then sleep past the
+		// first sampler readings, then end it.
+		gc := exec.Command(os.Args[0], helperFlag+"mem-holder", args[0])
+		gc.Env = os.Environ()
+		if err := gc.Start(); err != nil {
+			return 4
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(args[0]); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				return 5
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		time.Sleep(5500 * time.Millisecond)
+		_ = gc.Process.Kill()
+		_, _ = gc.Process.Wait()
+		return 0
+	case "term-trap":
+		// pidFile termFile: publish the pid, then record the first
+		// TERM and exit.
+		ch := make(chan os.Signal, 1)
+		signal.Notify(ch, syscall.SIGTERM)
+		if err := writeMarker(args[0], strconv.Itoa(os.Getpid())); err != nil {
+			return 1
+		}
+		<-ch
+		_ = writeMarker(args[1], "term")
+		return 0
+	case "term-trap-parent":
+		// pidFile termFile: run a term-trap grandchild, then exit
+		// at once, leaving the grandchild in the group.
+		gc := exec.Command(os.Args[0], helperFlag+"term-trap", args[0], args[1])
+		gc.Env = os.Environ()
+		if err := gc.Start(); err != nil {
+			return 4
+		}
+		deadline := time.Now().Add(5 * time.Second)
+		for {
+			if _, err := os.Stat(args[0]); err == nil {
+				break
+			}
+			if time.Now().After(deadline) {
+				return 5
+			}
+			time.Sleep(10 * time.Millisecond)
+		}
+		return 0
+	case "cpu-busy":
+		// cpuFile: keep two shell loop children busy for 2 seconds,
+		// then write the processor time, in milliseconds, that the
+		// system gave to both.
+		children := make([]*exec.Cmd, 0, 2)
+		for i := 0; i < 2; i++ {
+			c := exec.Command("/bin/sh", "-c", "while :; do :; done")
+			if err := c.Start(); err != nil {
+				return 4
+			}
+			children = append(children, c)
+		}
+		time.Sleep(2 * time.Second)
+		var used time.Duration
+		for _, c := range children {
+			_ = c.Process.Kill()
+			state, err := c.Process.Wait()
+			if err != nil {
+				return 5
+			}
+			used += state.UserTime() + state.SystemTime()
+		}
+		if err := writeMarker(args[0], strconv.FormatInt(used.Milliseconds(), 10)); err != nil {
+			return 1
+		}
+		return 0
 	case "record-sleep":
 		// startFile endFile ms
 		if err := writeMarker(args[0], strconv.FormatInt(time.Now().UnixNano(), 10)); err != nil {
@@ -169,15 +297,41 @@ func helperMain(mode string, args []string) int {
 		code := Run([]string{"run", "--label", "inner", "--", os.Args[0], helperFlag + "exit", "5"},
 			RunConfig{Dir: args[0], Slots: slots, Env: platform.EnvFromOS()}, os.Stdout, os.Stderr)
 		return code
+	case "nested-memory-max":
+		// dir slots: a nested `queue run` with --memory-max of an
+		// exit-5 helper. The inner Run must run directly with no
+		// scope and no probe, printing the inside-another-job line.
+		slots, _ := strconv.Atoi(args[1])
+		code := Run([]string{"run", "--memory-max", "64M", "--label", "inner", "--", os.Args[0], helperFlag + "exit", "5"},
+			RunConfig{Dir: args[0], Slots: slots, Env: platform.EnvFromOS()}, os.Stdout, os.Stderr)
+		return code
 	case "queue-run":
 		// args are Run's args (starting at "run"); the queue comes from
-		// TEST_QUEUE_DIR / TEST_QUEUE_SLOTS in the environment.
+		// TEST_QUEUE_DIR / TEST_QUEUE_SLOTS in the environment. When
+		// TEST_SOHO_BIN is set, --once look-ups and runs go through
+		// that real binary.
 		slots := 1
 		if v := os.Getenv("TEST_QUEUE_SLOTS"); v != "" {
 			slots, _ = strconv.Atoi(v)
 		}
-		return Run(args, RunConfig{Dir: os.Getenv("TEST_QUEUE_DIR"), Slots: slots,
-			Env: platform.EnvFromOS()}, os.Stdout, os.Stderr)
+		cfg := RunConfig{Dir: os.Getenv("TEST_QUEUE_DIR"), Slots: slots,
+			Env: platform.EnvFromOS()}
+		if bin := os.Getenv("TEST_SOHO_BIN"); bin != "" {
+			cfg.OnceProgram = func() (string, error) { return bin, nil }
+			cfg.OnceLookup = helperOnceLookup(bin)
+		}
+		return Run(args, cfg, os.Stdout, os.Stderr)
+	case "nested-once":
+		// args: slots, marker. Runs as a payload of an outer queue
+		// run (fd 3 held), so the inner --once goes directly.
+		slots, _ := strconv.Atoi(args[0])
+		bin := os.Getenv("TEST_SOHO_BIN")
+		cfg := RunConfig{Dir: os.Getenv("TEST_QUEUE_DIR"), Slots: slots,
+			Env: platform.EnvFromOS()}
+		if bin != "" {
+			cfg.OnceProgram = func() (string, error) { return bin, nil }
+		}
+		return Run([]string{"run", "--once", "--label", "nested-once", "--", "sh", "-c", "echo run >> " + args[1]}, cfg, os.Stdout, os.Stderr)
 	}
 	return 2
 }
@@ -308,7 +462,7 @@ func TestParsePriorityAndOrder(t *testing.T) {
 		{Name: "n-boundary", Priority: PriorityNormal, Arrival: now.Add(-aging), PID: 50},
 	}
 	orig := append([]Ticket(nil), tickets...)
-	got := Order(tickets, now, aging)
+	got := Order(tickets, now, aging, 0)
 	want := []string{"release-late", "n-old", "e2e-fresh", "n-boundary", "n-recent"}
 	// n-old aged into e2e and wins by its own earlier arrival; n-boundary
 	// (age == aging, not >) stays normal, ahead of n-recent by arrival.
@@ -325,7 +479,7 @@ func TestParsePriorityAndOrder(t *testing.T) {
 		}
 	}
 
-	got = Order(tickets, now, 0)
+	got = Order(tickets, now, 0, 0)
 	want = []string{"release-late", "e2e-fresh", "n-old", "n-boundary", "n-recent"}
 	names = names[:0]
 	for _, tk := range got {
@@ -341,7 +495,7 @@ func TestParsePriorityAndOrder(t *testing.T) {
 		{Name: "a", Priority: PriorityNormal, Arrival: base, PID: 2},
 		{Name: "c", Priority: PriorityNormal, Arrival: base, PID: 1},
 	}
-	got = Order(tie, now, 0)
+	got = Order(tie, now, 0, 0)
 	if got[0].Name != "c" || got[1].Name != "a" || got[2].Name != "b" {
 		t.Fatalf("tie-break = %+v", got)
 	}

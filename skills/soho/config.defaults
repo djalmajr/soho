@@ -204,9 +204,29 @@ verify=on
 # Seconds each Verify: command may run before it is stopped (not-run
 # (timeout)); positive integer, a larger value runs as 3600.
 verify_timeout_seconds=300
+# Whether the Verify: run reuses a `soho once` pass with the same base
+# (every key input except PATH) for ok / exit 0 lines; off always runs.
+verify_once=on
+
+# `soho once`: how long a recorded pass counts, in days (user file only;
+# default 14, range 1 to 365). An older record does not count.
+once_max_age_days=14
+# `soho once`: environment variable names (comma list, project file only)
+# whose values join the content key. Only the names are recorded; the
+# values are hashed with a local salt and never stored or printed.
+# once.env=
+# `soho once`: relative paths inside the repository (comma list, project
+# file only, no `..`) whose content joins the key, for generated files
+# Git does not see.
+# once.files=
 
 # Layers the project proves only in CI, as a comma-separated list of layer names.
 # test_layers.ci=e2e,coverage
+
+# Command prefixes the brief lint treats as heavy (project file only): a comma-separated
+# list of word sequences, compared word by word, e.g. queue.heavy=make e2e, scripts/full.sh.
+# An empty item or shell syntax is invalid.
+# queue.heavy=
 
 # Default approvals for roles that do not set one: auto. Choices: ask | edits | auto | full | unsandboxed.
 # unsandboxed is the owner's explicit choice to run without a sandbox where mapped; doctor warns about this key, role.<role>.approvals and lane.<lane>.approvals.
@@ -560,3 +580,16 @@ transport=herdr
 inventory=off
 # Optional display name from the project file only; empty uses the project root's base name.
 inventory_name=
+
+# Heavy-job queue machine keys: read from the user configuration file only,
+# never the project file, session layer or environment. A waiter that would
+# get a free slot waits while the machine is over the load or memory limits,
+# up to queue_pressure_wait_minutes of machine-refused time, then starts.
+queue_max_load_per_core=1.5
+queue_min_memory_percent=10
+queue_pressure_wait_minutes=5
+# Nice delta over the caller's own value when `soho queue run` starts the
+# command (0 to 19, default 10, 0 turns it off), so queued jobs keep the
+# sessions of the machine fast. The command never runs through the `nice`
+# program, so its exit code stays its own.
+queue_nice=10

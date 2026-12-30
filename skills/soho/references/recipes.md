@@ -9,6 +9,7 @@ These are starting shapes for the orchestrator, not a second brief contract. Rea
 - Name the competing causes you considered. Each one gets a probe and an observed result; an unexplored cause stays open instead of being declared impossible.
 - Bound the blast radius: list the files the fix may touch and the behavior that must stay unchanged.
 - Keep local fixture proof apart from anything that needs an external service or a machine the worker cannot run.
+- Write a heavy acceptance command as `Verify: soho queue run --label <name> -- <command> → ok` (or leave it to CI): outside the queue the lint only warns, and the composed prompt gives the shell tool a 2-hour limit.
 
 ```markdown
 # Brief — fix the reported parser failure

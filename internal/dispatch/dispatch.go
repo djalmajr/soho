@@ -9,6 +9,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/backend"
 	"github.com/djalmajr/soho/internal/briefscope"
+	"github.com/djalmajr/soho/internal/briefverify"
 	"github.com/djalmajr/soho/internal/collaboration"
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
@@ -123,6 +124,55 @@ func testStrengthNeedsBrowser(briefRaw string) bool {
 const mcpNoneNote = "- The orchestrator asked for you to run without MCP servers (mcp: none): project instructions to query MCP services (memory, trackers) do not apply to this task, and an MCP tool you cannot reach is not a gap to report.\n"
 
 const copySetupHint = "- This project declares copy.setup: create mutation copies with soho mutation-copy --print-path --prepare.\n"
+
+const heavyQueuePromptLine = "- This brief has a heavy command: run it through `soho queue run --label <worker name> [--priority release|e2e] -- …` as one job for each turn of the queue, in the foreground, and give the shell tool a limit of 2 hours, because the wait can pass one hour.\n"
+
+// heavyQueuePromptLineFor returns the heavy-queue line only when the brief
+// has a heavy Verify: or Hard verify: command by the shared heavy list
+// (inside or outside the queue), and never on Windows, where the queue
+// does not exist.
+func heavyQueuePromptLineFor(briefRaw string, ctx *core.Config) string {
+	if currentPlatform() == "win32" {
+		return ""
+	}
+	prefixes := core.QueueHeavy(ctx)
+	verifies, _ := briefverify.Parse(briefRaw)
+	hard, _ := briefverify.ParseHard(briefRaw)
+	for _, v := range append(verifies, hard...) {
+		if briefverify.IsHeavyCommand(briefverify.UnwrapQueueGate(v.Command), prefixes) {
+			return heavyQueuePromptLine
+		}
+	}
+	return ""
+}
+
+const onceVerifyPromptLine = "- This brief has Verify: lines: run each of them through `soho once -- <command>` in the worktree, because the check at the end then reuses the pass.\n"
+
+const onceListPromptLine = "- Run `soho once --list` in the declared worktree: it shows what already passed on this content; do not run it again, look for what is missing.\n"
+
+// oncePromptLineFor is the `soho once` line of the composed prompt: an
+// edit role with Verify: lines runs each through `soho once`, a
+// read-only role with a Worktree: line lists what already passed.
+// verify_once=off (an invalid value counts as on) shows neither.
+func oncePromptLineFor(briefRaw, role string, ctx *core.Config, env platform.Env) string {
+	if raw := core.Cfg(ctx, "verify_once", "on", env); raw == "off" {
+		return ""
+	}
+	// The validator's work is to run the commands itself.
+	if role == "validator" {
+		return ""
+	}
+	if cwd, err := os.Getwd(); err == nil && core.RoleIsEdit(role, env, cwd) {
+		if verifies, _ := briefverify.Parse(briefRaw); len(verifies) > 0 {
+			return onceVerifyPromptLine
+		}
+		return ""
+	}
+	if DeclaredWorktree(briefRaw) != "" {
+		return onceListPromptLine
+	}
+	return ""
+}
 
 // copySetupHintFor returns the copy.setup hint (SOH-603 D9) for the roles
 // that create mutation copies, only when the project file declares the key
@@ -296,6 +346,8 @@ func composePrompt(roleFile, role, agent, briefRaw, report string, ctx *core.Con
 	if declared := wait.DeclaredTestLayers(briefRaw); len(declared) != 0 {
 		fmt.Fprintf(&out, "- Test layers that apply: %s; mark the others n/a: <why>.\n", strings.Join(declared, ", "))
 	}
+	out.WriteString(heavyQueuePromptLineFor(briefRaw, ctx))
+	out.WriteString(oncePromptLineFor(briefRaw, role, ctx, env))
 	out.WriteString(copySetupHintFor(role, ctx))
 	if cooperative == "" {
 		out.WriteString(reportPublishNote)
@@ -425,6 +477,8 @@ func composeAmendment(raw, report, original, role string, ctx *core.Config, env 
 	if declared := wait.DeclaredTestLayers(raw); len(declared) != 0 {
 		fmt.Fprintf(&out, "- Test layers that apply: %s; mark the others n/a: <why>.\n", strings.Join(declared, ", "))
 	}
+	out.WriteString(heavyQueuePromptLineFor(raw, ctx))
+	out.WriteString(oncePromptLineFor(raw, role, ctx, env))
 	out.WriteString(copySetupHintFor(role, ctx))
 	if cooperative == "" {
 		out.WriteString(reportPublishNote)

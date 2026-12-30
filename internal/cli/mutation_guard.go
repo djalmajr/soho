@@ -136,7 +136,22 @@ func runMutationGuardAt(args []string, env platform.Env, cwd string) int {
 	if failed {
 		return 1
 	}
+	mutationGuardGoCacheWarning(copyPath, env)
 	return 0
+}
+
+// mutationGuardGoCacheWarning warns (one stderr line, never a refusal)
+// when a Go copy would be run with the shared build cache: a Go module
+// anywhere the shared detector finds (up to 4 folders deep) and
+// GOCACHE not already pointing inside the copy.
+func mutationGuardGoCacheWarning(copyPath string, env platform.Env) {
+	if !findGoModule(copyPath) {
+		return
+	}
+	if goCacheInsideCopy(env.Get("GOCACHE"), copyPath) {
+		return
+	}
+	_, _ = fmt.Fprintln(platform.Stderr, "mutation-guard: warning: this copy has a Go module; run Go commands through 'soho mutation-run <copy> -- ...' so the Go build cache stays inside the copy")
 }
 
 // mutationGuardReport is one guard run's results: each field is the detail

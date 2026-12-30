@@ -1,8 +1,10 @@
 package cli
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
+	"io"
 	"os"
 	"path/filepath"
 	"strconv"
@@ -11,6 +13,7 @@ import (
 
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/job"
+	"github.com/djalmajr/soho/internal/once"
 	"github.com/djalmajr/soho/internal/platform"
 	"github.com/djalmajr/soho/internal/queue"
 )
@@ -72,7 +75,7 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 		if err != nil {
 			platform.Die("config get: "+err.Error(), 2)
 		}
-	case key == "queue_dir" || key == "queue_slots" || key == "queue_aging_minutes" || key == "queue_max_hold_minutes":
+	case key == "queue_dir" || key == "queue_slots" || key == "queue_aging_minutes" || key == "queue_max_hold_minutes" || key == "queue_max_load_per_core" || key == "queue_min_memory_percent" || key == "queue_pressure_wait_minutes" || key == "queue_nice" || key == "queue_reserve_percent" || key == "queue_start_gap_seconds":
 		values, err := queueMachineValues(env)
 		if err != nil {
 			var platformExit *platform.ExitError
@@ -92,6 +95,11 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 			platform.Die("config get: "+err.Error(), 2)
 		}
 		value = values[key]
+	case key == "once_max_age_days":
+		// once_max_age_days prints what `soho once` reads: the user
+		// configuration file alone, never the project or environment
+		// layers.
+		value = strconv.Itoa(core.OnceMaxAgeDays(env))
 	case key == "gate_preflight":
 		// gate.preflight prints what the gate reads: the project layer's
 		// value via core.GatePreflight, never an environment or user value.
@@ -104,6 +112,10 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 		} else {
 			value = "off"
 		}
+	case key == "queue_heavy":
+		// queue.heavy prints the project file's value via
+		// core.QueueHeavyRaw, never a user, session or environment value.
+		value = core.QueueHeavyRaw(configCtx)
 	case key == "copy_setup":
 		// copy.setup prints what `mutation-copy --prepare` would run: the
 		// project file's command via core.CopySetup, never the
@@ -126,9 +138,11 @@ func cmdConfigGet(argv []string, configCtx *core.Config, env platform.Env, cwd s
 	_, _ = fmt.Fprintf(platform.Stdout, "%s\n", value)
 }
 
-// queueMachineValues is the raw string of the four queue machine keys:
-// the defaults (queue_dir empty, queue_slots 1, queue_aging_minutes 60,
-// queue_max_hold_minutes 60)
+// queueMachineValues is the raw string of the queue machine keys:
+// the defaults (queue_dir empty, queue_slots 0, queue_aging_minutes 60,
+// queue_max_hold_minutes 60, queue_max_load_per_core 1.5,
+// queue_min_memory_percent 10, queue_pressure_wait_minutes 5,
+// queue_nice 10, queue_reserve_percent 20, queue_start_gap_seconds 30)
 // overridden only by the user configuration file, before any validation
 // or expansion, like job.MachineValues. An unreadable user file is an
 // error with code 2.
@@ -139,10 +153,16 @@ func queueMachineValues(env platform.Env) (map[string]string, error) {
 		return nil, &platform.ExitError{Msg: "queue: cannot read user configuration", Code: 2}
 	}
 	values := map[string]string{
-		"queue_dir":              "",
-		"queue_slots":            "1",
-		"queue_aging_minutes":    "60",
-		"queue_max_hold_minutes": "60",
+		"queue_dir":                   "",
+		"queue_slots":                 "0",
+		"queue_aging_minutes":         "60",
+		"queue_max_hold_minutes":      "60",
+		"queue_max_load_per_core":     "1.5",
+		"queue_min_memory_percent":    "10",
+		"queue_pressure_wait_minutes": "5",
+		"queue_nice":                  "10",
+		"queue_reserve_percent":       "20",
+		"queue_start_gap_seconds":     "30",
 	}
 	for _, pair := range pairs {
 		if _, known := values[pair.Key]; known {
@@ -168,7 +188,7 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 		_, _ = fmt.Fprintf(platform.Stderr, "soho queue: %v\n", err)
 		return queue.RunConfig{}, 2
 	}
-	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes"} {
+	for _, key := range []string{"queue_dir", "queue_slots", "queue_aging_minutes", "queue_max_hold_minutes", "queue_max_load_per_core", "queue_min_memory_percent", "queue_pressure_wait_minutes", "queue_nice", "queue_reserve_percent", "queue_start_gap_seconds"} {
 		if !core.ConfigValueOk(key, values[key], nil, "") {
 			_, _ = fmt.Fprintf(platform.Stderr, "soho queue: invalid %s %q\n", key, values[key])
 			return queue.RunConfig{}, 2
@@ -185,11 +205,58 @@ func buildQueueRunConfig(env platform.Env) (queue.RunConfig, int) {
 	slots, _ := strconv.Atoi(values["queue_slots"])
 	agingMin, _ := strconv.Atoi(values["queue_aging_minutes"])
 	maxHoldMin, _ := strconv.Atoi(values["queue_max_hold_minutes"])
+	maxLoad, _ := strconv.ParseFloat(values["queue_max_load_per_core"], 64)
+	minMem, _ := strconv.Atoi(values["queue_min_memory_percent"])
+	pressureMin, _ := strconv.Atoi(values["queue_pressure_wait_minutes"])
+	nice, _ := strconv.Atoi(values["queue_nice"])
+	reserve, _ := strconv.Atoi(values["queue_reserve_percent"])
+	startGap, _ := strconv.Atoi(values["queue_start_gap_seconds"])
 	return queue.RunConfig{
-		Dir:     dir,
-		Slots:   slots,
-		Aging:   time.Duration(agingMin) * time.Minute,
-		MaxHold: time.Duration(maxHoldMin) * time.Minute,
-		Env:     env,
+		Dir:              dir,
+		Slots:            slots,
+		Aging:            time.Duration(agingMin) * time.Minute,
+		MaxHold:          time.Duration(maxHoldMin) * time.Minute,
+		Nice:             &nice,
+		Env:              env,
+		MaxLoadPerCore:   maxLoad,
+		MinMemoryPercent: minMem,
+		PressureWait:     time.Duration(pressureMin) * time.Minute,
+		ReservePercent:   reserve,
+		StartGap:         time.Duration(startGap) * time.Second,
+		OnceLookup:       queueOnceLookup,
+		OnceProgram:      os.Executable,
 	}, 0
+}
+
+// queueOnceOptions builds the once.Options for a `queue run --once`
+// look-up or run from the same sources as `soho once`: the user
+// configuration for the age, the project file for env/files.
+func queueOnceOptions(env platform.Env, cwd string, stdout, stderr io.Writer, argv []string, check bool) once.Options {
+	envNames, files := core.OnceProjectDecls(env, cwd)
+	return once.Options{
+		Env:        env,
+		Cwd:        cwd,
+		Stdout:     stdout,
+		Stderr:     stderr,
+		Argv:       argv,
+		Check:      check,
+		MaxAgeDays: core.OnceMaxAgeDays(env),
+		EnvNames:   envNames,
+		Files:      files,
+		AllowWrite: env.Get("SOHO_NOWRITE") != "1",
+	}
+}
+
+// queueOnceLookup is the --once look-up the queue package calls
+// over the once package: a read-only check, captured so a miss
+// prints nothing on either stream; a pass flushes the `soho once`
+// line to stdout and reports true.
+func queueOnceLookup(argv []string, cwd string, env platform.Env, stdout, stderr io.Writer) bool {
+	var buf bytes.Buffer
+	code := once.Run(queueOnceOptions(env, cwd, &buf, io.Discard, argv, true))
+	if code != 0 {
+		return false
+	}
+	_, _ = stdout.Write(buf.Bytes())
+	return true
 }

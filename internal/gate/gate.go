@@ -20,8 +20,11 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
+	"strings"
 	"syscall"
 	"time"
+
+	queuepkg "github.com/djalmajr/soho/internal/queue"
 )
 
 const (
@@ -38,6 +41,18 @@ const (
 // termGrace is how long the terminated process may take to exit before it is
 // killed. It is a variable only so tests can shorten the wait.
 var termGrace = 5 * time.Second
+
+// queueWaitLimit is how long the gate waits for the turn of a child that
+// says `waiting` in its turn file before ending it as in a normal limit.
+// It is a variable only so tests can shorten the wait.
+var queueWaitLimit = queuepkg.TurnWaitLimit
+
+// beforeWaitExpiryForTest runs when the wait for the turn expires, before the
+// child is looked at. Nil in production.
+var beforeWaitExpiryForTest func()
+
+// turnPollInterval is how often supervise reads the turn file.
+var turnPollInterval = 25 * time.Millisecond
 
 // Files are the four artifacts of one gate run, derived from the prefix.
 type Files struct {
@@ -73,6 +88,13 @@ type resultRecord struct {
 	WaitJoined     bool   `json:"wait_joined"`
 	WaitError      string `json:"wait_error"`
 	StartError     string `json:"start_error"`
+	// QueueWaitMs is the time the child spent waiting for its turn,
+	// 0 when there was no wait. QueueWaitExpired and QueueWaitReason
+	// mark an ending by the queue wait limit, not by the execution
+	// bound.
+	QueueWaitMs      int64  `json:"queue_wait_ms"`
+	QueueWaitExpired bool   `json:"queue_wait_expired,omitempty"`
+	QueueWaitReason  string `json:"queue_wait_reason,omitempty"`
 }
 
 type request struct {
@@ -139,6 +161,17 @@ func runWithConfig(dir string, args []string, stdout, stderr io.Writer, cfg gate
 	if problem != "" {
 		return usageError(stderr, "%s", problem)
 	}
+	turnPath := queuepkg.TurnPathFor(req.prefix)
+	// The child may start in another folder: give it the whole path.
+	if abs, err := filepath.Abs(turnPath); err == nil {
+		turnPath = abs
+	}
+	// The turn file is of this run: one that an old run left counts as no
+	// file, so remove it before anything writes. With the files of a run at
+	// this prefix, the gate refuses below, and that run may still be alive.
+	if _, err := os.Lstat(FilesFor(req.prefix).Command); err != nil {
+		_ = os.Remove(turnPath)
+	}
 	// The bound's deadline starts at the gate run: every preflight
 	// command runs under the time remaining of it (SOH-604 F3).
 	deadline := time.Now().Add(req.bound)
@@ -159,15 +192,20 @@ func runWithConfig(dir string, args []string, stdout, stderr io.Writer, cfg gate
 		default:
 			acquire := cfg.Acquire
 			if acquire == nil {
-				acquire = func(ctx context.Context) (func(), error) { return acquireQueueSlot(ctx, dir) }
+				acquire = func(ctx context.Context) (func(), error) { return acquireQueueSlot(ctx, dir, stderr, turnPath) }
 			}
 			// The wait runs under a signal-cancellable context
 			// (SOH-604 F5): an interruption while waiting cancels
 			// Acquire, which removes the ticket, and this path exits
 			// with the gate's signal code (125) below.
 			waitCtx, stopWait := cfg.waitContext()
-			release, err := acquire(waitCtx)
+			turnCtx, stopTurn := context.WithTimeout(waitCtx, queueWaitLimit)
+			release, err := acquire(turnCtx)
+			stopTurn()
 			stopWait()
+			if errors.Is(err, context.DeadlineExceeded) {
+				err = errors.New(noTurnReason())
+			}
 			if err != nil {
 				_, _ = fmt.Fprintf(stderr, "soho: gate: queue: %v\n", err)
 				return exitNotRun
@@ -212,6 +250,7 @@ func runWithConfig(dir string, args []string, stdout, stderr io.Writer, cfg gate
 	if dir != "" {
 		cmd.Dir = dir
 	}
+	cmd.Env = childEnvWithTurn(cmd.Environ(), turnPath)
 	cmd.Stdin = nil
 	cmd.Stdout = opened.stdout
 	cmd.Stderr = opened.stderr
@@ -221,7 +260,7 @@ func runWithConfig(dir string, args []string, stdout, stderr io.Writer, cfg gate
 		res.StartError = err.Error()
 	} else {
 		res.PID = cmd.Process.Pid
-		supervise(cmd, req.bound, interrupts, &res)
+		supervise(cmd, req.bound, interrupts, &res, turnPath)
 	}
 	res.Completed = time.Now().UTC().Format(time.RFC3339Nano)
 
@@ -240,29 +279,143 @@ func runWithConfig(dir string, args []string, stdout, stderr io.Writer, cfg gate
 	return code
 }
 
+// childEnvWithTurn is env, the environment os/exec would give the child (with
+// PWD on its own folder), and SOHO_TURN_FILE on the gate's turn file in place
+// of any value the caller had.
+func childEnvWithTurn(env []string, turnPath string) []string {
+	out := make([]string, 0, len(env)+1)
+	for _, kv := range env {
+		if strings.HasPrefix(kv, queuepkg.TurnEnvVar+"=") {
+			continue
+		}
+		out = append(out, kv)
+	}
+	return append(out, queuepkg.TurnEnvVar+"="+turnPath)
+}
+
+// noTurnReason says that the turn did not come within the limit of the wait.
+func noTurnReason() string { return fmt.Sprintf("no turn in the queue after %s", queueWaitLimit) }
+
 // supervise waits on the exact started handle. It owns the bound, the
-// termination sequence and the final classification of the exit.
-func supervise(cmd *exec.Cmd, bound time.Duration, interrupts <-chan os.Signal, res *resultRecord) {
+// termination sequence and the final classification of the exit. The
+// bound counts only running time: while the turn file says `waiting`
+// the execution timer is stopped, at the first `running` it starts
+// from zero once, and a later `waiting` changes nothing. A child that
+// waits past queueWaitLimit ends as in a normal limit, marked as a
+// queue wait expiry.
+func supervise(cmd *exec.Cmd, bound time.Duration, interrupts <-chan os.Signal, res *resultRecord, turnPath string) {
 	done := make(chan error, 1)
 	go func() { done <- observeExit(cmd) }()
-	timer := time.NewTimer(bound)
-	defer timer.Stop()
+	execTimer := time.NewTimer(bound)
+	defer execTimer.Stop()
+	waitTimer := time.NewTimer(0)
+	if !waitTimer.Stop() {
+		<-waitTimer.C
+	}
+	defer waitTimer.Stop()
+	ticker := time.NewTicker(turnPollInterval)
+	defer ticker.Stop()
 
 	var waitErr error
-	select {
-	case waitErr = <-done:
-	case <-interrupts:
-		waitErr = terminate(cmd, done)
-	case <-timer.C:
-		// A program that finished at the same instant as the bound is a
-		// normal exit: decide on what the exit observer already reported.
-		select {
-		case waitErr = <-done:
-		default:
-			res.ContextExpired = true
-			waitErr = terminate(cmd, done)
+	var paused, runningSeen bool
+	var waitingSince time.Time
+	var queueWaitMs int64
+	observeTurn := func() {
+		state, _, ok := queuepkg.ReadTurnFile(turnPath)
+		if !ok {
+			return
+		}
+		if state == queuepkg.TurnWaiting && !runningSeen {
+			if !paused {
+				paused = true
+				waitingSince = time.Now()
+				if !execTimer.Stop() {
+					select {
+					case <-execTimer.C:
+					default:
+					}
+				}
+				waitTimer.Reset(queueWaitLimit)
+			}
+			return
+		}
+		if state == queuepkg.TurnRunning && !runningSeen {
+			runningSeen = true
+			if !waitingSince.IsZero() {
+				// The own clock, and not the times in the file: they are data.
+				queueWaitMs = time.Since(waitingSince).Milliseconds()
+			}
+			if paused {
+				waitTimer.Stop()
+				paused = false
+			}
+			// The execution bound starts from zero at the turn.
+			if !execTimer.Stop() {
+				select {
+				case <-execTimer.C:
+				default:
+				}
+			}
+			execTimer.Reset(bound)
 		}
 	}
+	observeTurn()
+	expired := false
+loop:
+	for {
+		select {
+		case waitErr = <-done:
+			break loop
+		case <-interrupts:
+			waitErr = terminate(cmd, done)
+			break loop
+		case <-execTimer.C:
+			// The turn can come in the same instant as the old limit: what the
+			// file says now counts before the end of the child.
+			if !paused && !runningSeen {
+				if observeTurn(); paused || runningSeen {
+					continue
+				}
+			}
+			// A program that finished at the same instant as the bound is a
+			// normal exit: decide on what the exit observer already reported.
+			select {
+			case waitErr = <-done:
+			default:
+				res.ContextExpired = true
+				waitErr = terminate(cmd, done)
+			}
+			break loop
+		case <-waitTimer.C:
+			if paused && !runningSeen {
+				if beforeWaitExpiryForTest != nil {
+					beforeWaitExpiryForTest()
+				}
+				// A child that ended by itself in the same instant keeps its
+				// own result, as with the bound.
+				select {
+				case waitErr = <-done:
+					break loop
+				default:
+				}
+				expired = true
+				res.ContextExpired = true
+				res.QueueWaitExpired = true
+				res.QueueWaitReason = noTurnReason()
+				waitErr = terminate(cmd, done)
+				break loop
+			}
+			waitTimer.Stop()
+		case <-ticker.C:
+			observeTurn()
+		}
+	}
+	if expired || (paused && !runningSeen && queueWaitMs == 0 && !waitingSince.IsZero()) {
+		if queueWaitMs == 0 && !waitingSince.IsZero() {
+			queueWaitMs = time.Since(waitingSince).Milliseconds()
+		}
+	}
+	res.QueueWaitMs = queueWaitMs
 	waitErr = reap(cmd, waitErr)
 	res.WaitJoined = true
 	classify(cmd, waitErr, res)

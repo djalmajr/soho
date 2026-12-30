@@ -4,7 +4,9 @@ package gate
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
+	"io"
 	"os"
 	"os/exec"
 	"path/filepath"
@@ -13,6 +15,7 @@ import (
 	"testing"
 	"time"
 
+	"github.com/djalmajr/soho/internal/hostpressure"
 	"github.com/djalmajr/soho/internal/platform"
 	queuepkg "github.com/djalmajr/soho/internal/queue"
 	"github.com/djalmajr/soho/internal/testutil"
@@ -273,7 +276,7 @@ func TestSoh540AcquireQueueSlotCancelRemovesTicketReal(t *testing.T) {
 	done := make(chan acquired, 1)
 	project := t.TempDir()
 	go func() {
-		release, err := acquireQueueSlot(ctx, project)
+		release, err := acquireQueueSlot(ctx, project, io.Discard, "")
 		done <- acquired{release: release, err: err}
 	}()
 	waiting := filepath.Join(qdir, "waiting")
@@ -322,5 +325,133 @@ func TestSoh540AcquireQueueSlotCancelRemovesTicketReal(t *testing.T) {
 	}
 	if ok {
 		t.Fatal("probe acquired a slot the holder still holds")
+	}
+}
+
+// F4: over several rounds, the wait prints one machine busy line. The machine
+// is a fixed reading, so the load of this computer does not matter.
+func TestGateMachineBusyLineOnce(t *testing.T) {
+	load, cpus, rounds := 90.0, 10, 0
+	ctx, cancel := context.WithCancel(t.Context())
+	defer cancel()
+	opts := queuepkg.Options{
+		Dir: filepath.Join(t.TempDir(), "q"), Slots: 1,
+		MaxLoadPerCore: 1.5, PressureWait: time.Hour,
+		MachineReader: func() hostpressure.Machine {
+			if rounds++; rounds == 4 {
+				cancel()
+			}
+			return hostpressure.Machine{LoadOneMinute: &load, CPUs: &cpus, Memory: "unknown"}
+		},
+	}
+	var errBuf strings.Builder
+	if _, err := waitForSlot(ctx, opts, t.TempDir(), 5*time.Millisecond, &errBuf, ""); err != context.Canceled {
+		t.Fatalf("waitForSlot err=%v, want context.Canceled", err)
+	}
+	if got := strings.Count(errBuf.String(), "machine busy:"); got != 1 || rounds < 4 {
+		t.Fatalf("machine busy lines=%d in %d rounds, stderr=%q, want exactly one", got, rounds, errBuf.String())
+	}
+	if !strings.Contains(errBuf.String(), "soho: gate:") {
+		t.Fatalf("stderr=%q, want the gate prefix", errBuf.String())
+	}
+}
+
+// TestGateQueueEnqueuesRepoWorktree proves gate.queue=on enqueues
+// with the repository and worktree of its folder and no lock names:
+// the ticket is observed in the waiting directory while a holder
+// keeps the slot busy, then the wait is canceled.
+func TestGateQueueEnqueuesRepoWorktree(t *testing.T) {
+	qdir, _ := heldQueueDir(t)
+	opts := queuepkg.Options{Dir: qdir, Slots: 1, Env: platform.EnvFromOS()}
+	holder, err := func() (*queuepkg.Hold, error) {
+		ticket, err := queuepkg.Enqueue(opts, queuepkg.PriorityNormal, "holder", t.TempDir())
+		if err != nil {
+			return nil, err
+		}
+		ctx, cancel := context.WithTimeout(context.Background(), 5*time.Second)
+		defer cancel()
+		return queuepkg.Acquire(ctx, opts, ticket, 10*time.Millisecond, nil)
+	}()
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() { _ = holder.Release() }()
+
+	xdg := t.TempDir()
+	config := filepath.Join(xdg, "soho", "config")
+	if err := os.MkdirAll(filepath.Dir(config), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, []byte("queue_dir="+qdir+"\nqueue_slots=1\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+
+	workdir := t.TempDir()
+	ctx, cancel := context.WithCancel(context.Background())
+	done := make(chan error, 1)
+	go func() {
+		_, err := acquireQueueSlot(ctx, workdir, io.Discard, "")
+		done <- err
+	}()
+	var raw []byte
+	deadline := time.Now().Add(8 * time.Second)
+	for {
+		entries, _ := os.ReadDir(filepath.Join(qdir, "waiting"))
+		if len(entries) == 1 {
+			raw, err = os.ReadFile(filepath.Join(qdir, "waiting", entries[0].Name()))
+			break
+		}
+		if time.Now().After(deadline) {
+			cancel()
+			t.Fatal("gate ticket never appeared in waiting")
+		}
+		time.Sleep(20 * time.Millisecond)
+	}
+	cancel()
+	<-done
+	var rec struct {
+		Label    string   `json:"label"`
+		Locks    []string `json:"locks"`
+		Repo     string   `json:"repo"`
+		Worktree string   `json:"worktree"`
+	}
+	if err := json.Unmarshal(raw, &rec); err != nil {
+		t.Fatalf("gate ticket %q: %v", raw, err)
+	}
+	wantRepo, wantWt := queuepkg.ResolveIdentity(workdir)
+	if rec.Label != "gate" || len(rec.Locks) != 0 || rec.Repo != wantRepo || rec.Worktree != wantWt {
+		t.Fatalf("gate ticket = %+v, want label gate, no locks, repo %q worktree %q", rec, wantRepo, wantWt)
+	}
+}
+
+// Machine defaults: gateQueueOptions carries the same machine keys
+// (and defaults) as `soho queue run`, so gate.queue=on gets the same
+// machine rule through the same Acquire.
+func TestGateMachineDefaults(t *testing.T) {
+	xdg := t.TempDir()
+	t.Setenv("XDG_CONFIG_HOME", xdg)
+	config := filepath.Join(xdg, "soho", "config")
+	if err := os.MkdirAll(filepath.Dir(config), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	if err := os.WriteFile(config, []byte("queue_dir="+filepath.Join(t.TempDir(), "q")+"\nqueue_max_load_per_core=2.5\nqueue_min_memory_percent=20\nqueue_pressure_wait_minutes=3\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	opts, err := gateQueueOptions(platform.EnvFromOS())
+	if err != nil {
+		t.Fatal(err)
+	}
+	if opts.MaxLoadPerCore != 2.5 || opts.MinMemoryPercent != 20 || opts.PressureWait != 3*time.Minute {
+		t.Fatalf("gate machine options=%+v", opts)
+	}
+	if opts.Slots != 0 || opts.ReservePercent != 20 || opts.StartGap != 30*time.Second {
+		t.Fatalf("gate defaults slots=%d reserve=%d gap=%s, want 0, 20, 30s", opts.Slots, opts.ReservePercent, opts.StartGap)
+	}
+	if err := os.WriteFile(config, []byte("queue_max_load_per_core=nan\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := gateQueueOptions(platform.EnvFromOS()); err == nil {
+		t.Fatal("invalid queue_max_load_per_core accepted by gateQueueOptions")
 	}
 }

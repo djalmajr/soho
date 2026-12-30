@@ -21,8 +21,8 @@ import (
 
 // F1/E1: rank counts free slots, not configured slots.
 func TestRankCountsFreeSlots(t *testing.T) {
-	_, o := queueDir(t)
-	o.Slots = 2
+	qdir, _ := queueDir(t)
+	o := fitOptions(qdir, 2)
 	mkHold := func(label string) (*Ticket, *Hold) {
 		tk, err := Enqueue(o, PriorityNormal, label, "proj")
 		if err != nil {

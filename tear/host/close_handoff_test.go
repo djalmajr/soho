@@ -303,10 +303,12 @@ func TestCloseFinishedHandoffRewriteSignalsGroup(t *testing.T) {
 			if err := syscall.Flock(int(lock.Fd()), syscall.LOCK_EX); err != nil {
 				t.Fatalf("re-take the name's lock for the handoff: %v", err)
 			}
-			writeSupervisorIdentityAt(t, core, "wake-hg", leader.Process.Pid, runningIdentity(t, leader.Process.Pid))
+			// The record first: close reads it as soon as the identity proves
+			// the new holder, and a record that comes later is not seen.
 			if rewritten {
 				writeLiveRecordAt(t, core, "wake-hg", member.Process.Pid)
 			}
+			writeSupervisorIdentityAt(t, core, "wake-hg", leader.Process.Pid, runningIdentity(t, leader.Process.Pid))
 			var left []leftover
 			select {
 			case left = <-done:

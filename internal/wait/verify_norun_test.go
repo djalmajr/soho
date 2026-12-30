@@ -5,6 +5,7 @@ package wait
 // changed is only None, runs no Verify: line at settle; real edits still run.
 
 import (
+	"github.com/djalmajr/soho/internal/gotest"
 	"os"
 	"path/filepath"
 	"strings"
@@ -115,7 +116,7 @@ func TestVerifyNoTestsDetectionTable(t *testing.T) {
 		"true":                                                false,
 	}
 	for command, want := range commands {
-		if got := verifyGoTestRunCommand(command); got != want {
+		if got := gotest.IsGoTestRunCommand(strings.Fields(command)); got != want {
 			t.Errorf("verifyGoTestRunCommand(%q) = %v, want %v", command, got, want)
 		}
 	}
@@ -129,7 +130,7 @@ func TestVerifyNoTestsDetectionTable(t *testing.T) {
 		"": false,
 	}
 	for output, want := range outputs {
-		if got := verifyNoTestRan(output); got != want {
+		if got := gotest.NoTestRanText(output); got != want {
 			t.Errorf("verifyNoTestRan(%q) = %v, want %v", output, got, want)
 		}
 	}

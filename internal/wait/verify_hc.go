@@ -28,6 +28,7 @@ import (
 	"github.com/djalmajr/soho/internal/core"
 	"github.com/djalmajr/soho/internal/jsonjs"
 	"github.com/djalmajr/soho/internal/platform"
+	queuepkg "github.com/djalmajr/soho/internal/queue"
 	"github.com/djalmajr/soho/internal/transport"
 )
 
@@ -102,6 +103,12 @@ const verifyResultPoll = 200 * time.Millisecond
 // result is written, so the wait keeps polling while the child finishes its
 // own limit. Tests shorten it; production keeps the 10s margin.
 var verifyCoreGrace = 10 * time.Second
+
+// verifyQueueWaitLimit is the gate's queue wait limit: a child
+// terminal whose turn file says `waiting` keeps the result poll from
+// expiring, and the poll's deadline restarts at `running`. Tests
+// shorten it; production keeps the gate's 2 hours.
+var verifyQueueWaitLimit = queuepkg.TurnWaitLimit
 
 // verifyChildName is the child terminal name of one Verify: item:
 // verify-<agent>-<n> when that satisfies the native name rule, else verify-
@@ -187,7 +194,7 @@ func runVerifyItemCore(child *verifyCore, dir, logDir, agent string, n int, v br
 			// child ends by itself — the gate inside it applies the bound
 			// (SIGTERM to the process group, grace, SIGKILL) — even without
 			// an address for the wait to close it with.
-			return verifyItem(v, "not-run", "child outcome unknown")
+			return verifyItem(v, "not-run", verifyChildUnknownReason)
 		}
 		// The bound expired — the item is not-run (timeout); the cleanup
 		// above closed the child through its address.
@@ -240,13 +247,37 @@ func (c *verifyCore) removeTaken() {
 }
 
 // waitForVerifyResult polls the gate's result.json every 200ms until it
-// reads as a well-formed result or the bound expires.
+// reads as a well-formed result or the bound expires. While the gate's
+// turn file says `waiting` the deadline moves: the child is still
+// waiting for its turn, and at `running` the deadline is the bound
+// plus the grace from then on.
 func waitForVerifyResult(path string, timeout time.Duration) (gateResult, bool) {
+	turnPath := strings.TrimSuffix(path, ".result.json") + ".turn"
 	deadline := time.Now().Add(timeout)
+	runningSeen := false
+	// The file of a gate that died says `waiting` for ever: the wait for a
+	// turn ends here too, a grace after the limit of the gate.
+	turnLimit := time.Now().Add(timeout + verifyQueueWaitLimit + verifyCoreGrace)
 	for {
 		res, err := readGateResult(path)
 		if err == nil {
 			return res, true
+		}
+		if state, _, ok := queuepkg.ReadTurnFile(turnPath); ok {
+			switch state {
+			case queuepkg.TurnWaiting:
+				if !runningSeen && time.Now().Before(turnLimit) {
+					// Still waiting for the turn: keep polling
+					// instead of expiring. The gate ends the
+					// child itself at its queue wait limit.
+					deadline = time.Now().Add(verifyResultPoll)
+				}
+			case queuepkg.TurnRunning:
+				if !runningSeen {
+					runningSeen = true
+					deadline = time.Now().Add(timeout)
+				}
+			}
 		}
 		if !time.Now().Before(deadline) {
 			return gateResult{}, false

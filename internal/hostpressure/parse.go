@@ -1,6 +1,7 @@
 package hostpressure
 
 import (
+	"encoding/binary"
 	"math"
 	"regexp"
 	"strconv"
@@ -131,4 +132,106 @@ func parsePSIResource(text string) PSIResource {
 		resource.Full = PSIStall{}
 	}
 	return resource
+}
+
+var loadAvgFieldRE = regexp.MustCompile(`^[0-9]+(\.[0-9]+)?$`)
+
+// parseLoadAvgText parses the first field of a /proc/loadavg line
+// ("load1 load5 load15 runn/total lastpid"). Kernel text is data: the
+// first field must be a plain non-negative decimal and the line must
+// carry the remaining fields; empty, short, textual, NaN, infinite or
+// negative input is unknown.
+func parseLoadAvgText(text string) (float64, bool) {
+	fields := strings.Fields(text)
+	if len(fields) < 4 || !loadAvgFieldRE.MatchString(fields[0]) {
+		return 0, false
+	}
+	value, err := strconv.ParseFloat(fields[0], 64)
+	if err != nil || math.IsNaN(value) || math.IsInf(value, 0) || value < 0 {
+		return 0, false
+	}
+	return value, true
+}
+
+// parseLoadAvgRaw parses the raw vm.loadavg sysctl buffer: three int32
+// load averages followed by an unused int32, then the fixed-point scale
+// at offset 16. A buffer cut short than 20 bytes, or with a zero scale,
+// is unknown; the scale is never assumed.
+func parseLoadAvgRaw(raw []byte) (float64, bool) {
+	if len(raw) < 20 {
+		return 0, false
+	}
+	scale := int32(binary.LittleEndian.Uint32(raw[16:20]))
+	if scale == 0 {
+		return 0, false
+	}
+	load := int32(binary.LittleEndian.Uint32(raw[0:4]))
+	if load < 0 {
+		return 0, false
+	}
+	return float64(load) / float64(scale), true
+}
+
+// parseMemoryPressureRaw parses the raw
+// kern.memorystatus_vm_pressure_level sysctl buffer as a little-endian
+// integer: 1 is normal, 2 is warn and 4 is critical. Empty or any other
+// value is unknown.
+func parseMemoryPressureRaw(raw []byte) (string, bool) {
+	if len(raw) == 0 {
+		return "", false
+	}
+	var value int64
+	for i, b := range raw {
+		if i >= 4 {
+			break
+		}
+		value |= int64(b) << (8 * i)
+	}
+	switch value {
+	case 1:
+		return "normal", true
+	case 2:
+		return "warn", true
+	case 4:
+		return "critical", true
+	}
+	return "", false
+}
+
+// parseMemSizeRaw parses the raw hw.memsize sysctl buffer as a
+// little-endian signed integer: the total physical memory in
+// bytes. The kernel's buffer is variable length (the trailing
+// zero bytes are not always present), so any length from 1 to 8
+// bytes is accepted. An empty buffer or a non-positive size is
+// unknown.
+func parseMemSizeRaw(raw []byte) (int64, bool) {
+	if len(raw) == 0 || len(raw) > 8 {
+		return 0, false
+	}
+	var value int64
+	for i := 0; i < len(raw); i++ {
+		value |= int64(raw[i]) << (8 * i)
+	}
+	if value <= 0 {
+		return 0, false
+	}
+	return value, true
+}
+
+// parseMemoryLevelRaw parses the raw kern.memorystatus_level sysctl
+// buffer as a little-endian signed integer: the percentage of the
+// total physical memory that is available, from 0 to 100. An empty
+// buffer is unknown; the range is checked by the caller.
+func parseMemoryLevelRaw(raw []byte) (int, bool) {
+	if len(raw) == 0 {
+		return 0, false
+	}
+	var value int64
+	for i, b := range raw {
+		if i >= 8 {
+			break
+		}
+		value |= int64(b) << (8 * i)
+	}
+	return int(value), true
 }
