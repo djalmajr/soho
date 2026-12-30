@@ -3,6 +3,7 @@ package dispatch
 import (
 	"os"
 	"path/filepath"
+	"runtime"
 	"strings"
 	"testing"
 
@@ -22,7 +23,13 @@ func TestOncePromptLines(t *testing.T) {
 	role := oncePromptRole(t)
 	env := composeEnv(t)
 	verifyBrief := "# Goal\nrun\n\nVerify: go test ./x -count=1 → ok\n"
-	worktreeBrief := "# Goal\nrun\n\nWorktree: /work/repo\n"
+	// A worktree is an absolute path in the form of the host: "/work/repo" has
+	// no volume and is not one on Windows.
+	worktree := "/work/repo"
+	if runtime.GOOS == "windows" {
+		worktree = `C:\work\repo`
+	}
+	worktreeBrief := "# Goal\nrun\n\nWorktree: " + worktree + "\n"
 	ctx := func(entries map[string]core.ConfigEntry) *core.Config {
 		return &core.Config{Entries: entries}
 	}

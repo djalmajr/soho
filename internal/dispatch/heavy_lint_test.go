@@ -112,6 +112,7 @@ func TestHeavyLintWindowsSilent(t *testing.T) {
 }
 
 func TestHeavyLintInvalidQueueHeavy(t *testing.T) {
+	withPlatform(t, "darwin")
 	root := t.TempDir()
 	brief := writeVerifyBrief(t, root, "Verify: make e2e → ok")
 	for _, mode := range []string{"warn", "strict"} {
