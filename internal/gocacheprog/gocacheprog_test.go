@@ -212,6 +212,9 @@ func TestGocacheprogSharedDamageIsMiss(t *testing.T) {
 			if os.Geteuid() == 0 {
 				t.Skip("root reads files regardless of mode")
 			}
+			if runtime.GOOS == "windows" {
+				t.Skip("a mode of 0 does not take the read permission away on Windows")
+			}
 			if err := os.Chmod(a, 0); err != nil {
 				t.Fatal(err)
 			}

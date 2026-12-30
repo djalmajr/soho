@@ -113,6 +113,7 @@ func TestGateTurnWaitLimitEndsChild(t *testing.T) {
 
 // E3: the wait of the gate itself (gate.queue=on) has the same limit.
 func TestGateOwnQueueWaitHasTheLimit(t *testing.T) {
+	skipGateQueueOnWindows(t)
 	oldWait := queueWaitLimit
 	queueWaitLimit = 100 * time.Millisecond
 	t.Cleanup(func() { queueWaitLimit = oldWait })
