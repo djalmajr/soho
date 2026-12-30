@@ -161,13 +161,13 @@ func TestDoctorLocalDBNewer(t *testing.T) {
 	if err != nil {
 		t.Fatal(err)
 	}
-	if _, err := db.SQL().Exec("PRAGMA user_version = 2"); err != nil {
+	if _, err := db.SQL().Exec("PRAGMA user_version = 3"); err != nil {
 		t.Fatal(err)
 	}
 	_ = db.Close()
 	path, _ := localdb.Path(env)
 	out, s := runDoctorLocalDB(env)
-	want := "warn   localdb: database file is of a newer soho version: " + path + ": format version 2 is newer than this soho supports (1); upgrade soho and run it again\n"
+	want := "warn   localdb: database file is of a newer soho version: " + path + ": format version 3 is newer than this soho supports (2); upgrade soho and run it again\n"
 	if out != want || s.Warn != 1 {
 		t.Fatalf("newer: out=%q warn=%d, want %q", out, s.Warn, want)
 	}
