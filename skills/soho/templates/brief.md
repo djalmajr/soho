@@ -3,6 +3,7 @@
 Role: <role> · Agent: <agent-name> · Run: <run-id> · Report language: <pt-BR|en>
 Worktree: `<absolute path>` — this line feeds review author measurement (`soho stats --by author-model`): it counts in the review's and the implementer's brief alike, including when the slice has no worktree of its own (declare the project root)
 <!-- A correction round names the review to answer with a `Review: <absolute path>` line outside fenced code (after Worktree:, the path between backticks when quoted, else the first field; a relative or malformed path is absent); the report then carries a `## Review responses` section with one line per finding of that review, and the wait counts what is left unanswered. Omit the line for every other brief. -->
+<!-- A brief names each input with one `Input: <path>` line at column 0 outside fenced code, one path per line, relative to the `Worktree:` or absolute; `lint` warns (never refuses) when the path does not exist or names an empty folder. A worker whose input is missing stops with `BLOCKED` naming what is missing and creates no output file. -->
 <!-- A review brief adds a `Baseline: <ref>` line outside fenced code naming the ref the reviewer compares against; lint warns when a Type: review brief lacks it. -->
 <!-- An implementation brief may add a `Test layers: <names>` line outside fenced code, naming the VALIDATION.md layers the slice touches; dispatch tells the worker to mark the others `n/a: <why>`, and wait does not warn about NOT RUN in the others (FAIL and BLOCKED still warn). -->
 <!-- A review brief names the implementer's brief (its path or task pointer) under Sources; without it, the review marks every finding's origin `unknown`. -->
@@ -110,7 +111,7 @@ Same build and conditions as the app; a model step only where the app has an `aw
 
 ## When the brief does not decide
 
-Do not choose. Mark the item `partial`, list the gap and the options you see under open questions, and continue with the other items. Never invent names, endpoints, flags, credentials, URLs or requirements.
+Do not choose. Mark the item `partial`, list the gap and the options you see under open questions, and continue with the other items. Never invent names, endpoints, flags, credentials, URLs or requirements. Never invent data, measurements, records or results: a missing input is `BLOCKED` with the name of what is missing, and the output file is not created; synthetic data only when the brief asks for it, and then the file and the report say that it is synthetic.
 
 <!-- Scope lines declare the queries the lint runs against `Owned files` before dispatch; the worker runs them again as its first step before editing (the grammar and the example lines are in the comment at the top of this template). -->
 
