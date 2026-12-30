@@ -115,8 +115,8 @@ func resolvedGeneratedData(text, root string) ([]string, map[string]bool) {
 // the generated-data warning alone needs it: only list items count, and
 // only the first path of an item — the first backticked token, plus each
 // further token of a leading comma-separated list of paths — or, for an
-// item with no backticks, its first field, only when that field carries a
-// data extension. A path named later in the item (after an em dash or
+// item with no backticks, its first field and the list of paths that commas
+// join to it, only the ones that carry a data extension. A path named later in the item (after an em dash or
 // other prose) is a reference, not a changed file, and a prose item that
 // names no file contributes nothing. Lines inside fenced code and HTML
 // comments never reach the scan (reportscan.VisibleLines). The citation
@@ -147,9 +147,15 @@ func generatedDataChangedPaths(text string) []string {
 			out = append(out, leadingBacktickedList(body)...)
 			continue
 		}
-		if fields := strings.Fields(body); len(fields) > 0 {
-			if token := stripCitedLineTail(fields[0]); strings.Contains(token, ".") && hasGeneratedDataExtension(token) {
-				out = append(out, token)
+		// A list of paths goes on while a field ends with a comma.
+		for _, field := range strings.Fields(body) {
+			for _, name := range strings.Split(strings.TrimSuffix(field, ","), ",") {
+				if token := stripCitedLineTail(name); hasGeneratedDataExtension(token) {
+					out = append(out, token)
+				}
+			}
+			if !strings.HasSuffix(field, ",") {
+				break
 			}
 		}
 	}
