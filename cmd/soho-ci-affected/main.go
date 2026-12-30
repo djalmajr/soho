@@ -21,6 +21,12 @@
 // module except the internal/cli tree, one import path per line,
 // sorted: the `rest` shard of the check.yml matrix runs exactly that
 // list while the `cli` shard runs ./internal/cli/... (SOH-282).
+//
+// A first argument of "test-shard" with <package> and <i>/<n> prints a
+// -run pattern for the i-th (1 to n) strided part of the package's
+// sorted test names, as listed by go test -list: the scoped-slow job
+// of check.yml runs each slow package in parts instead of one job
+// (SOH-1044).
 package main
 
 import (
@@ -33,7 +39,9 @@ import (
 	"os/exec"
 	"path"
 	"path/filepath"
+	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 
 	"github.com/djalmajr/soho/internal/gitenv"
@@ -77,6 +85,9 @@ func run(args []string, stdin io.Reader, stdout io.Writer) error {
 			return fmt.Errorf("rest-packages takes no arguments")
 		}
 		return runRestPackages(stdout)
+	}
+	if len(args) > 0 && args[0] == "test-shard" {
+		return runTestShard(args[1:], stdout, os.Stderr)
 	}
 	flags := flag.NewFlagSet("soho-ci-affected", flag.ContinueOnError)
 	flags.SetOutput(os.Stderr)
@@ -240,6 +251,131 @@ func runRestPackages(stdout io.Writer) error {
 		}
 	}
 	return nil
+}
+
+// runTestShard prints a -run pattern for one strided part of a
+// package's test names (SOH-1044): it runs go test -list . <package>,
+// keeps the sorted test, fuzz and example names (benchmarks are left
+// out), and takes every n-th name starting at i (1 to n). An empty
+// shard, a wrong i/n form, a failed list or a package with no test is
+// an error and never prints a pattern, because an empty pattern runs
+// everything. The count goes to stderr.
+func runTestShard(args []string, stdout, stderr io.Writer) error {
+	if len(args) != 2 {
+		return fmt.Errorf("test-shard takes <package> <i>/<n>")
+	}
+	pkg, spec := args[0], args[1]
+	i, n, err := parseShardSpec(spec)
+	if err != nil {
+		return fmt.Errorf("test-shard: %w", err)
+	}
+	root, err := os.Getwd()
+	if err != nil {
+		return fmt.Errorf("get working directory: %w", err)
+	}
+	names, err := listTestNames(root, pkg)
+	if err != nil {
+		return err
+	}
+	if len(names) == 0 {
+		return fmt.Errorf("test-shard %s: no tests", pkg)
+	}
+	shard := selectShard(names, i, n)
+	if len(shard) == 0 {
+		return fmt.Errorf("test-shard %s %s: shard %d/%d has no tests", pkg, spec, i, n)
+	}
+	quoted := make([]string, len(shard))
+	for j, name := range shard {
+		quoted[j] = regexp.QuoteMeta(name)
+	}
+	if _, err := fmt.Fprintln(stdout, "^("+strings.Join(quoted, "|")+")$"); err != nil {
+		return err
+	}
+	_, err = fmt.Fprintf(stderr, "shard %d/%d of %s: %d of %d tests\n", i, n, pkg, len(shard), len(names))
+	return err
+}
+
+// parseShardSpec parses an "i/n" shard form: two decimal parts with
+// n >= 1 and 1 <= i <= n.
+func parseShardSpec(spec string) (int, int, error) {
+	parts := strings.Split(spec, "/")
+	if len(parts) != 2 || !isDecimal(parts[0]) || !isDecimal(parts[1]) {
+		return 0, 0, fmt.Errorf("bad shard form %q, want <i>/<n>", spec)
+	}
+	i, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return 0, 0, fmt.Errorf("bad shard form %q, want <i>/<n>", spec)
+	}
+	n, err := strconv.Atoi(parts[1])
+	if err != nil {
+		return 0, 0, fmt.Errorf("bad shard form %q, want <i>/<n>", spec)
+	}
+	if n < 1 || i < 1 || i > n {
+		return 0, 0, fmt.Errorf("bad shard %q: want 1 <= i <= n and n >= 1", spec)
+	}
+	return i, n, nil
+}
+
+func isDecimal(s string) bool {
+	if s == "" {
+		return false
+	}
+	for _, r := range s {
+		if r < '0' || r > '9' {
+			return false
+		}
+	}
+	return true
+}
+
+// listTestNames runs go test -list . <package> in root and returns
+// the package's sorted test, fuzz and example names. Benchmarks and
+// the trailing status line go test prints are left out.
+func listTestNames(root, pkg string) ([]string, error) {
+	cmd := exec.Command("go", "test", "-list", ".", pkg)
+	cmd.Dir = root
+	var stdout, stderr bytes.Buffer
+	cmd.Stdout = &stdout
+	cmd.Stderr = &stderr
+	if err := cmd.Run(); err != nil {
+		return nil, fmt.Errorf("go test -list %s: %s: %w", pkg, strings.TrimSpace(stderr.String()), err)
+	}
+	return shardTestNames(stdout.String()), nil
+}
+
+// shardTestNames extracts the Test, Fuzz and Example names from
+// go test -list output, sorted, with duplicates removed.
+func shardTestNames(output string) []string {
+	var names []string
+	for _, line := range strings.Split(output, "\n") {
+		name := strings.TrimSpace(line)
+		if strings.HasPrefix(name, "Test") || strings.HasPrefix(name, "Fuzz") || strings.HasPrefix(name, "Example") {
+			names = append(names, name)
+		}
+	}
+	sort.Strings(names)
+	out := names[:0]
+	var prev string
+	for _, name := range names {
+		if name != prev {
+			out = append(out, name)
+			prev = name
+		}
+	}
+	return out
+}
+
+// selectShard takes every n-th name starting at i (1 to n) from a
+// sorted list. The caller passes sorted names; sorting a copy again
+// keeps the stride anchored to the sorted order regardless.
+func selectShard(names []string, i, n int) []string {
+	sorted := append([]string(nil), names...)
+	sort.Strings(sorted)
+	var out []string
+	for idx := i - 1; idx < len(sorted); idx += n {
+		out = append(out, sorted[idx])
+	}
+	return out
 }
 
 // restPackagePaths returns the sorted import paths of the packages
