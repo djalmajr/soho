@@ -53,9 +53,10 @@ var reportShapes = map[string]reportShape{
 // reportIsComplete reports whether the report text holds the final shape the
 // role's contract requires. The reviewer first line and the validator
 // validation line are judged by reportscan, the same parser the wait's
-// verdict and warnings use; the files section is judged here with the same
-// level-1/2 ATX heading grammar and fence skipping. An unknown role, or a
-// role with no recorded shape, is never complete.
+// verdict and warnings use; the files section is judged by the one
+// Files changed heading reader (levels 1 to 3, title prefix, fence
+// skipping). An unknown role, or a role with no recorded shape, is never
+// complete.
 func reportIsComplete(role, text string) bool {
 	switch reportShapes[role] {
 	case shapeReviewHeader:
@@ -67,7 +68,7 @@ func reportIsComplete(role, text string) bool {
 		_, ok := reportscan.ValidationLine(text)
 		return ok
 	case shapeFilesChanged:
-		return hasReportSection(text, "files changed")
+		return hasFilesChangedHeading(text)
 	}
 	return false
 }
@@ -75,15 +76,20 @@ func reportIsComplete(role, text string) bool {
 var (
 	completeFenceOpen  = regexp.MustCompile(`^ {0,3}(\x60{3,}|~{3,})`)
 	completeFenceClose = regexp.MustCompile(`^ {0,3}(\x60{3,}|~{3,})[ \t\r]*$`)
-	completeHeading    = regexp.MustCompile(`^ {0,3}(#{1,2})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$`)
+	// completeHeading is the level-1/2 ATX heading grammar verify.go's
+	// no-change skip still reads; the completion and citation checks use
+	// filesChangedHeading instead.
+	completeHeading = regexp.MustCompile(`^ {0,3}(#{1,2})(?:[ \t]+(.*?))?(?:[ \t]+#+)?[ \t]*$`)
 )
 
-// hasReportSection reports whether the text holds a level-1 or level-2 ATX
-// heading with the lower-cased title, outside fenced code blocks: a contract
-// quoted in a fence never makes an unfinished report look complete. The
-// heading grammar is reportscan's (up to three leading spaces, an optional
-// closing sequence); Setext headings are not recognized.
-func hasReportSection(text, title string) bool {
+// hasFilesChangedHeading reports whether the text holds a Files changed
+// heading, outside fenced code blocks: the one reader shared by the
+// completion check and the cited-files check (filesChangedHeading in
+// report_settle_warnings.go). Levels 1 to 3 and a title that starts with
+// `Files changed`, without regard to case; a list item is not a title, and
+// a contract quoted in a fence never makes an unfinished report look
+// complete.
+func hasFilesChangedHeading(text string) bool {
 	var fence string
 	for _, line := range strings.Split(text, "\n") {
 		if fence != "" {
@@ -96,8 +102,17 @@ func hasReportSection(text, title string) bool {
 			fence = open[1]
 			continue
 		}
-		m := completeHeading.FindStringSubmatch(strings.TrimRight(line, "\r"))
-		if m != nil && strings.ToLower(strings.TrimSpace(m[2])) == title {
+		trimmed := strings.TrimRight(line, "\r")
+		// Up to three leading spaces only: a four-space indented line is
+		// a code block, not a heading (filesChangedHeading trims).
+		indent := 0
+		for indent < len(trimmed) && trimmed[indent] == ' ' {
+			indent++
+		}
+		if indent >= 4 {
+			continue
+		}
+		if _, changed := filesChangedHeading(strings.TrimSpace(trimmed)); changed {
 			return true
 		}
 	}

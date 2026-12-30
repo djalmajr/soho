@@ -1939,6 +1939,21 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 					metricsPartial += verifyRes.Failed
 				}
 				recordMetrics(sd, agent, report, text, header, metricsPartial, stale.Total, verifyRes, ctx, env)
+				// SOH-1017: a settled report of a role with a final form
+				// that lacks it warns once per report (marker holds the
+				// path already warned, like the other settle warnings);
+				// the settle still reads it, so the read mark below is
+				// written whatever the shape holds, including a Hard
+				// verify failure (exit 16) — the orchestrator saw it.
+				if readErr == nil {
+					if msg, lacks := finalFormWarning(agent, role, text); lacks {
+						if prev, _ := readWaitFile(sd, agent, "final-form-warned"); prev != report {
+							sendWarning(msg)
+							writeWaitFile(sd, agent, "final-form-warned", report+"\n")
+						}
+					}
+				}
+				markReportRead(sd, agent, report, text)
 				for _, warning := range HeaderWarnings(agent, header, core.IsReviewRole(role)) {
 					sendWarning(warning.Message)
 				}

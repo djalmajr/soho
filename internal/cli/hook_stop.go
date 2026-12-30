@@ -35,7 +35,12 @@ type hookStopAgent struct {
 }
 
 type hookStopResult struct {
-	agents   []hookStopAgent
+	agents []hookStopAgent
+	// noForm names the unwatched agents whose report file has text, was
+	// not read and lacks the final form of its recorded role (SOH-1017):
+	// they get their own sentence naming `soho wait` instead of the
+	// no-live-wake sentence.
+	noForm   []string
 	stateDir string
 	key      string
 	seen     bool
@@ -145,6 +150,12 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 			if report == "" {
 				report = pointer
 			}
+			// The report a settle would read: the protected mirror when
+			// a scratch report is gone, and the renamed form, so the
+			// final-form check below reads the same file a wait reads.
+			if current := waitpkg.CurrentReport(stateDir, name, &ctx, readEnv, cwd); current != "" {
+				report = current
+			}
 			ordered = append(ordered, hookStopAgent{name: name, report: report})
 		}
 		if len(ordered) == 0 {
@@ -163,6 +174,15 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 		}
 		if len(unwatched) == 0 {
 			return
+		}
+		// AlreadyCompleteReport above already silenced every report a
+		// settle read, so only unread reports reach here. One with text
+		// that lacks its role's final form gets its own sentence; the
+		// rest keep the no-live-wake sentence. No transport call.
+		for _, agent := range unwatched {
+			if waitpkg.ReportWithoutFinalForm(stateDir, agent.name, agent.report) {
+				result.noForm = append(result.noForm, agent.name)
+			}
 		}
 		result.stateDir = stateDir
 		result.agents = unwatched
@@ -200,15 +220,32 @@ func cmdHookStop(env platform.Env, cwd string) (code int) {
 				return 0
 			}
 		}
-		names := make([]string, len(result.agents))
-		for i, agent := range result.agents {
-			names[i] = agent.name
+		noFormSet := make(map[string]bool, len(result.noForm))
+		for _, name := range result.noForm {
+			noFormSet[name] = true
 		}
-		verb := "are"
-		if len(names) == 1 {
-			verb = "is"
+		var names []string
+		for _, agent := range result.agents {
+			if !noFormSet[agent.name] {
+				names = append(names, agent.name)
+			}
 		}
-		reason := fmt.Sprintf("soho: %s %s working with no live wake; arm one before ending the turn: soho wait %s --wake --any", strings.Join(names, ", "), verb, strings.Join(names, " "))
+		var reason string
+		if len(names) > 0 {
+			verb := "are"
+			if len(names) == 1 {
+				verb = "is"
+			}
+			reason = fmt.Sprintf("soho: %s %s working with no live wake; arm one before ending the turn: soho wait %s --wake --any", strings.Join(names, ", "), verb, strings.Join(names, " "))
+		}
+		if len(result.noForm) > 0 {
+			sentence := fmt.Sprintf("soho: %s left a report without the final form of the role; read it with: soho wait %s", strings.Join(result.noForm, ", "), strings.Join(result.noForm, " "))
+			if reason != "" {
+				reason += " " + sentence
+			} else {
+				reason = sentence
+			}
+		}
 		block := struct {
 			Decision string `json:"decision"`
 			Reason   string `json:"reason"`
