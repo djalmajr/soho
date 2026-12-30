@@ -332,14 +332,15 @@ func generatedDataFile(p string, newJSON map[string]bool, jsonNewOK bool) bool {
 // SettledGeneratedDataWarnings reads the settled task at settlement: the
 // composed brief's `Baseline:` and the worktree Git resolves the tree
 // against (the dispatch sidecar's git_tree, else the roster cwd). A role
-// that does not edit abstains (core.RoleIsEdit, documenter included). Git
+// that does not edit abstains (core.RoleIsEditReadOnly, documenter included):
+// the settle never ends because no skill directory is there. Git
 // is asked only when a `.json` candidate without an origin could be data;
 // with no root the present rule applies (no Git, no existence check). The
 // `.json` newness is one `git diff` plus one `git ls-files`, both bounded
 // by gittree's Git helper; a Git failure abstains for `.json` only, never
 // for the other extensions.
 func SettledGeneratedDataWarnings(agent, role, sd, report, text string, ctx *core.Config, env platform.Env, cwd string) []ReportWarning {
-	if role != "documenter" && !core.RoleIsEdit(role, env, cwd) {
+	if role != "documenter" && !core.RoleIsEditReadOnly(role, env, cwd) {
 		return []ReportWarning{}
 	}
 	root := gittree.GitTree(sd, report)
