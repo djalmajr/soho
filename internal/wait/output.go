@@ -56,7 +56,7 @@ func (w waitWriter) event(out *jsonjs.Object) {
 // stderr), so the projection invents neither.
 func conciseWaitObject(line *jsonjs.Object) *jsonjs.Object {
 	concise := jsonjs.O()
-	for _, key := range []string{"agent", "status", "report", "hard_failed", "verdict", "verdict_effective", "partial", "findings", "warnings"} {
+	for _, key := range []string{"agent", "status", "report", "hard_failed", "verdict", "verdict_effective", "partial", "findings", "severity_facts", "warnings"} {
 		v, ok := line.Get(key)
 		if !ok || waitJSONEmpty(v) {
 			continue

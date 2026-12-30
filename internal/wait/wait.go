@@ -450,6 +450,10 @@ func retiredWorkerBlocked(sd, agent string) bool {
 }
 
 func TryAutoApprove(sd, agent string, ctx *core.Config, env platform.Env) bool {
+	return tryAutoApprove(sd, agent, ctx, env, sendWarning)
+}
+
+func tryAutoApprove(sd, agent string, ctx *core.Config, env platform.Env, warnLimit func(string)) bool {
 	svc := backend.New(env)
 	if core.CfgDefault(ctx, "auto_approve", env) != "on" {
 		return false
@@ -471,7 +475,7 @@ func TryAutoApprove(sd, agent string, ctx *core.Config, env platform.Env) bool {
 		}
 	}
 	if n >= max {
-		sendWarning(fmt.Sprintf("auto_approve: %s reached max_auto_approvals=%s; leaving it blocked", agent, maxRaw))
+		warnLimit(fmt.Sprintf("auto_approve: %s reached max_auto_approvals=%s; leaving it blocked", agent, maxRaw))
 		return false
 	}
 	line := strings.Split(core.RosterLine(sd, agent), "\t")
@@ -778,6 +782,9 @@ type probeScreen struct {
 	nativeWorking bool
 	claudeStream  claudeStreamProbe
 	approval      string
+	// The wait loop holds the warnings of a block until it announces it.
+	holdBlocked     bool
+	blockedWarnings []string
 }
 
 // waitStartupStop uses the quota viewport as a cheap first check. On
@@ -847,6 +854,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		// pair the grace path needs.
 		atomicFinal := atomicAssignedReport(sd, agent, report, env)
 		if atomicFinal || (ok && strings.TrimSpace(prev) == size) || hasTimer || final == identity || settled == identity {
+			clearBlockedState(sd, agent)
 			return reportAgentState(sd, agent, report, ctx, svc, env, true, identity, atomicFinal)
 		}
 		removeWaitFile(sd, agent, "report-stable-at")
@@ -864,11 +872,13 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 	queuedFile := filepath.Join(sd, "wait", agent+".queued")
 	retryFile := filepath.Join(sd, "wait", agent+".enter-retry")
 	if st.State == "gone" {
+		clearBlockedState(sd, agent)
 		_ = os.Remove(queuedFile)
 		_ = os.Remove(retryFile)
 		return "gone"
 	}
 	if st.State == "unavailable" {
+		clearBlockedState(sd, agent)
 		return "unavailable\t" + st.Cause
 	}
 	// DJA-605 amendment: under hc an `error` state word is the assistant's
@@ -888,6 +898,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		}
 		cause = appendMissingKeyHint(cause, text.RedactSecrets(st.Msg), loginShellAdvice(core.RosterLine(sd, agent), ctx, env))
 		writeWaitFile(sd, agent, "provider-cause", cause+"\n")
+		clearBlockedState(sd, agent)
 		return "provider-error"
 	}
 	// The cursor/Windows startup guard (issue #59): the verified workspace
@@ -908,19 +919,19 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		capture(cursorScreen, cursorScreenOK)
 		if ev := cursorapproval.Evaluate(probeKind, st.State, cursorScreen, cursorScreenOK); ev.Verdict == startup.VerdictBlocked || ev.Reason == startup.ReasonScreenIncomplete {
 			if ev.Reason == "mcp-approval" {
-				sendWarning(fmt.Sprintf("agent '%s' requires approval of MCP servers; no input is sent — the operator must answer in the pane", agent))
+				warnBlocked(sample, fmt.Sprintf("agent '%s' requires approval of MCP servers; no input is sent — the operator must answer in the pane", agent))
 				return "blocked"
 			}
 			// An incomplete screen that is not the clipped trust dialog is
 			// a clipped or wrapped dialog the check cannot name.
 			if ev.Reason == startup.ReasonScreenIncomplete && !startup.PartialTrustDialog(cursorScreen) {
-				sendWarning(fmt.Sprintf("agent '%s' screen does not allow confirming there is no dialog; no input was sent — read the pane and answer it yourself", agent))
+				warnBlocked(sample, fmt.Sprintf("agent '%s' screen does not allow confirming there is no dialog; no input was sent — read the pane and answer it yourself", agent))
 				return "blocked"
 			}
 			if hint := ev.TrustHint(agent); hint != "" {
-				sendWarning(fmt.Sprintf("agent '%s' is on the cursor workspace trust dialog; no approval key is sent — read the pane; %s", agent, hint))
+				warnBlocked(sample, fmt.Sprintf("agent '%s' is on the cursor workspace trust dialog; no approval key is sent — read the pane; %s", agent, hint))
 			} else {
-				sendWarning(fmt.Sprintf("agent '%s' is on the cursor workspace trust dialog; no approval key is sent — read the pane and answer it yourself (herdr agent send-keys %s <keys>)", agent, agent))
+				warnBlocked(sample, fmt.Sprintf("agent '%s' is on the cursor workspace trust dialog; no approval key is sent — read the pane and answer it yourself (herdr agent send-keys %s <keys>)", agent, agent))
 			}
 			return "blocked"
 		}
@@ -955,7 +966,10 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 			if sample != nil {
 				sample.approval = tool
 			}
-			sendWarning(fmt.Sprintf("agent '%s' is waiting for approval of tool %s; no input is sent — answer it in the terminal", agent, tool))
+			if autoBlockDeferReading(sd, agent, probeKind, svc) {
+				return "working"
+			}
+			warnBlocked(sample, fmt.Sprintf("agent '%s' is waiting for approval of tool %s; no input is sent — answer it in the terminal", agent, tool))
 			return "blocked"
 		}
 		blockedRecent, _ := readScreen(svc, agent, "recent-unwrapped", intPtr(40))
@@ -964,6 +978,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 			_ = os.Remove(queuedFile)
 			_ = os.Remove(retryFile)
 			writeWaitFile(sd, agent, "provider-cause", p.Cause+"\n")
+			removeWaitFile(sd, agent, "auto-block-until")
 			return p.Status
 		}
 		_ = os.Remove(retryFile)
@@ -984,6 +999,8 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 			if provider.DialogKind(kind, visible) == "question" {
 				writeWaitFile(sd, agent, "question", provider.QuestionText(visible)+"\n")
 				clearQueued()
+				// A countdown after the question is of another request.
+				removeWaitFile(sd, agent, "auto-block-until")
 				return "question"
 			}
 			h := strconv.FormatUint(uint64(CksumField(NormalizeApproveScreen(visible))), 10)
@@ -997,15 +1014,22 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 				}
 			}
 			if count >= 3 {
-				sendWarning(fmt.Sprintf("auto_approve: the same dialog came back 3 times for '%s'; leaving it blocked", agent))
+				if autoBlockDeferForScreen(sd, agent, probeKind, visible) {
+					return "working"
+				}
+				warnBlocked(sample, fmt.Sprintf("auto_approve: the same dialog came back 3 times for '%s'; leaving it blocked", agent))
 				clearQueued()
 				return "blocked"
 			}
-			if !TryAutoApprove(sd, agent, ctx, env) {
+			if !tryAutoApprove(sd, agent, ctx, env, func(message string) { warnBlocked(sample, message) }) {
+				if autoBlockDeferForScreen(sd, agent, probeKind, visible) {
+					return "working"
+				}
 				clearQueued()
 				return "blocked"
 			}
 			writeWaitFile(sd, agent, "approve-screen", fmt.Sprintf("%d\t%s\n", count, h))
+			clearBlockedState(sd, agent)
 			clearQueued()
 			return "working"
 		}
@@ -1013,6 +1037,7 @@ func probeAgent(sd, agent, report string, ctx *core.Config, svc transport.Servic
 		return "working"
 	}
 	removeWaitFile(sd, agent, "blocked")
+	clearBlockedState(sd, agent)
 	pfile := filepath.Join(sd, "wait", agent+".provider")
 	// The cause belongs to a terminal provider outcome only: a capacity
 	// stop that recovers and a worker back at work must leave no claim on
@@ -1619,7 +1644,7 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				settle(agent)
 				continue
 			}
-			sample := probeScreen{claudeStream: claudeStreams[agent]}
+			sample := probeScreen{claudeStream: claudeStreams[agent], holdBlocked: true}
 			state := probeAgent(sd, agent, report, ctx, svc, env, &sample)
 			if sample.claudeStream.size != 0 {
 				nextClaudeStreams[agent] = sample.claudeStream
@@ -1911,6 +1936,11 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				for _, warning := range SettledWorktreeEscapeWarnings(agent, role, sd, report, env) {
 					sendWarning(warning.Message)
 				}
+				// SOH-1021: a data file in `## Files changed` without an
+				// origin in `## Generated data`. Warnings only, once per report.
+				for _, warning := range generatedDataWarningsOnce(sd, agent, report, SettledGeneratedDataWarnings(agent, role, sd, report, text, ctx, env, cwd)) {
+					sendWarning(warning.Message)
+				}
 				// SOH-430: evidence cited inside the worker's own registered
 				// mutation copy does not survive release; what was not kept
 				// above is named, once per report.
@@ -1939,6 +1969,21 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 					metricsPartial += verifyRes.Failed
 				}
 				recordMetrics(sd, agent, report, text, header, metricsPartial, stale.Total, verifyRes, ctx, env)
+				// SOH-1017: a settled report of a role with a final form
+				// that lacks it warns once per report (marker holds the
+				// path already warned, like the other settle warnings);
+				// the settle still reads it, so the read mark below is
+				// written whatever the shape holds, including a Hard
+				// verify failure (exit 16) — the orchestrator saw it.
+				if readErr == nil {
+					if msg, lacks := finalFormWarning(agent, role, text); lacks {
+						if prev, _ := readWaitFile(sd, agent, "final-form-warned"); prev != report {
+							sendWarning(msg)
+							writeWaitFile(sd, agent, "final-form-warned", report+"\n")
+						}
+					}
+				}
+				markReportRead(sd, agent, report, text)
 				for _, warning := range HeaderWarnings(agent, header, core.IsReviewRole(role)) {
 					sendWarning(warning.Message)
 				}
@@ -1949,7 +1994,16 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 				mirrorReport(sd, agent, report, ctx, env, cwd)
 				settle(agent)
 			case "blocked":
-				blockedVisible, _ := readScreen(svc, agent, "visible", nil)
+				blockedVisible, blockedOK := readScreen(svc, agent, "visible", nil)
+				if observe && blockedOK && blockedAnnouncedMatch(sd, agent, "blocked", blockedVisible) {
+					last[agent] = "blocked"
+					pending = append(pending, agent)
+					break
+				}
+				sample.flushBlocked()
+				if blockedOK {
+					writeBlockedAnnounced(sd, agent, "blocked", blockedVisible)
+				}
 				dialog := lastNonEmpty(blockedVisible, 20)
 				blockedLine := jsonjs.O("agent", agent, "status", "blocked", "report", report, "dialog", dialog)
 				if sample.approval != "" {
@@ -1961,6 +2015,15 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 					rc = 7
 				}
 			case "question":
+				questionVisible, questionOK := readScreen(svc, agent, "visible", nil)
+				if observe && questionOK && blockedAnnouncedMatch(sd, agent, "question", questionVisible) {
+					last[agent] = "question"
+					pending = append(pending, agent)
+					break
+				}
+				if questionOK {
+					writeBlockedAnnounced(sd, agent, "question", questionVisible)
+				}
 				q, _ := readWaitFile(sd, agent, "question")
 				jsonLine(jsonjs.O("agent", agent, "status", "question", "report", report, "question", q))
 				settle(agent)

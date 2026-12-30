@@ -159,9 +159,17 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	alreadyComplete := make(map[string]bool)
 	settled := make(map[string]string)
 	for _, agent := range requested {
-		if report, complete := alreadyCompleteReport(sd, agent, ctx, workspaceEnv); complete {
+		if report, read, complete := alreadyCompleteReportRead(sd, agent, ctx, workspaceEnv); complete {
 			alreadyComplete[agent] = true
-			w.line(jsonjs.O("agent", agent, "status", "already-complete", "report", report, "next", "run soho wait "+agent+" to settle it"))
+			next := "run soho wait " + agent + " to settle it"
+			if read {
+				// SOH-1017: a named agent whose report was already read
+				// keeps the already-complete line, but the next says
+				// the report was read and to accept it or dispatch
+				// new work, not to settle it again.
+				next = "report already read: run soho accept " + agent + " or dispatch new work"
+			}
+			w.line(jsonjs.O("agent", agent, "status", "already-complete", "report", report, "next", next))
 			continue
 		}
 		// SOH-814: another final state already on record does not exclude
@@ -248,7 +256,15 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	var carried []string
 	if !add {
 		for _, agent := range unwatchedWakeAgents(append(stopped.agents, stopped.fired...), requested, sd) {
-			if report, complete := alreadyCompleteReport(sd, agent, ctx, workspaceEnv); complete {
+			if report, read, complete := alreadyCompleteReportRead(sd, agent, ctx, workspaceEnv); complete {
+				if read {
+					// SOH-1017: a carried agent whose report was
+					// already read is left out with no line at all;
+					// the wake would fire at once on a report the
+					// orchestrator already saw.
+					alreadyComplete[agent] = true
+					continue
+				}
 				alreadyComplete[agent] = true
 				w.line(jsonjs.O("agent", agent, "status", "already-complete", "report", report, "next", "run soho wait "+agent+" to settle it"))
 				continue
@@ -259,6 +275,44 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 			carried = append(carried, agent)
 		}
 		agents = append(agents, carried...)
+	}
+	// SOH-1017: under --any a failed submission or a settled-no-report
+	// agent fires at once, so when another agent stays to be watched it
+	// is left out with one not-armed line instead of ending the wake;
+	// blocked keeps the arm-anyway behavior. When every agent is in one
+	// of those states, today's behavior stays and all are armed.
+	if anyDone {
+		var excluded []string
+		kept := agents[:0]
+		// First count, then filter: an exclusion only happens when at
+		// least one agent stays.
+		for _, agent := range agents {
+			if state, ok := settled[agent]; ok && (state == "submit-failed" || state == "settled-no-report") {
+				excluded = append(excluded, agent)
+			}
+		}
+		if len(excluded) > 0 && len(excluded) < len(agents) {
+			excludedSet := make(map[string]bool, len(excluded))
+			for _, agent := range excluded {
+				excludedSet[agent] = true
+			}
+			for _, agent := range agents {
+				if excludedSet[agent] {
+					next := "run soho wait " + agent
+					if settled[agent] == "submit-failed" {
+						next = "the last dispatch was not received: run soho dispatch " + agent + " <brief> again"
+					} else {
+						next = "the worker settled without a report: run soho wait " + agent + ", then dispatch again"
+					}
+					w.line(jsonjs.O("agent", agent, "status", "not-armed", "state", settled[agent], "next", next))
+					continue
+				}
+				kept = append(kept, agent)
+			}
+			agents = kept
+			// carried names what the new child watches, so not the ones left out.
+			carried = slices.DeleteFunc(carried, func(agent string) bool { return excludedSet[agent] })
+		}
 	}
 	// The default checkpoint belongs to the final watch set, including the
 	// agents carried from the wakes replaced above. An explicit timeout stays
@@ -307,7 +361,7 @@ func cmdWake(agents []string, timeoutMs float64, anyDone, add bool, ctx *core.Co
 	for _, agent := range agents {
 		if state, ok := settled[agent]; ok && !warned[agent] {
 			warned[agent] = true
-			wakeSettledWarning(agent, state)
+			wakeSettledWarning(sd, agent, state)
 		}
 	}
 	armLine := jsonjs.O("wake", "armed", "agents", stringsAny(agents), "terminal", rep.Value, "name", name, "timeout_ms", ms, "replaced", stringsAny(replaced))
@@ -966,42 +1020,84 @@ func wakeSettledState(sd, agent string, env platform.Env) string {
 // wakeSettledWarning is the one stderr line SOH-814 prints for an armed
 // agent whose current task already reached another final state: the agent is
 // armed anyway (warn, never exclude), and the line says why an --any wake
-// can end at once on it.
-func wakeSettledWarning(agent, state string) {
+// can end at once on it. A blocked agent inside its auto-block countdown
+// says nothing, and one already announced says the wake ends when its
+// screen changes instead of ending at once.
+func wakeSettledWarning(sd, agent, state string) {
+	if state == "blocked" {
+		if autoBlockUntilActive(sd, agent, platform.Now().Unix()) {
+			return
+		}
+		if blockedAnnouncedPresent(sd, agent) {
+			fmt.Fprintf(platform.Stderr, "soho: wait: agent '%s' was already announced as blocked; arming it anyway, and the wake ends when its screen changes\n", agent)
+			return
+		}
+	}
 	fmt.Fprintf(platform.Stderr, "soho: wait: agent '%s' already reached a final state (%s); arming it anyway, and an --any wake can end at once on it\n", agent, state)
 }
 
 // AlreadyCompleteReport names the agent's current task report when that
-// report is already complete, by the same tests a foreground wait uses to
-// settle one (report_complete.go): the recorded-role final shape
-// (reportCompleteForTask) or the atomic completion marker with its shape
-// where the role declares one (atomicReportFinished). A missing,
+// report is already complete. After the collaboration and failed-submission
+// checks below, a report a settle already read (report_read.go: the
+// settle mark names the present report with its present identity) is complete whatever its titles
+// hold; for a report nobody read, the tests stay the same a foreground
+// wait uses to settle one (report_complete.go): the recorded-role final
+// shape (reportCompleteForTask) or the atomic completion marker with its
+// shape where the role declares one (atomicReportFinished). A missing,
 // unreadable, empty, .part or still-partial report is never complete.
 // The precedence mirrors the foreground wait: an active collaboration on
 // the agent's roster pane (readCollaboration) and a failed submission
 // (submitFailureState) both come before the report tests, so a stale
 // complete report in either state is never already-complete.
 func AlreadyCompleteReport(sd, agent string, ctx *core.Config, workspaceEnv func() platform.Env, active ...func(string) bool) (string, bool) {
+	report, _, complete := alreadyCompleteReportRead(sd, agent, ctx, workspaceEnv, active...)
+	return report, complete
+}
+
+// alreadyCompleteReportRead is AlreadyCompleteReport with the read
+// distinction the wake keeps: read is true only when the settle mark
+// proves this report was read, not when the final
+// form alone makes it complete.
+func alreadyCompleteReportRead(sd, agent string, ctx *core.Config, workspaceEnv func() platform.Env, active ...func(string) bool) (string, bool, bool) {
 	if alreadyCompleteCollaboration(sd, agent, ctx, workspaceEnv, active...) {
-		return "", false
+		return "", false, false
 	}
 	if submitFailureState(sd, agent, nil) != "" {
-		return "", false
+		return "", false, false
 	}
-	report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
+	report := PresentReport(sd, agent, workspaceEnv)
 	if report == "" || strings.HasSuffix(report, ".part") {
-		return "", false
+		return "", false, false
+	}
+	if reportReadMarked(sd, agent, report) {
+		return report, true, true
 	}
 	if reportCompleteForTask(sd, agent, report) || atomicReportFinished(sd, agent, report) {
-		return report, true
+		return report, false, true
 	}
-	return "", false
+	return "", false, false
+}
+
+// PresentReport resolves the agent's present report the way a settle finds
+// it: the pointer, the protected mirror when a scratch report is gone, and the
+// renamed form. The session of the mirror check is the last element of the
+// state directory (settledWorkspaceID, as in the settle paths), so nothing
+// here asks the transport: the Stop hook reads it under its own time bound.
+// workspaceEnv can cost a call, so it is asked only when there is a report.
+func PresentReport(sd, agent string, workspaceEnv func() platform.Env) string {
+	report := core.FollowReportPointer(sd, agent, core.LastReport(sd, agent))
+	if report == "" {
+		return ""
+	}
+	report = observeReportSession(sd, agent, report, func() string { return settledWorkspaceID(sd) })
+	return ResolveRenamedReport(sd, agent, report, workspaceEnv())
 }
 
 // alreadyCompleteReport keeps the package-local name used by the wake paths;
 // the exported form is the read-only entry point for the Stop hook.
 func alreadyCompleteReport(sd, agent string, ctx *core.Config, workspaceEnv func() platform.Env) (string, bool) {
-	return AlreadyCompleteReport(sd, agent, ctx, workspaceEnv)
+	report, _, complete := alreadyCompleteReportRead(sd, agent, ctx, workspaceEnv)
+	return report, complete
 }
 
 // unwatchedWakeAgents names the recorded agents of stopped wakes that the

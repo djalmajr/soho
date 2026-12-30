@@ -90,8 +90,22 @@ func TestReportCompleteShape(t *testing.T) {
 	if reportIsComplete("implementer", "## Items\n    ## Files changed\n") {
 		t.Error("four-space indented code-line heading counted complete")
 	}
-	if reportIsComplete("implementer", "### Files changed\n- a — b\n") {
-		t.Error("level-3 heading counted complete")
+	for _, indent := range []string{"\t", " \t", "   \t"} {
+		if reportIsComplete("implementer", "## Items\n"+indent+"## Files changed\n") {
+			t.Errorf("a code line indented with %q counted complete", indent)
+		}
+	}
+	if !reportIsComplete("implementer", "### Files changed\n- a — b\n") {
+		t.Error("level-3 heading counted incomplete (SOH-1017: levels 1 to 3)")
+	}
+	if !reportIsComplete("implementer", "## Files changed (3)\n- a — b\n") {
+		t.Error("Files changed with a suffix counted incomplete")
+	}
+	if !reportIsComplete("implementer", "## FILES CHANGED\n- a — b\n") {
+		t.Error("case-different Files changed heading counted incomplete")
+	}
+	if reportIsComplete("implementer", "## Items\n- Files changed: a — b\n") {
+		t.Error("a list item naming Files changed counted complete")
 	}
 	// Roles whose contract names no checkable final shape, and unknown or
 	// empty roles, are never complete by shape.

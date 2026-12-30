@@ -931,6 +931,9 @@ func BriefLintFindings(brief string, ctx *core.Config, env platform.Env, options
 			result.Warnings = append(result.Warnings, fmt.Sprintf("brief %s has a Previous: line that names a file that does not exist: %s", brief, text.SanitizeCause(value)))
 		}
 	}
+	// SOH-1021 (E3): an Input: line naming a path that does not exist, or
+	// an empty folder, warns and never refuses.
+	result.Warnings = append(result.Warnings, inputLineWarnings(brief, body, lintTree)...)
 	// SOH-562 (decision 1): a 'Slice:' line at column 0 outside fenced code
 	// declares the slice the brief's rounds belong to; a line whose value is
 	// not a slice key joins the fault list — warn warns, strict refuses, and
