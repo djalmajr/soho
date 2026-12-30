@@ -25,6 +25,31 @@ In a correction round (the brief has a `Review:` line outside fenced code), a P2
 
 Every P1 and P2 behavior finding (a defect in production code) names the visible impact (user or system) and the normal usage path; a behavior finding without them is at most P3 (a test-gap finding under `VALIDATION.md` — a missing test in a declared layer or changed code without a test — and a finding that the change contradicts a requirement the brief names keep their existing levels). When the reviewer cannot tell whether a supported caller reaches the trigger on a normal usage path, it picks the lower level and names the assumption that would raise it. A trigger a supported caller is known to produce on a normal path keeps its level, however rare. A finding whose trigger depends on an assumption the reviewer cannot name from the code or the brief is at most P3. A variant of a class that an earlier round of the same slice already fixed is at most P3 unless the reviewer names the normal usage path that produces it. A missing test in a layer `VALIDATION.md` declares with a command is P2 in every round. An availability or resource-exhaustion finding (a slowdown, a lock held too long, a queue or a disk that grows) keeps P2 only with a production scenario the reviewer names or measures: the input size, rate or duration that triggers it. Without one it is P3, with that note.
 
+## Severity facts
+
+Every finding carries, on its own line inside its text after the line that opens it, one line `Facts: reach=<v>; impact=<v>; baseline=<v>`: the three keys in any order, with `;` or `,` between them. The closed values are lower case: `reach` is `normal`, `unusual-config`, `hostile-input`, `test-only` or `unknown`; `impact` is `data-lost`, `wrong-result`, `false-message`, `security`, `resource-leak`, `gate-broken`, `missing-test` or `none`; `baseline` is `new`, `regression` or `same`. A key that is missing, repeated or has another value, an upper-case value, or a `Facts:` with no value makes the line malformed, and two `Facts:` lines in one finding make the finding malformed. `soho wait` works out the level from the facts with the first rule that fits, publishes `severity_facts` on the settled line when at least one finding has a `Facts:` line, and warns when the declared level is another one. It never changes the verdict or the exit code, and `review_reach=off` silences the warning while the field stays. A defect you see but cannot tell how it is reached is a finding with `reach=unknown`, never a line under `## Follow-ups`.
+
+| Facts | Level |
+|---|---|
+| baseline=same | follow-up |
+| impact=none | P3 |
+| impact=missing-test, with a command layer | P2+ |
+| impact=missing-test, without a command layer | P3 |
+| reach=normal | P2+ |
+| reach=hostile-input, impact=security or data-lost | P2+ |
+| reach=unusual-config, impact=data-lost or security | P2+ |
+| reach=unknown | P3 |
+| every other combination | P3 |
+
+`P2+` agrees with a declared P0, P1 or P2: the facts do not tell these three apart. A `missing-test` finding is `P2+` only when `VALIDATION.md` of the reviewed tree declares a test layer with a command, and `P3` without one. `reach=unknown` with an impact other than `none` or `missing-test` is `P3` to be confirmed, including an item under `## Follow-ups` or `## Ruled out` with such a `Facts:` line.
+
+Four cases that look like P2 and are P3:
+
+- an integer above 2^53 in a settings file that a person writes: `reach=unusual-config`;
+- an old setup joined with a new versioned file, which no supported path gives: `reach=unusual-config`;
+- the right code with a test that does not prove it, in a project without that layer: `impact=missing-test`;
+- a race that needs a step held between two internal calls: `reach=test-only`.
+
 ## The verdict
 
 The report's first line fails when any P0, P1 or P2 finding remains open (`reviewer.md`, report contract). P3 never fails a review.
