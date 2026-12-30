@@ -225,3 +225,21 @@ func TestSeverityFactsOutsideFirstWordsAreCleaned(t *testing.T) {
 		t.Fatalf("rc=%d err=%q", rc, errText)
 	}
 }
+
+func TestSeverityFactsMalformedOutsideWarns(t *testing.T) {
+	body := "- [F1] [origin: impl] [class: missing-bound] P2 — a process left alive\n" +
+		"  Facts: reach=normal; impact=resource-leak; baseline=new\n  Normal path: an ordinary run\n" +
+		"\n## Follow-ups\n\n- Another process\n  Facts: reach=maybe; impact=none; baseline=new\n"
+	f := severityFactsFixture(t, severityFactsReport("findings: 1 (P0 0, P1 0, P2 1, P3 0) | verdict: fail", body), "")
+	_, errText, rc := f.run(t)
+	if rc != 0 || !strings.Contains(errText, "an item of ## Follow-ups has a malformed 'Facts:' line: Another process") {
+		t.Fatalf("rc=%d stderr=%q, want the malformed item", rc, errText)
+	}
+}
+
+func TestSeverityFactsInTheConciseLine(t *testing.T) {
+	line := jsonjs.O("agent", "worker", "status", "done", "severity_facts", jsonjs.O("checked", 2))
+	if _, ok := conciseWaitObject(line).Get("severity_facts"); !ok {
+		t.Fatal("the concise line lost severity_facts")
+	}
+}

@@ -463,6 +463,9 @@ func TestGeneratedDataPlainCommaList(t *testing.T) {
 	for _, name := range []string{"out/a.jsonl", "out/b.csv", "out/c.csv", "data/input.csv"} {
 		f.write(t, name, "x\n")
 	}
+	if got := f.settle(t, "implementer", "# Report\n\n## Files changed\n\n- see, out/a.jsonl for the shape\n"); len(got) != 0 {
+		t.Fatalf("a sentence with a comma: warnings = %+v, want none", got)
+	}
 	for item, want := range map[string]string{
 		"- out/a.jsonl, out/b.csv — made":            "(out/a.jsonl, out/b.csv)",
 		"- out/a.jsonl,out/b.csv, src/x.go — made":   "(out/a.jsonl, out/b.csv)",

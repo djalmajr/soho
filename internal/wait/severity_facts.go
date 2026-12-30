@@ -132,6 +132,13 @@ func severityFactsWarning(agent string, res reportscan.SeverityFactsResult) stri
 		}
 		segments = append(segments, segment)
 	}
+	for _, item := range res.MalformedOutside {
+		segment := fmt.Sprintf("an item of %s has a malformed 'Facts:' line", item.Section)
+		if first := severityOutsideFirstWords(item.First); first != "" {
+			segment += ": " + first
+		}
+		segments = append(segments, segment)
+	}
 	if len(segments) == 0 {
 		return ""
 	}

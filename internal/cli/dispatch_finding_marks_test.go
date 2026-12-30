@@ -68,3 +68,10 @@ func TestDispatchResultCopiesFindingMarks(t *testing.T) {
 		}
 	})
 }
+
+func TestDispatchConciseKeepsSeverityFacts(t *testing.T) {
+	out := jsonjs.O("agent", "worker", "wait_status", "done", "severity_facts", jsonjs.O("checked", 2))
+	if _, ok := conciseDispatchObject(out).Get("severity_facts"); !ok {
+		t.Fatal("the concise line lost severity_facts")
+	}
+}

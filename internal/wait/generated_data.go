@@ -149,6 +149,10 @@ func generatedDataChangedPaths(text string) []string {
 		}
 		// A list of paths goes on while a field ends with a comma.
 		for _, field := range strings.Fields(body) {
+			if !strings.ContainsAny(field, "./") {
+				// A word opens a sentence, not a list of files.
+				break
+			}
 			for _, name := range strings.Split(strings.TrimSuffix(field, ","), ",") {
 				if token := stripCitedLineTail(name); hasGeneratedDataExtension(token) {
 					out = append(out, token)

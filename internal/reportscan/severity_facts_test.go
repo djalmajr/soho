@@ -326,3 +326,18 @@ func TestSeverityFactsReportShapes(t *testing.T) {
 		}
 	})
 }
+
+func TestSeverityFactsOutsideIndentedAndMalformed(t *testing.T) {
+	const ask = "Facts: reach=unknown; impact=wrong-result; baseline=new\n"
+	got := SeverityFactsFor(severityFactsHeader+"\n## Follow-ups\n\n  - First item\n    "+ask+"  - Second item\n    - a detail of it\n    "+ask+"- Third item\n  Facts: reach=maybe; impact=none; baseline=new\n", false)
+	var words []string
+	for _, item := range got.ToConfirmOutside {
+		words = append(words, item.First)
+	}
+	if strings.Join(words, "|") != "First item|Second item" {
+		t.Errorf("to confirm = %q, want the first two items", words)
+	}
+	if len(got.MalformedOutside) != 1 || got.MalformedOutside[0].First != "Third item" || got.MalformedOutside[0].Section != "## Follow-ups" {
+		t.Errorf("malformed = %+v, want the third item", got.MalformedOutside)
+	}
+}

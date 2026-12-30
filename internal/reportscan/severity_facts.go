@@ -58,6 +58,8 @@ type SeverityOutside struct {
 	Section string // "## Follow-ups" or "## Ruled out"
 	First   string // the item's opening line, list prefix stripped
 	Facts   SeverityFacts
+	// Malformed says that the item has no Facts to read.
+	Malformed bool
 }
 
 // SeverityFactsResult is the settle's read of a review report's Facts lines.
@@ -80,6 +82,9 @@ type SeverityFactsResult struct {
 	// ToConfirmOutside holds, in report order, the Follow-ups and Ruled
 	// out items to be confirmed.
 	ToConfirmOutside []SeverityOutside
+	// MalformedOutside holds, in report order, the Follow-ups and Ruled out
+	// items whose Facts: line is malformed or comes twice.
+	MalformedOutside []SeverityOutside
 	// AnyFacts reports whether the report carries any visible Facts: line,
 	// in a finding or in Follow-ups or Ruled out, valid or malformed.
 	AnyFacts bool
@@ -297,7 +302,7 @@ func SeverityFactsFor(text string, hasCommandLayer bool) SeverityFactsResult {
 			out.Differs = append(out.Differs, SeverityDiff{Finding: fl.Number, Declared: declared, Derived: derived, Why: why})
 		}
 	}
-	out.ToConfirmOutside = severityOutsideConfirms(text)
+	out.ToConfirmOutside, out.MalformedOutside = severityOutsideConfirms(text)
 	for range out.ToConfirmOutside {
 		out.AnyFacts = true
 	}
@@ -340,6 +345,7 @@ func severityFindingStart(line string) (int, bool) {
 type severityItem struct {
 	section string
 	first   string
+	indent  int
 	count   int
 	facts   SeverityFacts
 	ok      bool
@@ -351,12 +357,14 @@ type severityItem struct {
 // a list line of the section; a Facts: line belongs to the most recent
 // item, and a Facts: line before any item belongs to an implicit item with
 // no first words.
-func severityOutsideConfirms(text string) []SeverityOutside {
+func severityOutsideConfirms(text string) (confirm, malformed []SeverityOutside) {
 	out := []SeverityOutside{}
 	walker := newSectionWalker(text)
 	var item *severityItem
 	flush := func() {
-		if item != nil && item.count == 1 && item.ok && item.facts.Reach == "unknown" &&
+		if item != nil && item.count > 0 && (item.count > 1 || !item.ok) {
+			out = append(out, SeverityOutside{Section: item.section, First: item.first, Malformed: true})
+		} else if item != nil && item.count == 1 && item.facts.Reach == "unknown" &&
 			item.facts.Impact != "none" && item.facts.Impact != "missing-test" {
 			out = append(out, SeverityOutside{Section: item.section, First: item.first, Facts: item.facts})
 		}
@@ -379,9 +387,13 @@ func severityOutsideConfirms(text string) []SeverityOutside {
 		// A Facts: line with its own bullet still belongs to the item above.
 		facts, isFacts, ok := ParseSeverityFactsLine(walker.scanLine)
 		if !isFacts {
-			if listItemRE.MatchString(walker.scanLine) {
+			// A list can be indented as a whole; a bullet deeper than the item
+			// is a part of it.
+			bare := strings.TrimLeft(walker.scanLine, " \t")
+			indent := len(walker.scanLine) - len(bare)
+			if listItemRE.MatchString(bare) && (item == nil || indent <= item.indent) {
 				flush()
-				item = &severityItem{first: strings.TrimSpace(severityListPrefixRE.ReplaceAllString(walker.scanLine, "")), section: severitySectionName(section)}
+				item = &severityItem{first: strings.TrimSpace(severityListPrefixRE.ReplaceAllString(bare, "")), section: severitySectionName(section), indent: indent}
 			}
 			continue
 		}
@@ -394,7 +406,15 @@ func severityOutsideConfirms(text string) []SeverityOutside {
 		}
 	}
 	flush()
-	return out
+	confirm, malformed = []SeverityOutside{}, []SeverityOutside{}
+	for _, item := range out {
+		if item.Malformed {
+			malformed = append(malformed, item)
+		} else {
+			confirm = append(confirm, item)
+		}
+	}
+	return confirm, malformed
 }
 
 // severitySectionName names a Follow-ups or Ruled out section.
