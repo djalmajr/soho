@@ -62,6 +62,7 @@ func (m *model) view(t *mTask) Task {
 			waits = append(waits, need)
 		}
 	}
+	out.Needs = append([]int64{}, sortedCopy(t.needs)...)
 	out.WaitsFor = waits
 	return out
 }

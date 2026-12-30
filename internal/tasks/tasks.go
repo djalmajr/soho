@@ -95,6 +95,7 @@ type Task struct {
 	Holder       Holder
 	TakenNs      int64
 	LeaseUntilNs int64
+	Needs        []int64
 	WaitsFor     []int64
 }
 
@@ -620,6 +621,11 @@ func Get(ctx context.Context, env platform.Env, id int64) (Task, error) {
 			return fmt.Errorf("%w: task %d: no such task: create the task first", ErrUnknown, id)
 		}
 		task = computeRow(row, readClock().UnixNano())
+		needs, err := allNeeds(ctx, tx, id)
+		if err != nil {
+			return err
+		}
+		task.Needs = needs
 		waiting, err := unfinishedNeeds(ctx, tx, id)
 		if err != nil {
 			return err
@@ -649,6 +655,11 @@ func List(ctx context.Context, env platform.Env, project string) ([]Task, error)
 		out := make([]Task, 0, len(rows))
 		for _, row := range rows {
 			task := computeRow(row, now)
+			needs, err := allNeeds(ctx, tx, row.ID)
+			if err != nil {
+				return err
+			}
+			task.Needs = needs
 			waiting, err := unfinishedNeeds(ctx, tx, row.ID)
 			if err != nil {
 				return err
@@ -687,6 +698,11 @@ func Current(ctx context.Context, env platform.Env, holder Holder) (Task, bool, 
 			return err
 		}
 		task = computeRow(row, now)
+		needs, err := allNeeds(ctx, tx, row.ID)
+		if err != nil {
+			return err
+		}
+		task.Needs = needs
 		waiting, err := unfinishedNeeds(ctx, tx, row.ID)
 		if err != nil {
 			return err
@@ -798,6 +814,27 @@ func scanTasks(ctx context.Context, tx *sql.Tx, project string) ([]storedRow, er
 		out = append(out, row)
 	}
 	return out, rows.Err()
+}
+
+// allNeeds lists every need of task, in need order.
+func allNeeds(ctx context.Context, tx *sql.Tx, id int64) ([]int64, error) {
+	rows, err := tx.QueryContext(ctx, "SELECT needs FROM task_needs WHERE task = ? ORDER BY needs", id)
+	if err != nil {
+		return nil, err
+	}
+	defer func() { _ = rows.Close() }()
+	out := make([]int64, 0)
+	for rows.Next() {
+		var need int64
+		if err := rows.Scan(&need); err != nil {
+			return nil, err
+		}
+		out = append(out, need)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, err
+	}
+	return out, nil
 }
 
 // unfinishedNeeds lists the needs of task that are not done with the

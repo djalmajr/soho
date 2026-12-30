@@ -120,20 +120,31 @@ func adoptDispatchParentSession(args []string, env platform.Env) platform.Env {
 		platform.Die(fmt.Sprintf("dispatch: this terminal (%s) is a child of %s, which is not a live registered orchestrator of a soho session; run soho dispatch from the orchestrator's terminal", child, parent), 4)
 		return env
 	}
-	parentEnv := env.Clone()
-	parentEnv["HC_TERMINAL_ID"] = parent
-	parentSession, err := hcbackend.Session(parentEnv)
-	if err != nil || !sessionmeta.ValidSessionID(parentSession) {
-		return refuse()
-	}
-	record, found, err := (sessionmeta.Store{StateBase: root, SessionID: parentSession}).Read()
-	if err != nil || !found || record.Terminal != parent {
-		return refuse()
-	}
-	live := backend.New(parentEnv).Runtime.Get(context.Background(), transport.Target{ID: parent}, transport.Call{})
-	if live.Err != nil || live.Value.State == "gone" || live.Value.NativeState == "finished" {
+	parentEnv, parentSession, ok := liveParentSession(env, root, parent)
+	if !ok {
 		return refuse()
 	}
 	fmt.Fprintf(platform.Stderr, "soho: dispatch: this terminal (%s) is a child of the orchestrator %s; using the orchestrator's session %s\n", child, parent, parentSession)
 	return parentEnv
+}
+
+// liveParentSession proves that parent is the live terminal of a registered
+// orchestrator under root, through its own Core record and the sessionmeta
+// record that names it, and returns its environment and its session.
+func liveParentSession(env platform.Env, root, parent string) (platform.Env, string, bool) {
+	parentEnv := env.Clone()
+	parentEnv["HC_TERMINAL_ID"] = parent
+	session, err := hcbackend.Session(parentEnv)
+	if err != nil || !sessionmeta.ValidSessionID(session) {
+		return nil, "", false
+	}
+	record, found, err := (sessionmeta.Store{StateBase: root, SessionID: session}).Read()
+	if err != nil || !found || record.Terminal != parent {
+		return nil, "", false
+	}
+	live := backend.New(parentEnv).Runtime.Get(context.Background(), transport.Target{ID: parent}, transport.Call{})
+	if live.Err != nil || live.Value.State == "gone" || live.Value.NativeState == "finished" {
+		return nil, "", false
+	}
+	return parentEnv, session, true
 }

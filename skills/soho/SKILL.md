@@ -564,6 +564,7 @@ A live Core terminal's `parent` field establishes its parent link. A child witho
 
 - [references/herdr-ui.md](references/herdr-ui.md) — native Herdr.app and Herdr Core window management, command matrix, and UI organization rules
 - [references/feature-map.md](references/feature-map.md) — every command and what it does on the legacy Herdr TUI (`herdr`) and on native Herdr Core (`hc`), with the commands the native transport refuses
+- [references/tasks.md](references/tasks.md) — numbered tasks: create, take, finish and list work between projects, with its states and exit codes
 - [references/troubleshooting.md](references/troubleshooting.md) — observed failures, causes, fixes, and how to validate a kind; read before changing the script
 - [references/orchestration-contract.md](references/orchestration-contract.md) — the delegation contract this skill enforces
 - [references/orchestration.md](references/orchestration.md) — the worker collaboration cycle: the `worker_messages` policy, the assignment and its events, revisions and snapshots, delivery, finalize and recovery

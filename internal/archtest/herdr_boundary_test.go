@@ -162,7 +162,7 @@ var allowedSites = []allowedSite{
 	},
 	{
 		file:     "internal/cli/queue_task.go",
-		function: "workerQueueTask",
+		function: "workerHolder",
 		rules:    "2",
 		reason:   "the queue task lookup names the caller from the environment alone: HERDR_PANE_ID selects the roster row of SOHO_REGISTRY_DIR, with no herdr or hc call, so a worker's queue run carries its current task number",
 	},

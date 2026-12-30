@@ -453,9 +453,9 @@ func projectOf(cwd string, env []string) string {
 	return top
 }
 
-// sanitizeForLine strips control characters from a label or project
+// SanitizeForLine strips control characters from a label or project
 // name before it is printed: printed, never executed.
-func sanitizeForLine(s string) string {
+func SanitizeForLine(s string) string {
 	return strings.Map(func(r rune) rune {
 		if unicode.IsControl(r) {
 			return ' '
@@ -463,6 +463,9 @@ func sanitizeForLine(s string) string {
 		return r
 	}, s)
 }
+
+// sanitizeForLine is the package-internal spelling of SanitizeForLine.
+func sanitizeForLine(s string) string { return SanitizeForLine(s) }
 
 func envWithHeld(base []string) []string {
 	out := make([]string, 0, len(base)+1)

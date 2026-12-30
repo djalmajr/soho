@@ -23,16 +23,21 @@ import (
 // number that the check handed over (gate.QueueTaskEnvVar): a Verify:
 // line can be a `soho queue run` itself, and it runs for that agent.
 func queueTaskForEnv(env platform.Env) int64 {
-	if task := workerQueueTask(env); task > 0 {
-		return task
+	holder, ok := workerHolder(env)
+	if !ok {
+		return gate.HandedQueueTask(env)
 	}
-	return gate.HandedQueueTask(env)
+	return worktask.CurrentNumber(env, holder)
 }
 
-func workerQueueTask(env platform.Env) int64 {
+// workerHolder is the one worker identity rule: the state folder in
+// SOHO_REGISTRY_DIR and the agent named by the transport, or no
+// holder when either is missing. Both queueTaskForEnv and the task
+// command take the caller from here, so the two never disagree.
+func workerHolder(env platform.Env) (tasks.Holder, bool) {
 	sd := registryDestination(env)
 	if sd == "" {
-		return 0
+		return tasks.Holder{}, false
 	}
 	var agent string
 	if env.Get("SOHO_TRANSPORT") == "hc" {
@@ -43,7 +48,7 @@ func workerQueueTask(env platform.Env) int64 {
 		agent = rosterAgentForPane(sd, env.Get("HERDR_PANE_ID"))
 	}
 	if agent == "" {
-		return 0
+		return tasks.Holder{}, false
 	}
-	return worktask.CurrentNumber(env, tasks.Holder{State: sd, Agent: agent})
+	return tasks.Holder{State: sd, Agent: agent}, true
 }
