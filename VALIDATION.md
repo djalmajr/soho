@@ -41,7 +41,7 @@ The configuration that `job start` reads (for example through `XDG_CONFIG_HOME`)
 
 ## Test layers
 
-The repository gates run on the frozen head; `.github/workflows/check.yml` runs them as separate jobs per platform (ubuntu-24.04, macos-15, windows-2025) and per suite (native, race), with the formatting and vet gates (`gofmt -l` and `go vet ./...`) in the native job:
+The repository gates run on the frozen head; `.github/workflows/check.yml` runs them as separate jobs per platform (ubuntu-24.04, macos-15, windows-2025) and per suite (native, race), with the formatting and vet gates (`gofmt -l` and `go vet ./...`) in the native job. A pull request into a release branch, and a draft into `main`, runs the `scoped` job on the affected packages only, with `internal/cli` and `internal/spawn` split into parallel parts by the `scoped-slow` job (`test-shard` of `cmd/soho-ci-affected`); the full matrix above runs on a pull request into `main` that is not a draft:
 
 - unit: `go test -timeout=30m ./...`
 - integration: n/a: there is no separate integration layer; `go test -race -timeout=60m ./...` re-runs the same suite under the race detector, and the job smoke below is the live end-to-end layer

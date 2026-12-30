@@ -3,6 +3,7 @@ package main
 import (
 	"os"
 	"path/filepath"
+	"strconv"
 	"strings"
 	"testing"
 )
@@ -53,8 +54,8 @@ func TestWorkflowContract(t *testing.T) {
 	if strings.Contains(check, "pull_request.head.sha") {
 		t.Errorf("check.yml: the scoped job must check out github.sha (the merge ref), not the pull request head")
 	}
-	if countOf(check, "CHECK_SHA: ${{ github.sha }}\n") != 2 {
-		t.Errorf("check.yml: both jobs must check out github.sha, got %d", countOf(check, "CHECK_SHA: ${{ github.sha }}\n"))
+	if countOf(check, "CHECK_SHA: ${{ github.sha }}\n") != 3 {
+		t.Errorf("check.yml: all three jobs must check out github.sha, got %d", countOf(check, "CHECK_SHA: ${{ github.sha }}\n"))
 	}
 	// In pwsh a native-command argument like -timeout=$timeout is passed
 	// literally ("$timeout" reached go test and every full-matrix leg failed
@@ -272,6 +273,75 @@ func TestSoh978ScopedJobVetsOtherPlatforms(t *testing.T) {
 `
 	if step != want {
 		t.Errorf("check.yml: the cross vet step changed; got:\n%s\nwant:\n%s", step, want)
+	}
+}
+
+// TestSoh1044ScopedSlowWorkflowContract pins the parallel parts of the
+// slow packages (SOH-1044): scoped-slow carries the same condition as
+// scoped, its matrix is complete (every part of internal/cli in 4 and
+// internal/spawn in 3, once each), and scoped leaves out exactly the
+// two packages scoped-slow tests, keeping their subpackages.
+func TestSoh1044ScopedSlowWorkflowContract(t *testing.T) {
+	check := readWorkflow(t, filepath.Join("..", ".."), "check.yml")
+
+	const scopedCondition = "if: ${{ github.event.action != 'ready_for_review' && !(github.event_name == 'push' || (github.base_ref == 'main' && github.event.pull_request.draft == false)) }}\n"
+	if got := countOf(check, scopedCondition); got != 2 {
+		t.Errorf("check.yml: scoped and scoped-slow must share the scoped condition, got %d", got)
+	}
+	if !strings.Contains(check, "  scoped:\n") || !strings.Contains(check, "  scoped-slow:\n") {
+		t.Errorf("check.yml: both the scoped and scoped-slow jobs must exist")
+	}
+	if !strings.Contains(check, "    name: Go (scoped, ${{ matrix.label }} ${{ matrix.part }}/${{ matrix.total }})\n") {
+		t.Errorf("check.yml: scoped-slow must be named Go (scoped, <label> <part>/<total>)")
+	}
+	// The matrix parts, one block each and no others.
+	for _, pkg := range []struct {
+		packagePath string
+		label       string
+		total       int
+	}{
+		{"./internal/cli", "cli", 4},
+		{"./internal/spawn", "spawn", 3},
+	} {
+		for part := 1; part <= pkg.total; part++ {
+			want := "          - package: " + pkg.packagePath + "\n            label: " + pkg.label + "\n            part: " + strconv.Itoa(part) + "\n            total: " + strconv.Itoa(pkg.total) + "\n"
+			if got := countOf(check, want); got != 1 {
+				t.Errorf("check.yml: matrix part %s %d/%d must appear exactly once, got %d", pkg.label, part, pkg.total, got)
+			}
+		}
+	}
+	if got := countOf(check, "          - package: "); got != 7 {
+		t.Errorf("check.yml: scoped-slow matrix must have 7 parts, got %d", got)
+	}
+	// scoped leaves out exactly the two packages scoped-slow tests.
+	scopedStart := strings.Index(check, "  scoped:\n")
+	slowStart := strings.Index(check, "  scoped-slow:\n")
+	if scopedStart < 0 || slowStart < 0 || slowStart <= scopedStart {
+		t.Fatal("check.yml: scoped must come before scoped-slow")
+	}
+	scoped, slow := check[scopedStart:slowStart], check[slowStart:]
+	if !strings.Contains(scoped, "$packages | Where-Object { $_ -notin @('github.com/djalmajr/soho/internal/cli', 'github.com/djalmajr/soho/internal/spawn') }") {
+		t.Errorf("check.yml: scoped must leave out exactly internal/cli and internal/spawn")
+	}
+	if strings.Contains(scoped, "test-shard") {
+		t.Errorf("check.yml: scoped must not run test-shard")
+	}
+	if strings.Contains(slow, "gofmt") || strings.Contains(slow, "go vet") {
+		t.Errorf("check.yml: scoped-slow runs no formatting and no vet")
+	}
+	for _, want := range []string{
+		"      fail-fast: false\n",
+		"    timeout-minutes: 60\n",
+		"    runs-on: ubuntu-24.04\n",
+		"      GOMAXPROCS: 2\n",
+		"test-shard '${{ matrix.package }}' '${{ matrix.part }}/${{ matrix.total }}'",
+		`go test -timeout=30m "-run=$pattern" '${{ matrix.package }}'`,
+		"is not affected",
+		"exit 0",
+	} {
+		if !strings.Contains(slow, want) {
+			t.Errorf("check.yml: scoped-slow missing %q", want)
+		}
 	}
 }
 
