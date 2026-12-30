@@ -229,13 +229,12 @@ func (m *model) endHeld(holder Holder, complete bool, exceptID int64) {
 
 // modelTake mirrors takeClaim: it is used by Begin and Heartbeat
 // after the caller has settled which task to take.
-func (m *model) modelTake(t *mTask, holder Holder, lease time.Duration, allowSame, allowOrchestrator bool) (Claim, error) {
+func (m *model) modelTake(t *mTask, holder Holder, lease time.Duration, allowSame bool) (Claim, error) {
 	if t.state == StateDone {
 		return Claim{}, ErrClosed
 	}
 	same := t.state == StateWorking && t.holder == holder
-	fromOrchestrator := t.state == StateWorking && t.holder.State == holder.State && t.holder.Agent == "@orchestrator"
-	if t.state == StateWorking && m.now < t.leaseUntilNs && !(allowSame && same) && !(allowOrchestrator && fromOrchestrator) {
+	if t.state == StateWorking && m.now < t.leaseUntilNs && !(allowSame && same) {
 		return Claim{}, ErrHeld
 	}
 	for _, need := range t.needs {
@@ -252,6 +251,34 @@ func (m *model) modelTake(t *mTask, holder Holder, lease time.Duration, allowSam
 	}
 	t.state = StateWorking
 	t.holder = holder
+	t.takenNs = taken
+	t.leaseUntilNs = m.now + lease.Nanoseconds()
+	t.claim++
+	t.updatedNs = m.now
+	return Claim{Task: t.id, Number: t.claim}, nil
+}
+
+func (m *model) reassign(claim Claim, agent string, lease time.Duration) (Claim, error) {
+	if lease <= 0 || agent == "" {
+		return Claim{}, ErrInvalid
+	}
+	t, ok := m.tasks[claim.Task]
+	if !ok {
+		return Claim{}, ErrUnknown
+	}
+	if t.state != StateWorking || t.claim != claim.Number || m.now >= t.leaseUntilNs {
+		return Claim{}, ErrLost
+	}
+	if t.holder.Agent == agent {
+		return Claim{}, ErrInvalid
+	}
+	taken := m.now
+	for _, other := range m.tasks {
+		if other.holder.State == t.holder.State && other.holder.Agent == agent && other.takenNs >= taken {
+			taken = other.takenNs + 1
+		}
+	}
+	t.holder.Agent = agent
 	t.takenNs = taken
 	t.leaseUntilNs = m.now + lease.Nanoseconds()
 	t.claim++
@@ -283,7 +310,7 @@ func (m *model) begin(req BeginRequest, lease time.Duration) (Claim, error) {
 		m.endHeld(req.Holder, req.PreviousComplete, t.id)
 		t.key = req.Key
 		t.updatedNs = m.now
-		claim, err := m.modelTake(t, req.Holder, lease, true, true)
+		claim, err := m.modelTake(t, req.Holder, lease, true)
 		if err != nil {
 			m.tasks = saved
 		}
@@ -306,18 +333,29 @@ func (m *model) begin(req BeginRequest, lease time.Duration) (Claim, error) {
 			cont.updatedNs = m.now
 			return Claim{Task: cont.id, Number: cont.claim}, nil
 		}
-		return m.modelTake(cont, req.Holder, lease, false, false)
+		return m.modelTake(cont, req.Holder, lease, false)
 	}
 	var cand *mTask
+	// The holder's own task first, highest-numbered among them.
 	for _, t := range m.tasks {
-		if t.state == StateDone || t.project != req.New.Project || t.key != req.Key || t.key == "" {
-			continue
-		}
-		if t.state != StateTodo && m.now < t.leaseUntilNs && t.holder != req.Holder {
+		if t.state == StateDone || t.project != req.New.Project || t.key != req.Key || t.key == "" || t.holder != req.Holder {
 			continue
 		}
 		if cand == nil || t.id > cand.id {
 			cand = t
+		}
+	}
+	if cand == nil {
+		for _, t := range m.tasks {
+			if t.state == StateDone || t.project != req.New.Project || t.key != req.Key || t.key == "" {
+				continue
+			}
+			if t.state != StateTodo && m.now < t.leaseUntilNs && t.holder != req.Holder {
+				continue
+			}
+			if cand == nil || t.id > cand.id {
+				cand = t
+			}
 		}
 	}
 	if cand == nil {
@@ -326,7 +364,7 @@ func (m *model) begin(req BeginRequest, lease time.Duration) (Claim, error) {
 		m.next++
 	}
 	m.endHeld(req.Holder, req.PreviousComplete, cand.id)
-	return m.modelTake(cand, req.Holder, lease, true, false)
+	return m.modelTake(cand, req.Holder, lease, true)
 }
 
 func (m *model) heartbeat(holder Holder, lease time.Duration) error {
@@ -361,7 +399,7 @@ func (m *model) heartbeat(holder Holder, lease time.Duration) error {
 			t.updatedNs = m.now
 			continue
 		}
-		if _, err := m.modelTake(t, holder, lease, false, false); err != nil {
+		if _, err := m.modelTake(t, holder, lease, false); err != nil {
 			return err
 		}
 	}
@@ -424,7 +462,7 @@ func TestPropertyAgainstModel(t *testing.T) {
 		}
 	}
 	defer func() {
-		for _, name := range []string{"create", "take", "renew", "finish", "give back", "cancel", "begin", "heartbeat", "end"} {
+		for _, name := range []string{"create", "take", "renew", "finish", "give back", "cancel", "begin", "heartbeat", "end", "reassign"} {
 			if !t.Failed() && succeeded[name] == 0 {
 				t.Errorf("%s never succeeded in the whole run: %v", name, succeeded)
 			}
@@ -454,7 +492,7 @@ func TestPropertyAgainstModel(t *testing.T) {
 		}
 		steps := rapid.IntRange(10, 20).Draw(rt, "steps")
 		for step := 0; step < steps; step++ {
-			kind := rapid.SampledFrom([]int{1, 2, 3, 4, 1, 6, 0, 1, 5, 2, 7, 7, 8, 9, 7, 8}).Draw(rt, "kind")
+			kind := rapid.SampledFrom([]int{1, 2, 3, 4, 1, 6, 0, 1, 5, 2, 7, 7, 8, 9, 7, 8, 10, 10}).Draw(rt, "kind")
 			switch kind {
 			case 0: // create
 				project := rapid.SampledFrom([]string{abs("/a"), abs("/a"), abs("/b"), abs("/b"), ""}).Draw(rt, "project")
@@ -559,6 +597,20 @@ func TestPropertyAgainstModel(t *testing.T) {
 				wantErr := m.end(holder, complete)
 				checkErr(rt, s.End(context.Background(), holder, complete), wantErr)
 				count("end", wantErr)
+			case 10: // reassign
+				claim := drawClaim("reassign")
+				agent := rapid.SampledFrom([]string{"a", "a", "b", "b", "@orchestrator", ""}).Draw(rt, "reassignagent")
+				lease := rapid.SampledFrom([]time.Duration{10 * time.Minute, time.Minute, 0}).Draw(rt, "reassignlease")
+				want, wantErr := m.reassign(claim, agent, lease)
+				got, err := s.Reassign(context.Background(), claim, agent, lease)
+				checkErr(rt, err, wantErr)
+				if wantErr == nil && got != want {
+					rt.Fatalf("step %d: Reassign = %v, want %v", step, got, want)
+				}
+				count("reassign", wantErr)
+				if wantErr == nil {
+					claims = append(claims, got)
+				}
 			}
 			if step%5 == 4 || step == steps-1 {
 				verifyAll(rt, env, m)

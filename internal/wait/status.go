@@ -136,6 +136,14 @@ func CmdStatus(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	if exists {
 		sd = core.StateDirInitExisting(ctx, env, cwd, sd)
 	}
+	// The orchestrator is alive while it uses soho: renew the tasks of
+	// this state folder's @orchestrator before any early return, once
+	// for this run, with no output and without creating the database
+	// (Heartbeat's rule).
+	workerTaskFriction := worktask.NewFriction(worktask.FrictionPath(sd), "status")
+	if sd != "" {
+		worktask.Heartbeat(env, tasks.Holder{State: sd, Agent: tasks.Orchestrator}, workerTaskFriction)
+	}
 	svc := backend.New(env)
 	restartStates := map[string]stateProbe{}
 	if len(argv) == 0 {
@@ -158,13 +166,6 @@ func CmdStatus(argv []string, ctx *core.Config, env platform.Env, cwd string) in
 	// caller's session on first need (core.WorkspaceID), never per agent.
 	session := func() string { return core.WorkspaceID(ctx, env, cwd) }
 	workspaceEnv := derivedWorkspaceEnv(ctx, env, cwd)
-	workerTaskFriction := worktask.NewFriction(worktask.FrictionPath(sd), "status")
-	// The orchestrator is alive while it uses soho: renew the tasks of
-	// this state folder's @orchestrator, once for this run, with no
-	// output and without creating the database (Heartbeat's rule).
-	if sd != "" {
-		worktask.Heartbeat(env, tasks.Holder{State: sd, Agent: tasks.Orchestrator}, workerTaskFriction)
-	}
 	rc := 0
 	for _, agent := range argv {
 		var res agentStatusResult

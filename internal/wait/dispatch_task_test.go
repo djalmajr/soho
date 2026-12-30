@@ -74,6 +74,40 @@ func getDispatchTaskFor(t *testing.T, env platform.Env, id int64) tasks.Task {
 	return task
 }
 
+// E3: status with no agent in the roster still renews @orchestrator,
+// before the early return.
+func TestDispatchTaskStatusRenewsOrchestratorWithNoAgents(t *testing.T) {
+	f := newStatusViewFixture(t, "", []fakecli.Rule{
+		{Argv: []string{"agent", "list"}, Stdout: `{"result":{"agents":[]}}`},
+	})
+	own := seedOrchestratorTask(t, f.env, f.sd, time.Minute)
+	if code, out, errOut := f.runStatus(t, nil); code != 0 {
+		t.Fatalf("status code=%d out=%s err=%s", code, out, errOut)
+	}
+	assertDispatchTaskLeaseRenewed(t, f.env, own, getDispatchTaskFor(t, f.env, own.ID))
+}
+
+// E3: wait that returns at the first check (worker gone) still renews
+// @orchestrator, from the start-of-run heartbeat.
+func TestDispatchTaskWaitRenewsOrchestratorOnGone(t *testing.T) {
+	f := newQueuedProbeFixture(t, "gone", "5", "", nil)
+	f.env["HOME"] = filepath.Join(t.TempDir(), "home")
+	f.env["PATH"] = f.bin + string(filepath.ListSeparator) + testenv.HostPath()
+	f.env["SOHO_DIR"] = filepath.Dir(f.sd)
+	f.env["HERDR_WORKSPACE_ID"] = filepath.Base(f.sd)
+	own := seedOrchestratorTask(t, f.env, f.sd, time.Minute)
+	code := func() int {
+		defer func() { _ = recover() }()
+		oldOut, oldErr := platform.Stdout, platform.Stderr
+		var out, errOut bytes.Buffer
+		platform.Stdout, platform.Stderr = &out, &errOut
+		defer func() { platform.Stdout, platform.Stderr = oldOut, oldErr }()
+		return CmdWait([]string{"worker", "--timeout", "100"}, f.ctx, f.env, "")
+	}()
+	_ = code
+	assertDispatchTaskLeaseRenewed(t, f.env, own, getDispatchTaskFor(t, f.env, own.ID))
+}
+
 // E8: wait renews the task of @orchestrator of its state folder,
 // and no other session's.
 func TestDispatchTaskWaitRenewsOrchestrator(t *testing.T) {

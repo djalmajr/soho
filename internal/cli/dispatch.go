@@ -409,8 +409,8 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		core.DieFriction("dispatch: --when-idle cannot be combined with "+other, 2, frictionLogPath, "dispatch")
 	}
 	// An amendment goes on in the task the worker holds; a handover by
-	// number takes a task from @orchestrator instead. The two never
-	// combine, and the refusal comes before any take or send.
+	// number takes the task for the worker itself after the waits. The
+	// two never combine, and the refusal comes before any take or send.
 	if dispatchTaskGiven && amend {
 		core.DieFriction("dispatch: --task cannot be combined with --amend", 2, frictionLogPath, "dispatch")
 	}
@@ -488,15 +488,16 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		}
 		defer unlockLifecycle()
 	}
-	// A --task dispatch takes the task for @orchestrator before anything
-	// is published or sent. If this dispatch took it and no handover
-	// was attempted (the pointer was restored, or the dispatch ended
-	// before the send), the task goes back to To do; a task this
-	// session's @orchestrator already held before stays with it. This
-	// defer is registered before beginWorkerTask's, so it runs after
-	// it: a Begin attempted on a published pointer keeps the task,
-	// whatever the send proved.
+	// A --task dispatch takes the task for the worker after the waits
+	// for the worker and before anything is published or sent. If this
+	// dispatch took it and no handover was attempted (the pointer was
+	// restored, or the dispatch ended before the send), a task that
+	// was free goes back to To do and one @orchestrator held goes
+	// back to @orchestrator. This defer is registered before
+	// beginWorkerTask's, so it runs after it: a Begin attempted on a
+	// published pointer keeps the task, whatever the send proved.
 	var dispatchTaskTaken bool
+	var dispatchTaskWasHeld bool
 	var dispatchTaskBeginAttempted bool
 	var dispatchTaskClaim tasks.Claim
 	defer func() {
@@ -507,7 +508,11 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 		if err != nil {
 			return
 		}
-		_ = store.GiveBack(context.Background(), dispatchTaskClaim)
+		if dispatchTaskWasHeld {
+			_, _ = store.Reassign(context.Background(), dispatchTaskClaim, tasks.Orchestrator, worktask.Lease)
+		} else {
+			_ = store.GiveBack(context.Background(), dispatchTaskClaim)
+		}
 		_ = store.Close()
 	}()
 	// The worker task follows the task pointer: on every way out, also an
@@ -1388,14 +1393,16 @@ func cmdDispatchWithOptions(argv []string, ctx *core.Config, env platform.Env, c
 	taskReport := taskReportAfterDispatch(sd, report, amend, priorPointer)
 	taskReport = filepath.Join(reportDir, filepath.Base(taskReport))
 	authorContext := dispatchAuthorContext{stateDir: sd, env: env, cwd: cwd}
-	// --task takes the task for this session's @orchestrator after the waits
-	// for the worker, which can be longer than a lease, and before anything is
-	// published or sent: a refusal here ends the dispatch with nothing sent and
-	// no file of the task changed, and a later refusal before the send gives
-	// the task back (see the defer above).
+	// --task takes the task for the worker after the waits for the
+	// worker, which can be longer than a lease, and before anything is
+	// published or sent: a refusal here ends the dispatch with nothing
+	// sent and no file of the task changed, and a later refusal before
+	// the send returns the task (see the defer above).
 	if dispatchTaskGiven {
-		claim, alreadyHeld := takeDispatchTask(env, cwd, sd, dispatchTaskID)
-		dispatchTaskClaim, dispatchTaskTaken = claim, !alreadyHeld
+		claim, wasHeld := takeDispatchTask(env, cwd, sd, agent, dispatchTaskID)
+		dispatchTaskClaim = claim
+		dispatchTaskWasHeld = wasHeld
+		dispatchTaskTaken = true
 	}
 	if err := writeDispatchSidecarAttempt(authorContext, sidecar, kind, model, effort, taskReport, briefSHA, session, role, classVariantIDs, dispatchRoundIdentityFor(briefRaw, sd, role, env, cwd, taskReport, report)); err != nil {
 		return writeDispatchError(agent, role, kind, composed, report, taskReport, sd, "couldn't write the attempt sidecar: "+sanitizeDispatchCause(err.Error()), 4,
@@ -3475,7 +3482,8 @@ func writeNotReceivedMarker(path, value string) error { return platform.AtomicWr
 // checkDispatchTask reads task id and refuses, with the exit code of the task
 // command, one that the dispatch cannot hand over: 3 for a number that does not
 // exist, 2 for another project, 17 for a task that is done, waits, or is held by
-// anybody but the @orchestrator of the session at sd, and 4 for the database. It
+// a worker (this one included) or by @orchestrator of another session, and 4
+// for the database. It
 // changes nothing.
 func checkDispatchTask(env platform.Env, cwd, sd string, id int64) tasks.Task {
 	refuse := func(code int, format string, args ...any) {
@@ -3500,20 +3508,24 @@ func checkDispatchTask(env platform.Env, cwd, sd string, id int64) tasks.Task {
 	return task
 }
 
-// takeDispatchTask takes task id for the @orchestrator of the session at sd, or
-// renews it when that @orchestrator holds it already (alreadyHeld). The write is
-// one store transaction, so of two orchestrators with the same number one wins
-// and the other is refused before it sends.
-func takeDispatchTask(env platform.Env, cwd, sd string, id int64) (claim tasks.Claim, alreadyHeld bool) {
+// takeDispatchTask takes task id for the worker agent in the session
+// at sd, after the waits for the worker. A free task is taken for the
+// worker; one @orchestrator of this session holds is moved to the
+// worker with Reassign, only on the claim number the check read. The
+// write is one store transaction, so two dispatches of the same
+// session, to two workers, leave one winner and one held refusal.
+// wasHeld reports the @orchestrator case, so a dispatch that sends
+// nothing can move the task back with Reassign instead of GiveBack.
+func takeDispatchTask(env platform.Env, cwd, sd, agent string, id int64) (claim tasks.Claim, wasHeld bool) {
 	ctx := context.Background()
 	task := checkDispatchTask(env, cwd, sd, id)
 	store, err := tasks.Open(ctx, env, version)
 	if err == nil {
 		if task.State == tasks.StateWorking {
-			claim, alreadyHeld = tasks.Claim{Task: id, Number: task.Claim}, true
-			err = store.Renew(ctx, claim, worktask.Lease)
+			claim, wasHeld = tasks.Claim{Task: id, Number: task.Claim}, true
+			claim, err = store.Reassign(ctx, claim, agent, worktask.Lease)
 		} else {
-			claim, err = store.Take(ctx, id, tasks.Holder{State: sd, Agent: tasks.Orchestrator}, worktask.Lease)
+			claim, err = store.Take(ctx, id, tasks.Holder{State: sd, Agent: agent}, worktask.Lease)
 		}
 		_ = store.Close()
 	}
@@ -3524,7 +3536,7 @@ func takeDispatchTask(env platform.Env, cwd, sd string, id int64) (claim tasks.C
 		}
 		core.DieFriction(queue.SanitizeForLine(fmt.Sprintf("dispatch: --task %d: %v; nothing was sent", id, err)), code, frictionLogPath, "dispatch")
 	}
-	return claim, alreadyHeld
+	return claim, wasHeld
 }
 
 func restoreTaskDispatch(sd, agent, lastPath string, priorLast []byte, prior *jsonjs.Object, priorSnap []byte) error {

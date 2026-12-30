@@ -1495,9 +1495,15 @@ func waitForWithGuardOrigin(agents []string, sd string, ctx *core.Config, env pl
 	workerTaskHeartbeatAt := map[string]time.Time{}
 	// The last @orchestrator heartbeat check for this state folder:
 	// at most one check in five minutes for the whole run, on the
-	// reading the loop already took.
-	var orchestratorHeartbeatAt time.Time
+	// readings the loop already took.
+	orchestratorHeartbeatAt := started
 	workerTaskFriction := worktask.NewFriction(worktask.FrictionPath(sd), "wait")
+	// Renew @orchestrator once at the start, on the reading this run
+	// already took, before any early return in the loop; the loop's
+	// own check renews again only after five minutes.
+	if sd != "" {
+		worktask.Heartbeat(env, tasks.Holder{State: sd, Agent: tasks.Orchestrator}, workerTaskFriction)
+	}
 	loopSamplers := map[string]*loopSampler{}
 	queuedAlerts := map[queuedAlertIdentity]bool{}
 	claudeStreams := map[string]claudeStreamProbe{}

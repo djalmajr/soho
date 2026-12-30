@@ -160,7 +160,7 @@ func TestTakeClaimSameHolderLeavesOtherTaskUnchanged(t *testing.T) {
 		if err != nil || !found {
 			return err
 		}
-		got, err = takeClaim(context.Background(), tx, row, h, 2*time.Hour, s.now(), true, false)
+		got, err = takeClaim(context.Background(), tx, row, h, 2*time.Hour, s.now(), true)
 		return err
 	}); err != nil {
 		t.Fatalf("takeClaim: %v", err)
@@ -286,12 +286,12 @@ func TestEndNothingHeldIsNoOp(t *testing.T) {
 	}
 }
 
-func TestBeginWithTaskHandsFromOrchestrator(t *testing.T) {
+func TestBeginWithTaskFindsWorkerHeldTask(t *testing.T) {
 	now := baseTime
 	env := testEnv(t)
 	s := openStore(t, env, &now)
 	id := mustCreate(t, s, New{Project: abs("/p"), Title: "asked", CreatedBy: "asker"})
-	if _, err := s.Take(context.Background(), id, holder("/s", "@orchestrator"), 2*time.Hour); err != nil {
+	if _, err := s.Take(context.Background(), id, holder("/s", "a"), 2*time.Hour); err != nil {
 		t.Fatal(err)
 	}
 	req := beginReq(holder("/s", "a"), "slice:x")
@@ -305,6 +305,54 @@ func TestBeginWithTaskHandsFromOrchestrator(t *testing.T) {
 	task, err := Get(context.Background(), env, id)
 	if err != nil || task.Holder != holder("/s", "a") || task.Key != "slice:x" || task.Title != "asked" || task.CreatedBy != "asker" || task.Project != abs("/p") {
 		t.Fatalf("handed task = %+v, %v, want worker holder, key, and the asker's title, creator and project", task, err)
+	}
+}
+
+// Begin with a task number no longer takes a task from @orchestrator:
+// the dispatch moves it with Reassign first.
+func TestBeginWithTaskRefusesOrchestratorHeld(t *testing.T) {
+	now := baseTime
+	env := testEnv(t)
+	s := openStore(t, env, &now)
+	id := mustCreate(t, s, New{Project: abs("/p"), Title: "asked", CreatedBy: "asker"})
+	if _, err := s.Take(context.Background(), id, holder("/s", "@orchestrator"), 2*time.Hour); err != nil {
+		t.Fatal(err)
+	}
+	req := beginReq(holder("/s", "a"), "slice:x")
+	req.Task = id
+	if _, err := s.Begin(context.Background(), req, 2*time.Hour); !errors.Is(err, ErrHeld) {
+		t.Fatalf("Begin with Task held by @orchestrator err = %v, want ErrHeld", err)
+	}
+	if got, err := Get(context.Background(), env, id); err != nil || got.Holder != holder("/s", "@orchestrator") || got.Key != "" {
+		t.Fatalf("refused Begin changed the task: %+v, %v", got, err)
+	}
+}
+
+func TestReassignMovesLivingClaim(t *testing.T) {
+	now := baseTime
+	env := testEnv(t)
+	s := openStore(t, env, &now)
+	id := mustCreate(t, s, New{Project: abs("/p"), Title: "asked", CreatedBy: "asker"})
+	claim, err := s.Take(context.Background(), id, holder("/s", "@orchestrator"), 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	moved, err := s.Reassign(context.Background(), claim, "a", 2*time.Hour)
+	if err != nil || moved.Task != id || moved.Number != claim.Number+1 {
+		t.Fatalf("Reassign = %v, %v, want task %d claim %d", moved, err, id, claim.Number+1)
+	}
+	task, err := Get(context.Background(), env, id)
+	if err != nil || task.Holder != holder("/s", "a") || task.Claim != moved.Number {
+		t.Fatalf("reassigned task = %+v, %v, want holder /s/a at claim %d", task, err, moved.Number)
+	}
+	// The claim that was read is stale now.
+	if _, err := s.Reassign(context.Background(), claim, "b", 2*time.Hour); !errors.Is(err, ErrLost) {
+		t.Fatalf("Reassign with stale claim err = %v, want ErrLost", err)
+	}
+	// Back to @orchestrator with the new claim.
+	back, err := s.Reassign(context.Background(), moved, "@orchestrator", 2*time.Hour)
+	if err != nil || back.Number != moved.Number+1 {
+		t.Fatalf("Reassign back = %v, %v, want claim %d", back, err, moved.Number+1)
 	}
 }
 
@@ -391,6 +439,34 @@ func TestBeginWithTaskKeepsOtherFreeKey(t *testing.T) {
 	kept, err := Get(context.Background(), env, other.Task)
 	if err != nil || kept.Key != "slice:x" || kept.State != StateTodo {
 		t.Fatalf("other free task = %+v, %v, want its key kept and todo", kept, err)
+	}
+}
+
+// An ordinary begin takes first the task this holder holds with the
+// same key, even when a free task with a higher number carries it.
+func TestBeginPrefersHolderHeldTask(t *testing.T) {
+	now := baseTime
+	env := testEnv(t)
+	s := openStore(t, env, &now)
+	handed, err := s.Begin(context.Background(), beginReq(holder("/s", "a"), "slice:x"), 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := s.Begin(context.Background(), beginReq(holder("/s", "b"), "slice:x"), 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.End(context.Background(), holder("/s", "b"), false); err != nil {
+		t.Fatal(err)
+	}
+	// other is now free with a higher number and the same key.
+	claim, err := s.Begin(context.Background(), beginReq(holder("/s", "a"), "slice:x"), 2*time.Hour)
+	if err != nil || claim.Task != handed.Task {
+		t.Fatalf("correction = %v, %v, want the holder's task %d, not free task %d", claim, err, handed.Task, other.Task)
+	}
+	free, err := Get(context.Background(), env, other.Task)
+	if err != nil || free.State != StateTodo || free.Key != "slice:x" || free.Claim != other.Number {
+		t.Fatalf("free task = %+v, %v, want unchanged todo with its key", free, err)
 	}
 }
 

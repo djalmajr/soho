@@ -103,8 +103,9 @@ func TestDispatchTaskHandsTodoTaskToWorker(t *testing.T) {
 	}
 }
 
-// A task this session's @orchestrator already holds goes on without a
-// new take, and the worker's claim is the next number.
+// A task this session's @orchestrator already holds is moved to the
+// worker with Reassign, then Begin takes it again: two new claim
+// numbers over the one @orchestrator held.
 func TestDispatchTaskAlreadyHeldByOrchestrator(t *testing.T) {
 	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
 	id := createDispatchTask(t, f.env, f.root, "orchestrator's own", "orch")
@@ -114,8 +115,8 @@ func TestDispatchTaskAlreadyHeldByOrchestrator(t *testing.T) {
 		t.Fatalf("dispatch code=%d out=%s stderr=%s", code, out, stderr)
 	}
 	task := getDispatchTask(t, f.env, id)
-	if task.Holder != (tasks.Holder{State: dispatchTaskSD(f), Agent: "worker"}) || task.Claim != claim.Number+1 {
-		t.Fatalf("task = %+v, want the worker holding it at claim %d", task, claim.Number+1)
+	if task.Holder != (tasks.Holder{State: dispatchTaskSD(f), Agent: "worker"}) || task.Claim != claim.Number+2 {
+		t.Fatalf("task = %+v, want the worker holding it at claim %d", task, claim.Number+2)
 	}
 	if list := workerTaskList(t, f.env); len(list) != 1 {
 		t.Fatalf("tasks = %+v, want only the handed task", list)
@@ -222,6 +223,119 @@ func TestDispatchTaskTwoSessionsRace(t *testing.T) {
 	}
 }
 
+// E1: the same session dispatches one task to two workers at once:
+// one sends, the other gives 17, and the winner's worker holds the
+// task. Then the same with @orchestrator holding the task before.
+func TestDispatchTaskSameSessionTwoWorkersRace(t *testing.T) {
+	if runtime.GOOS == "windows" {
+		t.Skip("process race test on Unix")
+	}
+	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
+	// Add worker2 to the roster of the same session.
+	rosterPath := filepath.Join(f.state, "ws", "agents.tsv")
+	roster, err := os.ReadFile(rosterPath)
+	if err != nil {
+		t.Fatal(err)
+	}
+	roster = append(roster, []byte("worker2\tw0test:p0b\tcodex\timplementer\topenai\t0\t\tnow\tgpt-5\ttask\timplementer\t\t\t\thigh\n")...)
+	if err := os.WriteFile(rosterPath, roster, 0o600); err != nil {
+		t.Fatal(err)
+	}
+	// worker2 gets its own fake herdr install: the two dispatches run
+	// at once, and one shared fakecli call log would race the Call
+	// counting of the arrival probes.
+	bin2 := t.TempDir()
+	if _, err := fakecli.Install(t, bin2, "herdr", []fakecli.Rule{
+		{Argv: []string{"agent", "list"}, ArgvPrefix: true, Stdout: `{"result":{"agents":[]}}`},
+		{Argv: []string{"agent", "get", "worker2"}, Call: 1, Stdout: `{"result":{"agent":{"agent_status":"idle","state_change_seq":1}}}`},
+		{Argv: []string{"agent", "get", "worker2"}, Call: 2, Stdout: `{"result":{"agent":{"agent_status":"idle","state_change_seq":2}}}`},
+		{Argv: []string{"agent", "get", "worker2"}, ArgvPrefix: true, Stdout: `{"result":{"agent":{"agent_status":"idle","state_change_seq":2}}}`},
+		{Argv: []string{"agent", "read", "worker2"}, ArgvPrefix: true},
+		{Argv: []string{"agent", "prompt", "worker2"}, ArgvPrefix: true, Stdout: `{"result":{"submitted":true}}`},
+		{Argv: []string{"pane", "title"}, ArgvPrefix: true, Code: 1},
+	}); err != nil {
+		t.Fatal(err)
+	}
+	repoRoot, err := filepath.EvalSymlinks(filepath.Join(packageDir, "..", ".."))
+	if err != nil {
+		t.Fatal(err)
+	}
+	bin := filepath.Join(t.TempDir(), "soho")
+	build := exec.Command("go", "build", "-o", bin, "./cmd/soho")
+	build.Dir = repoRoot
+	if out, err := build.CombinedOutput(); err != nil {
+		t.Fatalf("go build: %s: %v", out, err)
+	}
+	envSlice := func(path string) []string {
+		out := make([]string, 0, len(f.env)+1)
+		for k, v := range f.env {
+			if k == "PATH" || k == "SOHO_FAKECLI_CONFIG" {
+				continue
+			}
+			out = append(out, k+"="+v)
+		}
+		return append(out, "PATH="+path+string(os.PathListSeparator)+f.env["PATH"], "SOHO_FAKECLI_CONFIG="+path, "SOHO_PROMPT_CHECK_SECONDS=0")
+	}
+	agents := []string{"worker", "worker2"}
+	phase := func(orchestratorHeld bool) {
+		for round := 0; round < 10; round++ {
+			id := createDispatchTask(t, f.env, f.root, "same-session race", "orch")
+			if orchestratorHeld {
+				takeDispatchTaskFor(t, f.env, id, tasks.Holder{State: dispatchTaskSD(f), Agent: "@orchestrator"})
+			}
+			brief := filepath.Join(f.root, "same-race-brief.md")
+			if err := os.WriteFile(brief, []byte("# Goal\n\nSame-session race round "+strconv.Itoa(round)+".\n# Expected result\n\nObserved.\n# Owned files\n\nnone\n# Forbidden\n\nNo commit.\n# Report\n\ndone\n"), 0o600); err != nil {
+				t.Fatal(err)
+			}
+			codes := make([]int, 2)
+			outputs := make([]string, 2)
+			var wg sync.WaitGroup
+			for idx, agent := range agents {
+				wg.Add(1)
+				go func(idx int, agent string) {
+					defer wg.Done()
+					path := f.bin
+					if agent == "worker2" {
+						path = bin2
+					}
+					cmd := exec.Command(bin, "dispatch", agent, brief, "--no-wait", "--task", strconv.FormatInt(id, 10))
+					cmd.Dir = f.root
+					cmd.Env = envSlice(path)
+					out, _ := cmd.CombinedOutput()
+					outputs[idx] = string(out)
+					codes[idx] = cmd.ProcessState.ExitCode()
+				}(idx, agent)
+			}
+			wg.Wait()
+			wins := 0
+			for _, code := range codes {
+				if code == 0 {
+					wins++
+				} else if code != 17 {
+					t.Fatalf("orchestratorHeld=%v round %d codes=%v outputs=%q, want one 0 and one 17", orchestratorHeld, round, codes, outputs)
+				}
+			}
+			if wins != 1 {
+				t.Fatalf("orchestratorHeld=%v round %d codes=%v, want exactly one 0", orchestratorHeld, round, codes)
+			}
+			winner := agents[0]
+			if codes[1] == 0 {
+				winner = agents[1]
+			}
+			task := getDispatchTask(t, f.env, id)
+			if task.Holder != (tasks.Holder{State: dispatchTaskSD(f), Agent: winner}) || task.State != tasks.StateWorking {
+				t.Fatalf("orchestratorHeld=%v round %d task = %+v, want %s holding it", orchestratorHeld, round, task, winner)
+			}
+			worktask.End(f.env, tasks.Holder{State: dispatchTaskSD(f), Agent: winner}, false, nil)
+			if got := getDispatchTask(t, f.env, id); got.State != tasks.StateTodo {
+				t.Fatalf("orchestratorHeld=%v round %d task after End = %+v, want todo", orchestratorHeld, round, got)
+			}
+		}
+	}
+	phase(false)
+	phase(true)
+}
+
 // E3: held by another session, waiting, done, unknown, or of another
 // project: the rule's code, no send, and the task files as before.
 func TestDispatchTaskRefusals(t *testing.T) {
@@ -320,8 +434,8 @@ func TestDispatchTaskLockedDatabase(t *testing.T) {
 	}
 }
 
-// E4: a refused send gives a task this dispatch took back to To do;
-// one @orchestrator already held stays with it.
+// E4: a refused send gives a free task this dispatch took back to
+// To do; one @orchestrator already held moves back to @orchestrator.
 func TestDispatchTaskRefusedSendGivesBack(t *testing.T) {
 	refusing := func(t *testing.T) *dispatchArrivalFixture {
 		f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
@@ -356,8 +470,10 @@ func TestDispatchTaskRefusedSendGivesBack(t *testing.T) {
 			t.Fatal("refused send returned success")
 		}
 		got := getDispatchTask(t, f.env, id)
-		if got.Holder != (tasks.Holder{State: dispatchTaskSD(f), Agent: "@orchestrator"}) || got.Claim != claim.Number {
-			t.Fatalf("task = %+v, want still held by @orchestrator at claim %d", got, claim.Number)
+		// The dispatch moved it to the worker and back to @orchestrator:
+		// the holder is the same, the claim number grew by two.
+		if got.Holder != (tasks.Holder{State: dispatchTaskSD(f), Agent: "@orchestrator"}) || got.Claim != claim.Number+2 {
+			t.Fatalf("task = %+v, want @orchestrator again at claim %d", got, claim.Number+2)
 		}
 	})
 }
@@ -385,6 +501,53 @@ func TestDispatchTaskCorrectionSameSlice(t *testing.T) {
 	list := workerTaskList(t, f.env)
 	if len(list) != 1 || list[0].ID != id {
 		t.Fatalf("tasks = %+v, want only the handed task %d", list, id)
+	}
+}
+
+// E2: a handed task 1 and a free task 2 with the same key: a
+// correction to the worker goes on in 1, and 2 does not change.
+func TestDispatchTaskCorrectionPrefersHeldTaskOverFreeDuplicate(t *testing.T) {
+	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
+	if err := os.WriteFile(f.brief, []byte("# Goal\n\nSlice: dup-slice\n\nFirst round.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	id := createDispatchTask(t, f.env, f.root, "handed", "orch")
+	if code, out, stderr := workerTaskDispatch(t, f, "worker", f.brief, "--no-wait", "--task", strconv.FormatInt(id, 10)); code != 0 {
+		t.Fatalf("dispatch code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	// A second task with the same key, held by another agent and then
+	// given back, so it is free with a higher number than the handed one.
+	store, err := tasks.Open(context.Background(), f.env, "test")
+	if err != nil {
+		t.Fatal(err)
+	}
+	other, err := store.Begin(context.Background(), tasks.BeginRequest{
+		Holder: tasks.Holder{State: dispatchTaskSD(f), Agent: "other"},
+		New:    tasks.New{Project: f.root, Title: "duplicate", CreatedBy: "other"},
+		Key:    "slice:dup-slice",
+	}, 2*time.Hour)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := store.End(context.Background(), tasks.Holder{State: dispatchTaskSD(f), Agent: "other"}, false); err != nil {
+		t.Fatal(err)
+	}
+	_ = store.Close()
+	if other.Task <= id {
+		t.Fatalf("duplicate task %d is not higher than handed task %d", other.Task, id)
+	}
+	duplicate := getDispatchTask(t, f.env, other.Task)
+	if err := os.WriteFile(f.brief, []byte("# Goal\n\nSlice: dup-slice\n\nCorrection round.\n"), 0o600); err != nil {
+		t.Fatal(err)
+	}
+	if code, out, stderr := workerTaskDispatch(t, f, "worker", f.brief, "--no-wait"); code != 0 {
+		t.Fatalf("correction code=%d out=%s stderr=%s", code, out, stderr)
+	}
+	if got := getDispatchTask(t, f.env, id); got.State != tasks.StateWorking || got.Holder.Agent != "worker" {
+		t.Fatalf("handed task = %+v, want the worker still holding it", got)
+	}
+	if got := getDispatchTask(t, f.env, other.Task); !reflect.DeepEqual(got, duplicate) {
+		t.Fatalf("duplicate task changed: %+v -> %+v", duplicate, got)
 	}
 }
 
