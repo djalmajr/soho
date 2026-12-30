@@ -80,6 +80,10 @@ func autoBlockDeferForScreen(sd, agent, kind, screen string) bool {
 	}
 	remaining, ok := autoBlockCountdownSeconds(screen)
 	if !ok {
+		if strings.TrimSpace(screen) != "" {
+			// The next countdown is of another request and has its own end.
+			removeWaitFile(sd, agent, "auto-block-until")
+		}
 		return false
 	}
 	now := platform.Now().Unix()
@@ -152,7 +156,7 @@ func blockedAnnouncedPresent(sd, agent string) bool {
 		return false
 	}
 	parts := strings.Split(raw, "\t")
-	return len(parts) == 2 && (parts[0] == "blocked" || parts[0] == "question") && parts[1] != ""
+	return len(parts) == 2 && (parts[0] == "blocked" || parts[0] == "question") && len(parts[1]) == sha256.Size*2
 }
 
 // warnBlocked keeps a warning about a blocked worker for the line that

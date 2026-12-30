@@ -459,3 +459,27 @@ func TestBlockedAnnouncedCountdownLongerThanTheBoundIsAnnounced(t *testing.T) {
 		}
 	}
 }
+
+// The dialog with the countdown gives way to another one and a new countdown
+// comes with no work in between: the new one has its own end.
+func TestBlockedAnnouncedCountdownAfterAnotherDialogHasItsOwnEnd(t *testing.T) {
+	fixed := time.Unix(2_000_000_000, 0)
+	blockedAnnouncedSetNow(t, &fixed)
+	sd := t.TempDir()
+	if err := os.MkdirAll(filepath.Join(sd, "wait"), 0o700); err != nil {
+		t.Fatal(err)
+	}
+	if !autoBlockDeferForScreen(sd, "worker", "claude", blockedAnnouncedScreen) {
+		t.Fatal("the first countdown did not defer")
+	}
+	fixed = fixed.Add(100 * time.Second)
+	if autoBlockDeferForScreen(sd, "worker", "claude", "Do you trust this folder?\n> 1. Yes\n") {
+		t.Fatal("a dialog without a countdown deferred")
+	}
+	if !autoBlockDeferForScreen(sd, "worker", "claude", blockedAnnouncedScreen) {
+		t.Fatal("the second countdown did not defer")
+	}
+	if end, ok := autoBlockUntil(sd, "worker", fixed.Unix()); !ok || end != fixed.Unix()+98+15 {
+		t.Fatalf("end=%d ok=%v, want the end of the second countdown %d", end, ok, fixed.Unix()+98+15)
+	}
+}

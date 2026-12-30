@@ -458,3 +458,27 @@ func TestReopenProviderErrorReleaseHalfNeedsNoForce(t *testing.T) {
 		t.Fatalf("reopen did not spawn the replacement (%d starts): %#v", starts, run.calls)
 	}
 }
+
+// A block that was announced in the last task is another one in the next: with
+// the marks left behind, the wake child would stay silent about it (SOH-1011).
+func TestDispatchClearsBlockedMarksBeforeNewTask(t *testing.T) {
+	f := newDispatchArrivalFixture(t, "idle", 1, 2, "", "0")
+	dir := filepath.Join(f.state, "ws", "wait")
+	if err := os.MkdirAll(dir, 0o700); err != nil {
+		t.Fatal(err)
+	}
+	var paths []string
+	for _, name := range []string{"auto-block-until", "blocked-announced"} {
+		path := filepath.Join(dir, "worker."+name)
+		if err := os.WriteFile(path, []byte("x\n"), 0o600); err != nil {
+			t.Fatal(err)
+		}
+		paths = append(paths, path)
+	}
+	firstDispatch(t, f)
+	for _, path := range paths {
+		if _, err := os.Stat(path); !os.IsNotExist(err) {
+			t.Errorf("dispatch left %s behind: %v", path, err)
+		}
+	}
+}

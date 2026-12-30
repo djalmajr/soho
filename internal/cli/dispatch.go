@@ -48,7 +48,7 @@ import (
 	"github.com/djalmajr/soho/internal/worktask"
 )
 
-var dispatchWaitFiles = []string{"size", "screen", "since", "settled-at", "blocked", "approvals", "quota", "provider", "provider-cause", "capacity-retries", "capacity-at", "question", "stuck-hash", "stuck-since", "stuck-warned", "activity-at", "probe-at", "not-received", "queued", "enter-retry", "approve-screen"}
+var dispatchWaitFiles = []string{"size", "screen", "since", "settled-at", "blocked", "approvals", "quota", "provider", "provider-cause", "capacity-retries", "capacity-at", "question", "stuck-hash", "stuck-since", "stuck-warned", "activity-at", "probe-at", "not-received", "queued", "enter-retry", "approve-screen", "auto-block-until", "blocked-announced"}
 
 // dispatchWaitFor is the blocking dispatch's foreground settlement. The
 // default is the matcher-aware wait, so the same read-only behavior guard
